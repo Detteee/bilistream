@@ -886,8 +886,13 @@ async fn send_sticker(
     let (item, bytes) = tokio::task::spawn_blocking(move || catalog.read(&store, &key))
         .await
         .ok()??;
+    let source_guard = super::stickers::plugin::guard(Arc::clone(&job.store), job.stickers.clone(), item.clone());
+    let original_sender = sender.clone();
+    let guarded_sender = sender.clone().with_current(Arc::new(move || {
+        original_sender.is_current() && source_guard()
+    }));
     let outcome = group_send::reply_sticker(
-        sender,
+        &guarded_sender,
         &job.openid,
         &ticket.msg_id,
         ticket.seq,

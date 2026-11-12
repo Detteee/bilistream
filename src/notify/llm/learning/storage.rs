@@ -6,6 +6,8 @@ use super::*;
 use crate::notify::config::LlmLearning;
 use crate::storage::Store;
 
+#[path = "storage/debug.rs"]
+pub(crate) mod debug;
 #[path = "fields.rs"]
 mod fields;
 pub(crate) use fields::{revert_fields_guarded, RevertField};
@@ -63,6 +65,7 @@ enum Record {
     Retired(RetiredEntry),
     Operation(OperationReceipt),
     DocumentPublication(Box<super::super::knowledge::lineage::DocumentPublication>),
+    Plugin(Box<crate::notify::assistant_plugins::PluginRecord>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -109,6 +112,7 @@ impl Record {
             Self::DocumentPublication(publication) => {
                 format!("lp_{}", hash_json(&publication.document_id))
             }
+            Self::Plugin(record) => record.key(),
         }
     }
 
@@ -127,6 +131,7 @@ impl Record {
             Self::Retired(_) => "retired",
             Self::Operation(_) => "operation",
             Self::DocumentPublication(_) => "document_publication",
+            Self::Plugin(record) => record.kind(),
         }
     }
 
@@ -140,6 +145,7 @@ impl Record {
             Self::Lifecycle(state) => state.revision,
             Self::Retired(retired) => retired.retired_revision,
             Self::DocumentPublication(publication) => publication.metadata_revision,
+            Self::Plugin(record) => record.revision(),
             _ => 1,
         }
     }
@@ -159,6 +165,7 @@ impl Record {
             Self::Retired(retired) => retired.retired_at,
             Self::Operation(receipt) => receipt.at,
             Self::DocumentPublication(publication) => publication.metadata_revision,
+            Self::Plugin(record) => record.at(),
         }
     }
 
@@ -189,7 +196,7 @@ pub(crate) fn initialize(conn: &Connection) -> Result<(), Error> {
            text, entry_id UNINDEXED, tokenize = 'trigram'
          );",
     )?;
-    Ok(())
+    debug::initialize(conn)
 }
 
 fn json(value: &impl Serialize) -> Result<String, Error> {
@@ -207,6 +214,7 @@ fn decode(body: &str) -> Result<Record, Error> {
             | Record::Retired(_)
             | Record::Operation(_)
             | Record::DocumentPublication(_)
+            | Record::Plugin(_)
     ) || matches!(&envelope.value, Record::Entry(entry) if entry.value.kind == Kind::CharacterProfile)
         || matches!(&envelope.value, Record::Change(change) if change.after.value.kind == Kind::CharacterProfile);
     let bridge_has_new_fields = if envelope.schema == BRIDGE_SCHEMA
@@ -340,6 +348,52 @@ fn remove(tx: &Transaction<'_>, key: &str) -> Result<(), Error> {
     tx.execute(
         "DELETE FROM learning_records WHERE id=?1",
         [format!("learning_{key}")],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn plugin_record_in(conn: &Connection, key: &str) -> Result<Option<crate::notify::assistant_plugins::PluginRecord>, Error> {
+    match load(conn, key)? {
+        Some(Record::Plugin(record)) => Ok(Some(*record)),
+        None => Ok(None),
+        _ => Err(Error::Invalid("plugin_record")),
+    }
+}
+
+pub(crate) fn plugin_records_in(conn: &Connection, kind: &str, limit: usize) -> Result<Vec<crate::notify::assistant_plugins::PluginRecord>, Error> {
+    records(conn, kind, limit)?.into_iter().map(|record| match record {
+        Record::Plugin(record) => Ok(*record),
+        _ => Err(Error::Invalid("plugin_record")),
+    }).collect()
+}
+
+pub(crate) fn plugin_sources_in(conn: &Connection, plugin_id: &str) -> Result<Vec<crate::notify::assistant_plugins::PluginSource>, Error> {
+    use crate::notify::assistant_plugins::{PluginRecord, MAX_CHARACTERS};
+    let mut statement = conn.prepare(
+        "SELECT body FROM learning_records WHERE kind='plugin_source' AND json_extract(body,'$.value.data.value.plugin_id')=?1 ORDER BY updated_at DESC,id DESC LIMIT ?2",
+    )?;
+    let bodies = statement.query_map(params![plugin_id, MAX_CHARACTERS + 2], |row| row.get::<_, String>(0))?;
+    let sources = bodies.map(|body| match decode(&body?)? {
+        Record::Plugin(record) => match *record {
+            PluginRecord::Source(source) => Ok(source),
+            _ => Err(Error::Invalid("plugin_source")),
+        },
+        _ => Err(Error::Invalid("plugin_source")),
+    }).collect::<Result<Vec<_>, _>>()?;
+    if sources.len() > MAX_CHARACTERS + 1 { return Err(Error::Capacity("plugin_source")); }
+    Ok(sources)
+}
+
+pub(crate) fn save_plugin_in(tx: &Transaction<'_>, record: crate::notify::assistant_plugins::PluginRecord) -> Result<(), Error> {
+    crate::notify::assistant_plugins::validate_record(&record)?;
+    write(tx, Record::Plugin(Box::new(record)))?;
+    enforce_caps(tx)
+}
+
+pub(crate) fn remove_plugin_sources_in(tx: &Transaction<'_>, plugin_id: &str) -> Result<(), Error> {
+    tx.execute(
+        "DELETE FROM learning_records WHERE kind='plugin_source' AND json_extract(body,'$.value.data.value.plugin_id')=?1",
+        [plugin_id],
     )?;
     Ok(())
 }
@@ -2171,6 +2225,21 @@ pub(crate) fn source_leaves(store: &Store, sources: &[Evidence]) -> Result<Vec<E
 }
 
 pub(crate) fn context_stamp(store: &Store, audience: &Audience) -> Result<String, Error> {
+    context_stamp_in(store, audience, true)
+}
+
+pub(crate) fn context_stamp_without_character_inventory(
+    store: &Store,
+    audience: &Audience,
+) -> Result<String, Error> {
+    context_stamp_in(store, audience, false)
+}
+
+fn context_stamp_in(
+    store: &Store,
+    audience: &Audience,
+    include_character_inventory: bool,
+) -> Result<String, Error> {
     if !valid_audience(audience) {
         return Err(Error::Invalid("audience"));
     }
@@ -2225,9 +2294,14 @@ pub(crate) fn context_stamp(store: &Store, audience: &Audience) -> Result<String
             return Err(Error::Revoked);
         }
     }
-    let profiles = super::super::characters::profiles::inventory_in(&tx)?;
-    let initialized = lifecycle_state_in(&tx)?.is_some_and(|state| state.characters_initialized);
-    Ok(hash_json(&(audience, head, entries, profiles, initialized)))
+    if include_character_inventory {
+        let profiles = super::super::characters::profiles::inventory_in(&tx)?;
+        let initialized =
+            lifecycle_state_in(&tx)?.is_some_and(|state| state.characters_initialized);
+        Ok(hash_json(&(audience, head, entries, profiles, initialized)))
+    } else {
+        Ok(hash_json(&(audience, head, entries)))
+    }
 }
 
 pub(crate) fn evidence(store: &Store, id: &str) -> Result<Evidence, Error> {
@@ -3178,6 +3252,11 @@ fn enforce_caps(conn: &Connection) -> Result<(), Error> {
         ("retired", 4096, 16 * 1024 * 1024),
         ("operation", 128, 1024 * 1024),
         ("document_publication", 1024, 8 * 1024 * 1024),
+        ("plugin_registry", 1, crate::notify::assistant_plugins::MAX_REGISTRY_BYTES),
+        ("plugin_source", crate::notify::assistant_plugins::MAX_SOURCE_RECORDS, crate::notify::assistant_plugins::MAX_SOURCE_BYTES),
+        ("plugin_artwork", 4096, crate::notify::assistant_plugins::MAX_ARTWORK_BYTES),
+        ("character_design", 1024, crate::notify::assistant_plugins::MAX_DESIGN_BYTES),
+        ("design_default", 256, 256 * 1024),
     ] {
         let (count, bytes): (u64, u64) = conn.query_row(
             "SELECT COUNT(*),COALESCE(SUM(bytes),0) FROM learning_records WHERE kind=?1",
@@ -3323,6 +3402,7 @@ fn validate_record(record: &Record) -> Result<(), Error> {
         Record::Retired(retired) => lifecycle::validate_retired(retired)?,
         Record::Operation(receipt) => lifecycle::validate_receipt(receipt)?,
         Record::DocumentPublication(publication) => publication.validate().map_err(Error::from)?,
+        Record::Plugin(record) => crate::notify::assistant_plugins::validate_record(record)?,
     }
     Ok(())
 }
@@ -3331,6 +3411,7 @@ pub(crate) fn validate_replica(conn: &Connection) -> Result<(), Error> {
     enforce_caps(conn)?;
     super::super::characters::profiles::validate_inventory_in(conn)?;
     lifecycle::validate_inventory(conn)?;
+    crate::notify::assistant_plugins::validate_inventory_in(conn)?;
     knowledge::lineage::validate_corpus(conn)?;
     let mut statement = conn.prepare("SELECT body FROM learning_records")?;
     let rows = statement.query_map([], |row| row.get::<_, String>(0))?;

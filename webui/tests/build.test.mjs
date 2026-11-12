@@ -7,6 +7,10 @@ import { fileURLToPath } from 'node:url';
 import { readFile } from 'node:fs/promises';
 import { generateAssets, checkOutputs, validatePublicModules, validateRuntimeImports, validateAdminModules } from '../build.mjs';
 
+// All bundle assertions inspect the same immutable source snapshot.
+let generated;
+const assets = () => generated ??= generateAssets();
+
 test('public bundle cannot silently import admin-only or third-party modules', () => {
   validatePublicModules([
     'public-src/js/main.js',
@@ -37,7 +41,7 @@ test('generated-file checking catches modified, missing and obsolete assets', as
 });
 
 test('committed bundles match the pinned build and contain only runtime assets', async () => {
-  const { outputs } = await generateAssets();
+  const { outputs } = await assets();
   assert.deepEqual(await checkOutputs(fileURLToPath(new URL('..', import.meta.url)), outputs), []);
   assert.deepEqual([...outputs.keys()].filter(name => name.endsWith('.js')).sort(), [
     'dist/js/analytics.js', 'dist/js/main.js', 'dist/js/notify.js', 'dist/js/shared.js', 'dist/js/theme.js', 'public-dist/js/main.js',
@@ -83,7 +87,7 @@ test('a real build with any other runtime import still fails', async () => {
 });
 
 test('uPlot lives only in the lazy chunk, and the public page never references it', async () => {
-  const { outputs } = await generateAssets();
+  const { outputs } = await assets();
   const text = name => Buffer.from(outputs.get(name)).toString('utf8');
   const main = text('dist/js/main.js');
   const chunk = text('dist/js/analytics.js');
@@ -102,7 +106,7 @@ test('uPlot lives only in the lazy chunk, and the public page never references i
 });
 
 test('actual bundle inputs keep notification settings lazy and authenticated services singletons', async () => {
-  const { metafiles } = await generateAssets();
+  const { metafiles } = await assets();
   const outputs = metafiles.get('dist').outputs;
   validateAdminModules(outputs);
   const lazyInputs = Object.keys(outputs['dist/js/notify.js'].inputs);

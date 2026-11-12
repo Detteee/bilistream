@@ -5,16 +5,23 @@ use crate::notify::{
     groups, store,
     test_support::TestStore,
 };
-use axum::{extract::State, routing::post, Json, Router};
+use axum::{extract::State, response::IntoResponse, routing::post, Json, Router};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::Mutex;
+use std::sync::{
+    atomic::{AtomicU32, Ordering},
+    Mutex,
+};
 
 mod quality;
 mod identity;
 mod replay;
 mod scene_quality;
 mod json_response;
+mod metadata_only;
+mod context_packing;
+mod debug_retention;
+mod input_budget;
 pub(super) mod input_coverage;
 
 #[derive(Clone)]
@@ -23,6 +30,7 @@ struct RelayState {
     seen: Arc<Mutex<Vec<Value>>>,
     queries: Arc<Mutex<Vec<Value>>>,
     paused: Arc<Mutex<Option<tokio::sync::oneshot::Receiver<()>>>>,
+    failures: Arc<AtomicU32>,
 }
 
 struct Relay {
@@ -39,6 +47,10 @@ impl Drop for Relay {
 
 impl Relay {
     async fn start(replies: Vec<Value>) -> Self {
+        Self::start_with_failures(replies, 0).await
+    }
+
+    async fn start_with_failures(replies: Vec<Value>, failures: u32) -> Self {
         crate::install_crypto_provider();
         let state = RelayState {
             replies: Arc::new(Mutex::new(
@@ -47,13 +59,19 @@ impl Relay {
             seen: Arc::new(Mutex::new(Vec::new())),
             queries: Arc::new(Mutex::new(Vec::new())),
             paused: Arc::new(Mutex::new(None)),
+            failures: Arc::new(AtomicU32::new(failures)),
         };
         let app = Router::new().route("/chat/completions",post(|State(state):State<RelayState>,Json(body):Json<Value>|async move{
             state.seen.lock().unwrap().push(body);
+            if state.failures.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |remaining| {
+                remaining.checked_sub(1)
+            }).is_ok() {
+                return (axum::http::StatusCode::SERVICE_UNAVAILABLE, Json(json!({"error":"synthetic relay failure"}))).into_response();
+            }
             let text = state.replies.lock().unwrap().pop_front().expect("one actual authorized request");
             let paused = state.paused.lock().unwrap().take();
             if let Some(paused) = paused { let _ = paused.await; }
-            Json(json!({"choices":[{"message":{"role":"assistant","content":text},"finish_reason":"stop"}],"usage":{"prompt_tokens":100,"completion_tokens":20,"total_tokens":120}}))
+            Json(json!({"choices":[{"message":{"role":"assistant","content":text},"finish_reason":"stop"}],"usage":{"prompt_tokens":100,"completion_tokens":20,"total_tokens":120}})).into_response()
         }))
         .route("/search-first",post(|State(state):State<RelayState>,Json(body):Json<Value>|async move{
             state.queries.lock().unwrap().push(body);
@@ -72,16 +90,28 @@ impl Relay {
     }
 
     fn routes(&self) -> Vec<Route> {
+        self.routes_with_fallbacks(1)
+    }
+
+    fn routes_with_fallbacks(&self, count: usize) -> Vec<Route> {
         let model = LlmModel {
             id: "learner-test".into(),
             max_tokens: 2048,
             ..Default::default()
         };
-        vec![Route::new(
-            &Provider::default(),
-            store::LlmProvider::new("p1", &self.base, "test-key"),
-            model,
-        )]
+        (0..count)
+            .map(|index| {
+                Route::new(
+                    &Provider::default(),
+                    store::LlmProvider::new(
+                        &format!("p{}", index + 1),
+                        &self.base,
+                        "test-key",
+                    ),
+                    model.clone(),
+                )
+            })
+            .collect()
     }
 
     fn search(&self) -> search::Search {
@@ -905,7 +935,7 @@ async fn mixed_window_learns_novel_public_term_and_private_nickname_with_minimal
                 .sum::<usize>()
         })
         .sum::<usize>();
-    assert!(total <= 4000, "{total}");
+    assert!(total <= WINDOW_INPUT_CHARACTER_LIMIT as usize, "{total}");
 }
 
 async fn learn_fixture(
@@ -1779,7 +1809,7 @@ async fn adjacent_human_expression_is_exact_scoped_candidate_with_one_model_call
             .iter()
             .map(|message| message["content"].as_str().unwrap().chars().count())
             .sum::<usize>()
-            <= 2400
+            <= extract::INPUT_CHARACTER_LIMIT as usize
     );
     assert!(!seen[0].to_string().contains("another-person"));
 }
@@ -1895,7 +1925,7 @@ async fn repeated_jargon_hints_need_distinct_sources_and_never_grant_public_or_s
         .evidence
         .iter()
         .all(|source| !source.public_topic && source.audience != learning::Audience::Global));
-    assert!(extract::message_chars(&messages) <= 2400);
+    assert!(extract::message_chars(&messages) <= extract::INPUT_CHARACTER_LIMIT as usize);
     let mut proposal = change("蓝火糖在这里是未确认用法", None);
     proposal["kind"] = "glossary".into();
     proposal["topic"] = "蓝火糖".into();

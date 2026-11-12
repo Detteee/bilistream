@@ -36,6 +36,7 @@ impl Worker {
         let cleanup_identity = authority::PermitIdentity::read(&cleanup_settings);
         let cleanup_writer = self.node_id.clone();
         let result = tokio::task::spawn_blocking(move || {
+            let _ = super::super::llm::learning::debug::cleanup(&store);
             if seed {
                 let _ = super::super::bot_profile::seed(&store);
                 let _ = super::super::bot_profile::repair_publication(&store);

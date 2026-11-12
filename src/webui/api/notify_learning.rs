@@ -20,6 +20,8 @@ use std::sync::Arc;
 pub(super) mod view;
 #[path = "notify_character_profiles.rs"]
 pub(super) mod profiles;
+#[path = "notify_learning_debug.rs"]
+pub(super) mod debug;
 
 fn error(error: Error) -> Response {
     if let Error::Knowledge(error) = error {
@@ -109,7 +111,10 @@ pub(crate) async fn detail(
                 Ok(mut data) => {
                     data["evidence"] = json!(preview.evidence.iter().map(view::evidence).collect::<Vec<_>>());
                     match learning::change_contexts(&store, std::slice::from_ref(&preview.change)) {
-                        Ok(contexts) => view::extend(&mut data, view::Presentation::new(&store).change(&preview.change, &contexts[0])),
+                        Ok(contexts) => {
+                            data["debug_batch_id"] = json!(contexts[0].usage_batch_id);
+                            view::extend(&mut data, view::Presentation::new(&store).change(&preview.change, &contexts[0]));
+                        }
                         Err(problem) => return error(problem),
                     }
                     reply(StatusCode::OK, Some(data), "")

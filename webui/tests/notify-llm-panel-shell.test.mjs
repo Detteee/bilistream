@@ -9,7 +9,6 @@ if (!globalThis.document) globalThis.document = { addEventListener() {} };
 const {
   IDS,
   LLM_SWITCHES,
-  LLM_TABS,
   contextRows,
   llmElements,
   llmReadiness,
@@ -128,11 +127,6 @@ function notifyData(llm = {}, view = {}) {
   };
 }
 
-test('六个页签的顺序与名字', () => {
-  assert.deepEqual(LLM_TABS.map(tab => tab.name), ['overview', 'gate', 'persona', 'memory', 'knowledge', 'channels']);
-  assert.deepEqual(LLM_TABS.map(tab => tab.label), ['概览', '何时说话', '人格', '记忆', '知识与梗', '模型与通道']);
-});
-
 test('每个开关画进它那一页的容器', () => {
   const homes = Object.fromEntries(LLM_SWITCHES.map(item => [item.key, item.home]));
   assert.deepEqual(homes, {
@@ -166,11 +160,11 @@ test('缺少某页容器时开关落回总表，一个都不丢', () => {
 
 test('就绪清单：缺密钥是警告，关着是灰的，配好是对勾', () => {
   const empty = llmReadiness(llmView(notifyData({ auto: false })));
-  assert.deepEqual(empty.map(item => [item.key, item.state, item.tab]), [
-    ['model', 'warn', 'channels'],
-    ['auto', 'off', 'gate'],
-    ['judge', 'off', 'gate'],
-    ['search', 'off', 'knowledge'],
+  assert.deepEqual(empty.map(item => [item.key, item.state, item.page]), [
+    ['model', 'warn', 'resources/models'],
+    ['auto', 'off', 'assistants/qq'],
+    ['judge', 'off', 'resources/models'],
+    ['search', 'off', 'resources/search'],
   ]);
   const ready = llmReadiness({
     ready: true,
@@ -191,8 +185,12 @@ test('就绪清单渲染成可跳页的按钮', () => {
   renderLlmInto(doc, els, llmView(notifyData()), { busy: false });
   const chips = els.ready.children;
   assert.equal(chips.length, 4);
-  assert.ok(chips.every(chip => chip.tagName === 'BUTTON' && chip.dataset.llmGoto));
-  assert.equal(chips[0].dataset.llmGoto, 'channels');
+  assert.ok(chips.every(chip => chip.tagName === 'BUTTON' && chip.dataset.notifyPageLink));
+  assert.equal(chips[0].dataset.notifyPageLink, 'resources/models');
+  assert.equal(chips[1].dataset.notifyPageLink, 'assistants/qq');
+  assert.equal(chips[2].dataset.notifyPageLink, 'resources/models');
+  assert.equal(chips[2].dataset.notifyTarget, 'notify-llm-decide-title');
+  assert.equal(chips[3].dataset.notifyPageLink, 'resources/search');
 });
 
 const CONTEXT = [

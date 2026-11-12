@@ -120,7 +120,9 @@ pub fn app_id_hint(appid: &str) -> Option<String> {
 fn settings_view(store: &crate::storage::Store) -> std::io::Result<Value> {
     let settings = store::load_settings(store)?;
     let credentials_view = notify::credentials::view_settings(&settings);
-    let (config, revision) = settings.config;
+    let (mut config, revision) = settings.config;
+    config.llm = notify::assistant_plugins::image_projection(store, &config.llm)
+        .map_err(|error| std::io::Error::other(error.to_string()))?;
     let (secret, secret_revision) = settings.secret;
     // `config` is replaced by its JSON view below; the provider cards need the
     // typed half, so it is taken first.
@@ -3109,7 +3111,7 @@ mod tests {
         assert_eq!(read["config"]["llm"]["reply_routes"], reply);
         assert_eq!(read["config"]["llm"]["planner_routes"], planner);
         assert_eq!(read["llm"]["route_groups"]["active"], true);
-        assert_eq!(read["llm"]["route_groups"]["supported_profile"], 6);
+        assert_eq!(read["llm"]["route_groups"]["supported_profile"], notify::bot_profile::SUPPORTED_SCHEMA);
         let unrelated = update(
             &store,
             UpdateNotify {

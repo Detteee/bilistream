@@ -5,24 +5,14 @@
 // 可以拿假 document 单独渲染，也可以在测试里不传回调。
 import { formatUtc8 } from './notify-state.js';
 import { sharedBinding, sameSharedBinding } from './notify-shared.js';
-import { POST_BOT_JUDGE_SECS_DEFAULT, normalizeTalk, talkHelpLine, participationPolicyLine, contextRows, llmReadiness, shortChars, AUTH_LABELS, IDS, LLM_ALIAS_MAX_CHARS, LLM_DECIDE_STYLES, LLM_AUTHS, LLM_EFFORT_BUDGET, LLM_EFFORT_CUSTOM, LLM_MAX_ALIASES, LLM_MAX_EFFORTS, LLM_MAX_MODELS, LLM_MAX_PINS, LLM_MAX_PIN_BYTES, LLM_MAX_PROVIDERS, LLM_PROTOCOLS, LLM_KNOWLEDGE_DELETE_CONFIRM, LLM_KNOWLEDGE_EMPTY, LLM_MAX_SEARCH_PROVIDERS, LLM_SEARCH_KIND_LABELS, LLM_SEARCH_KINDS, LLM_SWITCHES, LLM_THINKING_FORMATS, NEW_PROVIDER_ID, NEW_SEARCH_PROVIDER_ID, PERSONA_BUILTIN_ID, PROTOCOL_LABELS, THINKING_LABELS, cloneProvider, cloneSearchProvider, decidePercent, effort, effortChoices, filterModelCatalog, llmElements, llmPatch, llmPatchMatches, llmView, memberDeletePath, memoryDeletePath, memoryRows, memoryStatusLine, modelsMeta, normalizeDecide, normalizeKnowledgeDocs, normalizeMemberProfiles, normalizeModel, normalizePersonas, normalizeProvider, normalizeSearch, normalizeSearchProvider, off, parseAliases, parsePins, personaDefaultSelected, personaDraftDirty, personaEditorHeading, personaRows, personaSaveLabel, pinStats, providerErrorMessage, providerFromResponse, providerKey, providerLabel, providerPreset, providerTableAfterDelete, providersPayload, reasoningChoices, searchKindNeedsKey, searchProviderKey, searchProviderLabel, searchProviderReady, searchProviderPlan, searchProviderRole, searchModeHelp, stickerDeletePath, stickerErrorMessage, stickerGroups, stickerNameFromFile, stickerPreviewPath, stickerUploadPath, validateLlmPatch, validateProviders, WAKE_KEYWORD_MAX_CHARS, WAKE_MAX_KEYWORDS, normalizeWake, parseWakeKeywords, wakeKeywordsText, groupReasonsByLayer, decisionStripRow, participationLayerLabel, PARTICIPATION_LAYER_ORDER, PARTICIPATION_POST_BOT_FOOTNOTE, PARTICIPATION_INFLIGHT_FOOTNOTE, LLM_PACKS_EMPTY, LLM_KNOWLEDGE_PREFER_LABEL, LLM_KNOWLEDGE_PREFER_HELP, LLM_KNOWLEDGE_PREFER_MISSING, knowledgePreferMissing, normalizeKnowledgePreferPacks, LLM_CAPTION_PREFER_LABEL, LLM_CAPTION_PREFER_HELP, LLM_CAPTION_PREFER_MISSING, captionPreferMissing, normalizeCaptionPreferPacks, LLM_KNOWLEDGE_SECTION_HELP, LLM_PACKS_IMPORT_HELP, normalizeKnowledgePreferDocs, normalizeCaptionPreferDocs, knowledgePreferDocsMissing, captionPreferDocsMissing, knowledgeProvenanceLabel, normalizePacks, defaultPackSelection, packFileSelectable, normalizeMemoryKnobs, normalizeTools, normalizeKbStats, kbToolsMetaLine, LLM_KB_SEARCH_LABEL, LLM_KB_SEARCH_HELP, normalizeMemes, normalizeMemeStats, memeStatsLine, LLM_MEME_GLOSSARY_LABEL, LLM_MEME_GLOSSARY_HELP, LLM_MEME_LOOKUP_LABEL, LLM_MEME_LOOKUP_HELP, LLM_MEME_PLANE_HELP, LLM_MEME_EMPTY } from './notify-llm-view.js';
-import { modelPair, modelPairValue, modelRoleValues, modelRoleOptions, modelRolesHelp, providerThinkingFormat,
-  modelGroupRoutes, modelRouteRows, LLM_MAX_MODEL_ROUTES } from './notify-llm-view.js';
+import { POST_BOT_JUDGE_SECS_DEFAULT, normalizeTalk, talkHelpLine, participationPolicyLine, contextRows, llmReadiness, shortChars, AUTH_LABELS, IDS, LLM_ALIAS_MAX_CHARS, LLM_DECIDE_STYLES, LLM_AUTHS, LLM_EFFORT_BUDGET, LLM_EFFORT_CUSTOM, LLM_MAX_ALIASES, LLM_MAX_EFFORTS, LLM_MAX_MODELS, LLM_MAX_PINS, LLM_MAX_PIN_BYTES, LLM_MAX_PROVIDERS, LLM_PROTOCOLS, LLM_MAX_SEARCH_PROVIDERS, LLM_SEARCH_KIND_LABELS, LLM_SEARCH_KINDS, LLM_SWITCHES, LLM_THINKING_FORMATS, PERSONA_BUILTIN_ID, PROTOCOL_LABELS, THINKING_LABELS, decidePercent, effort, effortChoices, filterModelCatalog, llmElements, memoryRows, memoryStatusLine, modelsMeta, normalizeDecide, normalizePersonas, normalizeSearch, normalizeSearchProvider, off, parseAliases, parsePins, personaDefaultSelected, personaDraftDirty, personaEditorHeading, personaRows, personaSaveLabel, pinStats, providerKey, providerLabel, providerPreset, reasoningChoices, searchKindNeedsKey, searchProviderKey, searchProviderLabel, searchProviderReady, searchProviderPlan, searchProviderRole, searchModeHelp, stickerGroups, stickerPreviewPath, WAKE_KEYWORD_MAX_CHARS, WAKE_MAX_KEYWORDS, normalizeWake, parseWakeKeywords, wakeKeywordsText, groupReasonsByLayer, decisionStripRow, participationLayerLabel, PARTICIPATION_LAYER_ORDER, PARTICIPATION_POST_BOT_FOOTNOTE, PARTICIPATION_INFLIGHT_FOOTNOTE, LLM_KNOWLEDGE_SECTION_HELP, normalizeMemoryKnobs, normalizeTools, normalizeKbStats, kbToolsMetaLine, LLM_KB_SEARCH_LABEL, LLM_KB_SEARCH_HELP, normalizeMemes, normalizeMemeStats, memeStatsLine, LLM_MEME_GLOSSARY_LABEL, LLM_MEME_GLOSSARY_HELP, LLM_MEME_LOOKUP_LABEL, LLM_MEME_LOOKUP_HELP, LLM_MEME_PLANE_HELP, LLM_MEME_EMPTY } from './notify-llm-view.js';
+import { modelPair, modelPairValue, modelRoleValues, modelRoleOptions, modelRolesHelp, providerThinkingFormat, modelGroupRoutes, modelRouteRows, LLM_MAX_MODEL_ROUTES } from './notify-llm-view.js';
 import { parseModelTokens, modelTokensInput, modelTokensHint } from './notify-llm-view.js';
 import { providerSummary } from './notify-llm-provider-browser.js';
-import { normalizeImageGeneration, renderImageGeneration } from './notify-image-generation.js';
 import { publishNotifyScope } from './notify-scope-status.js';
 import { memoryPage, memoryRowKey } from './notify-llm-view.js';
 import { openContent } from './notify-content.js';
-import {
-  GATE_PROCESS_STAGES,
-  gateNodeState,
-  gateNodeDetail,
-  gateLiveCopy,
-  gateElapsedSeconds,
-  formatGateElapsed,
-  pickGateDecision,
-} from './notify-llm-gate-process.js';
+import { GATE_PROCESS_STAGES, gateNodeState, gateNodeDetail, gateLiveCopy, gateElapsedSeconds, formatGateElapsed, pickGateDecision,  } from './notify-llm-gate-process.js';
 
 /// 显隐是渲染层最常用的一步；交互层也要用，所以放在模块顶层。
 import { renderStickerManager } from './notify-llm-sticker-cards.js';
@@ -766,7 +756,7 @@ function renderModelRoles(doc, els, current, options = {}) {
     els.visionChoose.textContent = modelRoleOptions(providers, vision, true).find(item => item.value === vision)?.label || '选择模型';
     els.visionChoose.disabled = disabled;
   }
-  for (const role of ['reply', 'planner']) {
+  for (const role of ['reply']) {
     const list = role === 'reply' ? els.replyRoutes : els.plannerRoutes;
     const add = role === 'reply' ? els.modelChoose : els.plannerChoose;
     const summary = role === 'reply' ? els.replyRoutesSummary : els.plannerRoutesSummary;
@@ -811,8 +801,6 @@ function renderModelRoles(doc, els, current, options = {}) {
   setText(els.modelSelected, selectedLabel(reply, false));
   setText(els.visionSelected, selectedLabel(vision, true));
   setText(els.modelRolesHelp, modelRolesHelp(providers, reply, vision, roles.replyRoutes));
-  renderImageGeneration(doc, els, state.imageGenerationDraft || normalizeImageGeneration(current?.imageGeneration), providers,
-    modelRouteRows(providers, roles.plannerRoutes).some(row => row.available), options.disabled === true || !current?.ready);
 }
 
 function updatePinsCount(els) {
@@ -1155,7 +1143,8 @@ function renderReadiness(doc, els, current) {
     chip.type = 'button';
     chip.className = `notify-llm-ready-chip is-${item.state}`;
     chip.dataset.readyKey = item.key;
-    chip.dataset.llmGoto = item.tab;
+    chip.dataset.notifyPageLink = item.page;
+    if(item.target)chip.dataset.notifyTarget=item.target;
     const mark = doc.createElement('span');
     mark.className = 'notify-llm-ready-mark';
     mark.setAttribute('aria-hidden', 'true');
@@ -2252,259 +2241,6 @@ function renderKnowledgeInto(doc, els, current, options = {}) {
   renderKnowledgeGroups(doc, els?.knowledgeScopeList, current?.assistantGroups || [], scope, disabled, () => {}, 'notify-llm-knowledge-scope-id');
 }
 
-function renderPacksInto(doc, els, current, options = {}) {
-  if (!els?.packsList) return;
-  const disabled = options.disabled === true || current?.ready !== true;
-  const packs = Array.isArray(current?.packs) ? current.packs : normalizePacks(current?.packs).packs;
-  const groups = Array.isArray(current?.assistantGroups) ? current.assistantGroups : [];
-  const preferFromView = normalizeKnowledgePreferPacks(current?.knowledgePreferPacks);
-  const captionPreferFromView = normalizeCaptionPreferPacks(current?.captionPreferPacks);
-  setText(els.packsCount, String(packs.length));
-  setText(els.packsEmpty, LLM_PACKS_EMPTY);
-  setHidden(els.packsEmpty, packs.length > 0);
-  if (els.packsPreferHelp) setText(els.packsPreferHelp, LLM_KNOWLEDGE_PREFER_HELP);
-  if (els.packsCaptionPreferHelp) setText(els.packsCaptionPreferHelp, LLM_CAPTION_PREFER_HELP);
-  if (els.packsImport) els.packsImport.disabled = disabled || packs.length === 0;
-  if (els.packsScopeAll) els.packsScopeAll.disabled = disabled;
-  if (els.packsScopeGroups) els.packsScopeGroups.disabled = disabled;
-
-  if (els.packsScopeList) {
-    const scopeGroups = els.packsScopeGroups?.checked === true;
-    setHidden(els.packsScopeList, !scopeGroups);
-    els.packsScopeList.replaceChildren(...groups.map(group => {
-      const row = doc.createElement('label');
-      row.className = 'notify-llm-check-row notify-llm-packs-scope-item';
-      const input = doc.createElement('input');
-      input.type = 'checkbox';
-      input.value = String(group.local_id);
-      input.disabled = disabled;
-      input.className = 'notify-llm-packs-scope-id';
-      input.setAttribute('data-local-id', String(group.local_id));
-      const span = doc.createElement('span');
-      span.textContent = group.label || `群 ${group.local_id}`;
-      row.append(input, span);
-      return row;
-    }));
-    if (!groups.length && scopeGroups) {
-      const empty = doc.createElement('p');
-      empty.className = 'settings-help-text';
-      empty.textContent = '还没有启用助手的群。';
-      els.packsScopeList.append(empty);
-    }
-  }
-
-  const previousFiles = new Set();
-  if (typeof els.packsList.querySelectorAll === 'function') {
-    for (const input of els.packsList.querySelectorAll('.notify-llm-pack-file-input:checked')) {
-      previousFiles.add(`${input.dataset.packId}::${input.value}`);
-    }
-  }
-
-  // Prefer drafts: if prefer checkboxes already in DOM (re-render while dirty), keep them;
-  // otherwise bind from view. Knowledge and caption prefer are independent controls.
-  let preferSet;
-  const existingPreferInputs = typeof els.packsList.querySelectorAll === 'function'
-    ? els.packsList.querySelectorAll('.notify-llm-pack-prefer-input')
-    : [];
-  if (existingPreferInputs.length > 0) {
-    preferSet = new Set();
-    for (const input of existingPreferInputs) {
-      if (input.checked) preferSet.add(String(input.dataset.packId || input.value || '').trim());
-    }
-  } else {
-    preferSet = new Set(preferFromView);
-  }
-
-  let captionPreferSet;
-  const existingCaptionPreferInputs = typeof els.packsList.querySelectorAll === 'function'
-    ? els.packsList.querySelectorAll('.notify-llm-pack-caption-prefer-input')
-    : [];
-  if (existingCaptionPreferInputs.length > 0) {
-    captionPreferSet = new Set();
-    for (const input of existingCaptionPreferInputs) {
-      if (input.checked) captionPreferSet.add(String(input.dataset.packId || input.value || '').trim());
-    }
-  } else {
-    captionPreferSet = new Set(captionPreferFromView);
-  }
-
-  const knowledgeMissing = knowledgePreferMissing([...preferSet], packs);
-  const captionMissing = captionPreferMissing([...captionPreferSet], packs);
-  const missingIds = [];
-  const missingSeen = new Set();
-  for (const id of [...knowledgeMissing, ...captionMissing]) {
-    if (missingSeen.has(id)) continue;
-    missingSeen.add(id);
-    missingIds.push(id);
-  }
-
-  const packCards = packs.map(pack => {
-    const card = doc.createElement('article');
-    card.className = 'notify-llm-pack';
-    card.dataset.packId = pack.id;
-    const head = doc.createElement('header');
-    head.className = 'notify-llm-pack-head';
-    const title = doc.createElement('strong');
-    title.className = 'notify-llm-pack-title';
-    title.textContent = pack.title || pack.id;
-    const meta = doc.createElement('span');
-    meta.className = 'settings-help-text notify-llm-pack-meta';
-    const bits = [`v${pack.version}`, `${pack.uploadable_count}/${pack.file_count} 可导入`];
-    if (pack.attribution) bits.push(pack.attribution);
-    meta.textContent = bits.join(' · ');
-    head.append(title, meta);
-    if (pack.description) {
-      const desc = doc.createElement('p');
-      desc.className = 'settings-help-text notify-llm-pack-desc';
-      desc.textContent = pack.description;
-      head.append(desc);
-    }
-    const preferRow = doc.createElement('div');
-    preferRow.className = 'notify-llm-pack-prefer-row';
-    const knowledgePreferLabel = doc.createElement('label');
-    knowledgePreferLabel.className = 'notify-llm-check-row notify-llm-pack-prefer';
-    const preferInput = doc.createElement('input');
-    preferInput.type = 'checkbox';
-    preferInput.className = 'notify-llm-pack-prefer-input';
-    preferInput.value = pack.id;
-    preferInput.dataset.packId = pack.id;
-    preferInput.checked = preferSet.has(pack.id);
-    preferInput.disabled = disabled;
-    preferInput.setAttribute('aria-label', `${LLM_KNOWLEDGE_PREFER_LABEL} ${pack.title || pack.id}`);
-    const preferSpan = doc.createElement('span');
-    preferSpan.textContent = LLM_KNOWLEDGE_PREFER_LABEL;
-    knowledgePreferLabel.append(preferInput, preferSpan);
-    const captionPreferLabel = doc.createElement('label');
-    captionPreferLabel.className = 'notify-llm-check-row notify-llm-pack-caption-prefer';
-    const captionPreferInput = doc.createElement('input');
-    captionPreferInput.type = 'checkbox';
-    captionPreferInput.className = 'notify-llm-pack-caption-prefer-input';
-    captionPreferInput.value = pack.id;
-    captionPreferInput.dataset.packId = pack.id;
-    captionPreferInput.checked = captionPreferSet.has(pack.id);
-    captionPreferInput.disabled = disabled;
-    captionPreferInput.setAttribute('aria-label', `${LLM_CAPTION_PREFER_LABEL} ${pack.title || pack.id}`);
-    const captionPreferSpan = doc.createElement('span');
-    captionPreferSpan.textContent = LLM_CAPTION_PREFER_LABEL;
-    captionPreferLabel.append(captionPreferInput, captionPreferSpan);
-    preferRow.append(knowledgePreferLabel, captionPreferLabel);
-    head.append(preferRow);
-    const list = doc.createElement('div');
-    list.className = 'notify-llm-pack-files';
-    const defaults = new Set(defaultPackSelection(pack));
-    for (const file of pack.files) {
-      const selectable = packFileSelectable(file);
-      const row = doc.createElement(selectable ? 'label' : 'div');
-      row.className = 'notify-llm-pack-file' + (selectable ? '' : ' is-skipped');
-      if (!selectable) row.setAttribute('aria-disabled', 'true');
-      if (selectable) {
-        const input = doc.createElement('input');
-        input.type = 'checkbox';
-        input.className = 'notify-llm-pack-file-input';
-        input.value = file.path;
-        input.dataset.packId = pack.id;
-        input.disabled = disabled;
-        const key = `${pack.id}::${file.path}`;
-        input.checked = previousFiles.has(key) || (!previousFiles.size && defaults.has(file.path));
-        row.append(input);
-      }
-      const body = doc.createElement('span');
-      body.className = 'notify-llm-pack-file-body';
-      const name = doc.createElement('span');
-      name.className = 'notify-llm-pack-file-name';
-      name.textContent = file.title || file.path;
-      const detail = doc.createElement('span');
-      detail.className = 'settings-help-text';
-      detail.textContent = selectable
-        ? `${file.path} · ${file.bytes} 字节`
-        : `${file.path} · ${file.skip_reason || '不可导入'}`;
-      body.append(name, detail);
-      row.append(body);
-      list.append(row);
-    }
-    card.append(head, list);
-    return card;
-  });
-
-  // Weak「未导入」rows for prefer ids not in local packs (union; independent checkboxes).
-  const missingCards = missingIds.map(id => {
-    const card = doc.createElement('article');
-    card.className = 'notify-llm-pack notify-llm-pack-missing';
-    card.dataset.packId = id;
-    const head = doc.createElement('header');
-    head.className = 'notify-llm-pack-head';
-    const title = doc.createElement('strong');
-    title.className = 'notify-llm-pack-title';
-    title.textContent = id;
-    const badge = doc.createElement('span');
-    badge.className = 'cluster-badge notify-llm-pack-missing-badge';
-    badge.textContent = LLM_KNOWLEDGE_PREFER_MISSING;
-    head.append(title, badge);
-    const preferRow = doc.createElement('div');
-    preferRow.className = 'notify-llm-pack-prefer-row';
-    const inKnowledge = preferSet.has(id);
-    const inCaption = captionPreferSet.has(id);
-    if (inKnowledge) {
-      const knowledgePreferLabel = doc.createElement('label');
-      knowledgePreferLabel.className = 'notify-llm-check-row notify-llm-pack-prefer';
-      const preferInput = doc.createElement('input');
-      preferInput.type = 'checkbox';
-      preferInput.className = 'notify-llm-pack-prefer-input';
-      preferInput.value = id;
-      preferInput.dataset.packId = id;
-      preferInput.dataset.missing = '1';
-      preferInput.checked = true;
-      preferInput.disabled = disabled;
-      preferInput.setAttribute('aria-label', `${LLM_KNOWLEDGE_PREFER_LABEL} ${id}（${LLM_KNOWLEDGE_PREFER_MISSING}）`);
-      const preferSpan = doc.createElement('span');
-      preferSpan.textContent = `${LLM_KNOWLEDGE_PREFER_LABEL}（${LLM_KNOWLEDGE_PREFER_MISSING}）`;
-      knowledgePreferLabel.append(preferInput, preferSpan);
-      preferRow.append(knowledgePreferLabel);
-    }
-    if (inCaption) {
-      const captionPreferLabel = doc.createElement('label');
-      captionPreferLabel.className = 'notify-llm-check-row notify-llm-pack-caption-prefer';
-      const captionPreferInput = doc.createElement('input');
-      captionPreferInput.type = 'checkbox';
-      captionPreferInput.className = 'notify-llm-pack-caption-prefer-input';
-      captionPreferInput.value = id;
-      captionPreferInput.dataset.packId = id;
-      captionPreferInput.dataset.missing = '1';
-      captionPreferInput.checked = true;
-      captionPreferInput.disabled = disabled;
-      captionPreferInput.setAttribute('aria-label', `${LLM_CAPTION_PREFER_LABEL} ${id}（${LLM_CAPTION_PREFER_MISSING}）`);
-      const captionPreferSpan = doc.createElement('span');
-      captionPreferSpan.textContent = `${LLM_CAPTION_PREFER_LABEL}（${LLM_CAPTION_PREFER_MISSING}）`;
-      captionPreferLabel.append(captionPreferInput, captionPreferSpan);
-      preferRow.append(captionPreferLabel);
-    }
-    head.append(preferRow);
-    card.append(head);
-    return card;
-  });
-
-  els.packsList.replaceChildren(...packCards, ...missingCards);
-
-  if (els.packsPreferMissing) {
-    if (knowledgeMissing.length) {
-      setText(els.packsPreferMissing, `接话优选里有 ${knowledgeMissing.length} 个包本机未导入：${knowledgeMissing.join('、')}`);
-      setHidden(els.packsPreferMissing, false);
-    } else {
-      setText(els.packsPreferMissing, '');
-      setHidden(els.packsPreferMissing, true);
-    }
-  }
-  if (els.packsCaptionPreferMissing) {
-    if (captionMissing.length) {
-      setText(els.packsCaptionPreferMissing, `开播附句优选里有 ${captionMissing.length} 个包本机未导入：${captionMissing.join('、')}`);
-      setHidden(els.packsCaptionPreferMissing, false);
-    } else {
-      setText(els.packsCaptionPreferMissing, '');
-      setHidden(els.packsCaptionPreferMissing, true);
-    }
-  }
-}
-
 function renderMemoryKnobsInto(doc, els, current, options = {}) {
   const disabled = options.disabled === true || current?.ready !== true;
   const knobs = normalizeMemoryKnobs(current?.memoryKnobs);
@@ -2653,7 +2389,6 @@ function renderLlmInto(doc, els, current, options = {}) {
     renderSearchProviders,
     renderKnowledgeInto,
     renderKbToolsInto,
-    renderPacksInto,
     renderMemeToolsInto,
     renderMemesInto,
     renderMemoryKnobsInto,
@@ -2713,8 +2448,6 @@ export const renderKnowledgeInto = (doc, els, current, options = {}) =>
   once('renderKnowledgeInto')(doc, els, current, options);
 export const renderKbToolsInto = (els, current, options = {}) =>
   once('renderKbToolsInto')(els, current, options);
-export const renderPacksInto = (doc, els, current, options = {}) =>
-  once('renderPacksInto')(doc, els, current, options);
 export const renderMemeToolsInto = (els, current, options = {}) =>
   once('renderMemeToolsInto')(els, current, options);
 export const renderMemesInto = (doc, els, current, options = {}) =>

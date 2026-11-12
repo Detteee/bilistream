@@ -3,6 +3,8 @@ import { readFileSync } from 'node:fs';
 import { createNotifyState } from './notify-fixtures.mjs';
 import { createContentFixture } from './content-fixtures.mjs';
 import { createCharacterFixture } from './character-fixtures.mjs';
+import { createLearningDebugFixture } from './learning-debug-fixtures.mjs';
+import { createPluginFixture } from './plugin-fixtures.mjs';
 
 const empty = Object.freeze({});
 const notifyPath = '/api/notify/llm';
@@ -36,6 +38,8 @@ export function createSharedFixture(notify, learning, record = () => {}) {
   const calls = [];
   const management = createContentFixture();
   const characters = createCharacterFixture(learning.characters);
+  const debug = createLearningDebugFixture();
+  const plugins = createPluginFixture();
   let managementActive = false;
   const current = () => isolated ? destination : notify;
   const readSettings = state => structuredClone(state.route('GET', '/api/notify')[1].data);
@@ -57,6 +61,20 @@ export function createSharedFixture(notify, learning, record = () => {}) {
     if (write && !binding || binding && !matches(binding, meta.binding)) return fail(409, 'shared_binding_changed', '保存节点或成员版本已变化，草稿已保留。');
     if (write && !meta.writable) return fail(503, 'shared_unavailable', '当前保存节点暂不可用');
     if(write&&operation===absentNext){absentNext='';return fail(503,'shared_outcome_unknown','请求结果未知','unknown');}
+    const pluginResult=plugins.route(operation,payload);
+    if(pluginResult){
+      pluginResult[1].shared_edit=meta;
+      if(write)record({path:`/api/notify/shared/${operation}`,method:'POST',patch:structuredClone(payload),binding:structuredClone(binding)});
+      if(write&&pluginResult[1].success&&operation===loseNext){loseNext='';return {lost:true};}
+      if(write&&pluginResult[1].success&&operation===unknownNext){unknownNext='';return fail(503,'shared_outcome_unknown','请求已发送，结果未知','unknown');}
+      return pluginResult;
+    }
+    const debugResult = debug.route(operation, payload, meta.writer);
+    if (debugResult) {
+      debugResult[1].shared_edit = meta;
+      if (write) record({path:`/api/notify/shared/${operation}`,method:'POST',patch:structuredClone(payload),binding:structuredClone(binding)});
+      return debugResult;
+    }
     const characterResult = characters.route(operation,payload);
     if (characterResult) {
       characterResult[1].shared_edit = meta;
@@ -67,7 +85,7 @@ export function createSharedFixture(notify, learning, record = () => {}) {
     }
     const managed = management.route(operation,payload);
     if(managed){
-      const answer=management.after(operation,managed);answer[1].shared_edit=meta;
+      const answer=debug.overlay(operation,management.after(operation,managed));answer[1].shared_edit=meta;
       if(write)record({path:`/api/notify/shared/${operation}`,method:'POST',patch:structuredClone(payload),binding:structuredClone(binding)});
       if(write&&answer[1].success&&operation===loseNext){loseNext='';return {lost:true};}
       return answer;
@@ -103,6 +121,7 @@ export function createSharedFixture(notify, learning, record = () => {}) {
     if (!answer && operation === 'packs') answer = [200, { success: true, data: readSettings(current()).llm.packs }];
     if (!answer) return fail(404, 'fixture_missing', `缺少夹具 ${operation}`);
     answer = structuredClone(answer);
+    debug.overlay(operation, answer);
     const data = answer[1].data;
     if(operation==='knowledge_list'&&managementActive&&data?.docs)data.docs.push(...management.documents());
     if (operation === 'settings' || operation === 'config' && answer[1].success) {
@@ -124,6 +143,8 @@ export function createSharedFixture(notify, learning, record = () => {}) {
   return {
     route,
     control(body) {
+      if(body.plugins)plugins.control(body.plugins);
+      if (body.learning_debug != null) debug.control(body.learning_debug === true);
       if (body.characters) characters.control(body.characters);
       if (body.read_only != null) readOnly = body.read_only;
       if(body.management){managementActive=true;management.control(body.management);}
@@ -139,7 +160,7 @@ export function createSharedFixture(notify, learning, record = () => {}) {
       if (body.absent_next) absentNext = body.absent_next;
       return { binding: metadata().binding, local_revision: readSettings(notify).revision, writer_revision: readSettings(current()).revision };
     },
-    snapshot() { return { calls: structuredClone(calls), binding: metadata().binding, local: readSettings(notify), writer: readSettings(current()) }; },
+    snapshot() { return { calls: structuredClone(calls), binding: metadata().binding, local: readSettings(notify), writer: readSettings(current()), plugins:plugins.snapshot() }; },
     status(status) { return isolated ? { ...status, node_id: 'ca', openid_writer: { node_id: writer, is_local: false } } : status; },
   };
 }

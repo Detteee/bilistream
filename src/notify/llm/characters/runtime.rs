@@ -156,9 +156,14 @@ struct SnapshotData {
     records: Mutex<BTreeMap<String, Option<profiles::Record>>>,
     qualifications: Mutex<Vec<learning::Entry>>,
     reference_assets: Mutex<BTreeMap<String, assets::Availability>>,
+    reference_ownership: Mutex<BTreeMap<String, (assets::Handle, String)>>,
 }
 
 impl Snapshot {
+    pub(crate) fn requested_characters(&self) -> &[String] {
+        &self.0.candidates
+    }
+
     pub(crate) fn generation_references(
         &self,
         store: &Store,
@@ -202,6 +207,9 @@ impl Snapshot {
                 let Some(handle) = assets::handle(entry, association) else {
                     continue;
                 };
+                if crate::notify::assistant_plugins::reference_stamp(store, &handle).is_err() {
+                    continue;
+                }
                 let count = inventory.references.len();
                 inventory.push(
                     id,
@@ -212,7 +220,7 @@ impl Snapshot {
                     },
                 );
                 if inventory.references.len() > count {
-                    self.adopt_reference(store, entry, &handle);
+                    self.adopt_reference(store, entry, &handle)?;
                 }
             }
             for variant in &record.profile.variants {
@@ -264,6 +272,7 @@ impl Snapshot {
             records: Mutex::new(BTreeMap::new()),
             qualifications: Mutex::new(Vec::new()),
             reference_assets: Mutex::new(BTreeMap::new()),
+            reference_ownership: Mutex::new(BTreeMap::new()),
         }));
         for id in snapshot
             .0
@@ -325,7 +334,10 @@ impl Snapshot {
         }
     }
 
-    fn adopt_reference(&self, store: &Store, entry: &learning::Entry, handle: &assets::Handle) {
+    fn adopt_reference(&self, store: &Store, entry: &learning::Entry, handle: &assets::Handle) -> Result<(), learning::Error> {
+        let stamp = crate::notify::assistant_plugins::reference_stamp(store, handle)?;
+        self.0.reference_ownership.lock().unwrap_or_else(|error| error.into_inner())
+            .entry(handle.entry_id.clone()).or_insert((handle.clone(), stamp));
         self.adopt(entry);
         let availability = assets::availability(store, handle);
         if let Some(availability) = availability {
@@ -336,10 +348,18 @@ impl Snapshot {
                 .entry(handle.sha256.clone())
                 .or_insert(availability);
         }
+        Ok(())
     }
 
     pub(crate) fn is_current(&self, store: &Store) -> bool {
-        if !runtime_version(store, self.0.scope).is_ok_and(|version| version == self.0.version) {
+        runtime_version(store, self.0.scope).is_ok_and(|version| version == self.0.version)
+            && self.associations_current(store)
+    }
+
+    fn associations_current(&self, store: &Store) -> bool {
+        if !self.0.reference_ownership.lock().unwrap_or_else(|error| error.into_inner()).values()
+            .all(|(handle, stamp)| crate::notify::assistant_plugins::reference_stamp(store, handle)
+                .is_ok_and(|current| current == *stamp)) {
             return false;
         }
         if !self
@@ -379,9 +399,30 @@ impl Snapshot {
         learning::filter_current_sources(store, &mut entries, at).is_ok() && count == entries.len()
     }
 
+    pub(crate) fn used_associations_current(&self, store: &Store) -> bool {
+        if !self.associations_current(store) {
+            return false;
+        }
+        let Ok(names) = profiles::names_snapshot(store) else {
+            return false;
+        };
+        let Ok(all) = associations(store) else {
+            return false;
+        };
+        matches!(
+            persona_identity(store, &all, names.initialized),
+            Ok(identity) if identity == self.0.identity
+        )
+    }
+
     pub(crate) fn guard(&self, store: Arc<Store>) -> super::super::live::Guard {
         let snapshot = self.clone();
         Arc::new(move || snapshot.is_current(&store))
+    }
+
+    pub(crate) fn used_guard(&self, store: Arc<Store>) -> super::super::live::Guard {
+        let snapshot = self.clone();
+        Arc::new(move || snapshot.used_associations_current(&store))
     }
 
     pub(crate) fn context_measured(&self) -> (String, Vec<Omission>) {
@@ -474,7 +515,7 @@ impl Snapshot {
             if *reference && entry.value.status == learning::Status::UserConfirmed {
                 let mut available = explicit
                     .and_then(|(entry, association)| assets::handle(entry, association))
-                    .is_some();
+                    .is_some_and(|handle| crate::notify::assistant_plugins::reference_stamp(store, &handle).is_ok());
                 let mut depictions = Vec::new();
                 for depiction in depicted {
                     if let Some(record) = self
@@ -495,7 +536,7 @@ impl Snapshot {
                 }
                 if available && depictions.len() == depicted.len() {
                     if let Some(handle) = assets::handle(entry, association) {
-                        self.adopt_reference(store, entry, &handle);
+                        self.adopt_reference(store, entry, &handle)?;
                     }
                     exact = Some(format!("已审核素材精确匹配：{}；版本：{}；来源：{}；关联修订{}。只对应当前文件，不推广到相似图。",
                         depictions.join("；"), variant, source, entry.revision));
@@ -565,7 +606,8 @@ impl Snapshot {
                         .any(|depiction| &depiction.character_id == candidate)
                     {
                         if let Some(handle) = assets::handle(entry, association) {
-                            self.adopt_reference(store, entry, &handle);
+                            if crate::notify::assistant_plugins::reference_stamp(store, &handle).is_err() { continue; }
+                            self.adopt_reference(store, entry, &handle)?;
                             references.push(Reference::Shared {
                                 character_id: candidate.clone(),
                                 handle,

@@ -276,3 +276,270 @@ fn tool_partial_matches_keep_ascii_boundaries() {
         "ok"
     );
 }
+
+
+fn marked(store: &Store, name: &str, body: &str, scope: Scope) -> knowledge::DocMeta {
+    document(
+        store,
+        name,
+        format!("# {name}\n{ALIAS_MARKER}\n{body}"),
+        scope,
+    )
+}
+
+#[test]
+fn marked_alias_shares_canonical_identity_and_survives_noise() {
+    let temp = TempStore::new();
+    let mut body = noise("本地背景词", 999, true);
+    body.push_str("\nYYDS（别名 赢、永远的神简称） = 永远的神 | 附和夸一句\n");
+    let meta = marked(&temp.1, "别名词库", &body, Scope::local_ids(vec![7]));
+    let canonical = local_lookup(&temp.1, "YYDS", Some(7)).unwrap();
+    let alias = local_lookup(&temp.1, "赢", Some(7)).unwrap();
+    assert_eq!(canonical.len(), 1);
+    assert_eq!(alias, canonical);
+    assert_eq!(alias[0].term, "YYDS");
+    assert_eq!(alias[0].meaning, "永远的神");
+    let stored = by_id(&temp.1, &entry_id(&meta.id, &normalize_term("YYDS"))).unwrap();
+    assert_eq!(stored.term, "YYDS");
+    let mut aliases = stored.aliases.clone();
+    aliases.sort();
+    let mut expected = vec!["赢".to_string(), "永远的神简称".to_string()];
+    expected.sort();
+    assert_eq!(aliases, expected);
+    assert_eq!(terms_in(&temp.1, "永远的神简称是什么梗", Some(7)), ["YYDS"]);
+    let hits = inject_hits(&temp.1, "永远的神简称是什么梗", Some(7));
+    assert_eq!(hits, alias);
+    assert!(local_lookup(&temp.1, "赢", Some(8)).unwrap().is_empty());
+}
+
+#[test]
+fn short_alias_does_not_inherit_canonical_length() {
+    let temp = TempStore::new();
+    marked(
+        &temp.1,
+        "长词",
+        "supercalifragilistic（别名 zz） = 长词释义\nzzzz = 四字母释义\n",
+        Scope::all(),
+    );
+    let hits = inject_hits(&temp.1, "zz zzzz", Some(1));
+    assert_eq!(
+        hits.iter().map(|hit| hit.term.as_str()).collect::<Vec<_>>(),
+        ["zzzz", "supercalifragilistic"]
+    );
+    assert!(local_lookup(&temp.1, "book", Some(1)).unwrap().is_empty());
+    marked(
+        &temp.1,
+        "短别名",
+        "同意语（别名 ok） = 同意\n",
+        Scope::all(),
+    );
+    assert!(local_lookup(&temp.1, "book", Some(1)).unwrap().is_empty());
+    assert!(local_lookup(&temp.1, "ok_", Some(1)).unwrap().is_empty());
+    assert_eq!(local_lookup(&temp.1, "is ok", Some(1)).unwrap()[0].term, "同意语");
+    assert!(local_lookup(&temp.1, "cook", Some(1)).unwrap().is_empty());
+    assert_eq!(local_lookup(&temp.1, "Book is OK", Some(1)).unwrap()[0].term, "同意语");
+}
+
+#[test]
+fn disabled_local_suppresses_global_but_not_other_rooms_or_disabled_all() {
+    let temp = TempStore::new();
+    marked(
+        &temp.1,
+        "本群停用",
+        "# 停用：月桥（别名 夜桥） = 不该泄漏的释义\n",
+        Scope::local_ids(vec![7]),
+    );
+    document(
+        &temp.1,
+        "公共词库",
+        "月桥 = 公共词典里的用法\n".into(),
+        Scope::all(),
+    );
+    document(
+        &temp.1,
+        "公开夜桥",
+        "夜桥 = 另一公共用法\n".into(),
+        Scope::all(),
+    );
+    assert!(local_lookup(&temp.1, "月桥", Some(7)).unwrap().is_empty());
+    assert!(local_lookup(&temp.1, "夜桥", Some(7)).unwrap().is_empty());
+    assert!(inject_hits(&temp.1, "月桥开始了吗", Some(7)).is_empty());
+    let other = local_lookup(&temp.1, "月桥", Some(8)).unwrap();
+    assert_eq!(other.len(), 1);
+    assert!(other[0].meaning.contains("公共词典"));
+    document(
+        &temp.1,
+        "全局停用",
+        "# 停用：星河 = 全局停用词\n".into(),
+        Scope::all(),
+    );
+    document(
+        &temp.1,
+        "全局仍可用",
+        "星河 = 仍然可见的公共释义\n".into(),
+        Scope::all(),
+    );
+    let kept = local_lookup(&temp.1, "星河", Some(7)).unwrap();
+    assert_eq!(kept.len(), 1);
+    assert!(kept[0].meaning.contains("仍然可见"));
+    document(
+        &temp.1,
+        "外群停用",
+        "# 停用：哈基米 = 外群停用\n".into(),
+        Scope::local_ids(vec![8]),
+    );
+    document(
+        &temp.1,
+        "公共哈基米",
+        "哈基米 = 对7群仍可见\n".into(),
+        Scope::all(),
+    );
+    let visible = local_lookup(&temp.1, "哈基米", Some(7)).unwrap();
+    assert_eq!(visible.len(), 1);
+    assert!(visible[0].meaning.contains("对7群仍可见"));
+}
+
+#[test]
+fn foreign_disabled_alias_noise_does_not_fill_or_suppress() {
+    let temp = TempStore::new();
+    let mut allowed = noise("本地陪衬", 999, true);
+    allowed.push_str("\n星河 = 允许的社区含义\n");
+    let target = document(&temp.1, "允许词库", allowed, Scope::local_ids(vec![7]));
+    let mut foreign = noise("星河异域", 400, true);
+    foreign.push_str(&format!(
+        "\n# 停用：星河（别名 禁用别名） = 外群停用\n{}",
+        noise("禁用别名噪", 300, false)
+    ));
+    document(
+        &temp.1,
+        "其他群",
+        format!("{ALIAS_MARKER}\n{foreign}"),
+        Scope::local_ids(vec![8]),
+    );
+    let config = LlmConfig {
+        knowledge_sources: Some(BTreeMap::from([(target.id, KnowledgeSource::default())])),
+        ..Default::default()
+    };
+    let sources = knowledge::SourcePlan::of(&config);
+    let hits = local_lookup_with_sources(&temp.1, "星河", Some(7), &sources).unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].meaning, "允许的社区含义");
+}
+
+#[test]
+fn update_keeps_marked_aliases_and_ordinary_create_does_not_mark() {
+    let temp = TempStore::new();
+    marked(
+        &temp.1,
+        "别名编辑",
+        "YYDS（别名 赢） = 永远的神\n",
+        Scope::all(),
+    );
+    let entry = list(&temp.1)
+        .unwrap()
+        .into_iter()
+        .find(|entry| entry.term == "YYDS")
+        .unwrap();
+    assert_eq!(entry.aliases, vec!["赢".to_string()]);
+    let updated = update(
+        &temp.1,
+        &entry.id,
+        "YYDS",
+        "永远的神（更新）",
+        "夸一句",
+        Scope::all(),
+        true,
+    )
+    .unwrap();
+    assert_eq!(updated.aliases, vec!["赢".to_string()]);
+    assert_eq!(updated.meaning, "永远的神（更新）");
+    assert_eq!(local_lookup(&temp.1, "赢", Some(1)).unwrap()[0].meaning, "永远的神（更新）");
+    let plain = TempStore::new();
+    create(&plain.1, "FOO（别名 BAR）", "字面词", "", Scope::all(), true).unwrap();
+    let body = knowledge::get_document(
+        &plain.1,
+        &list(&plain.1).unwrap()[0].doc_id,
+    )
+    .unwrap()
+    .body;
+    assert!(!aliases_format(&body));
+    assert_eq!(list(&plain.1).unwrap()[0].term, "FOO（别名 BAR）");
+    assert!(list(&plain.1).unwrap()[0].aliases.is_empty());
+}
+
+#[test]
+fn ungranted_or_off_disabled_local_is_not_a_tombstone() {
+    let temp = TempStore::new();
+    let public = document(
+        &temp.1,
+        "公共说明",
+        "月桥 = 可供公开使用的解释\n".into(),
+        Scope::all(),
+    );
+    let _private = marked(
+        &temp.1,
+        "未授权停用",
+        "# 停用：月桥（别名 夜桥） = 不该泄漏\n",
+        Scope::local_ids(vec![7]),
+    );
+    let off = marked(
+        &temp.1,
+        "关闭停用",
+        "# 停用：月桥 = 关闭来源\n",
+        Scope::local_ids(vec![7]),
+    );
+    let config = LlmConfig {
+        knowledge_sources: Some(BTreeMap::from([(
+            off.id,
+            KnowledgeSource {
+                reply: KnowledgeReply::Off,
+                caption: false,
+            },
+        )])),
+        ..Default::default()
+    };
+    let granted = knowledge::SourcePlan::for_bilibili(
+        &config,
+        BTreeMap::from([(public.id, KnowledgeSource::default())]),
+    );
+    let hits = local_lookup_with_sources(&temp.1, "月桥", Some(7), &granted).unwrap();
+    assert_eq!(hits.len(), 1);
+    assert!(hits[0].meaning.contains("公开"));
+    assert!(local_lookup_with_sources(&temp.1, "夜桥", Some(7), &granted)
+        .unwrap()
+        .is_empty());
+}
+
+#[test]
+fn attach_aliases_loads_a_batch_not_one_query_per_entry() {
+    let temp = TempStore::new();
+    let mut body = String::new();
+    for index in 0..40 {
+        body.push_str(&format!(
+            "词条{index:02}（别名 别名{index:02}、第二{index:02}） = 释义{index:02}\n"
+        ));
+    }
+    marked(&temp.1, "批量别名", &body, Scope::all());
+    super::super::alias_sql::start();
+    let entries = list(&temp.1).unwrap();
+    let queries = super::super::alias_sql::stop();
+    let with_aliases: Vec<_> = entries
+        .into_iter()
+        .filter(|entry| entry.term.starts_with("词条"))
+        .collect();
+    assert_eq!(with_aliases.len(), 40);
+    assert!(
+        with_aliases.iter().all(|entry| entry.aliases.len() == 2),
+        "aliases should stay attached and ordered by alias_norm"
+    );
+    assert_eq!(with_aliases[0].aliases.len(), 2);
+    assert_eq!(queries, 1, "list should issue one alias batch query, got {queries}");
+    super::super::alias_sql::start();
+    let hits = inject_hits(&temp.1, "别名07 是什么", Some(1));
+    let window_queries = super::super::alias_sql::stop();
+    assert_eq!(hits[0].term, "词条07");
+    assert!(
+        (1..40).contains(&window_queries),
+        "window alias load must not be one query per entry, got {window_queries}"
+    );
+}

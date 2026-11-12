@@ -158,14 +158,19 @@ pub(crate) fn save_guarded(
     let scope = audience.clone();
     let (value, evidence) =
         prepare_association(store, association, audience, operation_id, enabled)?;
+    let identity = value.identity();
+    if !crate::notify::assistant_plugins::association_edit_allowed(store, &identity) {
+        return Err(learning::Error::Invalid("use_plugin_reference_editor"));
+    }
     learning::update_guarded(
         store,
-        &value.identity(),
+        &identity,
         expected_revision,
         value,
         evidence,
         (learning::Author::Operator, operation_id),
-        &|| current() && (!enabled || assets::association_available(store, &available, &scope)),
+        &|| current() && crate::notify::assistant_plugins::association_edit_allowed(store, &identity)
+            && (!enabled || assets::association_available(store, &available, &scope)),
     )
 }
 
@@ -182,18 +187,23 @@ pub(crate) fn save_managed_guarded(
     let scope = audience.clone();
     let (value, evidence) =
         prepare_association(store, association, audience, &operation.id, enabled)?;
+    let identity = value.identity();
+    if !crate::notify::assistant_plugins::association_edit_allowed(store, &identity) {
+        return Err(learning::Error::Invalid("use_plugin_reference_editor"));
+    }
     learning::update_managed_guarded(
         store,
-        &value.identity(),
+        &identity,
         expected_revision,
         value,
         evidence,
         (learning::Author::Operator, operation),
-        &|| current() && (!enabled || assets::association_available(store, &available, &scope)),
+        &|| current() && crate::notify::assistant_plugins::association_edit_allowed(store, &identity)
+            && (!enabled || assets::association_available(store, &available, &scope)),
     )
 }
 
-fn prepare_association(
+pub(crate) fn prepare_association(
     store: &Store,
     association: Association,
     audience: learning::Audience,
@@ -367,6 +377,7 @@ fn selected_items(store: &Store, scope: memory::Scope) -> Vec<stickers::Item> {
                     .as_ref()
                     .is_none_or(|meaning| Some(meaning.local_id) == local_id)
                 && stickers::generated::visible(store, item.generated.as_ref(), local_id)
+                && stickers::plugin::visible(store, item)
         })
         .cloned()
         .collect()

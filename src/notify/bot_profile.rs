@@ -16,6 +16,7 @@ mod lifecycle;
 pub(crate) use lifecycle::{
     activate_lifecycle, lifecycle_upgrade_status, character_upgrade_status, initialize_characters,
     route_groups_upgrade_status,
+    plugin_upgrade_status, plugins_ready,
 };
 pub(crate) use resources::changed as resources_changed;
 pub(crate) use resources::changing as resources_changing;
@@ -29,7 +30,8 @@ pub(crate) const SCHEMA: u8 = 3;
 pub(crate) const LIFECYCLE_SCHEMA: u8 = 4;
 pub(crate) const CHARACTER_SCHEMA: u8 = 5;
 pub(crate) const ROUTE_GROUP_SCHEMA: u8 = 6;
-pub(crate) const SUPPORTED_SCHEMA: u8 = ROUTE_GROUP_SCHEMA;
+pub(crate) const PLUGIN_SCHEMA: u8 = 7;
+pub(crate) const SUPPORTED_SCHEMA: u8 = PLUGIN_SCHEMA;
 
 pub(crate) fn supported_schema(schema: u8) -> bool {
     (SCHEMA..=SUPPORTED_SCHEMA).contains(&schema)
@@ -38,7 +40,9 @@ pub(crate) fn supported_schema(schema: u8) -> bool {
 pub(crate) fn active_schema(store: &Store) -> io::Result<u8> {
     let base = super::llm::learning::lifecycle_state(store)
         .map(|state| {
-            if state.as_ref().is_some_and(|state| state.characters_initialized) {
+            if state.as_ref().is_some_and(|state| state.plugins_initialized) {
+                PLUGIN_SCHEMA
+            } else if state.as_ref().is_some_and(|state| state.characters_initialized) {
                 CHARACTER_SCHEMA
             } else if state.is_some() {
                 LIFECYCLE_SCHEMA
@@ -50,7 +54,7 @@ pub(crate) fn active_schema(store: &Store) -> io::Result<u8> {
     let config = store::load_config(store)?.0;
     Ok(
         if config.llm.requires_route_groups() || published_schema(store)? >= ROUTE_GROUP_SCHEMA {
-            ROUTE_GROUP_SCHEMA
+            base.max(ROUTE_GROUP_SCHEMA)
         } else {
             base
         },
@@ -520,6 +524,9 @@ fn bump_tx(
     {
         lifecycle::require_route_group_members(tx)?;
     }
+    if schema >= PLUGIN_SCHEMA && previous.as_ref().is_none_or(|meta| meta.schema < PLUGIN_SCHEMA) {
+        lifecycle::require_plugin_members(tx)?;
+    }
     let policy_changed = previous.as_ref().is_some_and(|meta| meta.schema != schema);
     let revision = previous
         .as_ref()
@@ -723,6 +730,14 @@ where
     let guard = WriteGuard::capture(store)?;
     let _publication = super::llm::knowledge::replication::publication(store)?;
     validate()?;
+    let image_configuration = if roster_only {
+        None
+    } else {
+        super::assistant_plugins::registry(store)
+            .map_err(|error| io::Error::other(error.to_string()))?
+            .and_then(|registry| registry.plugins.get(super::assistant_plugins::IMAGE_PLUGIN).cloned())
+            .and_then(|plugin| plugin.settings.map(|settings| (plugin.enabled, settings)))
+    };
     let receipt = match load(store)? {
         Some(meta) => meta.knowledge_receipt,
         None => super::llm::knowledge::replication::receipt(store)?,
@@ -746,6 +761,18 @@ where
         let memory_before = tx.revision(memory::MEMORY_RECORD)?;
         let result = edit(tx)?;
         let after = projection(tx)?;
+        if let Some((enabled, settings)) = &image_configuration {
+            let before_image = &before["settings"]["llm"]["image_generation"];
+            let after_image = &after["settings"]["llm"]["image_generation"];
+            let effective_image = serde_json::json!({"enabled":enabled,"provider_id":settings.provider_id,"model_id":settings.model_id,"per_group_hourly":settings.per_group_hourly});
+            let before_routes = &before["settings"]["llm"]["planner_routes"];
+            let after_routes = &after["settings"]["llm"]["planner_routes"];
+            let effective_routes = serde_json::to_value(&settings.planner_routes).map_err(|_| invalid())?;
+            if before_image != after_image && after_image != &effective_image
+                || before_routes != after_routes && after_routes != &effective_routes {
+                return Err(write_denied(super::Refusal::simple("image_plugin_settings_required", "图片生成已由插件独立管理，请在插件设置中保存规划线路与图像设置")));
+            }
+        }
         if !roster_only
             && before["settings"]["llm"]["reply_routes"].is_array()
             && !after["settings"]["llm"]["reply_routes"].is_array()
@@ -1059,6 +1086,12 @@ pub(crate) fn finish_pending_at(
     let Some(copy) = pending(store)? else {
         return Ok(false);
     };
+    let plugins_initialized = super::llm::learning::lifecycle_state(store)
+        .map_err(|error| io::Error::other(error.to_string()))?
+        .is_some_and(|state| state.plugins_initialized);
+    if (copy.schema >= PLUGIN_SCHEMA) != plugins_initialized {
+        return Err(invalid());
+    }
     if copy.schema < ROUTE_GROUP_SCHEMA && copy.meta.schema != active_schema(store)? {
         return Err(invalid());
     }

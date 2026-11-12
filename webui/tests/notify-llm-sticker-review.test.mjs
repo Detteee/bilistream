@@ -26,7 +26,7 @@ class Element {
 function documentFixture(){
   const map=new Map(),created=[];const root=new Element();
   const doc={body:root,createElement(tag){const el=new Element(tag);created.push(el);return el;},getElementById:id=>map.get(id)||created.findLast(el=>el.id===id),querySelectorAll:selector=>selector==='[data-sticker-tab]'?tabs:[],addEventListener(){}};
-  const tabs=['library','review','market','rules'].map(tab=>{const el=new Element('button');el.dataset.stickerTab=tab;return el;});
+  const tabs=['library','review','market','rules','collection'].map(tab=>{const el=new Element('button');el.dataset.stickerTab=tab;return el;});
   for(const id of Object.values(STICKER_IDS)){const el=new Element();el.id=id;el.parentElement=new Element('label');map.set(id,el);}
   root.querySelectorAll=()=>[...map.values(),...created].filter(el=>['INPUT','SELECT','TEXTAREA','BUTTON'].includes(el.tagName)||map.has(el.id));
   map.set('notify-llm-stickers',root);
@@ -53,6 +53,23 @@ async function harness(run,options={}){
   finally{globalThis.document=prior.document;globalThis.fetch=prior.fetch;if(prior.window===undefined)delete globalThis.window;else globalThis.window=prior.window;}
 }
 const selectFirst=({els})=>els['review-grid'].children[0].click();
+
+test('图库先浏览图片，收集配置独立切换且保留草稿和选包规则',async()=>{
+  await harness(async({els,tabs,state,current,calls,dirty})=>{
+    const before=structuredClone(current.stickerGallery.rules);
+    assert.equal(els.library.hidden,false);assert.equal(els.collection.hidden,true);
+    await tabs.find(tab=>tab.dataset.stickerTab==='collection').click();
+    assert.equal(els.library.hidden,true);assert.equal(els.collection.hidden,false);
+    els['collect-enabled'].checked=true;await els['collect-enabled'].dispatch('change');
+    await change(els['collect-budget'],'9');
+    await tabs.find(tab=>tab.dataset.stickerTab==='library').click();
+    assert.equal(els.collection.hidden,true);assert.equal(els.library.hidden,false);
+    await tabs.find(tab=>tab.dataset.stickerTab==='collection').click();
+    assert.equal(els['collect-budget'].value,'9');assert.equal(state.stickersUI.collectionDraft.enabled,true);
+    assert.ok(dirty()>0);assert.deepEqual(current.stickerGallery.rules,before);assert.equal(calls.length,0);
+    assert.match(els.scope.textContent,/按节点保存/);
+  });
+});
 
 test('library detail opens the complete image without selecting it or inventing per-image provenance',async()=>{
   await harness(async({els,state,current,calls})=>{
@@ -90,6 +107,20 @@ test('群内已收录生成图显示实际群范围与来源，不展示再次�
     assert.doesNotMatch(tile.textContent,/批准|编辑理解|画面/);
     assert.equal(calls.length,0);
   });
+});
+
+test('单独停用图片显示真实状态，候选开关提交精确成员及图库修订',async()=>{
+  await harness(async({els,current,render,calls})=>{
+    const item=current.stickerGallery.items.find(item=>item.id===els.grid.children[0].dataset.itemId);item.disabled=true;item.plugin_owner={identity:{plugin_id:'source-plugin'}};
+    const revision=current.stickerGallery.revision;render();const tile=els.grid.children.find(tile=>tile.dataset.itemId===item.id);
+    assert.match(tile.textContent,/单独停用/);assert.match(tile.textContent,/来源插件管理/);
+    tile.children.find(node=>node.className.includes('notify-sticker-image-button')).click();
+    const body=tile.children.find(node=>node.tagName==='DETAILS').children[1];const label=body.children.find(node=>node.tagName==='LABEL');
+    assert.equal(label.children[0].checked,false);assert.match(body.textContent,/来源插件、素材所属包与群使用规则/);
+    label.children[0].checked=true;label.children[0].dispatch('change');await new Promise(resolve=>setImmediate(resolve));
+    assert.equal(calls.length,1);assert.equal(calls[0].path,`${STICKER_PATH}/tags`);
+    assert.deepEqual(calls[0].body,{id:item.id,tags:item.tags,disabled:false,expected_revision:revision});
+  },{respond:(request,{current})=>request.path.endsWith('/tags')?[200,{success:true,data:{sticker:{id:request.body.id,disabled:request.body.disabled},revision:current.stickerGallery.revision+1}}]:null});
 });
 
 test('参考专用素材详情说明用途，不显示普通聊天表情范围',async()=>{

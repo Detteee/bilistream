@@ -21,14 +21,14 @@ pub(crate) fn item_json(item: &stickers::Item) -> Value {
     let generated = item.generated.as_ref().map(|scope| json!({
         "local_id":scope.local_id,"operation_id":scope.operation_id,"source":scope.source
     }));
-    json!({"id":item.id,"pack_id":item.pack_id,"category":item.category,"name":item.name,"file":item.file,"bytes":item.bytes,"at":item.at,"tags":item.tags,"understanding":item.understanding,"generated":generated,"reference_only":item.reference_only})
+    json!({"id":item.id,"pack_id":item.pack_id,"category":item.category,"name":item.name,"file":item.file,"bytes":item.bytes,"at":item.at,"tags":item.tags,"understanding":item.understanding,"generated":generated,"reference_only":item.reference_only,"plugin_owner":item.plugin_owner,"source_url":item.source_url,"disabled":item.disabled,"state_revision":item.state_revision})
 }
 fn library_json(lib: Library) -> Value {
     let packs=lib.packs.iter().map(|pack| {
         let m=&pack.manifest;
         let preview=pack.preview_file().map(str::to_string)
             .or_else(||lib.items.iter().find(|item|item.pack_id==m.id).map(|item|item.file.clone()));
-        json!({"id":m.id,"name":m.name,"version":m.version,"description":m.description,"author":m.author,"maintainer":pack.maintainer,"license":m.license,"source":m.source,"tags":m.tags,"categories":m.categories,"enabled":pack.enabled,"at":pack.at,"preview":preview,"count":lib.items.iter().filter(|item|item.pack_id==m.id).count(),"export_skipped":lib.items.iter().filter(|item|item.pack_id==m.id && (item.understanding.is_some() || item.generated.is_some() || item.reference_only)).count()})
+        json!({"id":m.id,"name":m.name,"version":m.version,"description":m.description,"author":m.author,"maintainer":pack.maintainer,"license":m.license,"source":m.source,"tags":m.tags,"categories":m.categories,"enabled":pack.enabled,"at":pack.at,"preview":preview,"count":lib.items.iter().filter(|item|item.pack_id==m.id).count(),"export_skipped":lib.items.iter().filter(|item|item.pack_id==m.id && (item.understanding.is_some() || item.generated.is_some() || item.reference_only || item.plugin_owner.is_some() || item.disabled)).count()})
     }).collect::<Vec<_>>();
     json!({"revision":lib.revision,"items":lib.items.iter().map(item_json).collect::<Vec<_>>(),"packs":packs,"rules":lib.rules,
         "limits":{"file_bytes":stickers::MAX_FILE_BYTES,"files":stickers::MAX_FILES,"total_bytes":stickers::MAX_TOTAL_BYTES,"archive_bytes":stickers::MAX_ARCHIVE_BYTES}})

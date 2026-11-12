@@ -11,7 +11,7 @@ use crate::storage::Store;
 
 pub(crate) const MAX_READ_BYTES: usize = 6 * 1024 * 1024 - 4096;
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Handle {
     pub entry_id: String,
@@ -57,7 +57,8 @@ pub(crate) fn pins(store: &Store) -> Result<Vec<Pin>, learning::Error> {
         .collect())
 }
 
-pub(super) struct Availability {
+#[derive(Clone)]
+pub(crate) struct Availability {
     file: String,
     state: Option<(u64, Option<std::time::SystemTime>)>,
 }
@@ -70,12 +71,12 @@ impl Availability {
             .map(|metadata| (metadata.len(), metadata.modified().ok()))
     }
 
-    pub(super) fn is_current(&self, store: &Store) -> bool {
+    pub(crate) fn is_current(&self, store: &Store) -> bool {
         Self::state(store, &self.file) == self.state
     }
 }
 
-pub(super) fn availability(store: &Store, handle: &Handle) -> Option<Availability> {
+pub(crate) fn availability(store: &Store, handle: &Handle) -> Option<Availability> {
     let item = eligible_item(store, &handle.sha256, &handle.audience)?;
     Some(Availability {
         state: Availability::state(store, &item.file),
@@ -123,7 +124,7 @@ pub(super) fn eligible_item(
         .ok()?
         .items
         .into_iter()
-        .find(|item| item_eligible(store, item, hash, audience))
+        .find(|item| item_eligible(store, item, hash, audience) && stickers::plugin::visible(store, item))
 }
 
 fn item_eligible(
@@ -199,6 +200,7 @@ pub(crate) fn authorized(store: &Store, handle: &Handle) -> Result<(), learning:
     {
         return Err(learning::Error::Revoked);
     }
+    crate::notify::assistant_plugins::reference_stamp(store, handle)?;
     if let learning::Audience::Community { domain } = &handle.audience {
         let scope = match domain {
             learning::Domain::QqGroup { local_id, .. } => memory::Scope::Group(*local_id),

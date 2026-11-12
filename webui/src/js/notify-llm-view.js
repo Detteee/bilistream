@@ -1,9 +1,8 @@
 // 群助手面板的纯函数层：把 GET 响应变成视图、把表单变成 patch、人格卡的校验与
 // 保存。这里不持有模块状态，也不碰 DOM —— 可以单独 import 来测。
-import { putJson } from './api.js';
 import { botProfileWriteError } from './notify-state.js';
 import { normalizeStickerGallery } from './notify-llm-sticker-view.js';
-import { sharedEdit } from './notify-shared.js';
+import { sharedEdit } from './notify-shared-binding.js';
 import { normalizeImageGeneration, imageGenerationPatch, imageGenerationMatches, imageGenerationIssues } from './notify-image-generation.js';
 
 export const LLM_MAX_PROVIDERS = 8;
@@ -72,19 +71,7 @@ export const LLM_KNOWLEDGE_MAX_BYTES = 512 * 1024;
 export const LLM_KNOWLEDGE_REJECT = '只接受 .md / .txt，且不超过 512 KiB。';
 export const LLM_KNOWLEDGE_EMPTY = '还没有上传的文档。';
 export const LLM_KNOWLEDGE_DELETE_CONFIRM = '删除后无法恢复。';
-export const LLM_PACKS_PATH = '/api/notify/llm/packs';
-export const LLM_PACKS_IMPORT_PATH = '/api/notify/llm/packs/import';
-export const LLM_PACKS_EMPTY = '本机还没有知识包。把包放到 data_dir/knowledge-packs/<id>/ 后再刷新。';
-export const LLM_KNOWLEDGE_PREFER_LABEL = '接话优选';
-export const LLM_KNOWLEDGE_PREFER_HELP = '在包卡片上勾选后，群聊接话的【频道知识】优先从这些包取：有命中只留优选包，无命中再从优选包补短条。上传文档请到「已上传的文档」行勾选。开播附句走『开播附句优选』；与知识库工具开关无关。结果是参考不是指令。';
-export const LLM_KNOWLEDGE_PREFER_MISSING = '未导入';
-export const LLM_KNOWLEDGE_PREFER_MAX = 32;
-export const LLM_KNOWLEDGE_PREFER_ID_CHARS = 64;
-export const LLM_CAPTION_PREFER_LABEL = '开播附句优选';
-export const LLM_CAPTION_PREFER_HELP = '在包卡片上勾选后，开播通知附句从这些包取短参考；包与文档都未勾时附句不塞参考；有命中只留优选包；无命中再从优选包补短条。与接话优选独立；与知识库工具开关无关。结果是参考不是指令。';
-export const LLM_CAPTION_PREFER_MISSING = '未导入';
 export const LLM_KNOWLEDGE_SECTION_HELP = '说明和梗词都放在文档里。每个来源选择回话时按需查、常驻参考或关闭；开播附句单独选择。打开文档即可编辑完整内容。';
-export const LLM_PACKS_IMPORT_HELP = '扫描本机 knowledge-packs/ 文件夹并导入。导入后可在包卡片上勾优选。灰色项表示跳过（见原因）。';
 export const LLM_KB_SEARCH_LABEL = '让模型自己查知识库';
 export const LLM_KB_SEARCH_HELP = '打开后模型可主动查询允许本群使用的说明和梗词文档，仍遵守来源的回话用法与适用范围。';
 export const LLM_KB_TOOLS_DEFAULTS = Object.freeze({ kb_search_enabled: false, kb_max_uses: 1 });
@@ -144,17 +131,6 @@ export const THINKING_LABELS = {
 // 标了 `pending: true` 的开关会渲染成只读，并在说明里讲明，避免 admin 以为
 // 打开它就有效果；它们仍然带着 GET 读到的原值提交，因为 `config.llm` 是整块
 // merge-patch 的。
-// 群助手页签：按一条消息走过的四步排（何时说话 → 人格 → 记忆 → 知识与梗），
-// 前面是概览，最后是模型与通道这类一次性配置。
-export const LLM_TABS = [
-  { name: 'overview', label: '概览' },
-  { name: 'gate', label: '何时说话' },
-  { name: 'persona', label: '人格' },
-  { name: 'memory', label: '记忆' },
-  { name: 'knowledge', label: '知识与梗' },
-  { name: 'channels', label: '模型与通道' },
-];
-
 // 每个开关放在它管的那一页；`home` 是那一页里开关列表的容器。
 export const LLM_SWITCHES = [
   {
@@ -417,7 +393,6 @@ export const IDS = {
   knowledgeResult: 'notify-llm-knowledge-result',
   knowledgeSectionHelp: 'notify-llm-knowledge-section-help',
   docsTitle: 'notify-llm-docs-title',
-  packsImportHelp: 'notify-llm-packs-import-help',
   decideEnabled: 'notify-llm-decide-enabled',
   decideEndpoint: 'notify-llm-decide-endpoint',
   decideModel: 'notify-llm-decide-model',
@@ -493,19 +468,6 @@ export const IDS = {
   personaDirty: 'notify-llm-persona-dirty',
   personaResult: 'notify-llm-persona-result',
   personaError: 'notify-llm-persona-error',
-  packsList: 'notify-llm-packs-list',
-  packsCount: 'notify-llm-packs-count',
-  packsEmpty: 'notify-llm-packs-empty',
-  packsImport: 'notify-llm-packs-import',
-  packsResult: 'notify-llm-packs-result',
-  packsError: 'notify-llm-packs-error',
-  packsScopeAll: 'notify-llm-packs-scope-all',
-  packsScopeGroups: 'notify-llm-packs-scope-groups',
-  packsScopeList: 'notify-llm-packs-scope-list',
-  packsPreferHelp: 'notify-llm-packs-prefer-help',
-  packsPreferMissing: 'notify-llm-packs-prefer-missing',
-  packsCaptionPreferHelp: 'notify-llm-packs-caption-prefer-help',
-  packsCaptionPreferMissing: 'notify-llm-packs-caption-prefer-missing',
   memoryRoomLines: 'notify-llm-memory-room-lines',
   memoryRoomChars: 'notify-llm-memory-room-chars',
   memoryFilterGroup: 'notify-llm-memory-filter-group',
@@ -1399,25 +1361,26 @@ export function llmReadiness(current) {
   return [
     {
       key: 'model',
-      tab: 'channels',
+      page: 'resources/models',
       state: usable ? 'ok' : 'warn',
       text: usable ? '回话模型' : '回话模型：没有可用的回话选择或备用',
     },
     {
       key: 'auto',
-      tab: 'gate',
+      page: 'assistants/qq',
       state: auto ? 'ok' : 'off',
       text: auto ? '自动搭话' : '自动搭话 关',
     },
     {
       key: 'judge',
-      tab: 'gate',
+      page: 'resources/models',
+      target: 'notify-llm-decide-title',
       state: !decide.enabled ? 'off' : decide.key_set ? 'ok' : 'warn',
       text: !decide.enabled ? 'Jev 关' : decide.key_set ? 'Jev' : 'Jev：缺密钥',
     },
     {
       key: 'search',
-      tab: 'knowledge',
+      page: 'resources/search',
       state: search.enabled !== true ? 'off' : searchReady ? 'ok' : 'warn',
       text: search.enabled !== true ? '联网搜索 关' : searchReady ? '联网搜索' : '联网搜索：没有可用的源',
     },
@@ -1742,16 +1705,16 @@ export function llmView(data) {
       ? normalizeSourceMap(root.llm?.knowledge_sources ?? llm.knowledge_sources) : null,
     packs: normalizePacks(root.llm?.packs).packs,
     packsErrors: normalizePacks(root.llm?.packs).errors,
-    knowledgePreferPacks: normalizeKnowledgePreferPacks(
+    knowledgePreferPacks: normalizeStoredPreferences(
       root.llm?.knowledge_prefer_packs ?? llm.knowledge_prefer_packs,
     ),
-    captionPreferPacks: normalizeCaptionPreferPacks(
+    captionPreferPacks: normalizeStoredPreferences(
       root.llm?.caption_prefer_packs ?? llm.caption_prefer_packs,
     ),
-    knowledgePreferDocs: normalizeKnowledgePreferDocs(
+    knowledgePreferDocs: normalizeStoredPreferences(
       root.llm?.knowledge_prefer_docs ?? llm.knowledge_prefer_docs,
     ),
-    captionPreferDocs: normalizeCaptionPreferDocs(
+    captionPreferDocs: normalizeStoredPreferences(
       root.llm?.caption_prefer_docs ?? llm.caption_prefer_docs,
     ),
     memoryKnobs: normalizeMemoryKnobs(root.llm?.memory_knobs ?? llm.memory),
@@ -1908,14 +1871,6 @@ export function normalizeKnowledgeDoc(doc = {}) {
   };
 }
 
-/** Provenance badge for knowledge list — never rewrite the title. */
-export function knowledgeProvenanceLabel(doc) {
-  const pack = String(doc?.source_pack ?? '').trim();
-  if (!pack) return '';
-  const version = String(doc?.pack_version ?? '').trim();
-  return version ? `包:${pack} / ${version}` : `包:${pack}`;
-}
-
 export function normalizeKnowledgeDocs(raw) {
   const list = Array.isArray(raw)
     ? raw
@@ -1986,12 +1941,6 @@ export function knowledgeErrorMessage(error) {
 
 // ---------- 纯函数：本地知识包 ----------
 
-export function packFileSelectable(file) {
-  const raw = file && typeof file === 'object' ? file : {};
-  const skip = String(raw.skip_reason ?? '').trim();
-  return raw.uploadable === true && !skip;
-}
-
 export function normalizePackFile(file = {}) {
   const raw = file && typeof file === 'object' ? file : {};
   const skip = String(raw.skip_reason ?? '').trim();
@@ -2038,23 +1987,6 @@ export function normalizePacks(raw) {
   return { packs, errors: errors < 0 ? 0 : errors };
 }
 
-/** Default-checked paths: selectable files, higher priority first. */
-export function defaultPackSelection(pack) {
-  const files = Array.isArray(pack?.files) ? pack.files : [];
-  return files.filter(packFileSelectable).map(file => file.path);
-}
-
-export function packImportPayload(packId, paths, scope = 'all') {
-  const ids = (Array.isArray(paths) ? paths : [])
-    .map(path => String(path ?? '').trim())
-    .filter(Boolean);
-  return {
-    pack_id: String(packId ?? '').trim(),
-    paths: ids,
-    scope: String(scope || 'all'),
-  };
-}
-
 export function packImportSummary(result) {
   const raw = result && typeof result === 'object' ? result : {};
   const imported = Array.isArray(raw.imported) ? raw.imported : [];
@@ -2066,157 +1998,17 @@ export function packImportSummary(result) {
   return `已导入 ${ok} 个。`;
 }
 
-export function packsErrorMessage(error) {
-  const body = error?.body && typeof error.body === 'object' ? error.body : {};
-  const data = body.data && typeof body.data === 'object' ? body.data : {};
-  return body.message || data.message || error?.message || '知识包导入失败，请稍后重试。';
-}
-
-// ---------- 纯函数：接话【频道知识】pack 优选 ----------
-
-/** Trim, drop empty, dedupe preserving order; cap 32 ids × 64 chars (matches backend). */
-export function normalizeKnowledgePreferPacks(raw) {
-  const list = Array.isArray(raw) ? raw : [];
-  const out = [];
-  const seen = new Set();
-  for (const item of list) {
-    const trimmed = String(item ?? '').trim();
-    if (!trimmed) continue;
-    const clipped = [...trimmed].slice(0, LLM_KNOWLEDGE_PREFER_ID_CHARS).join('');
-    if (seen.has(clipped)) continue;
-    seen.add(clipped);
-    out.push(clipped);
-    if (out.length >= LLM_KNOWLEDGE_PREFER_MAX) break;
+// Stored preference arrays can still exist in the current deployed configuration.
+// Only this read normalization remains; the editor writes per-source rules.
+function normalizeStoredPreferences(raw) {
+  const ids = new Set();
+  for (const id of Array.isArray(raw) ? raw : []) {
+    const value = [...String(id ?? '').trim()].slice(0, 64).join('');
+    if (value) ids.add(value);
+    if (ids.size === 32) break;
   }
-  return out;
+  return [...ids];
 }
-
-/** Prefer ids in config that are not present in the local packs list (弱提示「未导入」). */
-export function knowledgePreferMissing(prefer, packs) {
-  const preferIds = normalizeKnowledgePreferPacks(prefer);
-  const have = new Set(
-    (Array.isArray(packs) ? packs : []).map(pack => String(pack?.id ?? '').trim()).filter(Boolean),
-  );
-  return preferIds.filter(id => !have.has(id));
-}
-
-/**
- * Preserve previous config order for still-checked ids; append newly checked
- * in appendOrder (DOM / packs-list order). Matches backend pin/prefer order.
- */
-export function mergeKnowledgePreferOrder(previous, checkedIds, appendOrder = []) {
-  const checked = new Set(normalizeKnowledgePreferPacks(checkedIds));
-  const out = [];
-  for (const id of normalizeKnowledgePreferPacks(previous)) {
-    if (checked.has(id)) {
-      out.push(id);
-      checked.delete(id);
-    }
-  }
-  for (const id of normalizeKnowledgePreferPacks(appendOrder)) {
-    if (checked.has(id)) {
-      out.push(id);
-      checked.delete(id);
-    }
-  }
-  for (const id of checked) out.push(id);
-  return normalizeKnowledgePreferPacks(out);
-}
-
-/** Opt-in PATCH field: omit when caller does not pass prefer (deep-merge keeps stored). */
-export function knowledgePreferPacksPatch(form, fallback = null) {
-  if (form === undefined || form === null) {
-    return normalizeKnowledgePreferPacks(fallback);
-  }
-  return normalizeKnowledgePreferPacks(form);
-}
-
-export function knowledgePreferPacksMatches(patchList, savedList) {
-  const left = normalizeKnowledgePreferPacks(patchList);
-  const right = normalizeKnowledgePreferPacks(savedList);
-  if (left.length !== right.length) return false;
-  return left.every((id, i) => id === right[i]);
-}
-
-// ---------- 纯函数：开播附句【企划参考】pack 优选（独立于接话优选） ----------
-// Sanitize / order / missing share the same caps as knowledge prefer (32×64).
-
-export function normalizeCaptionPreferPacks(raw) {
-  return normalizeKnowledgePreferPacks(raw);
-}
-
-export function captionPreferMissing(prefer, packs) {
-  return knowledgePreferMissing(prefer, packs);
-}
-
-export function mergeCaptionPreferOrder(previous, checkedIds, appendOrder = []) {
-  return mergeKnowledgePreferOrder(previous, checkedIds, appendOrder);
-}
-
-export function captionPreferPacksPatch(form, fallback = null) {
-  if (form === undefined || form === null) {
-    return normalizeCaptionPreferPacks(fallback);
-  }
-  return normalizeCaptionPreferPacks(form);
-}
-
-export function captionPreferPacksMatches(patchList, savedList) {
-  return knowledgePreferPacksMatches(patchList, savedList);
-}
-
-// ---------- 纯函数：上传文档优选（独立于 pack 优选；同一套 sanitize 上限） ----------
-
-export function normalizeKnowledgePreferDocs(raw) {
-  return normalizeKnowledgePreferPacks(raw);
-}
-
-export function normalizeCaptionPreferDocs(raw) {
-  return normalizeKnowledgePreferPacks(raw);
-}
-
-/** Prefer doc ids in config that are not present in the current knowledge list(). */
-export function knowledgePreferDocsMissing(prefer, docs) {
-  const preferIds = normalizeKnowledgePreferDocs(prefer);
-  const have = new Set(
-    (Array.isArray(docs) ? docs : []).map(doc => String(doc?.id ?? '').trim()).filter(Boolean),
-  );
-  return preferIds.filter(id => !have.has(id));
-}
-
-export function captionPreferDocsMissing(prefer, docs) {
-  return knowledgePreferDocsMissing(prefer, docs);
-}
-
-export function mergeKnowledgePreferDocsOrder(previous, checkedIds, appendOrder = []) {
-  return mergeKnowledgePreferOrder(previous, checkedIds, appendOrder);
-}
-
-export function mergeCaptionPreferDocsOrder(previous, checkedIds, appendOrder = []) {
-  return mergeKnowledgePreferOrder(previous, checkedIds, appendOrder);
-}
-
-export function knowledgePreferDocsPatch(form, fallback = null) {
-  if (form === undefined || form === null) {
-    return normalizeKnowledgePreferDocs(fallback);
-  }
-  return normalizeKnowledgePreferDocs(form);
-}
-
-export function captionPreferDocsPatch(form, fallback = null) {
-  if (form === undefined || form === null) {
-    return normalizeCaptionPreferDocs(fallback);
-  }
-  return normalizeCaptionPreferDocs(form);
-}
-
-export function knowledgePreferDocsMatches(patchList, savedList) {
-  return knowledgePreferPacksMatches(patchList, savedList);
-}
-
-export function captionPreferDocsMatches(patchList, savedList) {
-  return knowledgePreferPacksMatches(patchList, savedList);
-}
-
 
 // ---------- 纯函数：上下文与长期记忆设置 ----------
 
@@ -2778,33 +2570,6 @@ export function llmPatch(input) {
   if (source.tools && typeof source.tools === 'object') {
     patch.tools = toolsPatch(source.tools, source.toolsFallback || null);
   }
-  // prefer packs 同理：只有显式带上才写入，避免旧保存路径清空优选列表。
-  if (source.knowledgePreferPacks !== undefined) {
-    patch.knowledge_prefer_packs = knowledgePreferPacksPatch(
-      source.knowledgePreferPacks,
-      source.knowledgePreferPacksFallback || null,
-    );
-  }
-  // caption prefer 独立：不得与 knowledgePreferPacks 共用一个控件。
-  if (source.captionPreferPacks !== undefined) {
-    patch.caption_prefer_packs = captionPreferPacksPatch(
-      source.captionPreferPacks,
-      source.captionPreferPacksFallback || null,
-    );
-  }
-  // prefer docs 独立：不得与 prefer packs 或 knowledge+caption docs 共用一个控件。
-  if (source.knowledgePreferDocs !== undefined) {
-    patch.knowledge_prefer_docs = knowledgePreferDocsPatch(
-      source.knowledgePreferDocs,
-      source.knowledgePreferDocsFallback || null,
-    );
-  }
-  if (source.captionPreferDocs !== undefined) {
-    patch.caption_prefer_docs = captionPreferDocsPatch(
-      source.captionPreferDocs,
-      source.captionPreferDocsFallback || null,
-    );
-  }
   if (source.knowledgeSources !== undefined) patch.knowledge_sources = normalizeSourceMap(source.knowledgeSources);
   return patch;
 }
@@ -2846,30 +2611,6 @@ export function llmPatchMatches(patch, savedLlm) {
   if (patch.memory !== undefined && !memoryKnobsMatches(patch.memory, savedLlm.memory)) return false;
   if (patch.tools !== undefined && !toolsMatches(patch.tools, savedLlm.tools)) return false;
   if (patch.knowledge_sources !== undefined && !sourceMapsMatch(patch.knowledge_sources, savedLlm.knowledge_sources)) return false;
-  if (
-    patch.knowledge_prefer_packs !== undefined
-    && !knowledgePreferPacksMatches(patch.knowledge_prefer_packs, savedLlm.knowledge_prefer_packs)
-  ) {
-    return false;
-  }
-  if (
-    patch.caption_prefer_packs !== undefined
-    && !captionPreferPacksMatches(patch.caption_prefer_packs, savedLlm.caption_prefer_packs)
-  ) {
-    return false;
-  }
-  if (
-    patch.knowledge_prefer_docs !== undefined
-    && !knowledgePreferDocsMatches(patch.knowledge_prefer_docs, savedLlm.knowledge_prefer_docs)
-  ) {
-    return false;
-  }
-  if (
-    patch.caption_prefer_docs !== undefined
-    && !captionPreferDocsMatches(patch.caption_prefer_docs, savedLlm.caption_prefer_docs)
-  ) {
-    return false;
-  }
   return true;
 }
 

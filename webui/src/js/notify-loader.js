@@ -65,22 +65,12 @@ export function createNotifyLoader({ importer, getView, isActive, reload, render
     async openMemorySettings() {
       await mount();
       if (!isActive() || !loaded) return false;
-      if (panel?.revealNotifyTarget) return panel.revealNotifyTarget('notify-llm-memory-filter-group', { focus: true }) !== false;
-      panel?.activateLlmTab?.('memory', { focus: true });
-      return true;
+      return panel?.revealNotifyTarget?.('notify-llm-memory-filter-group', { focus: true }) === true;
     },
     async openJudgeSettings() {
       await mount();
       if (!isActive() || !loaded) return false;
-      if (panel?.revealNotifyTarget) return panel.revealNotifyTarget('notify-llm-decide-title', { focus: true }) !== false;
-      panel?.activateLlmTab?.('gate', { focus: true });
-      const heading = getView()?.querySelector?.('#notify-llm-decide-title');
-      if (heading) {
-        heading.tabIndex = -1;
-        heading.focus({ preventScroll: true });
-        heading.scrollIntoView({ block: 'start' });
-      }
-      return true;
+      return panel?.revealNotifyTarget?.('notify-llm-decide-title', { focus: true }) === true;
     },
     noteStatus() {
       if (!isActive()) return;

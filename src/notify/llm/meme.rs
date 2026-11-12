@@ -18,7 +18,9 @@ mod document;
 mod selection;
 use crate::storage::Store;
 pub use document::LineIssue;
-pub(crate) use document::{entry_id, entry_line, parse_document, upsert, ParsedEntry};
+pub(crate) use document::{entry_id, entry_line, parse_document, parse_glossary, upsert, upsert_with_aliases, ParsedEntry};
+#[cfg(test)]
+pub(crate) use document::{aliases_format, ALIAS_MARKER};
 
 #[cfg(test)]
 const DB_NAME: &str = "notify-knowledge.sqlite";
@@ -28,6 +30,7 @@ const LOOKUP_MAX_HITS: usize = 2;
 const TOOL_MAX_CHARS: usize = 400;
 const CNMEME_DEFAULT_BASE: &str = "https://cnmeme.wiki";
 const CNMEME_TIMEOUT: Duration = Duration::from_secs(8);
+pub(crate) const CNMEME_MAX_Q_CHARS: usize = 40;
 
 pub(crate) const BULK_MAX_BYTES: usize = 16 * 1024;
 const BULK_MAX_LINES: usize = 100;
@@ -63,6 +66,8 @@ pub struct MemeEntry {
     pub doc_id: String,
     #[serde(default)]
     pub source_pack: String,
+    #[serde(default, skip_serializing)]
+    pub(crate) aliases: Vec<String>,
 }
 
 #[derive(Debug)]
@@ -178,11 +183,85 @@ fn entry_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<MemeEntry> {
         last_hit_at: row.get::<_, i64>(8)?.max(0) as u64,
         doc_id: row.get(9)?,
         source_pack: row.get(10)?,
+        aliases: Vec::new(),
     })
 }
 
+#[cfg(test)]
+pub(crate) mod alias_sql {
+    use std::cell::Cell;
+    thread_local! {
+        static QUERIES: Cell<usize> = const { Cell::new(0) };
+        static ACTIVE: Cell<bool> = const { Cell::new(false) };
+    }
+    pub(crate) fn start() {
+        QUERIES.set(0);
+        ACTIVE.set(true);
+    }
+    pub(crate) fn stop() -> usize {
+        ACTIVE.set(false);
+        QUERIES.get()
+    }
+    pub(crate) fn record() {
+        if ACTIVE.get() {
+            QUERIES.set(QUERIES.get() + 1);
+        }
+    }
+}
+
+fn attach_aliases(connection: &Connection, entries: &mut [MemeEntry]) -> Result<(), Error> {
+    if entries.is_empty() {
+        return Ok(());
+    }
+    let ids: Vec<&str> = entries.iter().map(|entry| entry.id.as_str()).collect();
+    let payload = serde_json::to_string(&ids).map_err(|_| Error::BadScope)?;
+    let mut statement = connection
+        .prepare(
+            "SELECT entry_id, alias FROM glossary_aliases
+             WHERE entry_id IN (SELECT value FROM json_each(?1))
+             ORDER BY entry_id, alias_norm",
+        )
+        .map_err(Error::Db)?;
+    #[cfg(test)]
+    alias_sql::record();
+    let rows = statement
+        .query_map(params![payload], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })
+        .map_err(Error::Db)?;
+    let mut aliases = std::collections::HashMap::<String, Vec<String>>::new();
+    for row in rows {
+        let (id, alias) = row.map_err(Error::Db)?;
+        aliases.entry(id).or_default().push(alias);
+    }
+    for entry in entries {
+        entry.aliases = aliases.remove(&entry.id).unwrap_or_default();
+    }
+    Ok(())
+}
+
+fn entry_names(entry: &MemeEntry) -> Vec<String> {
+    let mut names = vec![entry.term.clone()];
+    names.extend(entry.aliases.iter().cloned());
+    names
+}
+
+fn any_name_in(text: &str, entry: &MemeEntry) -> bool {
+    entry_names(entry).iter().any(|name| contains_term(text, name))
+}
+
+fn matched_name_chars(entry: &MemeEntry, texts: &[&str]) -> usize {
+    entry_names(entry)
+        .iter()
+        .filter(|name| texts.iter().any(|text| contains_term(text, name)))
+        .map(|name| name.chars().filter(|c| !c.is_whitespace()).count())
+        .max()
+        .unwrap_or(0)
+}
+
 fn by_id(store: &Store, id: &str) -> Result<MemeEntry, Error> {
-    open(store)?
+    let conn = open(store)?;
+    let mut entry = conn
         .query_row(
             &format!("{ENTRY_SELECT} WHERE e.id=?1"),
             params![id],
@@ -191,7 +270,9 @@ fn by_id(store: &Store, id: &str) -> Result<MemeEntry, Error> {
         .map_err(|error| match error {
             rusqlite::Error::QueryReturnedNoRows => Error::NotFound,
             other => Error::Db(other),
-        })
+        })?;
+    attach_aliases(&conn, std::slice::from_mut(&mut entry))?;
+    Ok(entry)
 }
 
 fn saved_entry(store: &Store, id: &str) -> Result<MemeEntry, Error> {
@@ -370,7 +451,9 @@ pub fn list(store: &Store) -> Result<Vec<MemeEntry>, Error> {
         ))
         .map_err(Error::Db)?;
     let rows = statement.query_map([], entry_from_row).map_err(Error::Db)?;
-    rows.collect::<Result<_, _>>().map_err(Error::Db)
+    let mut entries = rows.collect::<Result<Vec<_>, _>>().map_err(Error::Db)?;
+    attach_aliases(&conn, &mut entries)?;
+    Ok(entries)
 }
 
 pub fn meta_json(entry: &MemeEntry) -> serde_json::Value {
@@ -487,19 +570,25 @@ fn ranked(
     let mut scored: Vec<_> = entries
         .into_iter()
         .filter_map(|entry| {
-            let weight = u32::from(contains_term(line, &entry.term)) * 3
-                + u32::from(quote.is_some_and(|quote| contains_term(quote, &entry.term))) * 2
+            let weight = u32::from(any_name_in(line, &entry)) * 3
+                + u32::from(quote.is_some_and(|quote| any_name_in(quote, &entry))) * 2
                 + window
                     .iter()
-                    .filter(|line| contains_term(line, &entry.term))
+                    .filter(|line| any_name_in(line, &entry))
                     .count() as u32;
-            (weight > 0).then_some((weight, entry))
+            let mut texts = vec![line];
+            if let Some(quote) = quote {
+                texts.push(quote);
+            }
+            texts.extend(window.iter().copied());
+            let matched = matched_name_chars(&entry, &texts);
+            (weight > 0).then_some((weight, matched, entry))
         })
         .collect();
-    scored.sort_by(|(left_weight, left), (right_weight, right)| {
+    scored.sort_by(|(left_weight, left_len, left), (right_weight, right_len, right)| {
         right_weight
             .cmp(left_weight)
-            .then_with(|| right.term.chars().count().cmp(&left.term.chars().count()))
+            .then_with(|| right_len.cmp(left_len))
             .then_with(|| {
                 matches!(right.scope, Scope::Local { .. })
                     .cmp(&matches!(left.scope, Scope::Local { .. }))
@@ -507,7 +596,7 @@ fn ranked(
             .then_with(|| right.updated_at.cmp(&left.updated_at))
             .then_with(|| left.id.cmp(&right.id))
     });
-    selection::prefer_scoped(scored.into_iter().map(|(_, entry)| entry).collect())
+    selection::prefer_scoped(scored.into_iter().map(|(_, _, entry)| entry).collect())
 }
 
 /// Local, read-only interpretation of the member's line, its quote and the room.
@@ -683,17 +772,62 @@ pub fn render_inject_lines(hits: &[MemeHit]) -> Vec<String> {
 }
 
 /// GET cnmeme.wiki public search; returns at most one plain hit.
+fn json_strings(value: &serde_json::Value, key: &str) -> Vec<String> {
+    match value.get(key) {
+        Some(serde_json::Value::String(text)) => vec![text.clone()],
+        Some(serde_json::Value::Array(items)) => items
+            .iter()
+            .filter_map(|item| item.as_str().map(str::to_string))
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn cnmeme_item_rank(item: &serde_json::Value, query_norm: &str) -> Option<u8> {
+    let summary = clip_chars(
+        &strip_tags(&unescape(
+            item.get("summary").and_then(|v| v.as_str()).unwrap_or(""),
+        )),
+        180,
+    );
+    if summary.is_empty() {
+        return None;
+    }
+    let title = strip_tags(&unescape(
+        item.get("title").and_then(|v| v.as_str()).unwrap_or(""),
+    ));
+    if !title.is_empty() && normalize_term(&title) == query_norm {
+        return Some(1);
+    }
+    if json_strings(item, "aliases")
+        .iter()
+        .any(|name| normalize_term(name) == query_norm)
+    {
+        return Some(2);
+    }
+    if json_strings(item, "tags")
+        .iter()
+        .chain(json_strings(item, "keywords").iter())
+        .any(|name| normalize_term(name) == query_norm)
+    {
+        return Some(3);
+    }
+    Some(4)
+}
+
+/// GET cnmeme.wiki public search; returns at most one plain hit.
 pub async fn cnmeme_search(
     http: &reqwest::Client,
     base: &str,
     query: &str,
 ) -> Result<Option<MemeHit>, String> {
-    let q = query.trim();
-    if q.is_empty() {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
         return Ok(None);
     }
+    let q = clip_chars(trimmed, CNMEME_MAX_Q_CHARS);
     let base = base.trim_end_matches('/');
-    let qs = serde_urlencoded::to_string([("q", q)]).unwrap_or_default();
+    let qs = serde_urlencoded::to_string([("q", q.as_str()), ("limit", "5")]).unwrap_or_default();
     let url = format!("{base}/api/v1/public/memes?{qs}");
     let response = http
         .get(&url)
@@ -707,12 +841,21 @@ pub async fn cnmeme_search(
     let body = response.text().await.map_err(|e| e.to_string())?;
     let value: serde_json::Value =
         serde_json::from_str(&body).map_err(|e| format!("cnmeme_json:{e}"))?;
-    let items = value
-        .get("items")
-        .and_then(|v| v.as_array())
-        .cloned()
-        .unwrap_or_default();
-    let Some(item) = items.first() else {
+    let object = value
+        .as_object()
+        .ok_or_else(|| "cnmeme_json:not_object".to_string())?;
+    let items = match object.get("items") {
+        Some(serde_json::Value::Array(items)) => items,
+        Some(_) => return Err("cnmeme_json:items".into()),
+        None => return Err("cnmeme_json:items".into()),
+    };
+    let query_norm = normalize_term(&q);
+    let chosen = items
+        .iter()
+        .enumerate()
+        .filter_map(|(index, item)| Some((cnmeme_item_rank(item, &query_norm)?, index, item)))
+        .min_by_key(|(rank, index, _)| (*rank, *index));
+    let Some((_, _, item)) = chosen else {
         return Ok(None);
     };
     let title = item
@@ -725,12 +868,9 @@ pub async fn cnmeme_search(
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .trim();
-    if title.is_empty() && summary.is_empty() {
-        return Ok(None);
-    }
     let meaning = clip_chars(&strip_tags(&unescape(summary)), 180);
     let term = if title.is_empty() {
-        clip_chars(q, 40)
+        clip_chars(&q, CNMEME_MAX_Q_CHARS)
     } else {
         clip_chars(&strip_tags(&unescape(title)), 40)
     };
@@ -1218,5 +1358,139 @@ mod tests {
             bulk_import(&temp.1, &"x=y\n".repeat(101), Scope::all()),
             Err(Error::BulkTooLarge)
         ));
+    }
+
+    fn uri_query(uri: &str) -> (String, String) {
+        let query = uri.split_once('?').map(|(_, q)| q).unwrap_or("");
+        let pairs: Vec<(String, String)> = serde_urlencoded::from_str(query).unwrap_or_default();
+        let mut q = String::new();
+        let mut limit = String::new();
+        for (key, value) in pairs {
+            if key == "q" {
+                q = value;
+            } else if key == "limit" {
+                limit = value;
+            }
+        }
+        (q, limit)
+    }
+
+    #[tokio::test]
+    async fn cnmeme_bounds_query_ranks_verified_fields_and_distinguishes_empty_from_malformed() {
+        use axum::{extract::Request, http::StatusCode, response::IntoResponse, routing::get, Json, Router};
+        use std::sync::{Arc, Mutex};
+        crate::install_crypto_provider();
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let captured = seen.clone();
+        let app = Router::new().route(
+            "/api/v1/public/memes",
+            get(move |request: Request| {
+                let captured = captured.clone();
+                async move {
+                    captured
+                        .lock()
+                        .unwrap()
+                        .push(request.uri().to_string());
+                    Json(json!({
+                        "schema_version": 1,
+                        "items": [
+                            {"title": "wrong", "summary": "较差命中"},
+                            {"title": "target-term", "summary": "准确命中", "aliases": ["alias-term"]}
+                        ]
+                    }))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let base = format!("http://{addr}");
+        let long = format!("{}-{}", "x".repeat(36), "OVERSIZED_TAIL");
+        assert!(long.len() > CNMEME_MAX_Q_CHARS);
+        let hit = cnmeme_search(&http, &base, "alias-term").await.unwrap().unwrap();
+        assert_eq!(hit.term, "target-term");
+        assert!(hit.meaning.contains("准确命中"));
+        let long_hit = cnmeme_search(&http, &base, &long).await.unwrap();
+        assert!(long_hit.is_some());
+        let uris = seen.lock().unwrap().clone();
+        for uri in &uris {
+            let (q, limit) = uri_query(uri);
+            assert_eq!(limit, "5", "{uri}");
+            assert!(q.chars().count() <= CNMEME_MAX_Q_CHARS, "{uri}");
+            assert!(!q.contains("OVERSIZED_TAIL"), "{uri}");
+            assert!(!uri.contains("OVERSIZED_TAIL"), "{uri}");
+        }
+
+        let empty = Router::new().route(
+            "/api/v1/public/memes",
+            get(|| async { Json(json!({"schema_version": 1, "items": []})) }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, empty).await;
+        });
+        assert!(cnmeme_search(&http, &format!("http://{addr}"), "yyds")
+            .await
+            .unwrap()
+            .is_none());
+
+        let missing = Router::new().route(
+            "/api/v1/public/memes",
+            get(|| async { Json(json!({"schema_version": 1})) }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, missing).await;
+        });
+        assert!(cnmeme_search(&http, &format!("http://{addr}"), "yyds")
+            .await
+            .unwrap_err()
+            .contains("items"));
+
+        let not_array = Router::new().route(
+            "/api/v1/public/memes",
+            get(|| async { Json(json!({"items": {"title": "x"}})) }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, not_array).await;
+        });
+        assert!(cnmeme_search(&http, &format!("http://{addr}"), "yyds")
+            .await
+            .is_err());
+
+        let bad = Router::new().route(
+            "/api/v1/public/memes",
+            get(|| async { "not-json".into_response() }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, bad).await;
+        });
+        assert!(cnmeme_search(&http, &format!("http://{addr}"), "yyds")
+            .await
+            .is_err());
+
+        let fail = Router::new().route(
+            "/api/v1/public/memes",
+            get(|| async { StatusCode::INTERNAL_SERVER_ERROR }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, fail).await;
+        });
+        assert!(cnmeme_search(&http, &format!("http://{addr}"), "yyds")
+            .await
+            .unwrap_err()
+            .contains("500"));
     }
 }

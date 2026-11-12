@@ -80,6 +80,10 @@ pub(crate) fn add(
         understanding: None,
         generated: None,
         reference_only: true,
+        disabled: false,
+        state_revision: 0,
+        plugin_owner: None,
+        source_url: None,
     };
     next.items.push(item.clone());
     if !current() {

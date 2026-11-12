@@ -38,7 +38,7 @@ pub(super) struct Configured {
     pub group: usize,
 }
 
-pub(super) fn normalized(value: &str) -> String {
+pub(crate) fn normalized(value: &str) -> String {
     value.trim().nfc().flat_map(char::to_lowercase).collect()
 }
 
@@ -268,7 +268,7 @@ pub(crate) fn configured_for_topic(
     serde_json::to_value(snapshot.select(topic)).map_err(|_| "identities")
 }
 
-pub(super) fn contains_name(text: &str, name: &str) -> bool {
+pub(crate) fn contains_name(text: &str, name: &str) -> bool {
     if name.is_empty() {
         return false;
     }

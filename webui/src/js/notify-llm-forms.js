@@ -6,7 +6,7 @@
 import { deleteJson, fetchWithWebUiAuth, postJson, postJsonApi, putJson, readJsonApiResponse } from './api.js';
 import { bindDialog, bindListboxKeyboard } from './dialog.js';
 import { showNotification } from './dom.js';
-import { botProfileWriteError, formatUtc8 } from './notify-state.js';
+import { botProfileWriteError } from './notify-state.js';
 import { settingsWriterView } from './notify-management.js';
 import { sharedRead, sharedWrite, sharedBinding, sharedEdit, sameSharedBinding, sharedOutcomeUnknown, sharedBindingError, mergeSharedSettings, sharedQuery } from './notify-shared.js';
 import { parseModelTokens, normalizeLearning, normalizeDecide, learningIssue, llmPatchIssues, llmIssueTarget, memoryDeletePrecondition } from './notify-llm-view.js';
@@ -14,21 +14,19 @@ import { createLearningReview } from './notify-llm-learning.js';
 import { createContentManager } from './notify-content.js';
 import { createKnowledgePublication } from './notify-knowledge-publish.js';
 import { createCharacterEditor } from './notify-llm-characters.js';
+import { createPluginManager } from './notify-plugin-manager.js';
 
-import { AUTH_LABELS, IDS, LLM_AUTHS, LLM_DECIDE_PATH, LLM_DECIDE_TEST_PATH, LLM_UNMUTE_PATH, LLM_EFFORT_BUDGET, LLM_EFFORT_CUSTOM, LLM_MAX_EFFORTS, LLM_MAX_MODELS, LLM_MAX_PERSONAS, LLM_MAX_PINS, LLM_MAX_PIN_BYTES, LLM_MAX_PROVIDERS, LLM_PICKER_PATH, LLM_PROTOCOLS, LLM_KNOWLEDGE_DELETE_CONFIRM, LLM_KNOWLEDGE_EMPTY, LLM_KNOWLEDGE_REJECT, LLM_MAX_SEARCH_PROVIDERS, LLM_SEARCH_KIND_LABELS, LLM_SEARCH_PATH, LLM_SEARCH_TEST_PATH, LLM_SWITCHES, LLM_THINKING_FORMATS, NEW_PROVIDER_ID, NEW_SEARCH_PROVIDER_ID, PERSONA_PATH, PROTOCOL_LABELS, STICKER_MAX_TAG_CHARS, STICKER_MAX_TAGS, THINKING_LABELS, addModelEffort, cloneProvider, cloneSearchProvider, decideDirty, decideErrorMessage, decideFromResponse, decidePatch, effort, ensureReasoningEffort, filterModelCatalog, intOr, knowledgeClientReject, knowledgeDeletePath, knowledgeErrorMessage, knowledgeScopeQuery, knowledgeUploadPath, LLM_MEME_PATH, LLM_MEME_BULK_PATH, memeBulkBody, memeBulkProblem, memeBulkResultText, LLM_MEME_DELETE_CONFIRM, memeClientReject, memeDeletePath, memeErrorMessage, memeSaveBody, normalizeMeme, LLM_PACKS_IMPORT_PATH, packImportPayload, packImportSummary, packsErrorMessage, normalizePacks, normalizeKnowledgeDocs, normalizeKnowledgePreferPacks, mergeKnowledgePreferOrder, normalizeCaptionPreferPacks, mergeCaptionPreferOrder, normalizeKnowledgePreferDocs, mergeKnowledgePreferDocsOrder, normalizeCaptionPreferDocs, mergeCaptionPreferDocsOrder, normalizeMemoryKnobs, memoryKnobsPatch, normalizeTalk, llmElements, llmPatch, llmPatchMatches, llmView, memberDeletePath, memberGroups, memoryDeletePath, memoryClearPath, mergeSelectedModels, modelCatalogErrorMessage, modelsMeta, normalizeKnowledgeDoc, normalizeMemberProfiles, normalizeModel, normalizePersonas, normalizeProvider, normalizeSearch, normalizeSearchProvider, off, parseAliases, parseModelCatalog, parsePins, parseStickerTags, personaCopyDraft, personaDefaultSubmit, personaDraftDirty, personaEditorHeading, personaSaveBody, personaSaveLabel, personaTableAfterDelete, pinStats, providerErrorMessage, providerFromResponse, providerKey, providerLabel, providerPreset, providerProbeBody, providerTableAfterDelete, providersPayload, removeModelEffort, searchDirty, searchErrorMessage, searchFromResponse, searchKindNeedsKey, searchPatch, searchProviderKey, searchProviderLabel, moveSearchProviderInList, stickerDeletePath, stickerErrorMessage, stickerGroups, stickerNameFromFile, stickerPreviewPath, stickerTagsPath, stickerTagsProblem, stickerUploadPath, validateLlmPatch, validatePersonaBuiltin, validatePersonaCards, validateProviders, validateWake, wakePatch, parseWakeKeywords } from './notify-llm-view.js';
+import { IDS, LLM_DECIDE_TEST_PATH, LLM_UNMUTE_PATH, LLM_EFFORT_BUDGET, LLM_EFFORT_CUSTOM, LLM_MAX_MODELS, LLM_MAX_PERSONAS, LLM_PICKER_PATH, LLM_KNOWLEDGE_DELETE_CONFIRM, LLM_MAX_SEARCH_PROVIDERS, LLM_SEARCH_KIND_LABELS, LLM_SEARCH_TEST_PATH, LLM_SWITCHES, NEW_PROVIDER_ID, NEW_SEARCH_PROVIDER_ID, PERSONA_PATH, STICKER_MAX_TAG_CHARS, STICKER_MAX_TAGS, addModelEffort, cloneProvider, cloneSearchProvider, decideDirty, decideErrorMessage, decideFromResponse, decidePatch, effort, ensureReasoningEffort, filterModelCatalog, knowledgeClientReject, knowledgeErrorMessage, knowledgeScopeQuery, memeBulkBody, memeBulkProblem, memeBulkResultText, LLM_MEME_DELETE_CONFIRM, memeClientReject, memeErrorMessage, memeSaveBody, normalizeMeme, normalizeTalk, llmElements, llmPatch, llmPatchMatches, llmView, memberDeletePath, memoryDeletePath, memoryClearPath, mergeSelectedModels, modelCatalogErrorMessage, normalizeKnowledgeDoc, normalizeModel, normalizePersonas, normalizeProvider, normalizeSearch, normalizeSearchProvider, off, parseAliases, parseModelCatalog, parsePins, parseStickerTags, personaCopyDraft, personaDefaultSubmit, personaDraftDirty, personaEditorHeading, personaSaveBody, personaSaveLabel, personaTableAfterDelete, providerErrorMessage, providerFromResponse, providerKey, providerLabel, providerPreset, providerProbeBody, providerTableAfterDelete, providersPayload, removeModelEffort, searchDirty, searchErrorMessage, searchFromResponse, searchPatch, searchProviderKey, searchProviderLabel, moveSearchProviderInList, stickerDeletePath, stickerErrorMessage, stickerNameFromFile, stickerTagsPath, stickerTagsProblem, stickerUploadPath, validatePersonaBuiltin, validatePersonaCards, validateProviders, validateWake, wakePatch, parseWakeKeywords } from './notify-llm-view.js';
 
-import { modelPair, modelPairValue, modelRoleValues, modelRolePlan, modelGroupRoutes, modelRouteRows,
-  editModelRoutes, LLM_MAX_MODEL_ROUTES, LLM_PRESETS, LLM_VISION_TEST_PATH, visionFileProblem, visionErrorMessage } from './notify-llm-view.js';
+import { modelPair, modelPairValue, modelRoleValues, modelRolePlan, modelGroupRoutes, editModelRoutes, LLM_MAX_MODEL_ROUTES, LLM_PRESETS, LLM_VISION_TEST_PATH, visionFileProblem, visionErrorMessage } from './notify-llm-view.js';
 
 import { bindCards, createCardsState, setHidden, setText } from './notify-llm-cards.js';
-import { activateLlmTab } from './notify-llm-tabs.js';
-import { revealNotifyTarget } from './notify-navigation.js';
+import { activateNotifyPage, revealNotifyTarget } from './notify-navigation.js';
 import { publishNotifyScope } from './notify-scope-status.js';
 import { bindKnowledgeManager } from './notify-llm-knowledge-forms.js';
 import { bindPersonaPresets } from './notify-llm-preset-forms.js';
 import { bindStickerManager } from './notify-llm-sticker-forms.js';
 import { bindProviderBrowser, modelEditorTarget, rolePickerRows } from './notify-llm-provider-browser.js';
-import { imageGenerationStatus } from './notify-image-generation.js';
 
 /// 409 是「别人先改过」而不是校验失败，所有保存路径都要区别对待。
 function isConflict(error) {
@@ -110,7 +108,6 @@ export function createLlmPanel({ onReload } = {}) {
     decideKeyTouched: false,
     decideThresholdTouched: false,
     modelRoleDraft: null,
-    imageGenerationDraft: null,
     providerBaseline: null,
     modelReturnTo: null,
     visionProbe: { busy: false, token: 0 },
@@ -120,7 +117,6 @@ export function createLlmPanel({ onReload } = {}) {
     contentPending: null,
     memeBinding: null,
     memeBulkBinding: null,
-    packBinding: null,
     knowledgeUploadBinding: null,
     sharedAvailable: false,
     localSettings: null,
@@ -148,6 +144,7 @@ export function createLlmPanel({ onReload } = {}) {
   const contentManager = createContentManager({getView:()=>state.view,canWrite:()=>state.writer.writable});
   const publicationManager = createKnowledgePublication({getView:()=>state.view,canWrite:()=>state.writer.writable});
   const characterEditor = createCharacterEditor({getView:()=>state.view,canWrite:()=>state.writer.writable,writeHint:()=>state.writer.text});
+  const pluginManager = createPluginManager({getView:()=>state.view,canWrite:()=>state.writer.writable});
 
 function readLearning() {
   const previous = normalizeLearning(state.view?.learning);
@@ -377,7 +374,7 @@ function applyWriterControls() {
     'decideEnabled','decideStyle','decideEndpoint','decideModel','decideThreshold','decidePerHour','decideHourlyEnabled','decideKey','decideSave',
     'personaDefault','personaName','personaContent','personaSave','personaNew','personaCopy','personaSaveDefault',
     'kbSearchEnabled','memeGlossaryEnabled','memeLookupEnabled','knowledgeUpload','knowledgeTitle','knowledgeFile',
-    'knowledgeScopeAll','knowledgeScopeGroups','memeSave','memeBulkImport','packsImport',
+    'knowledgeScopeAll','knowledgeScopeGroups','memeSave','memeBulkImport',
   ]) lock(els[key]);
   for (const item of LLM_SWITCHES) lock(document.getElementById(`notify-llm-switch-${item.key}`));
   for (const id of ['notify-llm-persona-presets-install', 'notify-sticker-collect-enabled', 'notify-sticker-collect-budget']) lock(document.getElementById(id));
@@ -418,6 +415,7 @@ function updateWriterStatus(data) {
   contentManager.availabilityChanged();
   publicationManager.availabilityChanged();
   characterEditor.availabilityChanged();
+  pluginManager.availabilityChanged();
 }
 
 function isConflict(error) {
@@ -599,8 +597,8 @@ function syncSaveConfigEnabled() {
       text.textContent=JSON.stringify({'保存节点':sharedBinding(state.view)?.writer,'助手开关':state.view.enabled,'开播附句':state.view.commentLive,
         '置顶内容':state.view.pins,'名字线索':state.view.aliases,'插话意愿':state.view.talk,
         '回话提供商':state.view.modelProvider,'回话模型':state.view.model,
-        '回话路由组':state.view.replyRoutes??'沿用当前回话模型与备用顺序','生图规划路由组':state.view.plannerRoutes,
-        'Image View 提供商':state.view.visionProvider,'Image View 模型':state.view.visionModel,'图片生成':state.view.imageGeneration,
+        '回话路由组':state.view.replyRoutes??'沿用当前回话模型与备用顺序',
+        'Image View 提供商':state.view.visionProvider,'Image View 模型':state.view.visionModel,
         '群模式':state.view.groupModes,'关注主题':state.view.learning?.public_topics,'后续关注秒数':state.view.postBotJudgeSecs},null,2);
       comparison.replaceChildren(title,text);
     }
@@ -1124,14 +1122,14 @@ function routeEditable() {
 }
 
 function openRoute(role, trigger, replace = null) {
-  if (!routeEditable() || !['reply', 'planner'].includes(role)) return;
+  if (!routeEditable() || role !== 'reply') return;
   const routes = modelGroupRoutes(state.view.providers, currentModelRoles(), role);
   if (!replace && routes.length >= LLM_MAX_MODEL_ROUTES) return;
   providerBrowser.openRoute(role, trigger, replace);
 }
 
 function chooseRoute(role, value, intent) {
-  if (!routeEditable() || !['reply', 'planner'].includes(role)) return;
+  if (!routeEditable() || role !== 'reply') return;
   const roles = currentModelRoles();
   const routes = modelGroupRoutes(state.view.providers, roles, role);
   if (JSON.stringify(routes) !== intent?.routes || !sameSharedBinding(intent.binding, sharedBinding(state.view))) return;
@@ -1146,7 +1144,7 @@ function chooseRoute(role, value, intent) {
 }
 
 function editRoute(role, action, value) {
-  if (!routeEditable() || !['reply', 'planner'].includes(role)) return;
+  if (!routeEditable() || role !== 'reply') return;
   const routes = modelGroupRoutes(state.view.providers, currentModelRoles(), role);
   const next = editModelRoutes(routes, action, value);
   if (!next) return;
@@ -1170,29 +1168,15 @@ function applyRouteDraft(role, routes) {
   markDirty();
 }
 
-function imageGenerationChanged() {
-  if (state.busy || !state.view?.ready || !state.writer.writable) return;
-  const els = elements();
-  state.imageGenerationDraft = {
-    enabled: els.imageEnabled?.checked === true,
-    provider_id: els.imageProvider?.value ?? '',
-    model_id: els.imageModel?.value ?? '',
-    per_group_hourly: els.imageHourly?.value ?? '',
-  };
-  setText(els.imageStatus, imageGenerationStatus(state.imageGenerationDraft, state.view.providers,
-    modelRouteRows(state.view.providers, currentModelRoles().plannerRoutes).some(row => row.available)));
-  markDirty();
-}
-
 function openModelEditor({ providerId, modelId, returnTo, role } = {}) {
   if (state.busy || !state.view?.ready) return false;
-  activateLlmTab('channels');
   if (role === 'planner' || role === 'image_generation') {
     state.modelReturnTo = returnTo === 'analytics' ? 'analytics' : null;
     setHidden(elements().modelReturn, !state.modelReturnTo);
-    revealNotifyTarget(role === 'planner' ? IDS.plannerChoose : IDS.imageModel, { focus: true });
+    pluginManager.open({plugin_id:'image-generation',returnTo});
     return true;
   }
+  activateNotifyPage('resources/models');
   const target = modelEditorTarget(state.view.providers, providerId, modelId);
   if (!target) {
     showError(elements().providerError, '该模型已从提供商目录移除。历史用量仍保留原模型与容量。');
@@ -1230,11 +1214,8 @@ function refreshVisionControls() {
   const roles = currentModelRoles();
   const configured = modelRolePlan(state.view?.providers, roles.reply, roles.vision, roles.replyRoutes).vision;
   const unavailable = state.busy || !state.view?.ready || state.editingProvider !== null;
-  for (const key of ['imageEnabled', 'imageProvider', 'imageModel', 'imageHourly']) {
-    if (els[key]) els[key].disabled = state.busy || !state.view?.ready;
-  }
   for (const select of [els.model, els.visionModel, els.visionChoose]) if (select) select.disabled = unavailable;
-  for (const role of ['reply', 'planner']) {
+  for (const role of ['reply']) {
     const routes = modelGroupRoutes(state.view?.providers, roles, role);
     const add = role === 'reply' ? els.modelChoose : els.plannerChoose;
     if (add) add.disabled = unavailable || routes.length >= LLM_MAX_MODEL_ROUTES;
@@ -1338,7 +1319,6 @@ function commonDraft() {
     groupModes: { ...groupModes }, revision: state.commonRevision ?? state.view.revision,
     binding: state.commonBinding ?? sharedBinding(state.view),
     roles: state.modelRoleDraft ? structuredClone(state.modelRoleDraft) : null,
-    imageGeneration: state.imageGenerationDraft ? structuredClone(state.imageGenerationDraft) : null,
     collection: state.stickersUI?.collectionDraft ? { ...state.stickersUI.collectionDraft } : null,
     sources: state.knowledgeSourceDraft ? structuredClone(state.knowledgeSourceDraft) : null,
   };
@@ -1349,7 +1329,6 @@ function restoreCommonDraft(draft) {
   restoreControlDraft(draft.controls);
   groupModes = draft.groupModes;
   state.modelRoleDraft = draft.roles ? structuredClone(draft.roles) : null;
-  state.imageGenerationDraft = draft.imageGeneration ? structuredClone(draft.imageGeneration) : null;
   if(state.stickersUI)state.stickersUI.collectionDraft=draft.collection;
   state.knowledgeSourceDraft=draft.sources;
   state.commonRevision = draft.revision;
@@ -1970,149 +1949,6 @@ async function deleteMeme(id, label) {
   }
 }
 
-function readPacksScope() {
-  const els = elements();
-  const all = els.packsScopeAll?.checked !== false && els.packsScopeGroups?.checked !== true;
-  if (all) return 'all';
-  const ids = [];
-  if (typeof document !== 'undefined' && typeof document.querySelectorAll === 'function') {
-    for (const input of document.querySelectorAll('.notify-llm-packs-scope-id')) {
-      if (input.checked) ids.push(input.value);
-    }
-  }
-  return knowledgeScopeQuery(false, ids);
-}
-
-function selectedPackPaths() {
-  const byPack = new Map();
-  if (typeof document === 'undefined' || typeof document.querySelectorAll !== 'function') return byPack;
-  for (const input of document.querySelectorAll('.notify-llm-pack-file-input:checked')) {
-    const packId = String(input.dataset.packId || '').trim();
-    const path = String(input.value || '').trim();
-    if (!packId || !path) continue;
-    if (!byPack.has(packId)) byPack.set(packId, []);
-    byPack.get(packId).push(path);
-  }
-  return byPack;
-}
-
-/** Collect「接话优选」ids; preserve prior config order, append newly checked in DOM order. */
-function readKnowledgePreferPacks() {
-  const previous = normalizeKnowledgePreferPacks(state.view?.knowledgePreferPacks);
-  if (typeof document === 'undefined' || typeof document.querySelectorAll !== 'function') {
-    return previous;
-  }
-  const checked = [];
-  const appendOrder = [];
-  for (const input of document.querySelectorAll('.notify-llm-pack-prefer-input')) {
-    const id = String(input.dataset.packId || input.value || '').trim();
-    if (!id) continue;
-    appendOrder.push(id);
-    if (input.checked) checked.push(id);
-  }
-  // No prefer inputs yet (empty packs / first paint) → keep stored list.
-  if (!appendOrder.length) return previous;
-  return mergeKnowledgePreferOrder(previous, checked, appendOrder);
-}
-
-/** Collect「开播附句优选」ids; independent of 接话优选 (never write both from one control). */
-function readCaptionPreferPacks() {
-  const previous = normalizeCaptionPreferPacks(state.view?.captionPreferPacks);
-  if (typeof document === 'undefined' || typeof document.querySelectorAll !== 'function') {
-    return previous;
-  }
-  const checked = [];
-  const appendOrder = [];
-  for (const input of document.querySelectorAll('.notify-llm-pack-caption-prefer-input')) {
-    const id = String(input.dataset.packId || input.value || '').trim();
-    if (!id) continue;
-    appendOrder.push(id);
-    if (input.checked) checked.push(id);
-  }
-  if (!appendOrder.length) return previous;
-  return mergeCaptionPreferOrder(previous, checked, appendOrder);
-}
-
-/** Collect doc-row「接话优选」ids → knowledge_prefer_docs only (never packs / caption docs). */
-function readKnowledgePreferDocs() {
-  const previous = normalizeKnowledgePreferDocs(state.view?.knowledgePreferDocs);
-  if (typeof document === 'undefined' || typeof document.querySelectorAll !== 'function') {
-    return previous;
-  }
-  const checked = [];
-  const appendOrder = [];
-  for (const input of document.querySelectorAll('.notify-llm-doc-prefer-input')) {
-    const id = String(input.dataset.docId || input.value || '').trim();
-    if (!id) continue;
-    appendOrder.push(id);
-    if (input.checked) checked.push(id);
-  }
-  // No prefer inputs yet (empty docs / first paint) → keep stored list (omit-preserves).
-  if (!appendOrder.length) return previous;
-  return mergeKnowledgePreferDocsOrder(previous, checked, appendOrder);
-}
-
-/** Collect doc-row「开播附句优选」ids → caption_prefer_docs only. */
-function readCaptionPreferDocs() {
-  const previous = normalizeCaptionPreferDocs(state.view?.captionPreferDocs);
-  if (typeof document === 'undefined' || typeof document.querySelectorAll !== 'function') {
-    return previous;
-  }
-  const checked = [];
-  const appendOrder = [];
-  for (const input of document.querySelectorAll('.notify-llm-doc-caption-prefer-input')) {
-    const id = String(input.dataset.docId || input.value || '').trim();
-    if (!id) continue;
-    appendOrder.push(id);
-    if (input.checked) checked.push(id);
-  }
-  if (!appendOrder.length) return previous;
-  return mergeCaptionPreferDocsOrder(previous, checked, appendOrder);
-}
-
-async function importPacks() {
-  if (state.busy || !state.view?.ready) return;
-  if (state.contentPending) return;
-  if (!writerAllows(elements().knowledgeOperationError)) return;
-  const els = elements();
-  hideError(els.packsError);
-  setText(els.packsResult, '');
-  const selected = selectedPackPaths();
-  if (!selected.size) {
-    showError(els.packsError, '先勾选要导入的文件。');
-    return;
-  }
-  const scope = readPacksScope();
-  const binding = state.packBinding ?? sharedBinding(state.view);
-  state.busy = true;
-  setBusy(true);
-  const summaries = [];
-  let anyImported = false;
-  try {
-    for (const [packId, paths] of selected) {
-      const body = packImportPayload(packId, paths, scope);
-      const result = await writeShared('pack_import', body, binding);
-      const data = result?.data || result;
-      summaries.push(packImportSummary(data));
-      if (Array.isArray(data?.imported) && data.imported.some(item => item?.ok !== false)) {
-        anyImported = true;
-      }
-    }
-    setText(els.packsResult, summaries.join(' '));
-    if (anyImported) {
-      showNotification('知识包已导入', 'success');
-      await reloadPanel();
-    } else {
-      setBusy(false);
-      screen.renderPacksInto(document, elements(), state.view, { disabled: false });
-    }
-  } catch (error) {
-    setBusy(false);
-    holdContent(error,binding,els.packsError);
-    showError(els.packsError, packsErrorMessage(error));
-  }
-}
-
 function readToolsForm() {
   const els = elements();
   return {
@@ -2316,9 +2152,7 @@ async function saveConfig() {
     visionModel: vision.modelId,
     ...(roles.replyRoutes !== null ? {
       replyRoutes: modelGroupRoutes(state.view.providers, roles, 'reply'),
-      plannerRoutes: modelGroupRoutes(state.view.providers, roles, 'planner'),
     } : {}),
-    ...(state.imageGenerationDraft ? { imageGeneration: state.imageGenerationDraft } : {}),
     ...(collection ? { collectImages: collection.enabled, imageExtraHourly: collection.budget } : {}),
     pins: parsePins(els.pins?.value),
     aliases: parseAliases(els.aliases?.value),
@@ -2330,12 +2164,7 @@ async function saveConfig() {
     memoryFallback: state.view.memoryKnobs,
     tools: readToolsForm(),
     toolsFallback: state.view.tools,
-    ...(els.knowledgeEditor ? { knowledgeSources: knowledgeManager.rules() } : {
-      knowledgePreferPacks: readKnowledgePreferPacks(), knowledgePreferPacksFallback: state.view.knowledgePreferPacks,
-      captionPreferPacks: readCaptionPreferPacks(), captionPreferPacksFallback: state.view.captionPreferPacks,
-      knowledgePreferDocs: readKnowledgePreferDocs(), knowledgePreferDocsFallback: state.view.knowledgePreferDocs,
-      captionPreferDocs: readCaptionPreferDocs(), captionPreferDocsFallback: state.view.captionPreferDocs,
-    }),
+    knowledgeSources: knowledgeManager.rules(),
   });
   const wakeIssue = validateWake(wake);
   if (wakeIssue) {
@@ -2367,7 +2196,7 @@ async function saveConfig() {
     const latestDraft = commonDraft();
     const heldIndependent = independentDrafts();
     const editedDuringSave = JSON.stringify(latestDraft) !== JSON.stringify(startedDraft);
-    if (!editedDuringSave) { state.modelRoleDraft = null; state.imageGenerationDraft = null; }
+    if (!editedDuringSave) state.modelRoleDraft = null;
     stickerManager.settingsSaved();
     state.view = llmView(mergeSharedSettings(state.localSettings, result));
     advanceOtherVersions({revision:submittedRevision,binding},{revision:state.view.revision,binding},'common');
@@ -2504,7 +2333,7 @@ async function submitProviderTable(providers, keys, successText, options = {}) {
     state.openProviderModel = null;
     screen.renderProviders(document, elements(), state.view, { disabled: false, editing: false });
     refreshModelRoles();
-    if (state.modelRoleDraft || state.imageGenerationDraft || stickerManager.settingsDirty()) state.dirty = true;
+    if (state.modelRoleDraft || stickerManager.settingsDirty()) state.dirty = true;
     setText(els.providerResult, successText);
     showNotification(successText, 'success');
     state.busy = false;
@@ -2999,6 +2828,7 @@ function wire() {
   contentManager.wire();
   publicationManager.wire();
   characterEditor.wire();
+  pluginManager.wire();
   for(const id of ['topics','search','batches','models','searches'])learningElement(id)?.addEventListener(id==='search'?'change':'input',markDirty);
   document.getElementById('notify-learning-admin-save')?.addEventListener('click',()=>saveAdministrator(false));
   document.getElementById('notify-learning-admin-remove')?.addEventListener('click',()=>saveAdministrator(true));
@@ -3012,7 +2842,6 @@ function wire() {
     ['memeBinding',['memeTerm','memeMeaning','memeHowToReply','memeEnabled','memeScopeAll','memeScopeGroups']],
     ['memeBulkBinding',['memeBulkText']],
     ['knowledgeUploadBinding',['knowledgeTitle','knowledgeFile','knowledgeScopeAll','knowledgeScopeGroups']],
-    ['packBinding',['packsImport']],
   ]) for (const key of keys) for (const event of ['input','change']) els[key]?.addEventListener(event,()=>{state[field]??=sharedBinding(state.view);});
   for (const event of ['input', 'change']) els.providerList?.addEventListener(event, publishProvider);
   knowledgeManager.wire();
@@ -3062,7 +2891,6 @@ function wire() {
   els.model?.addEventListener('change', modelRoleChanged);
   els.visionModel?.addEventListener('change', modelRoleChanged);
   els.modelChoose?.addEventListener('click', () => openRoute('reply', els.modelChoose));
-  els.plannerChoose?.addEventListener('click', () => openRoute('planner', els.plannerChoose));
   els.visionChoose?.addEventListener('click', () => providerBrowser.openRole('vision', els.visionChoose));
   els.visionFile?.addEventListener('change', () => {
     clearVisionResult();
@@ -3100,30 +2928,6 @@ function wire() {
   };
   els.knowledgeScopeAll?.addEventListener('change', syncKnowledgeScope);
   els.knowledgeScopeGroups?.addEventListener('change', syncKnowledgeScope);
-  els.packsImport?.addEventListener('click', importPacks);
-  const syncPacksScope = () => {
-    screen.renderPacksInto(document, elements(), state.view, {
-      disabled: state.busy || !state.view?.ready,
-    });
-  };
-  els.packsScopeAll?.addEventListener('change', syncPacksScope);
-  els.packsScopeGroups?.addEventListener('change', syncPacksScope);
-  els.packsList?.addEventListener('change', (event) => {
-    const target = event?.target;
-    if (!target || !target.classList) return;
-    const isKnowledgePrefer = target.classList.contains('notify-llm-pack-prefer-input');
-    const isCaptionPrefer = target.classList.contains('notify-llm-pack-caption-prefer-input');
-    if (!isKnowledgePrefer && !isCaptionPrefer) return;
-    markDirty();
-  });
-  els.knowledgeList?.addEventListener('change', (event) => {
-    const target = event?.target;
-    if (!target || !target.classList) return;
-    const isKnowledgePrefer = target.classList.contains('notify-llm-doc-prefer-input');
-    const isCaptionPrefer = target.classList.contains('notify-llm-doc-caption-prefer-input');
-    if (!isKnowledgePrefer && !isCaptionPrefer) return;
-    markDirty();
-  });
   const memoryKnobChanged = () => {
     markDirty();
   };
@@ -3164,9 +2968,6 @@ function wire() {
   els.decideSave?.addEventListener('click', saveDecide);
   els.decideTest?.addEventListener('click', testDecide);
   els.saveConfig?.addEventListener('click', saveConfig);
-  for (const [key, event] of [['imageEnabled', 'change'], ['imageProvider', 'change'], ['imageModel', 'input'], ['imageHourly', 'input']]) {
-    els[key]?.addEventListener(event, imageGenerationChanged);
-  }
   document.getElementById('notify-llm-config-reread')?.addEventListener('click', async () => {
     if (state.busy) return;
     await reloadPanel();
@@ -3178,7 +2979,7 @@ function wire() {
     if(state.commonPending && state.readEpoch<=state.commonPending.readEpoch){showError(elements().configError,'请先重新读取当前权威设置并核对，再采用服务器内容；不会重复提交。');return;}
     if(!window.confirm('放弃全部共用AI草稿，并载入最近读取的服务器设置？独立卡片草稿保留，不会再次提交待核对的写入。'))return;
     const independent=independentDrafts();
-    state.dirty=false;state.commonRevision=null;state.commonBinding=null;state.commonConflict=false;state.commonPending=null;state.modelRoleDraft=null;state.imageGenerationDraft=null;
+    state.dirty=false;state.commonRevision=null;state.commonBinding=null;state.commonConflict=false;state.commonPending=null;state.modelRoleDraft=null;
     knowledgeManager.saved();stickerManager.settingsSaved();
     screen.renderLlmInto(document,elements(),state.view,{busy:false,dirty:false});paintLearningSettings(true);restoreIndependentDrafts(independent);
     hideError(elements().configError);hideError(elements().wakeError);syncSaveConfigEnabled();
@@ -3280,7 +3081,7 @@ function wire() {
     ].map(key=>IDS[key]));
     if (state.commonPending && sameSharedBinding(state.commonPending.binding,data) && data?.revision > state.commonPending.revision && llmPatchMatches(state.commonPending.patch, data?.config?.llm)) {
       if(JSON.stringify(heldCommon)===JSON.stringify(state.commonPending.draft)){
-        heldCommon=null;state.dirty=false;state.modelRoleDraft=null;state.imageGenerationDraft=null;knowledgeManager.saved();stickerManager.settingsSaved();
+        heldCommon=null;state.dirty=false;state.modelRoleDraft=null;knowledgeManager.saved();stickerManager.settingsSaved();
       }
       state.commonPending = null;
       state.commonRevision = heldCommon ? data.revision : null;
@@ -3329,12 +3130,13 @@ function wire() {
     const vision = modelRolePlan(state.view.providers, roles.reply, roles.vision, roles.replyRoutes).vision;
     if (roles.vision !== previousRoles.vision || JSON.stringify(vision) !== JSON.stringify(previousVision)
       || state.view.secretRevision !== previousSecretRevision) clearVisionResult();
-    if (state.modelRoleDraft || state.imageGenerationDraft || stickerManager.settingsDirty()) state.dirty = true;
+    if (state.modelRoleDraft || stickerManager.settingsDirty()) state.dirty = true;
     syncSaveConfigEnabled();
     applyWriterControls();
     publishProvider();
     refreshPersonaDirty();
     refreshIndependentRecovery();
+    pluginManager.availabilityChanged();
     if (data?.shared_error) unavailable(new Error(data.shared_error));
   }
 

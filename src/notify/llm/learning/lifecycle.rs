@@ -15,6 +15,8 @@ pub(crate) struct LifecycleState {
     pub publication_origin_id: String,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub characters_initialized: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub plugins_initialized: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -73,6 +75,15 @@ pub(crate) enum OperationResult {
         revision: u64,
         body_sha256: String,
         block_ids: Vec<String>,
+    },
+    PluginChanged {
+        plugin_id: String,
+        revision: u64,
+        generation: u64,
+        affected_count: u64,
+        outcome_digest: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        import: Option<Box<crate::notify::assistant_plugins::PluginImportReceipt>>,
     },
 }
 
@@ -449,6 +460,7 @@ pub(crate) fn activate_in(tx: &Transaction<'_>) -> Result<LifecycleState, Error>
         last_clear: None,
         publication_origin_id: origin.iter().map(|byte| format!("{byte:02x}")).collect(),
         characters_initialized: false,
+        plugins_initialized: false,
     };
     write(tx, Record::Lifecycle(state.clone()))?;
     for mut record in records {
@@ -471,6 +483,13 @@ pub(crate) fn activate_in(tx: &Transaction<'_>) -> Result<LifecycleState, Error>
 pub(crate) fn initialize_characters_in(tx: &Transaction<'_>) -> Result<(), Error> {
     let mut state = lifecycle_state_in(tx)?.ok_or(Error::LifecycleInactive)?;
     state.characters_initialized = true;
+    state.revision = advance(state.revision)?;
+    write(tx, Record::Lifecycle(state))
+}
+
+pub(crate) fn initialize_plugins_in(tx: &Transaction<'_>) -> Result<(), Error> {
+    let mut state = lifecycle_state_in(tx)?.ok_or(Error::LifecycleInactive)?;
+    state.plugins_initialized = true;
     state.revision = advance(state.revision)?;
     write(tx, Record::Lifecycle(state))
 }
@@ -567,6 +586,16 @@ pub(crate) fn validate_receipt(receipt: &OperationReceipt) -> Result<(), Error> 
         {
             Err(Error::Invalid("operation_receipt"))
         }
+        OperationResult::PluginChanged { plugin_id, revision, generation, affected_count, outcome_digest, import }
+            if !crate::notify::llm::characters::profiles::valid_id(plugin_id)
+                || *revision == 0 || *revision > i64::MAX as u64
+                || *generation > i64::MAX as u64 || *affected_count > 16384
+                || !knowledge::replication::valid_receipt(outcome_digest)
+                || import.as_ref().is_some_and(|import| !import.identity.valid()
+                    || import.identity.plugin_id != *plugin_id
+                    || import.artwork_generation == 0 || import.artwork_generation > i64::MAX as u64) => {
+            Err(Error::Invalid("operation_receipt"))
+        }
         _ => Ok(()),
     }
 }
@@ -657,6 +686,7 @@ pub(crate) fn retired_allows(conn: &Connection, entry: &Entry) -> Result<bool, E
 pub(crate) struct LifecycleBaseline {
     state: Option<LifecycleState>,
     retired: BTreeMap<String, RetiredEntry>,
+    plugins: Vec<crate::notify::assistant_plugins::PluginRecord>,
 }
 
 pub(crate) fn lifecycle_baseline(conn: &Connection) -> Result<LifecycleBaseline, Error> {
@@ -669,6 +699,7 @@ pub(crate) fn lifecycle_baseline(conn: &Connection) -> Result<LifecycleBaseline,
                 _ => None,
             })
             .collect(),
+        plugins: ["plugin_registry", "plugin_artwork", "character_design", "design_default"].into_iter().map(|kind| crate::notify::assistant_plugins::records_in(conn,kind,4097)).collect::<Result<Vec<_>,_>>()?.into_iter().flatten().collect(),
     })
 }
 
@@ -676,6 +707,7 @@ pub(crate) fn validate_lifecycle_transition(
     conn: &Connection,
     previous: &LifecycleBaseline,
 ) -> Result<(), Error> {
+    crate::notify::assistant_plugins::transition_in(conn, &previous.plugins)?;
     if let Some(old) = &previous.state {
         let current = lifecycle_state_in(conn)?.ok_or(Error::Invalid("lifecycle_downgrade"))?;
         if current.revision < old.revision
@@ -685,6 +717,7 @@ pub(crate) fn validate_lifecycle_transition(
             || current.cleared_through < old.cleared_through
             || current.publication_origin_id != old.publication_origin_id
             || old.characters_initialized && !current.characters_initialized
+            || old.plugins_initialized && !current.plugins_initialized
             || current.revision == old.revision && current != *old
             || old.last_clear.as_ref().is_some_and(|clear| {
                 current
@@ -755,6 +788,7 @@ pub(crate) fn validate_audit(conn: &Connection, before: &AuditSnapshot) -> Resul
                 && current.last_change_sequence == old.last_change_sequence
                 && current.publication_origin_id == old.publication_origin_id
                 && current.characters_initialized == old.characters_initialized
+                && current.plugins_initialized == old.plugins_initialized
                 && current.revision >= old.revision
                 && current.operation_epoch >= old.operation_epoch
                 && current.cleared_through >= old.cleared_through => {}

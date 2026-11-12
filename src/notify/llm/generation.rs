@@ -166,7 +166,11 @@ async fn run_with(
         let (context_guard, behavior) = {
             let store = Arc::clone(job.store);
             let binding = binding.clone();
-            let identity = characters.guard(Arc::clone(&store));
+            let identity = if planning.is_some() {
+                characters.used_guard(Arc::clone(&store))
+            } else {
+                characters.guard(Arc::clone(&store))
+            };
             let documents_stamp = knowledge::replication::documents_stamp(&store)
                 .map_err(|_| Error::Revoked)?;
             let origin = memory_binding::origin_for_scope(&store, scope).ok();
@@ -188,8 +192,16 @@ async fn run_with(
                     audiences.push(audience.clone());
                 }
             }
+            let image_knowledge = planning.is_some();
+            let knowledge_stamp = move |store: &Store, audience: &learning::Audience| {
+                if image_knowledge {
+                    learning::context_stamp_without_character_inventory(store, audience)
+                } else {
+                    learning::context_stamp(store, audience)
+                }
+            };
             let knowledge_stamps = audiences.into_iter().map(|audience| {
-                learning::context_stamp(&store, &audience)
+                knowledge_stamp(&store, &audience)
                     .map(|stamp| (audience, stamp)).map_err(|_| Error::Revoked)
             }).collect::<Result<Vec<_>, _>>()?;
             let memory_generation = binding.as_ref().map(|binding| {
@@ -208,7 +220,7 @@ async fn run_with(
                 && knowledge::replication::documents_stamp(&store)
                     .is_ok_and(|current| current == documents_stamp)
                 && knowledge_stamps.iter().all(|(audience, stamp)| {
-                    learning::context_stamp(&store, audience).is_ok_and(|current| current == *stamp)
+                    knowledge_stamp(&store, audience).is_ok_and(|current| current == *stamp)
                 })
                 && binding.as_ref().and_then(|binding| {
                     speaker.as_deref().and_then(|speaker| origin.as_ref().and_then(|origin| {

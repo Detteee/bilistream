@@ -80,6 +80,7 @@ fn private_artifacts_preserve_resources_until_exact_group_adoption() {
                     id: "role_1".into(),
                     sha256: "c".repeat(64),
                     character: Some(CharacterSource {
+                        design: None,
                         id: "fixture.role".into(),
                         profile_revision: 7,
                         variant: "original".into(),

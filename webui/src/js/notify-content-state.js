@@ -1,4 +1,4 @@
-import { sharedBinding, sameSharedBinding } from './notify-shared.js';
+import { sharedBinding, sameSharedBinding } from './notify-shared-binding.js';
 
 export const CONTENT_KINDS = { knowledge:'知识', glossary:'术语与梗', episode:'事件记忆', member_note:'成员备注', style:'表达风格', character_association:'角色关联', character_profile:'角色资料', admin_rule:'管理员约束' };
 export const CONTENT_STATUS = { observed:'有来源的观察', user_confirmed:'用户已确认', public_source:'公开来源支持', candidate:'待核对', retracted:'已撤销', disabled:'已停用' };

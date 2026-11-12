@@ -93,6 +93,10 @@ fn gallery_quota_rejects_before_reading_any_lazy_body() {
             understanding: None,
             generated: None,
             reference_only: false,
+            disabled: false,
+            state_revision: 0,
+            plugin_owner: None,
+            source_url: None,
         });
     }
     let reads = std::cell::Cell::new(0);

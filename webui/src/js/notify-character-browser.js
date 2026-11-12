@@ -133,6 +133,7 @@ export function createCharacterBrowser({doc,getView,getPublication=()=>null,canW
       if (variant.reference) block.append(link(variant.reference.url),make('code',`SHA256 ${variant.reference.sha256}`)); comparisons.append(block);
     }
     variants.append(comparisons.children.length ? comparisons : make('p','尚未填写外观版本。','settings-help-text'));
+    variants.append(button('编辑外观描述与参考图',()=>{close();doc.dispatchEvent?.(new CustomEvent('bilistream:open-plugin',{detail:{purpose:'design',character_id:profile.id}}));},'btn-ghost'));
     host.append(variants);
     if (detail.status !== 'retracted') {
       element('detail-actions').append(button('编辑此资料',() => editProfile(detail)),

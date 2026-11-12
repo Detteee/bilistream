@@ -1,6 +1,7 @@
 import { sharedRead, sharedWrite, sharedBinding, sameSharedBinding, sharedOutcomeUnknown } from './notify-shared.js';
 import { activateNotifyPage, revealNotifyTarget } from './notify-navigation.js';
 import { publishNotifyScope } from './notify-scope-status.js';
+import { createLearningDebug } from './notify-learning-debug.js';
 import { formatUtc8 } from './notify-state.js';
 import { CONTENT_KINDS, CONTENT_STATUS, CONTENT_REASONS, CONTENT_USES, contentAudience, contentTitle, contentExpression,
   sourceScope, contentQuery, currentEntry, entryPublishable, contentRetention, contentCharacterProfile, contentExcerpt, operationKey, receiptMatches, createContentState } from './notify-content-state.js';
@@ -19,6 +20,7 @@ export function createContentManager({ doc = document, read = sharedRead, write 
   const message = (text, failed = false) => { const node = element('message'); if (node) { node.textContent = text; node.classList.toggle('is-invalid', failed); } };
   const dataOf = async promise => { const result = await promise; if (!result?.success || !result.data) throw new Error(result?.message || '读取未完成'); return result.data; };
   const writable = () => state.writable(canWrite(), getView());
+  const debug = createLearningDebug({ doc, read, write, getView, canWrite: () => writable(), confirm });
   const scopeChoices = new Map();
   let preview = null;
   let queryTimer;
@@ -79,6 +81,7 @@ export function createContentManager({ doc = document, read = sharedRead, write 
   }
 
   function paintActions() {
+    debug.availabilityChanged();
     if (element('selected')) element('selected').textContent = `已选 ${state.selected.size} 项（仅当前页）`;
     if (element('select-page')) { element('select-page').checked = state.items.length > 0 && state.selected.size === state.items.length; element('select-page').disabled = !writable(); }
     for (const name of ['delete','merge','publish']) if (element(name)) element(name).disabled = !writable() || !state.selected.size
@@ -110,12 +113,13 @@ export function createContentManager({ doc = document, read = sharedRead, write 
     if (!force && signature === detailSignature) { paintActions(); return; }
     detailSignature = signature; host.hidden = !detail;
     element('browser')?.classList.toggle('has-detail', Boolean(detail));
-    if (!detail) { host.replaceChildren(); return; }
+    if (!detail) { debug.detach('detail'); host.replaceChildren(); return; }
     const entry = detail.entry; const value = entry.value;
     const heading = make('h3',contentTitle(value,detail.member_display || entry.member_display)); heading.tabIndex = -1;
     const back = button('返回目录', closeDetail, 'btn-ghost'); back.id = 'notify-content-back';
     const badges = make('p',`${CONTENT_KINDS[value.kind]} · 修订 ${entry.revision} · ${CONTENT_STATUS[value.status] || '状态待核验'}`,'settings-help-text');
     if (value.kind === 'character_profile') {
+      debug.detach('detail');
       const profile = contentCharacterProfile(value);
       const open = button('打开此角色资料',() => {
         revealNotifyTarget('notify-character-panel',{doc});
@@ -144,6 +148,8 @@ export function createContentManager({ doc = document, read = sharedRead, write 
     actions.append(history,related);
     if (entryPublishable({...entry,qualification:detail.qualification})) actions.append(button('整理为资料', () => publishEntries([entry])));
     host.replaceChildren(back,heading,badges,content,facts,use,evidence,actions);
+    const debugInput = debug.mount(detail.debug_batch_id, detail);
+    if (debugInput) host.append(debugInput);
     if (detail.merge_candidates?.length) {
       const candidates = make('details',null,'disclosure-panel disclosure-panel--detail');candidates.append(make('summary',`可能相关的事件（${detail.merge_candidates.length}）`),make('p','根据同范围、主体以及来源或发生时间重合列出，不代表是同一事件。先核对，再明确选择是否合并。','settings-help-text'));
       const reasons = {same_subject:'相同主体',shared_source:'共用来源',shared_occurrence:'发生时间重合',occurrence_unknown:'发生时间未完整记录'};
@@ -206,6 +212,7 @@ export function createContentManager({ doc = document, read = sharedRead, write 
 
   async function refresh(page = 0) {
     if (state.busy) return;
+    debug.invalidate();
     clearTimeout(queryTimer);
     let query; try { query = contentQuery(state.filters,page ? state.cursors[page] : null); } catch (error) { message(error.message,true); return; }
     const request = ++state.readVersion; state.loading = true; message(''); paintList();
@@ -219,11 +226,12 @@ export function createContentManager({ doc = document, read = sharedRead, write 
       lifecycle.scopes = response.data.scopes || [];
       if (element('activate')) element('activate').hidden = true;
     } catch (error) { if (request === state.readVersion) { state.stale = state.loaded; message(error.status === 409 ? '内容或保存范围已变化，请从第一页重新读取；编辑草稿仍保留。' : error.message,true); } }
-    finally { if (request === state.readVersion) { state.loading = false; paintList(); paintDetail(); } }
+    finally { if (request === state.readVersion) { state.loading = false; paintList(); paintDetail(); await debug.refreshOpened(); } }
   }
 
   async function openEntry(id) {
     if (!id || state.busy) return;
+    debug.detach('detail');
     returnFocusId = `notify-content-entry-${id}`; listScroll = element('list')?.scrollTop || 0;
     state.selectedId = id; state.detail = null; const version = ++state.detailVersion; paintDetail(); message('正在读取当前内容…');
     try {
@@ -236,6 +244,7 @@ export function createContentManager({ doc = document, read = sharedRead, write 
   }
 
   function closeDetail() {
+    debug.detach('detail');
     state.detailVersion++; state.selectedId = null; state.detail = null; paintDetail(); paintList();
     if (element('list')) element('list').scrollTop = listScroll;
     (doc.getElementById(returnFocusId)||element('query'))?.focus?.({preventScroll:true});
@@ -374,7 +383,7 @@ export function createContentManager({ doc = document, read = sharedRead, write 
       navigating = true;activateNotifyPage('assistants/memory',{doc,returnTo:true});navigating = false;paintScopes();
       await refresh(); if (detail.id) await openEntry(detail.id);
     });
-    doc.addEventListener('bilistream:notify-page-change',event => { if (event.detail?.page === 'assistants/memory' && !state.loaded && !state.loading && !navigating) refresh(); else if (event.detail?.page !== 'assistants/memory') { clearTimeout(queryTimer); state.detailVersion++; } });
+    doc.addEventListener('bilistream:notify-page-change',event => { if (event.detail?.page === 'assistants/memory' && !state.loaded && !state.loading && !navigating) refresh(); else if (event.detail?.page !== 'assistants/memory') { clearTimeout(queryTimer); state.detailVersion++; debug.invalidate(); } });
     paintList(); paintDetail();
   }
   return {state,wire,refresh,openEntry,close:closeDetail,prepareTargets,recover,availabilityChanged:paintActions};

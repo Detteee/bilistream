@@ -1,0 +1,170 @@
+[
+  {
+    "id": "deepseek.whale", "name": "DeepSeek娘／鲸鱼娘", "aliases": ["DeepSeek娘", "蓝色大肥鱼", "大肥鱼", "肥鱼", "鲸鱼娘", "哦鲸鲸", "DeepSeek女仆", "DeepSeek鲸鱼女仆娘"], "context_aliases": [],
+    "description": "围绕DeepSeek创作的非官方社区拟人角色家族。蓝色大肥鱼、鲸鱼娘等为角色称呼。不同作者的设计并存，女仆装并非所有版本的固定服装；普通鲸鱼或蓝色头发不单独确立身份。作品中的动作、台词和关系只描述该作品。",
+    "source_character_id": "deepseek", "work_slug": "deepseek202610170005", "variant_name": "ZipZipPipe鲸鱼女仆装",
+    "variant_description": "来源作品为白底全身立绘：蓝色长发、鳍状深蓝耳饰、白色荷叶边女仆头饰和蓝色小蝴蝶结；深蓝白拼接女仆裙、喷水鲸图案白围裙、白色荷叶裙边、深蓝鲸尾、白袜与深蓝皮鞋。此为该图外观，其他季节服装版本另行选择。",
+    "author": "ZipZipPipe", "license_kind": "unknown", "license_note": "站点授权类型为unknown；备注称鲸鱼娘形象基于上善无形原创角色，依CC BY-NC-SA 4.0非商业使用。"
+  },
+  {
+    "id": "claude.book", "name": "Claude娘", "aliases": ["Claude娘", "claude-musume"], "context_aliases": [],
+    "description": "Claude的非官方社区拟人角色。不同作者或桌宠版本的外观各自保留，不能将某一图中的书籍、花饰和服装解释为所有版本的共同设定，也不代表Anthropic官方身份。",
+    "source_character_id": "claude", "work_slug": "claude202610030001", "variant_name": "ZipZipPipe橘白礼服",
+    "variant_description": "站点作品描述橘色长发、白橘黑三色礼裙、手捧书籍与向日葵纹饰，气质知性优雅。向日葵仅对应这个来源版本，不改写既有橙花桌宠版本。",
+    "author": "ZipZipPipe", "license_kind": "unknown", "license_note": "站点未标明开放图片许可。"
+  },
+  {
+    "id": "gpt.dragon", "name": "GPT娘／ChatGPT白龙娘", "aliases": ["GPT娘", "GPT-chan", "GPT-Niang", "ChatGPT白龙娘"], "context_aliases": [],
+    "description": "GPT／ChatGPT相关的非官方同人白龙娘家族。模型、公司名与具体同人角色不是同一对象。成年白翼礼服、女仆版等设计需要按来源和版本分别选择，图中亲密互动或台词不确立永久关系。",
+    "source_character_id": "gpt", "work_slug": "gpt202610170006", "variant_name": "ZipZipPipe白翼礼服",
+    "variant_description": "白底全身立绘：白色长卷发、一对白角、淡紫眼与尖耳；白色挂脖长裙、白色花形纹章、银链与流苏、半透明紫白蝠翼和鳞片龙尾。图中蓝色小云团与抬手动作是本作品构图，不固定为常设附件。",
+    "author": "ZipZipPipe", "license_kind": "unknown", "license_note": "原作者未公开授权条款；站点备注非商业同人展示，可应要求下架。"
+  },
+  {
+    "id": "gemini.cat", "name": "Gemini娘／星饰猫娘", "aliases": ["Gemini娘", "谷歌Gemini", "Gemini"], "context_aliases": ["哈基米", "基米", "はちみ", "猫"],
+    "description": "Gemini的非官方社区拟人角色。哈基米、基米、はちみ和猫仅在AI拟人／角色／表情语境指向本角色，不替换普通宠物、食物或Kimi。不同作品的眼色、服装和发饰按明确版本保留；用户外观描述可另存为独立设计，不自动被站点概述覆盖。",
+    "source_character_id": "gemini", "work_slug": "gemini202610170002", "variant_name": "ZipZipPipe四角星猫耳",
+    "variant_description": "来源文字描述紫蓝渐变长卷发、四角星发饰、内侧粉色猫耳、一金一红异色瞳、深蓝短上衣、白分离袖、荷叶裙边、星星挂链与猫尾。原描述未说明自身左右，不据此猜眼色或星饰的左右位置。",
+    "author": "ZipZipPipe", "license_kind": "unknown", "license_note": "原始作品链接未标注，站点未标明开放图片许可。"
+  },
+  {
+    "id": "grok.girl", "name": "Grok娘", "aliases": ["Grok娘"], "context_aliases": [],
+    "description": "Grok相关的非官方拟人角色，具体形象随作者版本变化。武器、表情与画面动作按所选作品处理，不据同人设定推断模型或公司的真实行为。",
+    "source_character_id": "grok", "work_slug": "grok202610170001", "variant_name": "ZipZipPipe黑裙战斧",
+    "variant_description": "金色双马尾、蓝眼与尖耳，蝙蝠翼／新月小冠饰；黑色哥特长裙、白蕾丝、金边和暗红内衬，腰侧金链，黑色过膝袜与金环高跟鞋。此图持中央带X纹样的黑金双刃战斧，是否持武器由本次构图决定。",
+    "author": "ZipZipPipe", "license_kind": "unknown", "license_note": "原作者未公开授权条款，保留原作品出处。"
+  },
+  {
+    "id": "kimi.girl", "name": "Kimi娘", "aliases": ["Kimi娘"], "context_aliases": [],
+    "description": "Kimi相关的非官方社区拟人角色，与Gemini猫娘及其语境外号区分。星夜、音乐或女仆元素属于具体作者设计，不据此推断统一官方设定。",
+    "source_character_id": "kimi", "work_slug": "kimi202610170001", "variant_name": "ZipZipPipe星夜长裙",
+    "variant_description": "银白长卷发、白色女仆头饰，新月与彩虹三角发侧装饰；深蓝星夜披肩长裙，星星、五线谱与琴键纹样，白荷叶边衬衫。腰挂带彩虹条的银色长笛及K字小牌，白袜与深蓝皮鞋。",
+    "author": "ZipZipPipe", "license_kind": "unknown", "license_note": "原作者未公开授权条款。"
+  },
+  {
+    "id": "glm.fox", "name": "GLM娘／智谱狐娘", "aliases": ["GLM娘", "GLM狐娘", "智谱GLM娘", "阔耳狐娘"], "context_aliases": [],
+    "description": "智谱GLM相关的非官方狐系同人角色。此包收录的长发立绘与已有短发头像等版本并存，按具体来源区分，查案或读书场景不是模型的真实职业。",
+    "source_character_id": "glm", "work_slug": "glm202610170001", "variant_name": "ZipZipPipe狐耳Z标黑书",
+    "variant_description": "黑色长发、宽大狐耳与白尖蓬松狐尾；黑白洋装、蓝色领口缎带、层叠荷叶裙摆、白系带短靴。来源立绘双手抱Z标黑书，书册和姿势不是所有版本必需。",
+    "author": "ZipZipPipe", "license_kind": "unknown", "license_note": "原作者未公开授权条款。"
+  },
+  {
+    "id": "qwen.girl", "name": "通义千问娘／Qwen娘", "aliases": ["千问娘", "通义千问娘", "Qwen娘"], "context_aliases": [],
+    "description": "通义千问相关的非官方拟人角色家族。不同作者的国风、记账及其他外观版本分别保留，账号自称与故事不自动成为模型或机器人经历。",
+    "source_character_id": "qwen", "work_slug": "qwen202610170001", "variant_name": "ZipZipPipe蓝白国风",
+    "variant_description": "蓝紫长发与同色眼睛，蓝色小帽和白花；白立领长裙、深蓝开襟外袍、金色回纹／云纹与蓝流苏。图中持蓝色花鸟折扇和青白手袋，脚穿蓝色高跟皮鞋。",
+    "author": "ZipZipPipe", "license_kind": "unknown", "license_note": "原作者未公开授权条款。"
+  },
+  {
+    "id": "doubao.girl", "name": "豆包娘", "aliases": ["豆包娘", "Seed娘"], "context_aliases": [],
+    "description": "豆包／Seed相关的非官方社区拟人角色；站点各作品的具体造型单独保留。普通食品豆包与同人角色需要语境区分。",
+    "source_character_id": "doubao", "work_slug": "doubao202610170001", "variant_name": "ZipZipPipe科技风Seed",
+    "variant_description": "紫蓝渐变高马尾、白露脐上衣、蓝紫渐变小外套与SEED工牌，白百褶裙、不对称紫格纹／白袜、厚底运动鞋。图中抱豆包玩偶、托蓝色旋风并斜挎设备包，这些为该作品附件。",
+    "author": "ZipZipPipe", "license_kind": "unknown", "license_note": "原作者未公开授权条款。"
+  },
+  {
+    "id": "minimax.girl", "name": "MiniMax娘", "aliases": ["MiniMax娘", "海螺AI娘"], "context_aliases": [],
+    "description": "MiniMax相关的非官方拟人角色，海螺与音频影像元素见具体来源版本。记者或摄制场景只属于创作表达。",
+    "source_character_id": "minimax", "work_slug": "minimax202610170001", "variant_name": "ZipZipPipe记者装",
+    "variant_description": "橙色短发、粉色声波标志白报童帽、白衬衫与米白长风衣、棕色格纹铅笔裙和胶片边饰。图中持橙色海螺，带录音机、帆布包和全息胶片框。",
+    "author": "ZipZipPipe", "license_kind": "unknown", "license_note": "原始作品链接未标注，原作者未公开授权条款。"
+  },
+  {
+    "id": "mistral.girl", "name": "Mistral娘", "aliases": ["Mistral娘"], "context_aliases": [],
+    "description": "Mistral相关的非官方狐系同人角色。宫廷服饰、法棍武器和其他创作差异以选中作品为准。",
+    "source_character_id": "mistral", "work_slug": "mistral202610170001", "variant_name": "ZipZipPipe红白礼裙",
+    "variant_description": "橙红长发、狐耳和橙色蓬尾，白羽毛／金色百合纹红宽檐帽与方形M徽章；红白宫廷礼裙、金边、鸢尾刺绣、橙穗及M字钥匙。来源图持法棍长剑。",
+    "author": "ZipZipPipe", "license_kind": "unknown", "license_note": "原始作品链接未标注，原作者未公开授权条款。"
+  },
+  {
+    "id": "mimo.girl", "name": "MiMo娘", "aliases": ["MiMo娘", "米莫娘", "XiaomiMiMo娘"], "context_aliases": [],
+    "description": "MiMo相关的非官方社区拟人角色。站点目前来源介绍较简短，具体发色、服装与视图应由用户从完整作品库选择并编辑，不补造未记录细节。",
+    "source_character_id": "mimo", "work_slug": "mimo202609230001", "variant_name": "甶丶MiMo立绘01",
+    "variant_description": "站点作品标题为MiMo娘立绘·01，描述仅写MiMo娘立绘，未提供可核对的详细服饰文字；请选择实际作品作为形象参考。",
+    "author": "@甶丶", "license_kind": "cc-by-nc", "license_note": "投稿表单标注CC BY-NC署名非商用；说明本人使用AI生成，允许本站收录和下载。"
+  },
+  {
+    "id": "stepfun.girl", "name": "Stepfun娘", "aliases": ["Stepfun娘", "StepFun娘", "阶跃星辰娘"], "context_aliases": [],
+    "description": "Stepfun／阶跃星辰相关的非官方拟人角色。来源图包含设定立绘与专武，站点说明其模仿官方出现的表情包，不据此认定整个人设为官方设定。",
+    "source_character_id": "stepfun", "work_slug": "stepfun202609210001", "variant_name": "甶丶Stepfun立绘01",
+    "variant_description": "站点说明为Stepfun娘的设定立绘和专武，模仿了官方出现的表情包；未记录更细文字，保留实际作品供用户选择。",
+    "author": "@甶丶", "license_kind": "cc-by-nc", "license_note": "本人使用AI生成，允许本站收录或下载；保留站点CC BY-NC标注。"
+  },
+  {
+    "id": "llama.girl", "name": "Llama娘", "aliases": ["Llama娘"], "context_aliases": [],
+    "description": "Llama相关的非官方社区拟人角色，羊驼、居家服等是具体同人版本元素，不把普通羊驼自动指作角色。",
+    "source_character_id": "llama", "work_slug": "llama202610170001", "variant_name": "ZipZipPipe居家卫衣",
+    "variant_description": "奶白长卷发、毛茸兽耳与尾巴；白色宽松卫衣带蓝色无限符号和毛球抽绳，蓝缎带、羊驼剪影长裙和毛绒羊驼拖鞋。半眯眼神态属于原图表情。",
+    "author": "ZipZipPipe", "license_kind": "unknown", "license_note": "原始作品链接未标注，原作者未公开授权条款。"
+  },
+  {
+    "id": "perplexity.girl", "name": "Perplexity娘", "aliases": ["Perplexity娘"], "context_aliases": [],
+    "description": "Perplexity相关的非官方拟人角色。探索者造型以来源立绘为准，不推断模型具有真实身体、职业或经历。",
+    "source_character_id": "perplexity", "work_slug": "perplexity202610170001", "variant_name": "ZipZipPipe青绿长袍",
+    "variant_description": "青绿长发、圆框眼镜、发光耳罩与P字发夹；青绿白叠穿长袍、宽袖、皮腰带、罗盘和书袋，黑长靴。图中提黄铜灯并持几何星芒手杖。",
+    "author": "ZipZipPipe", "license_kind": "unknown", "license_note": "原始作品链接未标注，原作者未公开授权条款。"
+  },
+  {
+    "id": "rwkv.girl", "name": "RWKV娘／鸦鸦", "aliases": ["RWKV娘", "鸦鸦"], "context_aliases": [],
+    "description": "RWKV相关的非官方乌鸦意象同人角色。翅膀、鸟爪与锁链等仅属于来源版本，不扩展为机器人现实状态。",
+    "source_character_id": "rwkv", "work_slug": "rwkv202610170001", "variant_name": "ZipZipPipe黑羽鸦裙",
+    "variant_description": "深蓝紫长发、带刺金属光环、紫色肩头乌鸦、黑色羽翼和高开衩鸦羽长裙。链条有文字小牌和眼球三角挂坠，脚踝镣铐、鸟爪双足。",
+    "author": "ZipZipPipe", "license_kind": "unknown", "license_note": "原作者未公开授权条款。"
+  },
+  {
+    "id": "hunyuan.girl", "name": "混元HY娘", "aliases": ["混元HY娘", "腾讯混元娘", "HY娘"], "context_aliases": [],
+    "description": "腾讯混元相关的非官方拟人角色。国风服饰与企鹅挂饰属于来源创作表达，不据品牌物件单独确认人物。",
+    "source_character_id": "hunyuan", "work_slug": "hunyuan202610170001", "variant_name": "ZipZipPipe红围巾",
+    "variant_description": "黑发渐蓝灰发梢、金簪与流苏、红围巾；白毛边黑色长褙子、浅蓝上衣和白百褶长裙，回纹及小花。图中持小算盘，腰挂企鹅和蓝白太极纹饰。",
+    "author": "ZipZipPipe", "license_kind": "unknown", "license_note": "原作者未公开授权条款。"
+  },
+  {
+    "id": "novelai.girl", "name": "NovelAI娘", "aliases": ["NovelAI娘"], "context_aliases": [],
+    "description": "NovelAI相关的非官方拟人角色，缪斯、书写和羽翼意象按选中来源版本区分，不代表官方身体或经历。",
+    "source_character_id": "novelai", "work_slug": "novelai202610170001", "variant_name": "ZipZipPipe金羽笔缪斯",
+    "variant_description": "深蓝到金色渐层长发、金色月桂冠与叶形饰针、白羽金尖翅膀；白色希腊式长裙、蓝回纹、蓝腰带与深蓝披风。图中持滴金墨羽笔及星纹羊皮卷。",
+    "author": "ZipZipPipe", "license_kind": "unknown", "license_note": "原作者未公开授权条款。"
+  },
+  {
+    "id": "huggingface.girl", "name": "HuggingFace娘", "aliases": ["HuggingFace娘", "Hugging Face娘", "HF娘"], "context_aliases": [],
+    "description": "Hugging Face相关的非官方社区拟人角色。黄色笑脸和服饰配色属于该作者版本，不把单一标志作为全部身份依据。",
+    "source_character_id": "huggingface", "work_slug": "huggingface202610170001", "variant_name": "ZipZipPipe黄色笑脸",
+    "variant_description": "金色双马尾、头顶双小丸子、蓝眼；宽大海军蓝外套、白衬衫、深蓝蝴蝶结，领口笑脸扣，蓝白黄花瓣状裙摆。背黄色笑脸玩偶并穿黄色笑脸鞋。",
+    "author": "ZipZipPipe", "license_kind": "unknown", "license_note": "原作者未公开授权条款。"
+  },
+  {
+    "id": "zcode.girl", "name": "Zcode娘／蒙眼狐娘", "aliases": ["Zcode娘", "蒙眼狐娘"], "context_aliases": [],
+    "description": "Zcode相关的非官方白狐同人角色。蒙眼和绘图工具是此来源形象，不表示机器人不能识图或具有真实职业。",
+    "source_character_id": "zcode", "work_slug": "zcode202610170001", "variant_name": "ZipZipPipe蒙眼蓝图",
+    "variant_description": "及腰白长发、大狐耳与白蓬尾；蓝白眼罩绣闭眼及Z字，配铃铛丝带。白衬衫黑蝴蝶结、浅蓝围裙、工具腰挂、白色像素十字绣长裙，怀抱A0蓝图卷。",
+    "author": "ZipZipPipe", "license_kind": "unknown", "license_note": "原作者未公开授权条款。"
+  },
+  {
+    "id": "opencode.girl", "name": "OpenCode娘", "aliases": ["OpenCode娘"], "context_aliases": [],
+    "description": "OpenCode相关的非官方拟人角色，几何角饰和黑白造型按具体作品保留，不据同人图推断产品官方人格。",
+    "source_character_id": "opencode", "work_slug": "opencode202610170001", "variant_name": "ZipZipPipe几何角饰",
+    "variant_description": "及地黑长发、带线框纹的黑色几何角；半透明白长裙覆黑绑带和扣具，OPENCODE胸前织带，手臂及小腿黑色护具。裙裾与黑发铺地仅描述原图姿态。",
+    "author": "ZipZipPipe", "license_kind": "unknown", "license_note": "原作者未公开授权条款。"
+  },
+  {
+    "id": "git.github", "name": "GitHub娘", "aliases": ["GitHub娘"], "context_aliases": [],
+    "description": "Git三姐妹中的GitHub娘，非官方拟人角色。与GitLab娘、Gitee娘为分别命名的具体人物，Git三姐妹不是三人的共同单人别名。",
+    "source_character_id": "git", "work_slug": "git202610170001", "variant_name": "ZipZipPipe章鱼猫",
+    "variant_description": "黑绿渐变蓬松长发、猫耳、背后多条吸盘黑触手；黑袍带绿像素边、尖括号吊坠与白章鱼猫挂件。图中触手拿毛线团和猫头杯。",
+    "author": "ZipZipPipe", "license_kind": "unknown", "license_note": "原作者未公开授权条款。"
+  },
+  {
+    "id": "git.gitlab", "name": "GitLab娘", "aliases": ["GitLab娘"], "context_aliases": [],
+    "description": "Git三姐妹中的GitLab娘，非官方拟人角色。保留本人物独立作品映射，不将Git合集所有作品无差别归到她名下。",
+    "source_character_id": "git", "work_slug": "git202610170002", "variant_name": "ZipZipPipe折纸狐面",
+    "variant_description": "浅金棕长辫、橙发梢、圆耳；深蓝刺绣长裙带橙色几何电路纹及橙穗，深色厚书、折纸狐包、织橙环纹的蓬尾。图中持橙色折纸狐面具。",
+    "author": "ZipZipPipe", "license_kind": "unknown", "license_note": "原作者未公开授权条款。"
+  },
+  {
+    "id": "git.gitee", "name": "Gitee娘", "aliases": ["Gitee娘"], "context_aliases": [],
+    "description": "Git三姐妹中的Gitee娘，非官方龙系拟人角色。与GitHub娘、GitLab娘分别保存稳定身份和作品映射。",
+    "source_character_id": "git", "work_slug": "git202610170003", "variant_name": "ZipZipPipe红云龙尾",
+    "variant_description": "黑红渐变双丸子头、红龙角、金铃红穗；深红中式长裙铺金祥云、红绳腰带和云形挂饰、G字徽章、赤鳞龙尾与红黑小靴。图中手拈红云挂件。",
+    "author": "ZipZipPipe", "license_kind": "unknown", "license_note": "原作者未公开授权条款。"
+  }
+]

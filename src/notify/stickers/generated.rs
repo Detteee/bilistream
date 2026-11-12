@@ -50,6 +50,8 @@ pub(crate) struct Artifact {
     pub name: String,
     pub prompt_digest: Option<String>,
     pub references: Vec<Reference>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub designs: Vec<DesignVersion>,
     pub(super) asset: Option<Asset>,
     handles: Vec<String>,
     item_id: Option<String>,
@@ -70,6 +72,34 @@ pub(crate) struct CharacterSource {
     pub profile_revision: u64,
     pub variant: String,
     pub association: Option<AssociationSource>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub design: Option<DesignSource>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct DesignSource {
+    pub id: String,
+    pub revision: u64,
+    pub generation: u64,
+    pub binding_id: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct DesignVersion {
+    pub character_id: String,
+    pub id: String,
+    pub revision: u64,
+    pub generation: u64,
+}
+
+impl DesignVersion {
+    fn valid(&self) -> bool {
+        !self.character_id.is_empty() && bounded_identifier(&self.character_id, 128)
+            && !self.id.is_empty() && bounded_identifier(&self.id, 128)
+            && self.revision > 0 && self.generation > 0
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -87,6 +117,11 @@ fn reference_valid(reference: &Reference) -> bool {
             !character.id.is_empty()
                 && bounded_identifier(&character.id, 128)
                 && bounded_identifier(&character.variant, 256)
+                && character.design.as_ref().is_none_or(|design| {
+                    !design.id.is_empty() && bounded_identifier(&design.id, 128)
+                        && design.revision > 0 && design.generation > 0
+                        && !design.binding_id.is_empty() && bounded_identifier(&design.binding_id, 128)
+                })
                 && character.association.as_ref().is_none_or(|association| {
                     !association.entry_id.is_empty()
                         && association.revision > 0
@@ -179,6 +214,8 @@ pub(super) fn validate(rows: &[Artifact]) -> Result<(), Error> {
                 .as_deref()
                 .is_some_and(|digest| !digest_valid(digest))
             || row.references.len() > 4
+            || row.designs.len() > 8
+            || row.designs.iter().any(|design| !design.valid())
             || row
                 .references
                 .iter()
@@ -291,6 +328,7 @@ pub(crate) fn reserve(
         name: String::new(),
         prompt_digest: None,
         references: Vec::new(),
+        designs: Vec::new(),
         asset: None,
         handles: Vec::new(),
         item_id: None,
@@ -325,6 +363,7 @@ fn update<T>(
     })
 }
 
+#[cfg(test)]
 pub(crate) fn dispatch(
     store: &Store,
     operation: &str,
@@ -332,7 +371,20 @@ pub(crate) fn dispatch(
     references: Vec<Reference>,
     current: &dyn Fn() -> bool,
 ) -> Result<(), Error> {
+    dispatch_with_designs(store, operation, prompt_digest, references, Vec::new(), current)
+}
+
+pub(crate) fn dispatch_with_designs(
+    store: &Store,
+    operation: &str,
+    prompt_digest: &str,
+    references: Vec<Reference>,
+    designs: Vec<DesignVersion>,
+    current: &dyn Fn() -> bool,
+) -> Result<(), Error> {
     if !digest_valid(prompt_digest)
+        || designs.len() > 8
+        || designs.iter().any(|design| !design.valid())
         || references.len() > 4
         || references
             .iter()
@@ -347,6 +399,7 @@ pub(crate) fn dispatch(
         row.phase = Phase::Dispatched;
         row.prompt_digest = Some(prompt_digest.to_owned());
         row.references = references;
+        row.designs = designs;
         Ok(())
     })
 }
@@ -496,6 +549,10 @@ pub(crate) fn adopt(
         category: LEGACY_CATEGORY.into(),
         understanding: None,
         reference_only: false,
+        disabled: false,
+        state_revision: 0,
+        plugin_owner: None,
+        source_url: None,
         generated: Some(Membership {
             local_id,
             group_binding,

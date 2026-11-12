@@ -6,7 +6,6 @@ import { initNotifyNavigation } from './notify-navigation.js';
 
 export { loadNotifySettings } from './notify.js';
 export { openNotifyLlmModelEditor } from './notify-llm.js';
-export { activateLlmTab } from './notify-llm-tabs.js';
 export { revealNotifyTarget, activateNotifyPage } from './notify-navigation.js';
 export async function refreshNotifyStatus() {
   await Promise.allSettled([refreshQqStatus(), refreshBili()]);

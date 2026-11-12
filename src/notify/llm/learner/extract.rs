@@ -12,6 +12,7 @@ use crate::notify::llm::learning::{
 use crate::notify::llm::room::{LogLine, Speaker};
 
 pub(super) const POLICY_REVISION: u8 = 4;
+pub(super) const INPUT_CHARACTER_LIMIT: u32 = 4000;
 
 #[derive(Clone)]
 pub(super) struct Prepared {
@@ -155,6 +156,7 @@ struct PublicClaim {
 }
 
 pub(super) struct Parsed {
+    pub raw_proposals: u32,
     pub candidates: Vec<Candidate>,
     pub evidence: Vec<Evidence>,
     pub search: Option<Query>,
@@ -483,6 +485,7 @@ pub(super) async fn prepare(
     session: &Session,
 ) -> Result<Prepared, &'static str> {
     let log = crate::notify::llm::prompt::consolidation_log(&request.window.log);
+    debug::suffix(session, log);
     let human = log
         .iter()
         .filter(|line| line.learnable())
@@ -533,6 +536,7 @@ pub(super) async fn prepare(
     let mut used = 0;
     for line in human.into_iter().rev() {
         let Some(generation) = related::message_generation(&line.msg_id) else {
+            debug::generation_revoked(session, &line.msg_id);
             continue;
         };
         let text = excerpt(&line.text);
@@ -805,12 +809,14 @@ pub(super) async fn prepare(
         + prepared.pending.len()
         + prepared.prior.len()
         + prepared.configured.len();
+    debug::prepared(session, &prepared);
     #[cfg(test)]
     super::tests::input_coverage::capture("prepared", &prepared, request.options);
     fit_comparison(&mut prepared);
     #[cfg(test)]
     super::tests::input_coverage::capture("comparison", &prepared, request.options);
-    fit(&mut prepared, request.options, 2400);
+    fit(&mut prepared, request.options, INPUT_CHARACTER_LIMIT as usize);
+    debug::fitted(session, &prepared, request.options);
     #[cfg(test)]
     super::tests::input_coverage::capture("fitted", &prepared, request.options);
     session.note(
@@ -826,6 +832,12 @@ pub(super) async fn prepare(
 }
 
 pub(super) fn fit(prepared: &mut Prepared, options: &memory::ConsolidationOptions, budget: usize) {
+    let positions = prepared
+        .evidence
+        .iter()
+        .enumerate()
+        .map(|(index, source)| (source.id.clone(), index))
+        .collect::<BTreeMap<_, _>>();
     let mut removed = Vec::new();
     loop {
         let retained = prepared
@@ -845,6 +857,12 @@ pub(super) fn fit(prepared: &mut Prepared, options: &memory::ConsolidationOption
         });
         if message_chars(&messages(prepared, options)) <= budget {
             break;
+        }
+        if let Some(index) = prepared.evidence.iter().position(|source| {
+            matches!(source.source, Source::Stream { .. } | Source::Runtime { .. })
+        }) {
+            removed.push(prepared.evidence.remove(index));
+            continue;
         }
         if prepared.evidence.len() > 2 {
             removed.push(prepared.evidence.remove(0));
@@ -869,12 +887,34 @@ pub(super) fn fit(prepared: &mut Prepared, options: &memory::ConsolidationOption
         }
         removed.push(prepared.evidence.remove(0));
     }
-    while let Some(source) = removed.pop() {
-        prepared.evidence.insert(0, source);
+    removed.sort_by_key(|source| {
+        (
+            matches!(source.source, Source::Stream { .. } | Source::Runtime { .. }),
+            std::cmp::Reverse(positions[&source.id]),
+        )
+    });
+    for source in removed {
+        let index = prepared
+            .evidence
+            .iter()
+            .position(|held| positions[&held.id] > positions[&source.id])
+            .unwrap_or(prepared.evidence.len());
+        prepared.evidence.insert(index, source);
         if message_chars(&messages(prepared, options)) > budget {
-            prepared.evidence.remove(0);
+            prepared.evidence.remove(index);
         }
     }
+}
+
+fn configured_view(configured: &[identities::Configured]) -> Vec<serde_json::Value> {
+    configured
+        .iter()
+        .map(|identity| {
+            json!({"id":identity.id,"canonical":identity.canonical,
+                "platforms":identity.platforms.keys().collect::<Vec<_>>(),
+                "terms":identity.terms,"ambiguous":identity.ambiguous})
+        })
+        .collect()
 }
 
 fn fit_comparison(prepared: &mut Prepared) {
@@ -882,7 +922,7 @@ fn fit_comparison(prepared: &mut Prepared) {
         let configured_chars = if prepared.configured.is_empty() {
             0
         } else {
-            serde_json::to_string(&prepared.configured)
+            serde_json::to_string(&configured_view(&prepared.configured))
                 .map_or(usize::MAX, |value| value.chars().count())
         };
         let known_chars = prepared
@@ -932,8 +972,15 @@ pub(super) fn messages(
             Source::Message { speaker_key: Some(key), .. } => prepared.members.iter().find_map(|(tag,audience)| matches!(audience, Audience::Member { key: held, .. } if held == key).then_some(tag)),
             _ => None,
         };
-        json!({"id":evidence.id,"text":evidence.excerpt,"at":evidence.observed_at,"occurred_at":evidence.occurred_at,"speaker":speaker,
-            "source":match evidence.source {Source::Message{..}=>"chat",Source::Web{..}=>"web",Source::Runtime{..}=>"runtime",Source::Stream{..}=>"stream",_=>"reference"}})
+        let mut value = json!({"id":evidence.id,"text":evidence.excerpt,"at":evidence.observed_at,
+            "source":match evidence.source {Source::Message{..}=>"chat",Source::Web{..}=>"web",Source::Runtime{..}=>"runtime",Source::Stream{..}=>"stream",_=>"reference"}});
+        if let Some(speaker) = speaker {
+            value["speaker"] = json!(speaker);
+        }
+        if let Some(occurred_at) = evidence.occurred_at {
+            value["occurred_at"] = json!(occurred_at);
+        }
+        value
     }).collect::<Vec<_>>();
     let prior = prepared.prior.iter().enumerate().map(|(index,entry)| json!({"id":format!("prior{index}"),"kind":entry.value.kind,"topic":entry.value.topic,"predicate":entry.value.predicate,"text":entry.value.text,"context":entry.value.context,"public":entry.value.audience==Audience::Global,
         "member":prepared.members.iter().find_map(|(tag,audience)|(audience==&entry.value.audience).then_some(tag))})).collect::<Vec<_>>();
@@ -955,7 +1002,7 @@ pub(super) fn messages(
     let mut payload = json!({"scene":scene,"search_topics":prepared.topics,"members":prepared.members.keys().collect::<Vec<_>>(),"episodes":options.episodes,"member_notes":options.members,"evidence":evidence,"prior":prior,"known":known,"pending":pending});
     let mut system = format!("{setting}{system}");
     if !prepared.configured.is_empty() {
-        payload["configured"] = json!(prepared.configured);
+        payload["configured"] = json!(configured_view(&prepared.configured));
         system.push_str("configured为已有身份比较，非证据/公开性；标题可定位人物不确证称呼。人物别名须predicate:alias、topic为完整称呼、alias:{term,identity:configN,qualifier:null或新增限定}，compared引用configN。纯已配映射省略，歧义留候选；新长词非短别名。configN禁作evidence/搜索授权。");
     }
     if !prepared.pairs.is_empty() {
@@ -1348,6 +1395,7 @@ pub(super) fn parse(
         return Err("invalid");
     }
     let response: Response = serde_json::from_str(json_response(raw)?).map_err(|_| "invalid")?;
+    let raw_proposals = (response.changes.len() + response.public_claims.len() + response.expression_samples.len()).min(u32::MAX as usize) as u32;
     if response.changes.len() + response.public_claims.len() + response.expression_samples.len() > 8
         || response.public_claims.len() > 4
         || response.expression_samples.len() > 2
@@ -1651,6 +1699,7 @@ pub(super) fn parse(
                 .all(|(index, _)| query.compared.contains(&format!("known{index}")))
     });
     Ok(Parsed {
+        raw_proposals,
         candidates,
         evidence,
         search,

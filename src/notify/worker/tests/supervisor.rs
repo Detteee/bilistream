@@ -8,6 +8,30 @@ use serde_json::json;
 const OPENID: &str = "E4F0A1B2C3D4E5F60718293A4B5C6D7E";
 
 #[tokio::test]
+async fn former_writer_reaps_local_debug_copies_without_a_publication_permit() {
+    crate::install_crypto_provider();
+    let (_temp, store) = store();
+    let mut config = crate::test_support::config("old-writer", 0);
+    config.cluster.enabled = true;
+    store.write("config.json", serde_json::to_value(&config).unwrap()).unwrap();
+    let conn = crate::notify::llm::knowledge::open(&store).unwrap();
+    conn.execute(
+        "INSERT INTO learning_debug(id,execution_node,revision,created_at,expires_at,outcome,bytes,body)
+         VALUES('lb_expired','old-writer',1,1,2,'zero',2,'{}')",
+        [],
+    ).unwrap();
+    let receipt = crate::notify::llm::knowledge::replication::receipt(&store).unwrap();
+    let mut worker = Worker::new(Arc::clone(&store), "old-writer".into());
+    worker.cluster_cfg = Some(config);
+    worker.writer = Some(NodeRef { node_id: "new-writer".into(), is_local: false });
+    assert!(worker.owner_permit.is_none());
+    worker.refresh_profile(now_secs()).await;
+    let remaining: u64 = conn.query_row("SELECT COUNT(*) FROM learning_debug", [], |row| row.get(0)).unwrap();
+    assert_eq!(remaining, 0);
+    assert_eq!(crate::notify::llm::knowledge::replication::receipt(&store).unwrap(), receipt);
+}
+
+#[tokio::test]
 async fn gateway_events_reuse_settings_until_a_committed_change() {
     crate::install_crypto_provider();
     let mock = MockQq::start().await;

@@ -7,6 +7,7 @@ pub(crate) mod bilibili;
 pub mod understand;
 pub mod generated;
 pub(crate) mod references;
+pub(crate) mod plugin;
 pub use community::{
     community_index, community_index_view, CommunityIndexMeta, CommunityIndexView, CommunityPack,
     CommunitySourceMeta, Source,
@@ -14,6 +15,7 @@ pub use community::{
 pub(crate) use community::download_source;
 pub use protocol::{export_pack, import_archive, Category, PackManifest, MAX_ARCHIVE_BYTES};
 pub(crate) use protocol::{import_archive_file, MAX_COMMUNITY_ARCHIVE_BYTES};
+pub(crate) use archive::text_members as read_text_archive;
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
@@ -64,6 +66,14 @@ pub struct Item {
     pub generated: Option<generated::Membership>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub reference_only: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub disabled: bool,
+    #[serde(default, skip_serializing_if = "zero")]
+    pub state_revision: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) plugin_owner: Option<plugin::Membership>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_url: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -71,6 +81,10 @@ pub(super) struct Asset {
     file: String,
     bytes: u64,
     sha256: String,
+}
+
+fn zero(value: &u64) -> bool {
+    *value == 0
 }
 impl From<&Item> for Asset {
     fn from(item: &Item) -> Self {
@@ -262,7 +276,7 @@ pub fn library(store: &Store) -> Result<Library, Error> {
     }
     if matches!(
         raw.get("version").and_then(serde_json::Value::as_u64),
-        Some(2..=5)
+        Some(2..=6)
     ) && (!raw.get("packs").is_some_and(serde_json::Value::is_array)
         || !raw.get("rules").is_some_and(serde_json::Value::is_object))
     {
@@ -270,7 +284,7 @@ pub fn library(store: &Store) -> Result<Library, Error> {
     }
     // v3 is the compatibility fence for group-private learned memberships.
     // A downgraded version field must never turn them into ordinary pack items.
-    if !matches!(raw["version"].as_u64(), Some(3..=5))
+    if !matches!(raw["version"].as_u64(), Some(3..=6))
         && (raw
             .get("pending")
             .is_some_and(|value| value.as_array().is_none_or(|rows| !rows.is_empty()))
@@ -283,7 +297,7 @@ pub fn library(store: &Store) -> Result<Library, Error> {
     {
         return Err(Error::Corrupt);
     }
-    if !matches!(raw["version"].as_u64(), Some(4 | 5))
+    if !matches!(raw["version"].as_u64(), Some(4..=6))
         && (raw.get("generated_artifacts").is_some_and(|value| {
             value.as_array().is_none_or(|rows| !rows.is_empty())
         }) || raw["items"].as_array().is_some_and(|items| {
@@ -292,9 +306,16 @@ pub fn library(store: &Store) -> Result<Library, Error> {
     {
         return Err(Error::Corrupt);
     }
-    if raw["version"].as_u64() != Some(5)
+    if !matches!(raw["version"].as_u64(), Some(5 | 6))
         && raw["items"].as_array().is_some_and(|items| {
             items.iter().any(|item| item["reference_only"] == true)
+        })
+    {
+        return Err(Error::Corrupt);
+    }
+    if raw["version"].as_u64() != Some(6)
+        && raw["items"].as_array().is_some_and(|items| {
+            items.iter().any(|item| item.get("plugin_owner").is_some_and(|owner| !owner.is_null()) || item["disabled"] == true || item["state_revision"].as_u64().is_some_and(|revision| revision > 0))
         })
     {
         return Err(Error::Corrupt);
@@ -308,7 +329,7 @@ pub fn library(store: &Store) -> Result<Library, Error> {
             item.category = legacy_category();
             item.id = membership_id(&item.pack_id, &item.category, &item.name, &item.file);
         }
-    } else if !matches!(lib.version, 2..=5) || lib.packs.is_empty() && !lib.items.is_empty() {
+    } else if !matches!(lib.version, 2..=6) || lib.packs.is_empty() && !lib.items.is_empty() {
         return Err(Error::Corrupt);
     }
     let mut ids = HashSet::new();
@@ -339,6 +360,12 @@ pub fn library(store: &Store) -> Result<Library, Error> {
                 .is_some_and(|generated| !generated.valid())
             || (item.generated.is_some() && item.understanding.is_some())
             || (item.reference_only && (item.generated.is_some() || item.understanding.is_some()))
+            || item.plugin_owner.as_ref().is_some_and(|owner| {
+                !owner.valid_for(item)
+                    || item.generated.is_some()
+                    || item.understanding.is_some()
+                    || item.reference_only
+            })
             || !lib.packs.iter().any(|pack| {
                 pack.manifest.id == item.pack_id
                     && pack.manifest.categories.contains_key(&item.category)
@@ -472,7 +499,9 @@ fn publish_iter_locked<'a, B: AsRef<[u8]>>(
     quota(next)?;
     references::protect_pins(store, old, next)?;
     backup_legacy(store, old)?;
-    next.version = if old.version == 5 || next.items.iter().any(|item| item.reference_only) {
+    next.version = if old.version == 6 || next.items.iter().any(|item| item.plugin_owner.is_some() || item.disabled || item.state_revision > 0) {
+        6
+    } else if old.version == 5 || next.items.iter().any(|item| item.reference_only) {
         5
     } else if old.version == 4
         || !next.generated_artifacts.is_empty()
@@ -775,6 +804,8 @@ pub fn add_to(
             && item.pack_id == pack_id
             && item.category == category
             && item.understanding.is_none()
+            && item.generated.is_none()
+            && item.plugin_owner.is_none()
             && !item.reference_only
     }) {
         if !tags.is_empty() {
@@ -803,6 +834,10 @@ pub fn add_to(
         understanding: None,
         generated: None,
         reference_only: false,
+        disabled: false,
+        state_revision: 0,
+        plugin_owner: None,
+        source_url: None,
     };
     next.items.push(item.clone());
     publish(store, &old, &mut next, &[(asset, bytes)])?;
@@ -828,6 +863,37 @@ pub fn set_item_tags(store: &Store, id: &str, tags: &[String]) -> Result<Option<
         };
         item.tags = tags;
         Ok(Some(item.clone()))
+    })
+}
+pub fn set_item_edit(
+    store: &Store,
+    id: &str,
+    tags: &[String],
+    disabled: Option<bool>,
+    expected_revision: Option<u64>,
+    current: &dyn Fn() -> bool,
+) -> Result<Option<Item>, Error> {
+    let tags = check_tags(tags)?;
+    if disabled.is_some() && expected_revision.is_none() {
+        return Err(invalid("更改图片启停状态需要原图库修订"));
+    }
+    mutate(store, |library| {
+        if !current() || expected_revision.is_some_and(|revision| revision != library.revision) {
+            return Err(Error::RevisionConflict);
+        }
+        let Some(item) = library.items.iter_mut().find(|item| item.id == id) else {
+            return Ok(None);
+        };
+        item.tags = tags;
+        if let Some(disabled) = disabled.filter(|disabled| *disabled != item.disabled) {
+            item.state_revision = item.state_revision.checked_add(1).ok_or(Error::Corrupt)?;
+            item.disabled = disabled;
+        }
+        let result = item.clone();
+        if !current() {
+            return Err(Error::RevisionConflict);
+        }
+        Ok(Some(result))
     })
 }
 pub fn set_tags(store: &Store, file: &str, tags: &[String]) -> Result<Option<Item>, Error> {
@@ -887,6 +953,7 @@ pub struct Catalog {
     pub hints: Vec<String>,
     local_id: Option<u32>,
     candidates: BTreeMap<String, Vec<Item>>,
+    plugin_snapshots: BTreeMap<String, plugin::Snapshot>,
 }
 impl Catalog {
     fn offer(&mut self, key: String, hint: String, candidates: Vec<Item>) {
@@ -926,11 +993,17 @@ impl Catalog {
     }
     pub fn read(&self, store: &Store, key: &str) -> Option<(Item, Vec<u8>)> {
         let item = self.pick(key)?;
-        let current = library(store).ok()?;
-        // Compare the captured membership, including its meaning, not the
-        // library revision: another group's new pending image is unrelated.
-        if !current.items.contains(&item)
+        if !self.item_current(store, &item) {
+            return None;
+        }
+        let bytes = read_asset(store, &Asset::from(&item))?;
+        Some((item, bytes))
+    }
+    pub(crate) fn item_current(&self, store: &Store, item: &Item) -> bool {
+        let Ok(current) = library(store) else { return false; };
+        if !current.items.contains(item)
             || item.reference_only
+            || item.disabled
             || !pack_selected(&current, self.local_id, &item.pack_id)
             || item
                 .understanding
@@ -938,10 +1011,14 @@ impl Catalog {
                 .is_some_and(|meaning| Some(meaning.local_id) != self.local_id)
             || !generated::visible(store, item.generated.as_ref(), self.local_id)
         {
-            return None;
+            return false;
         }
-        let bytes = read_asset(store, &Asset::from(&item))?;
-        Some((item, bytes))
+        if item.plugin_owner.is_some() {
+            return self.plugin_snapshots.get(&item.id).is_some_and(|captured| {
+                plugin::snapshot(store, item).as_ref() == Some(captured)
+            });
+        }
+        true
     }
 }
 pub fn catalog(store: &Store, local_id: Option<u32>) -> Catalog {
@@ -960,14 +1037,26 @@ fn pack_selected(lib: &Library, local_id: Option<u32>, pack_id: &str) -> bool {
 }
 
 pub fn catalog_for(store: &Store, local_id: Option<u32>, query: &str) -> Catalog {
-    let Ok(lib) = library(store) else {
+    let Ok(mut lib) = library(store) else {
         return Catalog::default();
     };
+    let mut plugin_snapshots = BTreeMap::new();
+    lib.items.retain(|item| {
+        if item.disabled { return false; }
+        if item.plugin_owner.is_none() { return true; }
+        if let Some(snapshot) = plugin::snapshot(store, item) {
+            plugin_snapshots.insert(item.id.clone(), snapshot);
+            true
+        } else {
+            false
+        }
+    });
     let selected = local_id
         .and_then(|id| lib.rules.groups.get(&id))
         .unwrap_or(&lib.rules.default_packs);
     let mut out = Catalog {
         local_id,
+        plugin_snapshots,
         ..Catalog::default()
     };
     for item in lib
@@ -1094,7 +1183,7 @@ pub fn by_name(store: &Store, name: &str) -> Option<Item> {
     pick_rotating(
         items(store)
             .into_iter()
-            .filter(|item| item.name == name && !item.reference_only && item.understanding.is_none() && item.generated.is_none()),
+            .filter(|item| item.name == name && !item.reference_only && !item.disabled && item.understanding.is_none() && item.generated.is_none() && plugin::visible(store, item)),
     )
 }
 pub fn by_key(store: &Store, key: &str) -> Option<Item> {

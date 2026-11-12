@@ -359,6 +359,10 @@ pub fn approve(store: &Store, id: &str, approval: Approval) -> Result<Item, Erro
             }),
             generated: None,
             reference_only: false,
+            disabled: false,
+            state_revision: 0,
+            plugin_owner: None,
+            source_url: None,
         };
         lib.pending.remove(index);
         lib.items.push(item.clone());

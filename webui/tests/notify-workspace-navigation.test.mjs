@@ -79,6 +79,11 @@ function fixture({ observeResize = false } = {}) {
   const sticker = node('notify-sticker-review', { parent: sections['resources/stickers'], className: 'notify-sticker-panel' });
   sticker.hidden = true;
   const stickerInput = node('sticker-usage', { tag: 'TEXTAREA', parent: sticker });
+  const collection = node('notify-sticker-collection', { parent: sections['resources/stickers'], className: 'notify-sticker-panel' });
+  collection.hidden = true;
+  const collectionInput = node('notify-sticker-collect-budget', { tag: 'INPUT', parent: collection });
+  const collectionTab = node('sticker-collection-tab', { tag: 'BUTTON', parent: sections['resources/stickers'], dataset: { stickerTab: 'collection' } });
+  collectionTab.handlers.set('click', () => { collection.hidden = false; sticker.hidden = true; });
   const stickerTab = node('sticker-review-tab', { tag: 'BUTTON', parent: sections['resources/stickers'], dataset: { stickerTab: 'review' } });
   stickerTab.handlers.set('click', () => { sticker.hidden = false; });
   const aiScope = node('notify-save-scope-ai', { parent: root, dataset: { saveScope: 'ai', state: 'pending' } });
@@ -94,7 +99,7 @@ function fixture({ observeResize = false } = {}) {
     dispatchEvent(event) { events.push(event); this.listeners?.get(event.type)?.(event); },
   };
   initNotifyNavigation(doc);
-  return { doc, nodes, root, sections, bili, biliInput, input, disclosure, review, source, back, navigation, workspaces, events, view, sticker, stickerInput, stickerTab, aiScope, notifyScope, caption, observers };
+  return { doc, nodes, root, sections, bili, biliInput, input, disclosure, review, source, back, navigation, workspaces, events, view, sticker, stickerInput, stickerTab, collection, collectionInput, collectionTab, aiScope, notifyScope, caption, observers };
 }
 
 test('workspace navigation keeps exact controls, dirty values, native hidden state and pending scope', () => {
@@ -169,6 +174,23 @@ test('pending gallery and shared-settings targets reuse their real controller na
   revealNotifyTarget('notify-llm-save-config', { doc: state.doc });
   assert.equal(state.aiScope.dataset.state, 'pending');
   assert.equal(state.root.dataset.notifyPage, 'resources/models');
+});
+
+test('room and collection shortcuts reveal their exact panel through the workspace owner', () => {
+  const state = fixture();
+  const shortcut=state.nodes.get('link-resources/models');
+  shortcut.dataset.notifyTarget='notify-bili-mode';
+  state.root.handlers.get('click')({target:shortcut});
+  assert.equal(state.root.dataset.notifyPage,'assistants/bili');
+  assert.equal(state.doc.activeElement,state.biliInput);
+  state.collectionInput.value='9';
+  revealNotifyTarget('notify-sticker-collect-budget',{doc:state.doc});
+  assert.equal(state.root.dataset.notifyPage,'resources/stickers');
+  assert.equal(state.collection.hidden,false);
+  assert.equal(state.collectionTab.clicked,1);
+  assert.equal(state.doc.activeElement,state.collectionInput);
+  assert.equal(state.collectionInput.value,'9');
+  assert.equal(state.aiScope.dataset.notifyScopeCurrent,'true');
 });
 
 test('initialization is idempotent and invalid destinations cannot hide the active page', () => {

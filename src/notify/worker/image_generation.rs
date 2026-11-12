@@ -92,7 +92,37 @@ impl Worker {
         let settings = Arc::clone(&self.settings);
         let group = incoming.group.to_owned();
         let group_check = group.clone();
-        let cfg = self.cfg.llm.clone();
+        let image_configuration =
+            match crate::notify::assistant_plugins::image_configuration(&self.store, &self.cfg.llm)
+            {
+                Ok(configuration) => configuration,
+                Err(_) => return true,
+            };
+        let plugin_generation = image_configuration.generation;
+        if plugin_generation > 0 && !image_configuration.enabled {
+            return true;
+        }
+        let mut cfg = self.cfg.llm.clone();
+        cfg.planner_routes = image_configuration.settings.planner_routes;
+        cfg.image_generation = crate::notify::config::ImageGeneration {
+            enabled: image_configuration.enabled,
+            provider_id: image_configuration.settings.provider_id,
+            model_id: image_configuration.settings.model_id,
+            per_group_hourly: image_configuration.settings.per_group_hourly,
+        };
+        let plugin_store = Arc::clone(&self.store);
+        let plugin_guard: Guard = Arc::new(move || {
+            if plugin_generation == 0 {
+                crate::notify::assistant_plugins::registry(&plugin_store)
+                    .is_ok_and(|registry| registry.is_none())
+            } else {
+                crate::notify::assistant_plugins::plugin_current(
+                    &plugin_store,
+                    crate::notify::assistant_plugins::IMAGE_PLUGIN,
+                    plugin_generation,
+                )
+            }
+        });
         let expected_config = snapshot.config.1;
         let expected_secret = snapshot.secret.1;
         let expected_binding = snapshot.openid.revision;
@@ -100,8 +130,10 @@ impl Worker {
         let actor_check = actor.clone();
         let adopting = matches!(command, image::Command::Adopt);
         let authority = permit.clone();
+        let generation_guard = Arc::clone(&plugin_guard);
         let current: Guard = Arc::new(move || {
-            authority.is_current()
+            generation_guard()
+                && authority.is_current()
                 && authority.writer_current()
                 && settings.load().is_ok_and(|settings| {
                     settings.config.1 == expected_config
@@ -131,8 +163,10 @@ impl Worker {
             let settings = Arc::clone(&self.settings);
             let reply_group = group.clone();
             let publish_permit = permit.clone();
+            let adoption_plugin_guard = Arc::clone(&plugin_guard);
             let response_current: Guard = Arc::new(move || {
-                publish_permit.publication_current()
+                adoption_plugin_guard()
+                    && publish_permit.publication_current()
                     && settings.load().is_ok_and(|settings| {
                         settings.config.1 == expected_config
                             && settings.secret.1 == expected_secret
@@ -440,6 +474,7 @@ impl Worker {
                 result => {
                     let (response, response_guard) = match result {
                         Ok(image::ResultImage::Clarify { text, guard }) => (text, guard),
+                        Err(image::Error::Revoked) => return,
                         Err(error) => (error.message().into(), Arc::clone(&current)),
                         _ => unreachable!(),
                     };

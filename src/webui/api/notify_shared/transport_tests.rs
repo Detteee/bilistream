@@ -1,4 +1,5 @@
 use super::*;
+mod plugin_tests;
 use super::super::notify_resources::{ReadSlots, SharedSlots};
 use crate::cluster::membership::{Change, DecisionKind, Membership, SetupRequest};
 use crate::cluster::peer_auth::{random_id, set_response_fault, PeerClient, ResponseFault};
@@ -864,6 +865,40 @@ async fn signed_learning_clear_unknown_readback_and_current_edit_survive_history
     }})).await.unwrap();
     assert_eq!(status, 410, "{pruned}");
     assert_eq!(pruned["data"]["code"], "history_pruned");
+}
+
+#[tokio::test]
+async fn signed_learning_debug_is_writer_local_and_discard_does_not_publish_learning() {
+    let (writer, source) = paired().await;
+    writer.isolated_writer();
+    notify_store::save_config(writer.store(), &crate::notify::NotifyConfig::default(), None).unwrap();
+    let id = format!("lb_{}", "c".repeat(64));
+    let (status, readback) = source
+        .call("ny", json!({"operation":"learning_debug","payload":{"id":id}}))
+        .await
+        .unwrap();
+    assert_eq!(status, 200, "{readback}");
+    assert_eq!(readback["data"]["availability"], "not_recorded");
+    assert_eq!(readback["data"]["server_node"], "ny");
+    assert_eq!(readback["data"]["rows"], json!([]));
+    let binding = readback["shared_edit"]["binding"].clone();
+    let receipt = crate::notify::llm::knowledge::replication::receipt(writer.store()).unwrap();
+    for _ in 0..2 {
+        let (status, discarded) = source
+            .call("ny", json!({"binding":binding,"operation":"learning_debug_discard","payload":{"id":id,"execution_node":"ny","revision":1}}))
+            .await
+            .unwrap();
+        assert_eq!(status, 200, "{discarded}");
+        assert!(discarded["data"]["rows"].as_array().unwrap().is_empty());
+    }
+    let (status, refused) = source
+        .call("ny", json!({"binding":binding,"operation":"learning_debug_discard","payload":{"id":id,"execution_node":"jp","revision":1}}))
+        .await
+        .unwrap();
+    assert_eq!(status, 409, "{refused}");
+    assert_eq!(crate::notify::llm::knowledge::replication::receipt(writer.store()).unwrap(), receipt);
+    assert!(crate::notify::llm::learning::batches(writer.store(), 10).unwrap().is_empty());
+    assert!(crate::notify::llm::learning::changes(writer.store(), 10).unwrap().is_empty());
 }
 
 #[tokio::test]

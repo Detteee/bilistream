@@ -403,6 +403,285 @@ fn context_stamp_ignores_bookkeeping_and_other_audiences_but_tracks_member_rever
 }
 
 #[test]
+fn context_stamp_default_hash_matches_prior_five_field_representation() {
+    use sha2::{Digest, Sha256};
+
+    fn representation(
+        audience: &Audience,
+        head: Option<ClearHead>,
+        entries: Vec<Entry>,
+        profiles: Vec<(String, String)>,
+        initialized: bool,
+    ) -> String {
+        let bytes = serde_json::to_vec(&(audience, head, entries, profiles, initialized))
+            .expect("learning types serialize to JSON");
+        format!("{:x}", Sha256::digest(bytes))
+    }
+
+    fn inventory(store: &Store) -> (Vec<(String, String)>, bool) {
+        let conn = crate::notify::llm::knowledge::open(store).unwrap();
+        let tx = conn.unchecked_transaction().unwrap();
+        (
+            crate::notify::llm::characters::profiles::inventory_in(&tx).unwrap(),
+            lifecycle_state_in(&tx)
+                .unwrap()
+                .is_some_and(|state| state.characters_initialized),
+        )
+    }
+
+    let temporary = Temp::new();
+    let store = temporary.open();
+    let audience = Audience::Global;
+    let default = context_stamp(&store, &audience).unwrap();
+    let image = context_stamp_without_character_inventory(&store, &audience).unwrap();
+    let (profiles, initialized) = inventory(&store);
+    assert!(profiles.is_empty());
+    assert!(!initialized);
+    assert_eq!(
+        default,
+        representation(&audience, None, Vec::new(), profiles, initialized)
+    );
+    let image_bytes = serde_json::to_vec(&(&audience, None::<ClearHead>, Vec::<Entry>::new()))
+        .expect("learning types serialize to JSON");
+    assert_eq!(image, format!("{:x}", Sha256::digest(image_bytes)));
+    assert_ne!(default, image);
+}
+
+#[test]
+fn context_stamp_without_character_inventory_ignores_profile_inventory_but_tracks_knowledge() {
+    use crate::notify::bot_profile;
+    use crate::notify::llm::characters::profiles::{self, SaveRequest};
+
+    fn operation(store: &Store, id: &str) -> OperationKey {
+        OperationKey {
+            epoch: lifecycle_state(store).unwrap().unwrap().operation_epoch,
+            id: id.into(),
+        }
+    }
+
+    fn current_draft(store: &Store, seed: &str, text: &str) -> BatchDraft {
+        let mut draft = draft(seed, text);
+        draft.guard.retirement_epoch = retirement_epoch(store).unwrap();
+        draft
+    }
+
+    let temporary = Temp::new();
+    let store = temporary.open();
+    let audience = Audience::Global;
+    let default_empty = context_stamp(&store, &audience).unwrap();
+
+    bot_profile::activate_lifecycle(&store, &|| true).unwrap();
+    bot_profile::initialize_characters(&store, &operation(&store, "initialize_profiles"), &|| true)
+        .unwrap();
+    let default_initialized = context_stamp(&store, &audience).unwrap();
+    let image_initialized = context_stamp_without_character_inventory(&store, &audience).unwrap();
+    assert_ne!(default_initialized, default_empty);
+    assert_ne!(default_initialized, image_initialized);
+
+    let conn = crate::notify::llm::knowledge::open(&store).unwrap();
+    let tx = conn.unchecked_transaction().unwrap();
+    let profiles = crate::notify::llm::characters::profiles::inventory_in(&tx).unwrap();
+    let initialized = lifecycle_state_in(&tx)
+        .unwrap()
+        .is_some_and(|state| state.characters_initialized);
+    drop(tx);
+    assert!(initialized);
+    assert!(!profiles.is_empty());
+
+    let mut record = profiles::lookup(&store, "gemini.cat").unwrap().unwrap();
+    record.profile.description.push_str(" 库存修订。");
+    profiles::save_guarded(
+        &store,
+        &SaveRequest {
+            profile: record.profile,
+            expected_revision: record.revision,
+            operation: operation(&store, "revise_profile_inventory"),
+            enabled: true,
+            impact_hash: None,
+        },
+        &|| true,
+    )
+    .unwrap();
+    let default_revised = context_stamp(&store, &audience).unwrap();
+    let image_revised = context_stamp_without_character_inventory(&store, &audience).unwrap();
+    assert_ne!(default_revised, default_initialized);
+    assert_eq!(image_revised, image_initialized);
+
+    let learned = learn(&store, current_draft(&store, "stamp_image_knowledge", "公开武器参数已更新"));
+    let default_learned = context_stamp(&store, &audience).unwrap();
+    let image_learned = context_stamp_without_character_inventory(&store, &audience).unwrap();
+    assert_ne!(default_learned, default_revised);
+    assert_ne!(image_learned, image_revised);
+    revert_managed(
+        &store,
+        &RevertRequest {
+            operation: operation(&store, "stamp_image_knowledge_revert"),
+            change_id: learned.change_id.clone(),
+            expected_revision: learned.revision,
+            fields: Vec::new(),
+        },
+        &|| true,
+    )
+    .unwrap();
+    assert_eq!(
+        context_stamp_without_character_inventory(&store, &audience).unwrap(),
+        image_revised
+    );
+    assert_eq!(context_stamp(&store, &audience).unwrap(), default_revised);
+
+    let community = Audience::Community {
+        domain: guard().domain,
+    };
+    let image_community = context_stamp_without_character_inventory(&store, &community).unwrap();
+    let scoped = {
+        let mut scoped = current_draft(&store, "stamp_image_community", "社群条目应进入图像知识戳");
+        scoped.candidates[0].value.audience = community.clone();
+        scoped.candidates[0].value.predicate = "stamp_image_community".into();
+        scoped.evidence = vec![evidence("e1", "stamp_image_community")];
+        scoped.evidence[0].public_topic = false;
+        scoped.evidence[0].audience = community.clone();
+        scoped
+    };
+    let community_entry = learn(&store, scoped);
+    let image_community_learned =
+        context_stamp_without_character_inventory(&store, &community).unwrap();
+    assert_ne!(image_community_learned, image_community);
+    revert_managed(
+        &store,
+        &RevertRequest {
+            operation: operation(&store, "stamp_image_community_revert"),
+            change_id: community_entry.change_id.clone(),
+            expected_revision: community_entry.revision,
+            fields: Vec::new(),
+        },
+        &|| true,
+    )
+    .unwrap();
+    assert_eq!(
+        context_stamp_without_character_inventory(&store, &community).unwrap(),
+        image_community
+    );
+}
+
+fn queue_pending_deletion_without_reconcile(store: &Store, local_id: Option<u32>) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let calls = Arc::new(AtomicUsize::new(0));
+    let result = crate::notify::llm::memory::clear_long_memory_checked(
+        store,
+        local_id,
+        None,
+        Arc::new({
+            let calls = Arc::clone(&calls);
+            move || calls.fetch_add(1, Ordering::SeqCst) < 2
+        }),
+    );
+    assert!(
+        result.is_err(),
+        "production clear must stop after queue and leave pending; calls={} result={result:?}",
+        calls.load(Ordering::SeqCst)
+    );
+}
+
+fn write_sealed_clear_head_without_sql_head(store: &Store, domain: &Domain) {
+    // Labeled fixture: sealed MEMORY_RECORD.clear_heads differs from SQL
+    // read_clear_head. cleanup/pending is left empty so this is not the
+    // pending-deletion branch. Record shape follows current schema-3
+    // storage semantics (generation >= head.memory_generation, ldel_ id).
+    let head = ClearHead {
+        domain: domain.clone(),
+        memory_generation: 1,
+        deletion_id: "ldel_stamp_mismatch_fixture".into(),
+    };
+    let value = serde_json::json!({
+        "schema": 3,
+        "revision": 1,
+        "updated_at": now(),
+        "episodes": [],
+        "salt": "",
+        "members": [],
+        "names_limited": false,
+        "generation": 1,
+        "clear_heads": [head],
+        "cleanup": [],
+    });
+    store
+        .write(crate::notify::llm::memory::MEMORY_RECORD, value)
+        .unwrap();
+}
+
+#[test]
+fn context_stamp_default_and_image_are_revoked_when_deletion_is_pending() {
+    let temporary = Temp::new();
+    let store = temporary.open();
+    let community = Audience::Community {
+        domain: guard().domain,
+    };
+    let mut episode = draft("stamp_pending_episode", "社群经历用于进入待清理域");
+    episode.candidates[0].value.kind = Kind::Episode;
+    episode.candidates[0].value.audience = community.clone();
+    episode.evidence = vec![evidence("e1", "stamp_pending_episode")];
+    episode.evidence[0].public_topic = false;
+    episode.evidence[0].audience = community.clone();
+    learn(&store, episode);
+    assert!(context_stamp(&store, &community).is_ok());
+    assert!(context_stamp_without_character_inventory(&store, &community).is_ok());
+
+    queue_pending_deletion_without_reconcile(&store, Some(7));
+    let pending = crate::notify::llm::memory::cleanup::pending(&store).unwrap();
+    assert!(
+        pending
+            .iter()
+            .any(|deletion| deletion.domain == community.domain().cloned().unwrap()),
+        "audience domain must be present in production pending, not a stub: {pending:?}"
+    );
+    assert!(
+        matches!(context_stamp(&store, &community), Err(Error::Revoked)),
+        "default context_stamp must return Revoked before hashing"
+    );
+    assert!(
+        matches!(
+            context_stamp_without_character_inventory(&store, &community),
+            Err(Error::Revoked)
+        ),
+        "image context_stamp must return Revoked before hashing"
+    );
+}
+
+#[test]
+fn context_stamp_default_and_image_are_revoked_on_clear_head_mismatch() {
+    let temporary = Temp::new();
+    let store = temporary.open();
+    let community = Audience::Community {
+        domain: guard().domain,
+    };
+    assert!(context_stamp(&store, &community).is_ok());
+    write_sealed_clear_head_without_sql_head(&store, &guard().domain);
+    assert!(
+        crate::notify::llm::memory::cleanup::pending(&store)
+            .unwrap()
+            .iter()
+            .all(|deletion| &deletion.domain != community.domain().unwrap()),
+        "mismatch case must not use a pending row"
+    );
+    let sealed =
+        crate::notify::llm::memory::cleanup::clear_head(&store, community.domain().unwrap())
+            .unwrap();
+    let sql = crate::notify::llm::learning::clear_head(&store, community.domain().unwrap()).unwrap();
+    assert_ne!(sealed, sql, "fixture must create a sealed vs SQL head mismatch");
+    assert!(
+        matches!(context_stamp(&store, &community), Err(Error::Revoked)),
+        "default context_stamp must return Revoked on head mismatch, not a different hash"
+    );
+    assert!(
+        matches!(
+            context_stamp_without_character_inventory(&store, &community),
+            Err(Error::Revoked)
+        ),
+        "image context_stamp must return Revoked on head mismatch, not a different hash"
+    );
+}
+
+#[test]
 fn usage_batch_identity_is_optional_immutable_and_shared_only_with_its_review() {
     let temporary = Temp::new();
     let store = temporary.open();

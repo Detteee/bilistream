@@ -14,6 +14,8 @@ import { checkQqMemoryAdministrators } from './qq-admin-checks.mjs';
 import { checkContentManagement } from './content-checks.mjs';
 import { checkCharacterBaseline, checkCharacterPublication, checkCharacters, checkCharacterUploads } from './character-checks.mjs';
 import { checkDisclosures } from './disclosure-checks.mjs';
+import { checkLearningDebug } from './learning-debug-checks.mjs';
+import { checkPlugins } from './plugin-checks.mjs';
 
 const server = createMockServer();
 await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
@@ -106,7 +108,8 @@ try {
       heldStickerRequest = null;
       await command('network.continueRequest', { request });
     } };
-  if (process.env.MOCK_CHECKS === 'disclosures') await checkDisclosures(tools);
+  if (process.env.MOCK_CHECKS === 'plugins') await checkPlugins(tools);
+  else if (process.env.MOCK_CHECKS === 'disclosures') await checkDisclosures(tools);
   else if (process.env.MOCK_CHECKS === 'characters-baseline') await checkCharacterBaseline(tools);
   else if (process.env.MOCK_CHECKS === 'characters') await checkCharacters(tools);
   else if (process.env.MOCK_CHECKS === 'character-uploads') await checkCharacterUploads(tools);
@@ -116,7 +119,9 @@ try {
   else if (process.env.MOCK_CHECKS === 'qq-admin') await checkQqMemoryAdministrators(tools);
   else if (process.env.MOCK_CHECKS === 'learning') await checkLearning(tools);
   else if (process.env.MOCK_CHECKS === 'learning-history') await checkLearningHistory(tools);
+  else if (process.env.MOCK_CHECKS === 'learning-debug') await checkLearningDebug(tools);
   else if (process.env.MOCK_CHECKS === 'resources') await checkResourceDetails(tools);
+  else if (process.env.MOCK_CHECKS === 'sticker-install') await checkStickerInstall(tools);
   else {
     await checkNotifyBot(tools);
     await checkSettingsEditors(tools);

@@ -105,3 +105,16 @@ test('writer projection supplies shared revisions while local runtime/gallery st
   assert.equal(settingsWriterView({ openid_writer: { node_id: 'jp', is_local: false } }, {}, metadata).writable, false);
   assert.deepEqual(sharedQuery('/api/notify/llm/memory?all=true&local_id=2&expected_revision=71&expected_generation=4&selection=%7B%7D'), { all: true, local_id: 2, expected_revision: 71, expected_generation: 4, selection: '{}' });
 });
+
+test('learning debug reads and explicit disposal use separate typed operations with the captured binding', async () => {
+  const original = globalThis.fetch;const calls = [];
+  globalThis.fetch = async (url, options) => { calls.push({ url, body: JSON.parse(options.body) }); return reply(200, { success: true, data: {}, shared_edit: metadata }); };
+  try {
+    await sharedRead('learning_debug', { id: 'lb_debug' }, binding);
+    await sharedWrite('learning_debug_discard', { id: 'lb_debug', execution_node: 'ny', revision: 7 }, binding);
+    assert.deepEqual(calls, [
+      { url: '/api/notify/shared/read', body: { operation: 'learning_debug', payload: { id: 'lb_debug' }, binding } },
+      { url: '/api/notify/shared/write', body: { operation: 'learning_debug_discard', payload: { id: 'lb_debug', execution_node: 'ny', revision: 7 }, binding } },
+    ]);
+  } finally { globalThis.fetch = original; }
+});

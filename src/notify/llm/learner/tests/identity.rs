@@ -81,7 +81,7 @@ async fn configured_ninth_alias_is_compared_on_wire_without_new_fact_or_extra_at
             .iter()
             .map(|message| message["content"].as_str().unwrap().chars().count())
             .sum::<usize>()
-            <= 2400
+            <= extract::INPUT_CHARACTER_LIMIT as usize
     );
     let batch = learning::batches(&temp.1, 20).unwrap().remove(0);
     assert_eq!(batch.usage.model_attempts, 1);

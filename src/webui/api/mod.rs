@@ -51,6 +51,7 @@ pub(crate) mod notify;
 pub(crate) mod notify_bili_stickers;
 pub(crate) mod notify_knowledge;
 pub(crate) mod notify_resources;
+pub(crate) mod notify_plugins;
 pub(crate) mod notify_shared;
 pub(crate) mod notify_stickers;
 pub(crate) mod notify_vision;

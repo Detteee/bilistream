@@ -91,7 +91,7 @@ fn config(store: &Store) -> io::Result<crate::config::Config> {
     serde_json::from_value(value).map_err(|_| io::Error::other("本机设置暂不可用"))
 }
 
-fn target(store: &Store) -> io::Result<String> {
+pub(super) fn target(store: &Store) -> io::Result<String> {
     let config = config(store)?;
     if membership::execution_hold(store)?.is_some() {
         return Err(io::Error::new(
@@ -179,8 +179,12 @@ async fn with_metadata(response: Response, expected: &Binding, mutation: bool) -
 pub(crate) async fn read(
     permit: ResourceReadPermit,
     authority: Mutation,
-    Json(request): Json<Request>,
+    request: Result<Json<Request>, axum::extract::rejection::JsonRejection>,
 ) -> Response {
+    let request = match decode_request(request) {
+        Ok(request) => request,
+        Err(response) => return *response,
+    };
     if !request.operation.is_read() {
         return reply(StatusCode::BAD_REQUEST, None, "此入口仅支持读取共用设置");
     }
@@ -190,12 +194,33 @@ pub(crate) async fn read(
 pub(crate) async fn write(
     permit: ResourcePermit,
     authority: Mutation,
-    Json(request): Json<Request>,
+    request: Result<Json<Request>, axum::extract::rejection::JsonRejection>,
 ) -> Response {
+    let request = match decode_request(request) {
+        Ok(request) => request,
+        Err(response) => return *response,
+    };
     if request.operation.is_read() || request.binding.is_none() {
         return reply(StatusCode::BAD_REQUEST, None, "保存共用设置需要原读取版本");
     }
     enter(authority, request, operations::Permit::Write(permit)).await
+}
+
+fn decode_request(
+    request: Result<Json<Request>, axum::extract::rejection::JsonRejection>,
+) -> Result<Request, Box<Response>> {
+    request.map(|Json(request)| request).map_err(|problem| {
+        let status = match problem.status() {
+            StatusCode::PAYLOAD_TOO_LARGE => StatusCode::PAYLOAD_TOO_LARGE,
+            StatusCode::UNSUPPORTED_MEDIA_TYPE => StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            _ => StatusCode::BAD_REQUEST,
+        };
+        Box::new(reply(
+            status,
+            Some(json!({"code":"shared_request_invalid","outcome":"not_sent"})),
+            "共用设置请求格式无效",
+        ))
+    })
 }
 
 async fn enter(authority: Mutation, request: Request, permit: operations::Permit) -> Response {
@@ -330,8 +355,12 @@ pub(crate) async fn peer(
     Extension(auth): Extension<Arc<AuthState>>,
     Extension(caller): Extension<peer_call::AuthenticatedNode>,
     #[cfg(test)] test_slots: Option<Extension<super::notify_resources::SharedSlots>>,
-    Json(request): Json<Request>,
+    request: Result<Json<Request>, axum::extract::rejection::JsonRejection>,
 ) -> Response {
+    let request = match decode_request(request) {
+        Ok(request) => request,
+        Err(response) => return *response,
+    };
     let store = auth.runtime().membership.store();
     if crate::notify::openid_sync::MemberGuard::capture(store, &caller.node_id, None).is_err() {
         return forbidden_origin();

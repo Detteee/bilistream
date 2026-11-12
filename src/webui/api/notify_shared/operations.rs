@@ -71,6 +71,7 @@ pub(crate) enum Operation {
     Packs(Empty),
     LearningList(Empty),
     LearningDetail(Identifier),
+    LearningDebug(notify_learning::debug::Read),
     LearningExport(Empty),
     LearningCatalogue(learning::CatalogueQuery),
     LearningEntry(notify_learning_manage::EntryRead),
@@ -93,6 +94,8 @@ pub(crate) enum Operation {
     CharacterAsset(Asset),
     CharacterReferenceUploadStatus(character_api::ReferenceUploadStatus),
     CharacterReferenceRead(crate::notify::llm::characters::assets::Handle),
+    PluginRead(Box<crate::webui::api::notify_plugins::Read>),
+    PluginWrite(crate::webui::api::notify_plugins::Write),
     Config(Config),
     Providers(Box<llm::ProvidersUpdate>),
     Search(Box<llm::SearchUpdate>),
@@ -120,6 +123,7 @@ pub(crate) enum Operation {
     LearningEntryMerge(notify_learning_manage::EntryMerge),
     LearningChangeRevert(notify_learning_manage::ChangeRevert),
     LearningChangeReview(learning::ReviewRequest),
+    LearningDebugDiscard(notify_learning::debug::Discard),
     LearningActivate(Empty),
     PublicationCommit(publication::CommitRequest),
     PublicationExport(packs::export::Request),
@@ -143,6 +147,7 @@ impl Operation {
                 | Self::Packs(_)
                 | Self::LearningList(_)
                 | Self::LearningDetail(_)
+                | Self::LearningDebug(_)
                 | Self::LearningExport(_)
                 | Self::LearningCatalogue(_)
                 | Self::LearningEntry(_)
@@ -164,6 +169,7 @@ impl Operation {
                 | Self::CharacterAsset(_)
                 | Self::CharacterReferenceUploadStatus(_)
                 | Self::CharacterReferenceRead(_)
+                | Self::PluginRead(_)
         )
     }
 }
@@ -267,6 +273,7 @@ pub(super) async fn execute(auth: Mutation, operation: Operation, permit: Permit
         (Operation::Packs(_), Permit::Read(permit)) => llm::list_llm_packs(permit, read_auth).await,
         (Operation::LearningList(_), Permit::Read(permit)) => notify_learning::list(permit, read_auth).await,
         (Operation::LearningDetail(body), Permit::Read(permit)) => notify_learning::detail(permit, read_auth, Path(body.id)).await,
+        (Operation::LearningDebug(body), Permit::Read(permit)) => notify_learning::debug::read(permit, auth, body).await,
         (Operation::LearningCatalogue(body), Permit::Read(permit)) => notify_learning_manage::catalogue(permit, auth, body).await,
         (Operation::LearningEntry(body), Permit::Read(permit)) => notify_learning_manage::entry(permit, auth, body).await,
         (Operation::LearningHistory(body), Permit::Read(permit)) => notify_learning_manage::history(permit, auth, body).await,
@@ -290,6 +297,8 @@ pub(super) async fn execute(auth: Mutation, operation: Operation, permit: Permit
         (Operation::CharacterProfileDeletePreview(body), Permit::Read(permit)) => character_api::delete_preview(permit,auth,body).await,
         (Operation::CharacterReferenceUploadStatus(body), Permit::Read(permit)) => character_api::reference_upload_status(permit,auth,body).await,
         (Operation::CharacterReferenceRead(body), Permit::Read(permit)) => character_api::reference_read(permit,auth,body).await,
+        (Operation::PluginRead(body), Permit::Read(permit)) => crate::webui::api::notify_plugins::read(permit,auth,*body).await,
+        (Operation::PluginWrite(body), Permit::Write(permit)) => crate::webui::api::notify_plugins::write(permit,auth,body).await,
         (Operation::CharacterReferenceUpload(body), Permit::Write(permit)) => character_api::reference_upload(permit,auth,body).await,
         (Operation::PersonaPresets(_), Permit::Read(_permit)) => llm::list_persona_presets().await,
         (Operation::PersonaPreview(body), Permit::Read(_permit)) => llm::preview_persona_preset(Json(body)).await,
@@ -348,6 +357,7 @@ pub(super) async fn execute(auth: Mutation, operation: Operation, permit: Permit
         (Operation::LearningEntryMerge(body), Permit::Write(permit)) => notify_learning_manage::merge(permit, auth, body).await,
         (Operation::LearningChangeRevert(body), Permit::Write(permit)) => notify_learning_manage::revert(permit, auth, body).await,
         (Operation::LearningChangeReview(body), Permit::Write(permit)) => notify_learning_manage::review(permit, auth, body).await,
+        (Operation::LearningDebugDiscard(body), Permit::Write(permit)) => notify_learning::debug::discard(permit, auth, body).await,
         (Operation::LearningActivate(_), Permit::Write(permit)) => notify_learning_manage::activate(permit, auth).await,
         (Operation::PublicationCommit(body), Permit::Write(permit)) => notify_publication::commit_authorized(permit, auth, body).await,
         (Operation::PublicationExport(body), Permit::Write(permit)) => notify_publication::export_shared_authorized(permit, auth, body).await,

@@ -60,7 +60,14 @@ pub(super) fn initialize(conn: &Connection) -> Result<(), Error> {
            meaning TEXT NOT NULL, how_to_reply TEXT NOT NULL DEFAULT '', enabled INTEGER NOT NULL DEFAULT 1,
            hit_count INTEGER NOT NULL DEFAULT 0, last_hit_at INTEGER NOT NULL DEFAULT 0
          );
-         CREATE INDEX IF NOT EXISTS glossary_term_norm ON glossary_entries(term_norm);"
+         CREATE INDEX IF NOT EXISTS glossary_term_norm ON glossary_entries(term_norm);
+         CREATE TABLE IF NOT EXISTS glossary_aliases (
+           entry_id TEXT NOT NULL REFERENCES glossary_entries(id) ON DELETE CASCADE,
+           alias TEXT NOT NULL,
+           alias_norm TEXT NOT NULL,
+           PRIMARY KEY (entry_id, alias_norm)
+         );
+         CREATE INDEX IF NOT EXISTS glossary_alias_norm ON glossary_aliases(alias_norm);"
     ).map_err(Error::Db)?;
     replication::initialize_schema(conn)
 }
@@ -79,7 +86,9 @@ fn validate(draft: &DocDraft) -> Result<Vec<meme::ParsedEntry>, Error> {
         return Err(Error::Empty);
     }
     if draft.kind == DocKind::Glossary {
-        meme::parse_document(&draft.body).map_err(Error::Glossary)
+        meme::parse_glossary(&draft.body)
+            .map(|parsed| parsed.entries)
+            .map_err(Error::Glossary)
     } else {
         Ok(Vec::new())
     }
@@ -419,6 +428,11 @@ fn write_indexed(
         .map_err(Error::Db)?;
     tx.execute("DELETE FROM chunks WHERE doc_id=?1", params![id])
         .map_err(Error::Db)?;
+    tx.execute(
+        "DELETE FROM glossary_aliases WHERE entry_id IN (SELECT id FROM glossary_entries WHERE doc_id=?1)",
+        params![id],
+    )
+    .map_err(Error::Db)?;
     tx.execute("DELETE FROM glossary_entries WHERE doc_id=?1", params![id])
         .map_err(Error::Db)?;
     tx.execute(
@@ -447,7 +461,19 @@ fn write_indexed(
             continue;
         }
         let (hits, last_hit) = counts.get(&norm).copied().unwrap_or_default();
-        tx.execute("INSERT INTO glossary_entries (id,doc_id,source_line,term,term_norm,meaning,how_to_reply,enabled,hit_count,last_hit_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)", params![meme::entry_id(id,&norm),id,entry.line as i64,entry.term,norm,entry.meaning,entry.how_to_reply,i64::from(entry.enabled),hits,last_hit]).map_err(Error::Db)?;
+        let entry_id = meme::entry_id(id, &norm);
+        tx.execute("INSERT INTO glossary_entries (id,doc_id,source_line,term,term_norm,meaning,how_to_reply,enabled,hit_count,last_hit_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)", params![entry_id,id,entry.line as i64,entry.term,norm,entry.meaning,entry.how_to_reply,i64::from(entry.enabled),hits,last_hit]).map_err(Error::Db)?;
+        for alias in &entry.aliases {
+            let alias_norm = meme::normalize_term(alias);
+            if alias_norm.is_empty() || alias_norm == norm {
+                continue;
+            }
+            tx.execute(
+                "INSERT OR IGNORE INTO glossary_aliases (entry_id,alias,alias_norm) VALUES (?1,?2,?3)",
+                params![entry_id, alias, alias_norm],
+            )
+            .map_err(Error::Db)?;
+        }
     }
     replication::record_document(tx, meta, body)
 }
@@ -545,7 +571,7 @@ pub(crate) fn edit_glossary_entry_guarded(
         }
         let same =
             replacement.is_some_and(|entry| meme::same_scope(&entry.scope, &source.meta.scope));
-        if same {
+        let body = if same {
             let entry = replacement.ok_or(Error::NotFound)?;
             lines[line - 1] = meme::entry_line(
                 &entry.term,
@@ -553,13 +579,27 @@ pub(crate) fn edit_glossary_entry_guarded(
                 &entry.how_to_reply,
                 entry.enabled,
             );
+            let mut body = if lines.iter().all(|line| line.trim().is_empty()) {
+                "# 群聊梗词\n".into()
+            } else {
+                lines.join("\n") + "\n"
+            };
+            meme::upsert_with_aliases(
+                &mut body,
+                &entry.term,
+                &entry.meaning,
+                &entry.how_to_reply,
+                entry.enabled,
+                &entry.aliases,
+            )?;
+            body
         } else {
             lines.remove(line - 1);
-        }
-        let body = if lines.iter().all(|line| line.trim().is_empty()) {
-            "# 群聊梗词\n".into()
-        } else {
-            lines.join("\n") + "\n"
+            if lines.iter().all(|line| line.trim().is_empty()) {
+                "# 群聊梗词\n".into()
+            } else {
+                lines.join("\n") + "\n"
+            }
         };
         let draft = DocDraft {
             title: source.meta.title.clone(),

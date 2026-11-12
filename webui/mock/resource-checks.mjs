@@ -34,6 +34,34 @@ export async function checkResourceDetails({base,context,command,evaluate,waitFo
   await page('resources/stickers');
   await evaluate("document.querySelector('[data-sticker-tab=library]').click()");
   await waitFor("document.querySelector('.notify-sticker-image-button')!==null");
+  const beforeCollection=(await writes()).length;
+  assert.equal(await evaluate("document.getElementById('notify-sticker-collection').checkVisibility()"),false);
+  assert.match(await evaluate("document.getElementById('notify-sticker-scope').textContent"),/按节点保存/);
+  const rulesBefore=JSON.stringify((await(await fetch(`${base}/api/notify/llm/stickers`)).json()).data.rules);
+  await evaluate("document.querySelector('[data-sticker-tab=collection]').click()");
+  await waitFor("document.getElementById('notify-sticker-collection').checkVisibility()");
+  await evaluate("document.getElementById('notify-sticker-collect-enabled').checked=true;document.getElementById('notify-sticker-collect-enabled').dispatchEvent(new Event('change',{bubbles:true}))");
+  await input('notify-sticker-collect-budget','9');
+  for(const width of [320,375,768,1440])for(const theme of ['dark','light']){
+    await command('browsingContext.setViewport',{context,viewport:{width,height:1100},devicePixelRatio:1});
+    await evaluate(`document.documentElement.classList.toggle('light-theme',${theme==='light'});document.getElementById('notify-llm-stickers').scrollIntoView({block:'start'})`);
+    assert.equal(await evaluate('document.documentElement.scrollWidth<=innerWidth+1'),true);
+    await capture(join(captureDir,`gallery-collection-${width}-${theme}.png`));
+  }
+  await evaluate("document.querySelector('[data-sticker-tab=library]').click()");
+  assert.equal(await evaluate("document.getElementById('notify-sticker-library').checkVisibility()"),true);
+  assert.equal(await evaluate("document.getElementById('notify-sticker-collection').checkVisibility()"),false);
+  await evaluate("document.querySelector('[data-sticker-tab=collection]').click()");
+  assert.equal(await evaluate("document.getElementById('notify-sticker-collect-budget').value"),'9');
+  assert.equal((await writes()).length,beforeCollection);
+  assert.equal(JSON.stringify((await(await fetch(`${base}/api/notify/llm/stickers`)).json()).data.rules),rulesBefore);
+  await evaluate("document.querySelector('[data-sticker-tab=library]').click()");
+  for(const width of [320,375,768,1440])for(const theme of ['dark','light']){
+    await command('browsingContext.setViewport',{context,viewport:{width,height:1100},devicePixelRatio:1});
+    await evaluate(`document.documentElement.classList.toggle('light-theme',${theme==='light'});document.getElementById('notify-llm-stickers').scrollIntoView({block:'start'})`);
+    assert.equal(await evaluate('document.documentElement.scrollWidth<=innerWidth+1'),true);
+    await capture(join(captureDir,`gallery-library-${width}-${theme}.png`));
+  }
   const beforeGallery=(await writes()).length;
   await evaluate("document.querySelector('.notify-sticker-image-button').click()");
   assert.equal(await evaluate("document.querySelector('.notify-sticker-detail').open"),true);

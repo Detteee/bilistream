@@ -29,6 +29,10 @@ pub(crate) struct ReferenceOption {
     pub character_id: String,
     pub name: String,
     pub variant: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub purpose: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub design: Option<crate::notify::stickers::generated::DesignSource>,
     #[serde(skip)]
     pub source: Source,
 }
@@ -55,6 +59,8 @@ impl Inventory {
             character_id: character.into(),
             name: name.into(),
             variant: variant.into(),
+            purpose: None,
+            design: None,
             source,
         });
     }

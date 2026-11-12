@@ -1068,15 +1068,11 @@ test('面板有配名字的输入框，说明指向人格卡', async () => {
 
 test('notification workspaces retain original fields and separate save scopes', async () => {
   const html = await readFile(new URL('../src/index.html', import.meta.url), 'utf8');
-  assert.match(html, /id="notify-llm-tabs"[^>]*role="tablist"/);
-
+  assert.doesNotMatch(html, /id="notify-llm-tabs"|data-llm-goto=/, 'obsolete six-tab navigation was removed');
   const names = ['overview', 'gate', 'persona', 'memory', 'knowledge', 'channels'];
-  const tabs = names.map(name => html.indexOf(`id="notify-llm-tab-${name}"`));
   const panels = names.map(name => html.indexOf(`id="notify-llm-panel-${name}"`));
-  assert.ok(tabs.every((at, i) => at > 0 && (i === 0 || at > tabs[i - 1])), '页签按顺序排列');
-  assert.ok(panels.every((at, i) => at > 0 && (i === 0 || at > panels[i - 1])), '页签内容按顺序排列');
-  assert.doesNotMatch(html.slice(panels[0] - 200, panels[0] + 200), /\bhidden\b/);
-  for (const at of panels.slice(1)) assert.match(html.slice(at - 10, at + 220), /\bhidden\b/);
+  assert.ok(panels.every((at, i) => at > 0 && (i === 0 || at > panels[i - 1])), 'controller groups retain their fields');
+  for (const name of names) assert.match(html, new RegExp(`id="notify-llm-panel-${name}" data-notify-pages="[^"]+">`), 'workspace visibility uses one navigation owner');
   assert.doesNotMatch(html, /id="notify-llm-tab-(?:chat|judge)"/);
 
   // 每页放它管的东西。

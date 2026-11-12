@@ -8,6 +8,7 @@
 #[cfg(test)]
 pub(crate) mod architecture_tests;
 pub mod authority;
+pub(crate) mod assistant_plugins;
 pub mod bind;
 pub(crate) mod bilibili;
 pub mod bot_profile;

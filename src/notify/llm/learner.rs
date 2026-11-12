@@ -1,4 +1,5 @@
 pub(crate) mod diagnostics;
+mod debug;
 mod extract;
 pub(crate) mod related;
 mod review;
@@ -16,6 +17,12 @@ use crate::notify::config::LlmConfig;
 use crate::storage::Store;
 
 pub(crate) type Current = Arc<dyn Fn() -> bool + Send + Sync>;
+
+const MODEL_INPUT_CHARACTER_LIMIT: u32 = extract::INPUT_CHARACTER_LIMIT;
+const REVIEW_INPUT_CHARACTER_LIMIT: u32 = 4000;
+const WINDOW_INPUT_CHARACTER_LIMIT: u32 =
+    2 * MODEL_INPUT_CHARACTER_LIMIT + REVIEW_INPUT_CHARACTER_LIMIT;
+const MAX_MODEL_ATTEMPTS: u32 = 3;
 
 fn json_response(raw: &str) -> Result<&str, &'static str> {
     if raw.len() > 32 * 1024 {
@@ -75,6 +82,7 @@ struct Session {
     usage: crate::ai_usage::UsageContext,
     runtime_current: Option<Current>,
     identities: Arc<identities::Snapshot>,
+    debug: Arc<std::sync::Mutex<debug::State>>,
 }
 
 impl Session {
@@ -174,7 +182,7 @@ impl Session {
                     learning::AttemptKind::Batch => return false,
                 };
                 let max = if kind == learning::AttemptKind::Model {
-                    3
+                    MAX_MODEL_ATTEMPTS
                 } else {
                     session.max_web_uses
                 };
@@ -255,6 +263,7 @@ pub(crate) async fn run(request: Request<'_>) -> Result<memory::ConsolidationCou
     let result = tokio::time::timeout_at(deadline, execute(request, session.clone()))
         .await
         .unwrap_or(Err("timeout"));
+    debug::finish(&session, result.is_ok()).await;
     finish_usage(&session).await?;
     result
 }
@@ -269,7 +278,7 @@ async fn session(
     let episodes = request.options.episodes;
     let members = request.options.members;
     let knowledge = request.knowledge.fingerprint();
-    let (guard, identities) = tokio::task::spawn_blocking(move || {
+    let (guard, identities, debug_authority) = tokio::task::spawn_blocking(move || {
         let identities = Arc::new(identities::Snapshot::read(&store)?);
         let documents = knowledge::replication::documents_stamp(&store).map_err(|_| "store")?;
         let origin = memory_binding::origin_for_scope(&store, binding.source_scope)
@@ -295,10 +304,14 @@ async fn session(
             link_generation: binding.link_generation,
             retirement_epoch: learning::retirement_epoch(&store).map_err(|_| "store")?,
         };
-        Ok::<_, &'static str>((guard, identities))
+        let debug_authority = matches!(binding.source_scope, memory::Scope::Bilibili(_))
+            .then(|| learning::debug::authority(&store).ok())
+            .flatten();
+        Ok::<_, &'static str>((guard, identities, debug_authority))
     })
     .await
     .map_err(|_| "store")??;
+    let debug = Arc::new(std::sync::Mutex::new(debug::State::new(request, &guard, debug_authority)));
     Ok(Session {
         store: Arc::clone(&request.store),
         guard,
@@ -330,6 +343,7 @@ async fn session(
         },
         runtime_current: None,
         identities,
+        debug,
     })
 }
 
@@ -465,7 +479,10 @@ async fn execute(
         session
             .cache_hits
             .store(batch.usage.cache_hits, Ordering::Relaxed);
-        session.input_chars.store(2400, Ordering::Relaxed);
+        session.input_chars.store(
+            recovered_input_characters(batch.usage.model_attempts),
+            Ordering::Relaxed,
+        );
         *session
             .accounting
             .lock()
@@ -476,7 +493,7 @@ async fn execute(
             &review::topics(&claims),
         )
         .ok_or("topic_busy")?;
-        if batch.usage.model_attempts == 1 {
+        if batch.usage.model_attempts == batch.draft.usage.model_attempts {
             reconcile(
                 &request,
                 &session,
@@ -560,7 +577,15 @@ async fn execute(
         }));
     }
     let prepared = extract::prepare(&request, &session).await?;
-    if prepared.evidence.is_empty() {
+    if prepared.evidence.is_empty()
+        || previous_window.is_none()
+            && prepared.evidence.iter().all(|evidence| {
+                matches!(
+                    evidence.source,
+                    learning::Source::Stream { .. } | learning::Source::Runtime { .. }
+                )
+            })
+    {
         return Ok(memory::ConsolidationCounts::default());
     }
     let topic_keys = if prepared.topics.is_empty() {
@@ -668,6 +693,7 @@ async fn execute(
             return Err("cancelled");
         }
         let result = extract::parse(&raw, &prepared, request.options, &id)?;
+        debug::parsed(&session, result.raw_proposals, result.candidates.len());
         for (reason, count) in &result.diagnostics {
             session.note(*reason, *count);
         }
@@ -703,9 +729,9 @@ async fn execute(
     if claims.is_empty() && query.is_none() {
         return Ok(counts);
     }
-    if existing
-        .as_ref()
-        .is_some_and(|batch| batch.usage_complete || batch.draft.usage.model_attempts > 1)
+    if existing.as_ref().is_some_and(|batch| {
+        batch.usage_complete || batch.usage.model_attempts > batch.draft.usage.model_attempts
+    })
     {
         return Ok(counts);
     }
@@ -734,7 +760,10 @@ async fn execute(
         session
             .cache_hits
             .store(batch.usage.cache_hits, Ordering::Relaxed);
-        session.input_chars.store(2400, Ordering::Relaxed);
+        session.input_chars.store(
+            recovered_input_characters(batch.usage.model_attempts),
+            Ordering::Relaxed,
+        );
         *session
             .accounting
             .lock()
@@ -779,7 +808,10 @@ async fn reconcile(
     comparison: (&[String], Option<&extract::Query>),
 ) -> Result<(), &'static str> {
     let (blocked, gap) = comparison;
-    let remaining = 4000u32.saturating_sub(session.input_chars.load(Ordering::Relaxed)) as usize;
+    let remaining = REVIEW_INPUT_CHARACTER_LIMIT
+        .min(WINDOW_INPUT_CHARACTER_LIMIT.saturating_sub(
+            session.input_chars.load(Ordering::Relaxed),
+        )) as usize;
     review::fit(&mut claims, &mut web, remaining, gap);
     if claims.is_empty() && web.is_empty() {
         return Ok(());
@@ -899,15 +931,27 @@ async fn model(
         items: messages.len() as u32,
     }];
     let chars = extract::message_chars(messages).min(u32::MAX as usize) as u32;
+    let request_limit = if stage == crate::ai_usage::Stage::LocalExtract {
+        MODEL_INPUT_CHARACTER_LIMIT
+    } else {
+        REVIEW_INPUT_CHARACTER_LIMIT
+    };
     let input_chars = Arc::clone(&session.input_chars);
     let admission = session.admission(learning::AttemptKind::Model);
+    let debug_session = session.clone();
+    let capture = stage == crate::ai_usage::Stage::LocalExtract;
     let bounded: complete::AttemptAdmission = Arc::new(move || {
         let input_chars = Arc::clone(&input_chars);
         let admission = Arc::clone(&admission);
+        let debug_session = debug_session.clone();
         Box::pin(async move {
+            if chars > request_limit {
+                return false;
+            }
             if input_chars
                 .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |used| {
-                    (used.saturating_add(chars) <= 4000).then_some(used + chars)
+                    (used.saturating_add(chars) <= WINDOW_INPUT_CHARACTER_LIMIT)
+                        .then_some(used + chars)
                 })
                 .is_err()
             {
@@ -916,6 +960,9 @@ async fn model(
             if !admission().await {
                 input_chars.fetch_sub(chars, Ordering::SeqCst);
                 return false;
+            }
+            if capture {
+                debug::admitted(&debug_session).await;
             }
             true
         })
@@ -927,6 +974,12 @@ async fn model(
         complete::chat_learning(http, routes, messages, &|| session.current(), bounded),
     )
     .await
+}
+
+fn recovered_input_characters(attempts: u32) -> u32 {
+    attempts
+        .min(MAX_MODEL_ATTEMPTS)
+        .saturating_mul(MODEL_INPUT_CHARACTER_LIMIT)
 }
 
 async fn apply(session: &Session, id: &str) -> Result<memory::ConsolidationCounts, &'static str> {

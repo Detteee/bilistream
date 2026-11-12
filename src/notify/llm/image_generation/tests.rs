@@ -96,6 +96,8 @@ fn reference_receipt_freezes_server_profile_variant_and_association() {
             character_id: "role.fixture".into(),
             name: "角色".into(),
             variant: "summer".into(),
+            purpose: None,
+            design: None,
             source: Source::Shared {
                 handle: characters::assets::Handle {
                     entry_id: "association.fixture".into(),

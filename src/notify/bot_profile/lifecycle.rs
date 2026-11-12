@@ -141,6 +141,30 @@ pub(crate) fn route_groups_upgrade_status(store: &Store) -> io::Result<UpgradeSt
     })
 }
 
+pub(crate) fn plugin_upgrade_status(store: &Store) -> io::Result<UpgradeStatus> {
+    let state = learning::lifecycle_state(store).map_err(|error| io::Error::other(error.to_string()))?;
+    let readiness = upgrade_members(store, PLUGIN_SCHEMA);
+    Ok(UpgradeStatus {
+        active: state.as_ref().is_some_and(|state| state.plugins_initialized),
+        supported_profile: SUPPORTED_SCHEMA,
+        active_profile: published_schema(store)?,
+        all_members_ready: state.is_some() && readiness.as_ref().is_ok_and(|members| members.iter().all(|member| member.ready)),
+        members: readiness.unwrap_or_default(),
+    })
+}
+
+pub(crate) fn plugins_ready(store: &Store) -> bool {
+    upgrade_members(store, PLUGIN_SCHEMA).is_ok_and(|members| members.iter().all(|member| member.ready))
+}
+
+pub(super) fn require_plugin_members(tx: &Transaction<'_>) -> io::Result<()> {
+    if upgrade_members_from(&|name| tx.read(name), PLUGIN_SCHEMA).is_ok_and(|members| members.iter().all(|member| member.ready)) {
+        Ok(())
+    } else {
+        Err(write_denied(super::super::Refusal::simple("plugin_members_not_ready", "请先将所有共享节点升级并等待同步完成，再启用插件管理")))
+    }
+}
+
 pub(super) fn require_route_group_members(tx: &Transaction<'_>) -> io::Result<()> {
     if upgrade_members_from(&|name| tx.read(name), ROUTE_GROUP_SCHEMA)
         .is_ok_and(|members| members.iter().all(|member| member.ready))
@@ -326,6 +350,15 @@ mod tests {
                 .unwrap()
                 .all_members_ready
         );
+        assert!(!plugins_ready(&writer.1));
+        let refused = writer.1.transaction(|tx| require_plugin_members(tx)).unwrap_err();
+        assert_eq!(refusal(&refused).unwrap().code(), "plugin_members_not_ready");
+        snapshot.notify_bot_profile_sync_version = Some(PLUGIN_SCHEMA);
+        crate::cluster::cluster_state_write().nodes.insert("ca".into(), snapshot.clone());
+        assert!(plugins_ready(&writer.1));
+        writer.1.transaction(|tx| require_plugin_members(tx)).unwrap();
+        snapshot.notify_bot_profile_sync_version = Some(ROUTE_GROUP_SCHEMA);
+        crate::cluster::cluster_state_write().nodes.insert("ca".into(), snapshot.clone());
         let (mut config, _) = store::load_config(&writer.1).unwrap();
         config.llm.reply_routes = Some(Vec::new());
         let receipt = load(&writer.1).unwrap().unwrap().knowledge_receipt;
@@ -397,7 +430,7 @@ mod tests {
             &|| true,
         )
         .unwrap();
-        assert_eq!(SUPPORTED_SCHEMA, ROUTE_GROUP_SCHEMA);
+        assert_eq!(SUPPORTED_SCHEMA, PLUGIN_SCHEMA);
         assert_eq!(active_schema(store).unwrap(), CHARACTER_SCHEMA);
         assert_eq!(published_schema(store).unwrap(), CHARACTER_SCHEMA);
         assert!(status(store).unwrap().profile_current);

@@ -121,7 +121,7 @@ export function bindStickerManager({doc,state,getView,render,setBusy,reload,noti
   }
   async function exportPack() {
     const skipped=gallery().packs.find(pack=>pack.id===ui.pack)?.export_skipped||0;
-    if(skipped&&!confirm(`导出将跳过 ${skipped} 张仅供指定群使用的图片及其含义。继续导出其余图片？`))return;
+    if(skipped&&!confirm(`导出将跳过 ${skipped} 张限定群、参考专用、由插件管理或单独停用的图片。继续导出其余图片？`))return;
     await run(async()=>{
       const response=await fetchWithWebUiAuth(stickerPackPath(ui.pack,'/export'));
       if(!response.ok || response.headers.get('content-type')?.includes('json')){await readJsonApiResponse(response);throw new Error('导出未完成。');}
@@ -236,6 +236,14 @@ export function bindStickerManager({doc,state,getView,render,setBusy,reload,noti
     finally {setBusy(false);render();}
   }
   const handlers={...bili.handlers,stickerRuleToggle:ruleToggle,stickerRuleMove:ruleMove,stickerReviewSelect:selectReview,stickerMeaningEdit:editMeaning,
+    stickerSetDisabled:(item,disabled)=>{
+      if(!ready()||typeof item.disabled!=='boolean'||item.reference_only||!Number.isSafeInteger(gallery().revision))return;
+      const expected=gallery().revision;
+      return run(async()=>{
+        const data=resultData(await putJson(`${STICKER_PATH}/tags`,{id:item.id,tags:item.tags,disabled,expected_revision:expected},{replayAfterLogin:false}));
+        if(data?.sticker?.id!==item.id||data.sticker.disabled!==disabled||!Number.isSafeInteger(data.revision)||data.revision<=expected)throw new Error('图片使用状态尚未确认，请重新读取图库核对；不会自动重试。');
+      },disabled?'图片已单独停用。':'图片允许作为候选，仍遵守来源插件、素材所属包和群使用规则。');
+    },
     stickerEditTags:item=>{
       if(!ready() || typeof window==='undefined')return;
       const raw=window.prompt(`修改「${item.name}」的标签：最多 4 个，每个最多 8 字，用逗号分隔。`,item.tags.join(', '));

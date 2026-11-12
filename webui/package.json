@@ -6,7 +6,10 @@
   "scripts": {
     "build": "node build.mjs",
     "check": "node build.mjs --check",
-    "test": "node --test tests/*.test.mjs"
+    "test": "node --test tests/*.test.mjs",
+    "test:plugins": "node --test tests/notify-plugins.test.mjs tests/notify-plugin-*.test.mjs",
+    "test:knowledge": "node --test tests/notify-llm-knowledge-*.test.mjs tests/notify-content.test.mjs",
+    "test:learning": "node --test tests/notify-learning*.test.mjs"
   },
   "dependencies": {
     "uplot": "1.6.32"

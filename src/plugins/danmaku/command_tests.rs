@@ -84,6 +84,11 @@ fn query_preserves_the_configured_status_address_on_the_wire() {
     subprocess("query");
 }
 
+#[test]
+fn offline_command_reply_keeps_the_short_error_in_one_danmaku() {
+    subprocess("offline-error");
+}
+
 pub(crate) fn subprocess(mode: &str) {
     let root = std::env::temp_dir().join(format!(
         "bilistream-command-{}",
@@ -534,6 +539,8 @@ async fn command_node_process() {
             server.abort();
         } else if mode == "query" {
             Box::pin(query_status()).await;
+        } else if mode == "offline-error" {
+            Box::pin(offline_error()).await;
         } else if mode == "revocation" {
             Box::pin(revocation()).await;
         } else if mode == "receiver-progress" {
@@ -988,6 +995,67 @@ async fn revocation() {
             assert_eq!(seen.lock().unwrap().len(), 1);
         })
         .await;
+    server.abort();
+}
+
+async fn offline_error() {
+    let store = seed("jp");
+    store
+        .write(
+            "channels.json",
+            json!({"channels":[
+                {"name":"白波らむね","platforms":{"twitch":"ramune"},"aliases":[]}
+            ]}),
+        )
+        .unwrap();
+    store
+        .write(
+            "areas.json",
+            json!({"areas":[
+                {"id":240,"name":"APEX英雄","aliases":["APEX"],"keywords":[]}
+            ]}),
+        )
+        .unwrap();
+    let cfg = load_config().await.unwrap();
+    let account = crate::danmaku_bot::account::snapshot(&cfg)
+        .unwrap()
+        .unwrap();
+    let (url, seen, server) = sender().await;
+    let mut request_cfg = cfg.clone();
+    request_cfg.snapshot = None;
+    let request = crate::danmaku_bot::transport::TestRequest {
+        store,
+        cfg: request_cfg,
+        url,
+    };
+    let (queue, receiver) = commands::channel();
+    commands::enqueue(
+        &queue,
+        &cfg,
+        account,
+        " :%转播%TW%白波らむね%APEX".into(),
+        true,
+        "owner".into(),
+    );
+    drop(queue);
+    TEST_SOURCE_STATUS
+        .scope(
+            SourceStatus::default(),
+            crate::danmaku_bot::transport::TEST_REQUEST
+                .scope(request, Box::pin(commands::run(receiver))),
+        )
+        .await;
+    let messages: Vec<String> = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|body| {
+            let form: std::collections::BTreeMap<String, String> =
+                serde_urlencoded::from_str(body).unwrap();
+            form["msg"].clone()
+        })
+        .collect();
+    assert_eq!(messages, ["错误：白波らむね 未在直播"]);
     server.abort();
 }
 

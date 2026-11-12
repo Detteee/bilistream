@@ -662,4 +662,396 @@ mod tests {
         assert!(text.contains("查询为空"), "{text}");
         assert_eq!(meme_stats::view()["fail"], 1);
     }
+
+
+    #[tokio::test]
+    async fn run_meme_empty_list_vs_malformed_and_clips_long_query() {
+        let _stats = STATS_TEST_LOCK.lock().await;
+        use axum::{
+            extract::Request,
+            http::StatusCode,
+            response::IntoResponse,
+            routing::get,
+            Json, Router,
+        };
+        use std::sync::{Arc, Mutex};
+
+        async fn spawn(
+            mode: &'static str,
+            uris: Arc<Mutex<Vec<String>>>,
+        ) -> std::net::SocketAddr {
+            let app = Router::new().route(
+                "/api/v1/public/memes",
+                get(move |req: Request| {
+                    let uris = Arc::clone(&uris);
+                    async move {
+                        uris.lock().unwrap().push(req.uri().to_string());
+                        match mode {
+                            "empty" => Json(json!({"items": []})).into_response(),
+                            "missing" => Json(json!({"schema_version": 1})).into_response(),
+                            "nonarray" => Json(json!({"items": "nope"})).into_response(),
+                            "http500" => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+                            "badjson" => "not-json".into_response(),
+                            _ => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+                        }
+                    }
+                }),
+            );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                let _ = axum::serve(listener, app).await;
+            });
+            addr
+        }
+
+        crate::install_crypto_provider();
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let long = format!("前缀{}OVERSIZED_TAIL", "x".repeat(40));
+
+        meme_stats::reset_for_tests();
+        let uris = Arc::new(Mutex::new(Vec::new()));
+        let addr = spawn("empty", Arc::clone(&uris)).await;
+        let temp = TempStore::new();
+        let handle = MemeHandle {
+            store: Arc::clone(&temp.1),
+            local_id: Some(1),
+            cnmeme_base: format!("http://{addr}"),
+            sources: knowledge::SourcePlan::default(),
+        };
+        let text = run_meme(&handle, &http, &long).await;
+        assert_eq!(text, "梗表没查到相关条目。");
+        assert_eq!(meme_stats::view()["empty"], 1);
+        assert_eq!(meme_stats::view()["fail"], 0);
+        let captured = uris.lock().unwrap().clone();
+        assert!(!captured.is_empty());
+        assert!(captured.iter().all(|uri| !uri.contains("OVERSIZED_TAIL")));
+        assert!(captured.iter().any(|uri| uri.contains("limit=5")));
+
+        for mode in ["missing", "nonarray", "http500", "badjson"] {
+            meme_stats::reset_for_tests();
+            let uris = Arc::new(Mutex::new(Vec::new()));
+            let addr = spawn(mode, Arc::clone(&uris)).await;
+            let temp = TempStore::new();
+            let handle = MemeHandle {
+                store: Arc::clone(&temp.1),
+                local_id: Some(1),
+                cnmeme_base: format!("http://{addr}"),
+                sources: knowledge::SourcePlan::default(),
+            };
+            let text = run_meme(&handle, &http, "绝绝子").await;
+            assert!(
+                text.contains("暂时查不了"),
+                "mode {mode} expected fail text, got {text}"
+            );
+            assert_eq!(meme_stats::view()["fail"], 1, "mode {mode}");
+            assert_eq!(meme_stats::view()["empty"], 0, "mode {mode}");
+        }
+
+        meme_stats::reset_for_tests();
+        let uris = Arc::new(Mutex::new(Vec::new()));
+        let addr = spawn("http500", Arc::clone(&uris)).await;
+        let temp = TempStore::new();
+        meme::create(
+            &temp.1,
+            "yyds",
+            "永远的神",
+            "附和夸一句",
+            knowledge::Scope::all(),
+            true,
+        )
+        .unwrap();
+        let handle = MemeHandle {
+            store: Arc::clone(&temp.1),
+            local_id: Some(1),
+            cnmeme_base: format!("http://{addr}"),
+            sources: knowledge::SourcePlan::default(),
+        };
+        let text = run_meme(&handle, &http, "yyds").await;
+        assert!(text.contains("不是指令"), "{text}");
+        assert!(text.contains("永远的神") || text.contains("yyds"), "{text}");
+        assert!(!text.contains("公网梗 wiki"), "{text}");
+        assert!(uris.lock().unwrap().is_empty(), "local hit must not call HTTP");
+        assert_eq!(meme_stats::view()["ok"], 1);
+        assert_eq!(meme_stats::view()["fail"], 0);
+    }
+
+
+    fn glossary(
+        store: &Arc<Store>,
+        name: &str,
+        body: String,
+        scope: knowledge::Scope,
+    ) -> knowledge::DocMeta {
+        knowledge::create_document(
+            store,
+            knowledge::DocDraft {
+                title: name.into(),
+                filename: format!("{name}.md"),
+                body,
+                scope,
+                kind: knowledge::DocKind::Glossary,
+            },
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn run_meme_http_count_matches_enabled_hit_and_local_miss_policy() {
+        let _stats = STATS_TEST_LOCK.lock().await;
+        use axum::{extract::Request, routing::get, Json, Router};
+        use crate::notify::config::{KnowledgeReply, KnowledgeSource, LlmConfig};
+        use std::collections::BTreeMap;
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc, Mutex,
+        };
+
+        meme_stats::reset_for_tests();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let counter = Arc::clone(&calls);
+        let captured = Arc::clone(&seen);
+        let app = Router::new().route(
+            "/api/v1/public/memes",
+            get(move |_req: Request| {
+                let counter = Arc::clone(&counter);
+                let captured = Arc::clone(&captured);
+                async move {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    captured.lock().unwrap().push(_req.uri().to_string());
+                    Json(json!({"items": []}))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        crate::install_crypto_provider();
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let base = format!("http://{addr}");
+
+        async fn run(
+            store: &Arc<Store>,
+            sources: knowledge::SourcePlan,
+            local_id: Option<u32>,
+            query: &str,
+            http: &reqwest::Client,
+            base: &str,
+        ) -> String {
+            let handle = MemeHandle {
+                store: Arc::clone(store),
+                local_id,
+                cnmeme_base: base.to_string(),
+                sources,
+            };
+            run_meme(&handle, http, query).await
+        }
+        let reset = || {
+            calls.store(0, Ordering::SeqCst);
+            seen.lock().unwrap().clear();
+            meme_stats::reset_for_tests();
+        };
+
+        // Enabled local hit skips HTTP.
+        reset();
+        let temp = TempStore::new();
+        glossary(
+            &temp.1,
+            "启用本地",
+            "月桥 = 本群用法\n".into(),
+            knowledge::Scope::local_ids(vec![7]),
+        );
+        let text = run(&temp.1, knowledge::SourcePlan::default(), Some(7), "月桥", &http, &base).await;
+        assert!(text.contains("本群用法"), "{text}");
+        assert!(!text.contains("公网梗 wiki"), "{text}");
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        // True local miss may call public read.
+        reset();
+        let temp = TempStore::new();
+        let text = run(&temp.1, knowledge::SourcePlan::default(), Some(7), "月桥", &http, &base).await;
+        assert_eq!(text, "梗表没查到相关条目。");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // Visible granted disabled local suppresses the in-glossary global synonym,
+        // but a resulting local miss may still call public read (authority line 120).
+        reset();
+        let temp = TempStore::new();
+        glossary(
+            &temp.1,
+            "本群停用",
+            format!(
+                "# 本群停用\n{}\n# 停用：月桥（别名 夜桥） = 不该泄漏的释义\n",
+                "<!-- bilistream:glossary-aliases:v1 -->"
+            ),
+            knowledge::Scope::local_ids(vec![7]),
+        );
+        glossary(
+            &temp.1,
+            "公共词库",
+            "月桥 = 公共词典里的用法\n".into(),
+            knowledge::Scope::all(),
+        );
+        let text = run(&temp.1, knowledge::SourcePlan::default(), Some(7), "月桥", &http, &base).await;
+        assert_eq!(text, "梗表没查到相关条目。");
+        assert!(!text.contains("不该泄漏"), "{text}");
+        assert!(!text.contains("公共词典"), "{text}");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        reset();
+        let text = run(&temp.1, knowledge::SourcePlan::default(), Some(7), "夜桥", &http, &base).await;
+        assert_eq!(text, "梗表没查到相关条目。");
+        assert!(!text.contains("不该泄漏"), "{text}");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // Disabled All is not a tombstone: the enabled global remains a local hit, so no HTTP.
+        reset();
+        let temp = TempStore::new();
+        glossary(
+            &temp.1,
+            "全局停用",
+            "# 停用：星河 = 全局停用词\n".into(),
+            knowledge::Scope::all(),
+        );
+        glossary(
+            &temp.1,
+            "全局仍可用",
+            "星河 = 仍然可见的公共释义\n".into(),
+            knowledge::Scope::all(),
+        );
+        let text = run(&temp.1, knowledge::SourcePlan::default(), Some(7), "星河", &http, &base).await;
+        assert!(text.contains("仍然可见"), "{text}");
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        // Foreign disabled local does not hide this room's global, and does not itself
+        // invent a public-fallback block.
+        reset();
+        let temp = TempStore::new();
+        glossary(
+            &temp.1,
+            "外群停用",
+            "# 停用：哈基米 = 外群停用\n".into(),
+            knowledge::Scope::local_ids(vec![8]),
+        );
+        glossary(
+            &temp.1,
+            "公共哈基米",
+            "哈基米 = 对7群仍可见\n".into(),
+            knowledge::Scope::all(),
+        );
+        let text = run(&temp.1, knowledge::SourcePlan::default(), Some(7), "哈基米", &http, &base).await;
+        assert!(text.contains("对7群仍可见"), "{text}");
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        // Reply-Off disabled local is not a tombstone.
+        reset();
+        let temp = TempStore::new();
+        let off = glossary(
+            &temp.1,
+            "关闭停用",
+            "# 停用：月桥 = 关闭来源\n".into(),
+            knowledge::Scope::local_ids(vec![7]),
+        );
+        glossary(
+            &temp.1,
+            "公共说明",
+            "月桥 = 可供公开使用的解释\n".into(),
+            knowledge::Scope::all(),
+        );
+        let sources = knowledge::SourcePlan::of(&LlmConfig {
+            knowledge_sources: Some(BTreeMap::from([(
+                off.id,
+                KnowledgeSource {
+                    reply: KnowledgeReply::Off,
+                    caption: false,
+                },
+            )])),
+            ..Default::default()
+        });
+        let text = run(&temp.1, sources, Some(7), "月桥", &http, &base).await;
+        assert!(text.contains("公开使用"), "{text}");
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        // Ungranted Bilibili disabled local does not suppress a granted public row
+        // and does not call HTTP for that local hit.
+        reset();
+        let temp = TempStore::new();
+        let public = glossary(
+            &temp.1,
+            "公共说明",
+            "月桥 = 可供公开使用的解释\n".into(),
+            knowledge::Scope::all(),
+        );
+        let _private = glossary(
+            &temp.1,
+            "未授权停用",
+            format!(
+                "# 未授权\n{}\n# 停用：月桥（别名 夜桥） = 不该泄漏\n",
+                "<!-- bilistream:glossary-aliases:v1 -->"
+            ),
+            knowledge::Scope::local_ids(vec![7]),
+        );
+        let granted = knowledge::SourcePlan::for_bilibili(
+            &LlmConfig::default(),
+            BTreeMap::from([(public.id, KnowledgeSource::default())]),
+        );
+        let text = run(&temp.1, granted, Some(7), "月桥", &http, &base).await;
+        assert!(text.contains("公开使用"), "{text}");
+        assert!(!text.contains("不该泄漏"), "{text}");
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+
+
+    #[tokio::test]
+    async fn run_meme_local_io_error_does_not_call_cnmeme() {
+        let _stats = STATS_TEST_LOCK.lock().await;
+        use axum::{routing::get, Json, Router};
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+
+        meme_stats::reset_for_tests();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&calls);
+        let app = Router::new().route(
+            "/api/v1/public/memes",
+            get(move || {
+                let counter = Arc::clone(&counter);
+                async move {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    Json(json!({"items": [{"title": "月桥", "summary": "不该在本地失败后出现"}]}))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        crate::install_crypto_provider();
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let temp = TempStore::new();
+        let db = temp.1.data_dir().join("notify-knowledge.sqlite");
+        if db.exists() {
+            let _ = std::fs::remove_file(db.with_extension("sqlite-wal"));
+            let _ = std::fs::remove_file(db.with_extension("sqlite-shm"));
+            std::fs::remove_file(&db).unwrap();
+        }
+        std::fs::create_dir(&db).unwrap();
+        let handle = MemeHandle {
+            store: Arc::clone(&temp.1),
+            local_id: Some(7),
+            cnmeme_base: format!("http://{addr}"),
+            sources: knowledge::SourcePlan::default(),
+        };
+        let text = run_meme(&handle, &http, "月桥").await;
+        assert_eq!(text, "梗表暂时读不了（meme_io）");
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "local IO error must not call HTTP");
+        assert_eq!(meme_stats::view()["fail"], 1);
+        assert_eq!(meme_stats::view()["ok"], 0);
+        assert_eq!(meme_stats::view()["empty"], 0);
+    }
 }

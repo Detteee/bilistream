@@ -1,0 +1,36 @@
+{
+  "id": "bluedafeiyu",
+  "kind": "bluedafeiyu_archive_v1",
+  "base_url": "https://xn--pssy23gqgbz2d718b.com/",
+  "catalogue_url": "https://xn--pssy23gqgbz2d718b.com/archive-data.json",
+  "allowed_media_origins": [
+    "https://xn--pssy23gqgbz2d718b.com",
+    "https://raw.githubusercontent.com"
+  ],
+  "character_mappings": [
+    {"source_character_id": "deepseek", "character_id": "deepseek.whale", "work_slugs": []},
+    {"source_character_id": "claude", "character_id": "claude.book", "work_slugs": []},
+    {"source_character_id": "gpt", "character_id": "gpt.dragon", "work_slugs": []},
+    {"source_character_id": "gemini", "character_id": "gemini.cat", "work_slugs": []},
+    {"source_character_id": "grok", "character_id": "grok.girl", "work_slugs": []},
+    {"source_character_id": "kimi", "character_id": "kimi.girl", "work_slugs": []},
+    {"source_character_id": "glm", "character_id": "glm.fox", "work_slugs": []},
+    {"source_character_id": "qwen", "character_id": "qwen.girl", "work_slugs": []},
+    {"source_character_id": "doubao", "character_id": "doubao.girl", "work_slugs": []},
+    {"source_character_id": "minimax", "character_id": "minimax.girl", "work_slugs": []},
+    {"source_character_id": "mistral", "character_id": "mistral.girl", "work_slugs": []},
+    {"source_character_id": "mimo", "character_id": "mimo.girl", "work_slugs": []},
+    {"source_character_id": "stepfun", "character_id": "stepfun.girl", "work_slugs": []},
+    {"source_character_id": "llama", "character_id": "llama.girl", "work_slugs": []},
+    {"source_character_id": "perplexity", "character_id": "perplexity.girl", "work_slugs": []},
+    {"source_character_id": "rwkv", "character_id": "rwkv.girl", "work_slugs": []},
+    {"source_character_id": "hunyuan", "character_id": "hunyuan.girl", "work_slugs": []},
+    {"source_character_id": "novelai", "character_id": "novelai.girl", "work_slugs": []},
+    {"source_character_id": "huggingface", "character_id": "huggingface.girl", "work_slugs": []},
+    {"source_character_id": "zcode", "character_id": "zcode.girl", "work_slugs": []},
+    {"source_character_id": "opencode", "character_id": "opencode.girl", "work_slugs": []},
+    {"source_character_id": "git", "character_id": "git.github", "work_slugs": ["git202610170001"]},
+    {"source_character_id": "git", "character_id": "git.gitlab", "work_slugs": ["git202610170002"]},
+    {"source_character_id": "git", "character_id": "git.gitee", "work_slugs": ["git202610170003"]}
+  ]
+}

@@ -211,6 +211,9 @@ fn entry_view(store: &crate::storage::Store, detail: learning::EntryDetail) -> s
         crate::notify::llm::identities::configured_for_topic(store, &detail.entry.value.topic);
     let mut data = json!(&detail);
     data["member_display"] = json!(view::Presentation::new(store).member(&detail.entry.value.audience));
+    data["debug_batch_id"] = json!(learning::batch(store, &detail.entry.batch_id)
+        .ok()
+        .and_then(|batch| batch.draft.usage_batch_id));
     data["configured_identities"] = identities.unwrap_or(serde_json::Value::Null);
     data["management_binding"] = json!(binding);
     if binding.is_none() {

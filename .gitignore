@@ -26,6 +26,8 @@ youtube_quota.json
 !/docs/public-status.md
 !/docs/websub-tunnel.md
 !/docs/youtube-discovery.md
+!/plugin-packs/*/README.md
+/plugin-packs/**/__pycache__/
 /.trellis/
 /docs/research/
 

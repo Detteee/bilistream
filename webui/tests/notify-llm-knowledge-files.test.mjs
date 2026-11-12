@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { knowledgeSourceRules, knowledgeSourceRows, sourceUsage, knowledgeDraft, knowledgeDraftBody,
   knowledgeDraftFromResponse, knowledgeDraftDirty, knowledgeDraftProblem, sourceMapsMatch,
   knowledgeDownloadPath } from '../src/js/notify-llm-knowledge-view.js';
+import { llmView, llmPatch, llmPatchMatches } from '../src/js/notify-llm-view.js';
 
 test('old pack/doc preferences become independent per-source reply and caption rules',()=>{
   const view={packs:[{id:'p1',title:'包一'},{id:'p2',title:'包二'}],knowledge:[{id:'uploaded',source_pack:'',kind:'document'},{id:'imported',source_pack:'p2',kind:'document'}],
@@ -13,6 +14,32 @@ test('old pack/doc preferences become independent per-source reply and caption r
   assert.deepEqual(rules.uploaded,{reply:'always',caption:false});
   assert.deepEqual(sourceUsage(rules,'imported','p2'),{reply:'off',caption:true});
   assert.equal(rules['pack:missing-pack'].reply,'always');assert.equal(rules['missing-doc'].caption,true);
+});
+
+test('current stored preferences remain readable and save through the source editor', () => {
+  const config = { knowledge_prefer_packs: [' p1 ', 'p1'], caption_prefer_packs: ['p2'],
+    knowledge_prefer_docs: ['uploaded'], caption_prefer_docs: ['missing-doc'], knowledge_sources: null };
+  const view = llmView({ revision: 7, config: { llm: config }, llm: {
+    packs: { packs: [{ id: 'p1' }, { id: 'p2' }] }, knowledge: [
+      { id: 'uploaded', filename: '说明.md' }, { id: 'imported', source_pack: 'p2' },
+    ],
+  } });
+  assert.deepEqual(view.knowledgePreferPacks, ['p1']);
+  const rules = knowledgeSourceRules(view);
+  const patch = llmPatch({ knowledgeSources: rules });
+  const saved = { ...patch, knowledge_prefer_packs: [], caption_prefer_packs: [],
+    knowledge_prefer_docs: [], caption_prefer_docs: [] };
+  assert.equal(llmPatchMatches(patch, saved), true);
+  for (const field of Object.keys(config).filter(key => key.endsWith('_packs') || key.endsWith('_docs'))) {
+    assert.equal(Object.hasOwn(patch, field), false);
+    assert.deepEqual(saved[field], []);
+  }
+  assert.deepEqual(sourceUsage(rules, 'imported', 'p2'), { reply: 'off', caption: true });
+  const reloaded = llmView({ revision: 8, config: { llm: saved } });
+  assert.deepEqual(knowledgeSourceRules(reloaded), rules);
+  assert.deepEqual(knowledgeSourceRules({ ...view, knowledgeSources: {} }), {});
+  const changed = { ...rules, uploaded: { reply: 'off', caption: true } };
+  assert.equal(llmPatchMatches(llmPatch({ knowledgeSources: changed }), saved), false);
 });
 
 test('source rows distinguish a pack rule, inherited file and explicit file override',()=>{

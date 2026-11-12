@@ -26,7 +26,8 @@ node and saving node to a version supporting this feature.
 
 ### Reply and image routes
 
-In **模型与判定**, configure separate ordered groups for replies and image planning.
+Configure reply routes in **模型与判定** and image-planning routes in
+**共用资源 → 插件与角色资料 → 图片生成**.
 Each group accepts up to eight saved provider/model pairs. Move rows to set priority;
 eligible failures advance to the next row and success stops the sequence. Missing
 keys or deleted models remain visible as unavailable. An empty reply group stops
@@ -60,6 +61,58 @@ The saving node retains up to eight generation records per group and 64 overall
 within the 24-hour window, with at most 32 MiB of image data. At capacity it reports
 that the record cannot be saved and makes no planner or image-model request.
 This storage limit is independent of the hourly quota.
+
+### Plugins and editable character designs
+
+Open **通知 → 共用资源 → 插件与角色资料**, then choose
+**已安装 / 已保存作品 / 添加插件** for the task. Installed cards offer direct enable/disable actions;
+opening configuration or content replaces the list, and returning preserves filters,
+appearance drafts and artwork selections. The page shows the current saving node,
+publication state and member readiness. Initializing plugin management preserves
+existing image settings and activation; cluster members must be upgraded and
+synchronized first. Image generation is supplied with the program and needs no
+download. Its activation and settings save independently; disabling stops new and
+in-flight work, while resetting settings preserves quota usage and generation records.
+
+The optional **蓝色大肥鱼角色资料** ZIP provides24 concrete character candidates and
+the complete public artwork catalogue. Choose **查看内容**, then switch between
+**角色资料 / 作品库 / 当前外观草稿**. Search/filter by character, type, author or keyword
+and select across pages. Browsing, saving artworks, adopting profiles, authorizing
+references and importing stickers are separate actions. **已保存作品** stores artwork
+metadata; original images need a separate Gallery import or reference binding.
+Its empty state offers **浏览来源作品** to return to the catalogue.
+
+To use an artwork in chat, select it in the catalogue or **已保存作品**, choose
+**导入到表情图库**, select the displayed saving node's pack and category, then choose
+**确认导入到表情图库**. If no destination exists, use its management link to create a
+pack and category on that node, then **重新读取目标**. The source must remain installed
+and enabled; unavailable imports show the specific reason. Afterwards, save chat
+pack selection under that node's **图库与素材 → 使用规则**. The Gallery shortcut starts
+with DeepSeek memes and allows other characters.
+
+Plugin, appearance and saved-artwork metadata synchronize between members. Gallery
+packs, image files and usage rules belong to each node. Import destinations come
+from the current saving node; a pack created on another node does not automatically
+become an import target. A replacement writer reports missing material and offers
+explicit recovery. **图库 / 待审图片 / 资源广场 / 使用规则 / 自动收集 / B站房间表情**
+separate Gallery tasks. Switching the browsing pack leaves chat usage rules intact;
+automatic collection settings save with common AI settings.
+
+The appearance editor supports versions, an independent default, full descriptions
+and ordered reference purposes. Bind images from artworks, Gallery or uploads.
+Adding a reference from **已保存作品** returns to the existing appearance draft;
+**保存外观版本** commits it separately. Generation preserves the saved description
+and combines it with the current scene, action and layout. An identity turnaround reference does not request three adjacent
+figures; an explicit turnaround request does. Preview the combined text before
+saving or generating.
+
+Disabling a source stops its managed roles, references and stickers. Uninstall
+offers per-item keep-as-independent or deletion with dependency details; source
+updates do not overwrite user edits. Kept artworks remain under **已保存作品**.
+Unknown imports use the original result lookup: committed metadata with missing
+local images can be recovered explicitly; an uncommitted staged image can be
+cancelled. There is no fabricated default public marketplace URL. Import a ZIP or
+use a real HTTPS package/index address; see the [optional package guide](../plugin-packs/bluedafeiyu-characters/README.md).
 
 ## Learning, memory and knowledge documents
 

@@ -1,4 +1,5 @@
 mod storage;
+pub(crate) use storage::debug;
 #[cfg(test)]
 mod tests;
 
@@ -21,14 +22,15 @@ pub(crate) use storage::lifecycle::{
     publication_origin_in, publications_in, remove_publication_in, retirement_epoch,
     save_publication_in, validate_audit, validate_lifecycle_transition, ClearReceipt, EditRequest,
     LifecycleState, OperationKey, OperationReceipt, OperationResult, RetiredEntry, EntryVersion,
-    initialize_characters_in,
+    initialize_characters_in, initialize_plugins_in,
 };
 pub(crate) use storage::record_usage;
 pub(crate) use storage::retirement::{
     delete_entries, delete_preview, merge_entries, DeleteRequest, MergeRequest, Target, retire_character_in,
 };
 pub(crate) use storage::{
-    apply_deletion, clear_head, compact_guarded, context_stamp, domain_entries, evidence,
+    apply_deletion, clear_head, compact_guarded, context_stamp,
+    context_stamp_without_character_inventory, domain_entries, evidence,
     filter_current_sources, memory_entries, revert_fields_guarded, source_leaves,
     validate_clear_heads, validate_deletion, RevertField,
 };
@@ -44,6 +46,7 @@ pub(crate) use storage::{
     commit, freeze, list, reject_source, reserve_attempt, revert, revoke_domain, update,
 };
 pub(crate) use storage::{initialize, restore, validate_replica};
+pub(crate) use storage::{plugin_record_in, plugin_records_in, plugin_sources_in, save_plugin_in, remove_plugin_sources_in};
 
 pub(crate) const MAX_ENTRIES: usize = 4096;
 pub(crate) const MAX_CONTENT_BYTES: usize = 8 * 1024 * 1024;

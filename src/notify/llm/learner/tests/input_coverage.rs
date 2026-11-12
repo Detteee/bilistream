@@ -237,7 +237,7 @@ async fn replay(
         result.batch.usage.processed,
         result.batch.usage.lost,
     );
-    assert!(wire_chars <= 2400);
+    assert!(wire_chars <= extract::INPUT_CHARACTER_LIMIT as usize);
     assert_eq!(result.stages[2].name, "fitted");
     assert_eq!(result.payload, result.stages[2].payload);
     assert_eq!(result.batch.usage.processed, processed as u32);
@@ -353,7 +353,7 @@ fn assert_no_fitting_message_omitted(result: &Replay) {
             .insert(0, source.clone());
         let witness_chars = system_chars + witness.to_string().chars().count();
         assert!(
-            witness_chars > 2400,
+            witness_chars > extract::INPUT_CHARACTER_LIMIT as usize,
             "omitted {} fits unchanged comparisons, sources and instructions: {witness_chars} chars; processed={}",
             source["id"],
             result.batch.usage.processed
@@ -504,17 +504,26 @@ async fn mixed_linked_bili_window_counts_original_humans_separately_from_metadat
     );
     assert_eq!(result.stages[0].prepared.evidence.len(), 25);
     assert_eq!(
+        result.stages[0]
+            .prepared
+            .evidence
+            .iter()
+            .filter(|source| matches!(source.source, learning::Source::Stream { .. }))
+            .count(),
+        1
+    );
+    assert_eq!(
         result.payload["evidence"]
             .as_array()
             .unwrap()
             .iter()
             .filter(|source| source["source"] == "stream")
             .count(),
-        1
+        0
     );
     assert_eq!(
         result.batch.draft.evidence.len(),
-        result.batch.usage.processed as usize + 1
+        result.batch.usage.processed as usize
     );
     let text = result.wire.to_string();
     for private in [
@@ -613,7 +622,17 @@ async fn older_short_sources_fit_without_displacing_prior_for_an_oversized_sourc
     captured.log[2].text = format!("testgame {}", "这次限定仅在周末生效。".repeat(30));
     let result = replay(&temp, &config, &binding, &captured, Vec::new()).await;
     assert_eq!(result.payload["prior"], result.stages[0].payload["prior"]);
-    let sources = result.payload["evidence"].as_array().unwrap();
+    let options = memory::ConsolidationOptions {
+        episodes: true,
+        members: true,
+        policy: config.memory.clone(),
+    };
+    let mut baseline = result.stages[1].prepared.clone();
+    extract::fit(&mut baseline, &options, 2400);
+    let baseline_messages = extract::messages(&baseline, &options);
+    let baseline_payload: Value =
+        serde_json::from_str(&baseline_messages[1].content).unwrap();
+    let sources = baseline_payload["evidence"].as_array().unwrap();
     assert_eq!(
         sources
             .iter()
@@ -627,16 +646,12 @@ async fn older_short_sources_fit_without_displacing_prior_for_an_oversized_sourc
         .iter()
         .find(|source| source["id"] == "e3")
         .unwrap();
-    let mut witness = result.payload.clone();
+    let mut witness = baseline_payload;
     witness["evidence"]
         .as_array_mut()
         .unwrap()
         .insert(2, oversized.clone());
-    let system_chars = result.wire["messages"][0]["content"]
-        .as_str()
-        .unwrap()
-        .chars()
-        .count();
+    let system_chars = baseline_messages[0].content.chars().count();
     assert!(system_chars + witness.to_string().chars().count() > 2400);
     witness["prior"] = json!([]);
     assert!(system_chars + witness.to_string().chars().count() <= 2400);
@@ -802,7 +817,7 @@ async fn extreme_fit_keeps_identity_groups_whole_and_refuses_removed_references(
     for source in &boundary.evidence {
         assert!(result.stages[2].prepared.evidence.contains(source));
     }
-    for budget in [0, 1, 1000, 1300, 1800, 2400] {
+    for budget in [0, 1, 1000, 1300, 1800, 2400, extract::INPUT_CHARACTER_LIMIT as usize] {
         let mut prepared = result.stages[1].prepared.clone();
         extract::fit(&mut prepared, &options, budget);
         let messages = extract::messages(&prepared, &options);

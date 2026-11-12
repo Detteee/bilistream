@@ -408,6 +408,10 @@ fn prepare<R: Read + Seek>(
             understanding: None,
             generated: None,
             reference_only: false,
+            disabled: false,
+            state_revision: 0,
+            plugin_owner: None,
+            source_url: None,
         });
         checked.insert(*index);
         blobs.push(PreparedBlob {
@@ -608,7 +612,7 @@ fn export_pack_limited(store: &Store, id: &str, max_bytes: usize) -> Result<Vec<
     for item in lib
         .items
         .iter()
-        .filter(|item| item.pack_id == id && !item.reference_only && item.understanding.is_none() && item.generated.is_none())
+        .filter(|item| item.pack_id == id && !item.reference_only && !item.disabled && item.understanding.is_none() && item.generated.is_none() && item.plugin_owner.is_none())
     {
         zip.start_file(
             format!(

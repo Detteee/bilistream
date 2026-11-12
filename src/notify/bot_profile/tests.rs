@@ -486,7 +486,9 @@ fn legacy_copies_are_refused_and_legacy_pull_cannot_receive_current_schema() {
     assert!(!pull_sends_bot_profile(false, Some("4"), SUPPORTED_SCHEMA));
     assert!(pull_sends_bot_profile(false, Some("5"), CHARACTER_SCHEMA));
     assert!(!pull_sends_bot_profile(false, Some("5"), SUPPORTED_SCHEMA));
-    assert!(pull_sends_bot_profile(false, Some("6"), SUPPORTED_SCHEMA));
+    assert!(pull_sends_bot_profile(false, Some("6"), ROUTE_GROUP_SCHEMA));
+    assert!(!pull_sends_bot_profile(false, Some("6"), PLUGIN_SCHEMA));
+    assert!(pull_sends_bot_profile(false, Some("7"), SUPPORTED_SCHEMA));
     let legacy = crate::notify::openid_sync::serve_pull(
         &source.1,
         "peer",

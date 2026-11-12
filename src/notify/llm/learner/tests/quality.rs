@@ -77,7 +77,7 @@ async fn long_curated_document_reaches_wire_and_covered_has_no_entry_or_search()
             .iter()
             .map(|row| row["content"].as_str().unwrap().chars().count())
             .sum::<usize>()
-            <= 2400
+            <= extract::INPUT_CHARACTER_LIMIT as usize
     );
     assert_eq!(
         knowledge::get_document(&temp.1, &meta.id).unwrap().body,

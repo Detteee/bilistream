@@ -371,7 +371,7 @@ test('glossary editing is wired through the knowledge file editor', () => {
   assert.equal(html.includes('id="notify-llm-meme-term"'), false);
   assert.equal(html.includes('id="notify-llm-meme-list"'), false);
   assert.ok(html.includes('value="glossary"'));
-  assert.ok(html.includes('data-llm-tab="knowledge"'));
+  assert.ok(html.includes('data-notify-page-link="resources/knowledge"'));
 });
 
 test('bulk paste preserves original line numbers and reports partial import results', () => {

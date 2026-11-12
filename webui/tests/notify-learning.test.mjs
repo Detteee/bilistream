@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 globalThis.document ??= { addEventListener() {} };
-const { changeDiff, filterChanges, createReviewState, createLearningReview, audienceLabel, changeText, expressionSample, batchView, batchLine, batchUsageTarget, learningDiagnosticLine, LEARNING_STATUS } = await import('../src/js/notify-llm-learning.js');
+const { changeDiff, filterChanges, createReviewState, createLearningReview, audienceLabel, changeText, expressionSample, batchView, batchLine, batchUsageTarget, batchDebugContext, agreedBatchDebugContext, learningDiagnosticLine, LEARNING_STATUS } = await import('../src/js/notify-llm-learning.js');
 const { normalizeLearning, learningProblem, llmPatch, llmPatchMatches, memoryRows } = await import('../src/js/notify-llm-view.js');
 import { createBiliDraft, policyMode, memoryLinkLine, biliMemoryRows } from '../src/js/notify-bili-state.js';
 const {historyChange,learningGroups,learningRowView,learningStateLine} = await import('../src/js/notify-learning-view.js');
@@ -293,7 +293,7 @@ test('read-only learning review can open canonical usage without writes', async 
   const content=ids.get('notify-learning-batches').children;
   const rows=content[0].children;
   const descendants=element=>element.children.flatMap(child=>[child,...descendants(child)]);
-  const buttons=descendants(content[0]).filter(child=>child.tagName==='button');
+  const buttons=descendants(content[0]).filter(child=>child.tagName==='button'&&child.dataset.learningUsage);
   assert.equal(buttons.length,3);
   assert.equal(buttons[0].disabled,undefined);
   buttons[0].click();buttons[1].click();
@@ -306,6 +306,29 @@ test('read-only learning review can open canonical usage without writes', async 
   assert.equal(descendants(rows[2]).some(child=>child.tagName==='button'),false);
   assert.ok(rows[3].children.some(child=>/仅查看最近 730 天/.test(child.textContent)));
   assert.match(content[1].textContent,/多个入口不会重复计数/);
+});
+
+test('zero-result batches and explicitly correlated changes offer a lazy debug disclosure without guessing IDs',async()=>{
+  const calls=[];
+  const env=reviewHarness(async(operation,payload)=>{
+    calls.push({operation,payload});
+    if(operation==='learning_list')return ok({changes:[change()],batches:[{id:'local',usage_batch_id:'canonical_debug',at:1,usage_complete:true,usage:{model_attempts:1,processed:1},results:[]},{id:'legacy',usage_batch_id:null,at:1,results:[]}]});
+    if(operation==='learning_detail')return ok({...detail(),debug_batch_id:'canonical_debug'});
+    return ok({id:payload.id,availability:'not_recorded',server_node:'ny'});
+  });
+  await env.controller.refresh();
+  const rows=env.get('batches').children[0].children;
+  const input=rows[0].children.find(node=>node.dataset.learningDebug==='canonical_debug');
+  assert.ok(input);assert.equal(rows[1].children.some(node=>node.dataset.learningDebug),false);
+  assert.equal(calls.some(call=>call.operation==='learning_debug'),false);
+  await env.controller.open('first');
+  assert.ok(env.get('detail').children.some(node=>node.dataset.learningDebug==='canonical_debug'));
+  assert.equal(calls.some(call=>call.operation==='learning_debug'),false);
+  input.open=true;await input.listeners.toggle();
+  assert.deepEqual(calls.at(-1),{operation:'learning_debug',payload:{id:'canonical_debug'}});
+  await env.controller.refresh();
+  const refreshed=env.get('batches').children[0].children[0].children.find(node=>node.dataset.learningDebug);
+  assert.equal(refreshed,input);assert.equal(refreshed.open,true);
 });
 
 test('history delegates current editing to the shared Entry reader',async()=>{
@@ -392,4 +415,62 @@ test('Bili learned-only member headers use the server display sidecar without re
   const rows=biliMemoryRows({learned:[entry]});
   assert.equal(rows[0].title,'示例观众001');assert.equal(entry.value.topic,'member-tag');
   assert.equal(biliMemoryRows({learned:[{...entry,member_display:null} ]})[0].title,'观众备注');
+});
+
+
+test('batch debug context joins by usage_batch_id and drops absent or conflicting rows', () => {
+  const usage={received:20,retained:18,processed:0,lost:0,model_attempts:1,search_requests:0,page_requests:0,cache_hits:0};
+  const results=[{status:'applied',reason:'should-not-appear',text:'body hidden'}];
+  const local={id:'local_record',usage_batch_id:'canonical_001',finished_at:300,usage_complete:true,usage,results};
+  const snapshot=batchDebugContext(local);
+  assert.equal(snapshot.usage_batch_id,'canonical_001');
+  assert.equal(snapshot.finished_at,300);
+  assert.equal(snapshot.usage_complete,true);
+  assert.equal(snapshot.usage.processed,0);
+  assert.deepEqual(snapshot.results,{total:1,applied:1,unchanged:0,conflict:0,rejected:0});
+  assert.equal(JSON.stringify(snapshot).includes('body hidden'),false);
+  assert.equal(JSON.stringify(snapshot).includes('should-not-appear'),false);
+  assert.equal(batchDebugContext({id:'legacy',usage_batch_id:null,finished_at:300}),null);
+  const review={id:'review_record',usage_batch_id:'canonical_001',finished_at:300,usage_complete:true,usage,results};
+  assert.deepEqual(agreedBatchDebugContext([local,review],'canonical_001'),snapshot);
+  assert.equal(agreedBatchDebugContext([local,{...review,finished_at:301}],'canonical_001'),null);
+  assert.equal(agreedBatchDebugContext([local,{...review,usage:{...usage,processed:1}}],'canonical_001'),null);
+  assert.equal(agreedBatchDebugContext([local,{...review,results:undefined}],'canonical_001'),null);
+  assert.equal(agreedBatchDebugContext([local],'missing_id'),null);
+  assert.equal(agreedBatchDebugContext([],'canonical_001'),null);
+});
+
+test('list and detail debug disclosures use agreed same-id completion and ignore conflicting rows',async()=>{
+  const usage={received:20,retained:18,processed:0,model_attempts:1};
+  const agreeing=[
+    {id:'local',usage_batch_id:'canonical_debug',at:1,finished_at:20,usage_complete:true,usage,results:[]},
+    {id:'review',usage_batch_id:'canonical_debug',at:1,finished_at:20,usage_complete:true,usage,results:[]},
+  ];
+  const conflicting=[agreeing[0],{...agreeing[1],finished_at:21}];
+  let batches=agreeing;
+  const env=reviewHarness(async(operation,payload)=>{
+    if(operation==='learning_list')return ok({changes:[change()],batches});
+    if(operation==='learning_detail')return ok({...detail(),debug_batch_id:'canonical_debug'});
+    if(operation==='learning_debug')return ok({id:payload.id,availability:'available',execution_node:'ny',server_node:'ny',revision:1,expires_at:Math.floor(Date.now()/1000)+86400,outcome:'extracting',counts:{received:20,retained:18,selected:3},rows:[]});
+    return ok({});
+  });
+  const flatten=element=>[element==null?'':String(element.textContent ?? ''),...(element?.children || []).map(flatten)].join(' ');
+  await env.controller.refresh();
+  const listInput=env.get('batches').children[0].children[0].children.find(node=>node.dataset.learningDebug==='canonical_debug');
+  listInput.open=true;await listInput.listeners.toggle();
+  assert.match(flatten(listInput),/批次已完成，但诊断记录不完整/);
+  assert.match(flatten(listInput),/处理\s*0/);
+  await env.controller.open('first');
+  const detailInput=env.get('detail').children.find(node=>node.dataset.learningDebug==='canonical_debug');
+  detailInput.open=true;await detailInput.listeners.toggle();
+  assert.match(flatten(detailInput),/批次已完成，但诊断记录不完整/);
+  batches=conflicting;
+  await env.controller.refresh();
+  const conflictDetail=env.get('detail').children.find(node=>node.dataset.learningDebug==='canonical_debug');
+  if(!conflictDetail.open){conflictDetail.open=true;await conflictDetail.listeners.toggle();}
+  assert.match(flatten(conflictDetail),/提取中/);
+  assert.doesNotMatch(flatten(conflictDetail),/批次已完成，但诊断记录不完整/);
+  const conflictList=env.get('batches').children[0].children[0].children.find(node=>node.dataset.learningDebug==='canonical_debug');
+  if(!conflictList.open){conflictList.open=true;await conflictList.listeners.toggle();}
+  assert.match(flatten(conflictList),/批次已完成，但诊断记录不完整/,'list row still uses its explicit snapshot');
 });

@@ -54,7 +54,9 @@ export function renderStickerManager(doc,state,current,handlers,disabled = false
   }
   const pack=gallery.packs.find(pack=>pack.id===ui.pack), categories=Object.entries(pack?.categories || {});
   if(ui.category!=='*' && !pack?.categories[ui.category])ui.category='*';
-  for(const tab of ['library','market','rules','review'])if(els[tab])els[tab].hidden=ui.tab!==tab;
+  for(const tab of ['library','market','rules','review','collection'])if(els[tab])els[tab].hidden=ui.tab!==tab;
+  const viewingNode=doc.defaultView?.configData?.cluster?.node_id||globalThis.window?.configData?.cluster?.node_id;
+  set('scope',`当前图库${viewingNode?`位于 ${viewingNode}`:''}，表情包、图片和选包规则按节点保存；共用 AI 设置中的图片收集策略会同步。`);
   for(const el of doc.querySelectorAll('[data-sticker-tab]')) {
     const active=el.dataset.stickerTab===ui.tab;el.setAttribute('aria-pressed',String(active));el.classList.toggle('is-active',active);el.disabled=disabled;
   }
@@ -66,7 +68,7 @@ export function renderStickerManager(doc,state,current,handlers,disabled = false
   options(els['browse-pack'],gallery.packs.map(pack=>[pack.id,`${pack.name}${pack.enabled?'':'（停用）'}`]),ui.pack);
   options(els['browse-category'],[['*','全部分类'],...categories.map(([id])=>[id,id])],ui.category);
   set('info',pack ? [pack.enabled?'已启用':'已停用',`${pack.version || ''}`,pack.description,pack.source && `来源：${pack.source.repo} · ${pack.source.ref}`,pack.author && `作者：${pack.author}`,pack.maintainer && pack.maintainer!==pack.author && `维护者：${pack.maintainer}`,pack.license && `许可：${pack.license}`].filter(Boolean).join(' · ') : '还没有表情包，可以新建或从资源广场安装。');
-  set('export-note',pack?.export_skipped?`导出 ZIP 时会跳过 ${pack.export_skipped} 张仅供指定群使用的图片及其含义。`:'');
+  set('export-note',pack?.export_skipped?`导出 ZIP 时会跳过 ${pack.export_skipped} 张限定群、参考专用、由插件管理或单独停用的图片。`:'');
   if(els['export-note'])els['export-note'].hidden=!pack?.export_skipped;
   const counter=doc.getElementById('notify-llm-sticker-count');if(counter)counter.textContent=`${gallery.packs.length} 个包 · ${gallery.items.length} 张`;
   if(gallery.error && els.error){els.error.hidden=false;els.error.textContent=gallery.error;}
@@ -96,7 +98,7 @@ export function renderStickerManager(doc,state,current,handlers,disabled = false
     const tile=node('article','','notify-sticker-tile');tile.dataset.itemId=item.id;
     const localId=item.generated?.local_id ?? item.understanding?.local_id;
     const group=gallery.groups.find(group=>group.local_id===localId);
-    const scope=item.reference_only ? '仅作角色参考，不作为聊天表情发送' : localId ? `仅供 ${group?.label || `群 ${localId}`} 使用` : '按使用规则选用';
+    const scope=item.reference_only ? '仅作角色参考，不作为聊天表情发送' : item.disabled ? '此图片已单独停用' : localId ? `仅供 ${group?.label || `群 ${localId}`} 使用` : item.plugin_owner ? '由来源插件管理，并按使用规则选用' : '按使用规则选用';
     const image=node('img');image.src=`${STICKER_PATH}/${encodeURIComponent(item.file)}`;image.alt=item.name;image.loading='lazy';image.decoding='async';
     image.addEventListener('error',()=>tile.classList.add('image-missing'),{once:true});
     const check=node('input');check.type='checkbox';check.checked=ui.selected.has(item.id);check.disabled=disabled;check.setAttribute('aria-label',`选择 ${item.name}`);
@@ -119,7 +121,15 @@ export function renderStickerManager(doc,state,current,handlers,disabled = false
         ['使用范围',scope],
         ...(item.understanding ? [['画面',item.understanding.facts?.visual || '未记录'],['视角',STICKER_PERSPECTIVES[item.understanding.perspective] || '不确定']] : [])];
       for(const [label,value] of values)metadata.append(node('dt',label),node('dd',value));
-      content.append(original,metadata,close);
+      content.append(original,metadata);
+      if(typeof item.disabled==='boolean'&&!item.reference_only){
+        const label=node('label','','notify-llm-check-row');const enabled=node('input');enabled.type='checkbox';enabled.checked=!item.disabled;enabled.disabled=disabled;
+        enabled.setAttribute('aria-label',`允许「${item.name}」作为表情候选`);
+        enabled.addEventListener('change',()=>{handlers.stickerSetDisabled?.(item,!enabled.checked);});
+        label.append(enabled,node('span','允许作为表情候选'));content.append(label);
+        if(item.plugin_owner)content.append(node('p','来源插件、素材所属包与群使用规则仍需允许使用。','settings-help-text'));
+      }
+      content.append(close);
     }
     detail.append(summary,content);detail.open=ui.itemDetail===item.id;
     detail.addEventListener('toggle',showDetail);
@@ -134,6 +144,8 @@ export function renderStickerManager(doc,state,current,handlers,disabled = false
     edit.setAttribute('aria-label',`修改 ${item.name} 的标签`);tile.append(edit);
     if(item.generated)tile.append(node('small','生成图片','settings-help-text'));
     if(item.reference_only)tile.append(node('small','仅作角色参考','settings-help-text'));
+    if(item.disabled)tile.append(node('small','单独停用','settings-help-text'));
+    if(item.plugin_owner)tile.append(node('small','来源插件管理','settings-help-text'));
     if(localId)tile.append(node('small',scope,'settings-help-text'));
     if(item.understanding) {
       const meaning=button('编辑理解',event=>{event.preventDefault();event.stopPropagation();handlers.stickerMeaningEdit?.(item);});

@@ -441,18 +441,19 @@ async fn trusted_current_title_selects_known_identity_only_for_comparison() {
             search: None,
             config: &config,
             knowledge: knowledge::SourcePlan::for_bilibili(&config, BTreeMap::new()),
-            binding,
+            binding: binding.clone(),
             writer: "learning-test".into(),
             current: Arc::new(|| true),
             publication_current: Arc::new(|| true),
             accounting_current: Arc::new(|| true),
             window: &captured,
             options: &options,
-            related: vec![title],
+            related: vec![title.clone()],
         })
         .await
         .unwrap();
         let requests = relay.state.seen.lock().unwrap();
+        assert_eq!(requests.len(), 1);
         let input: Value =
             serde_json::from_str(requests[0]["messages"][1]["content"].as_str().unwrap()).unwrap();
         assert_eq!(input["scene"], "bili_live");
@@ -464,11 +465,28 @@ async fn trusted_current_title_selects_known_identity_only_for_comparison() {
                 .unwrap()
                 .iter()
                 .all(|term| term != "青峰"));
+            let metadata = input["evidence"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|source| source["source"] == "stream")
+                .collect::<Vec<_>>();
+            assert_eq!(metadata.len(), 1);
+            assert_eq!(metadata[0]["id"], title.id);
+            assert_eq!(metadata[0]["text"], title.excerpt);
+            assert_eq!(metadata[0]["at"], title.observed_at);
             assert!(input["evidence"]
                 .as_array()
                 .unwrap()
                 .iter()
-                .any(|source| source["source"] == "stream"));
+                .filter(|source| source["source"] == "chat")
+                .count() > 1);
+            assert!(requests[0]["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|message| message["content"].as_str().unwrap().chars().count())
+                .sum::<usize>() <= extract::INPUT_CHARACTER_LIMIT as usize);
         } else {
             assert!(input.get("configured").is_none());
             assert!(input["evidence"]
@@ -478,6 +496,24 @@ async fn trusted_current_title_selects_known_identity_only_for_comparison() {
                 .all(|source| source["source"] != "stream"));
         }
         assert!(learning::list(&temp.1, 100).unwrap().is_empty());
+        let batches = learning::batches(&temp.1, 20).unwrap();
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].usage.model_attempts, 1);
+        assert!(batches[0].draft.candidates.is_empty());
+        if permitted {
+            assert!(batches[0].draft.evidence.contains(&title));
+            assert_eq!(
+                title.audience,
+                learning::Audience::Community {
+                    domain: binding.domain
+                }
+            );
+            assert!(!title.public_topic);
+        } else {
+            assert!(!batches[0].draft.evidence.iter().any(|source| {
+                matches!(source.source, learning::Source::Stream { .. })
+            }));
+        }
     }
 }
 
@@ -541,7 +577,7 @@ async fn linked_bili_learning_wire_keeps_source_scene_and_anonymous_speaker_cont
             .iter()
             .map(|message| message["content"].as_str().unwrap().chars().count())
             .sum::<usize>()
-            <= 2400
+            <= extract::INPUT_CHARACTER_LIMIT as usize
     );
 }
 

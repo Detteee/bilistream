@@ -103,10 +103,9 @@ function loaderFixture() {
     setActive(value) { active = value; }, reload: () => errorOptions.reload() };
 }
 
-test('Judge deep link prefers the full navigation reveal hook over an old tab', async () => {
+test('Judge deep link opens its actual workspace through the navigation hook', async () => {
   const fixture=loaderFixture();const calls=[];
   fixture.panel.revealNotifyTarget=(...args)=>{calls.push(args);return true;};
-  fixture.panel.activateLlmTab=()=>{throw new Error('legacy gate must not override the actual destination');};
   fixture.imported.resolve(fixture.panel);fixture.initial.resolve(true);
   assert.equal(await fixture.loader.openJudgeSettings(),true);
   assert.deepEqual(calls,[['notify-llm-decide-title',{focus:true}]]);
@@ -189,7 +188,7 @@ test('model, memory and judge shortcuts await one lazy load and retain drafts', 
   const fixture = loaderFixture();
   const opened = [];
   fixture.panel.openNotifyLlmModelEditor = target => { opened.push(target); return true; };
-  fixture.panel.activateLlmTab = (tab, options) => opened.push({ tab, options });
+  fixture.panel.revealNotifyTarget = (id, options) => {opened.push({ id, options });return true;};
   const target = { providerId: 'provider-two', modelId: 'same-model', returnTo: 'analytics' };
   const opening = fixture.loader.openModelEditor(target);
   assert.deepEqual(opened, []);
@@ -198,9 +197,9 @@ test('model, memory and judge shortcuts await one lazy load and retain drafts', 
   assert.equal(await opening, true);
   assert.deepEqual(opened, [target]);
   assert.equal(await fixture.loader.openMemorySettings(), true);
-  assert.deepEqual(opened[1], { tab: 'memory', options: { focus: true } });
+  assert.deepEqual(opened[1], { id: 'notify-llm-memory-filter-group', options: { focus: true } });
   assert.equal(await fixture.loader.openJudgeSettings(), true);
-  assert.deepEqual(opened[2], { tab: 'gate', options: { focus: true } });
+  assert.deepEqual(opened[2], { id: 'notify-llm-decide-title', options: { focus: true } });
   assert.equal(fixture.calls.imports, 1);
   assert.equal(fixture.calls.init, 1);
   fixture.setActive(false);

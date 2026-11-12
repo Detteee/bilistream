@@ -275,7 +275,8 @@ pub(crate) fn save_guarded(
                 return Err(Error::ImpactChanged);
             }
         }
-        let (value, evidence) = material(&request.profile, request.enabled, &request.operation)?;
+        let effective = crate::notify::assistant_plugins::effective_character_enabled_in(tx, &request.profile.id, request.enabled)?;
+        let (value, evidence) = material(&request.profile, effective, &request.operation)?;
         let entry = learning::update_typed_in(
             tx,
             request.expected_revision,
@@ -283,7 +284,7 @@ pub(crate) fn save_guarded(
             evidence,
             &request.operation,
         )?;
-        if request.enabled
+        if effective
             && !learning::entry_eligible_in(store, tx, &entry, crate::storage::now())?
         {
             return Err(Error::Revoked);
@@ -326,6 +327,7 @@ fn impact_in(conn: &Connection, target: &Target) -> Result<Impact, Error> {
             references.push(json!({"entry_id":entry.id,"revision":entry.revision,"status":entry.value.status,"association":association}));
         }
     }
+    references.extend(crate::notify::assistant_plugins::character_dependencies_in(conn, &target.id)?);
     Ok(Impact {
         id: target.id.clone(),
         expected_revision: target.expected_revision,
@@ -377,6 +379,7 @@ pub(crate) fn delete_guarded(
             return Err(Error::Revoked);
         }
         let after = learning::retire_character_in(tx, entry, &request.operation)?;
+        crate::notify::assistant_plugins::character_deleted_in(tx, &request.id)?;
         learning::operation_finish_in(
             tx,
             &request.operation,

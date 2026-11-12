@@ -1,4 +1,6 @@
 use super::*;
+#[path = "image_generation/plugin_tests.rs"]
+mod plugin_tests;
 use base64::Engine;
 use crate::notify::{
     bot_control,
@@ -6,9 +8,13 @@ use crate::notify::{
     stickers,
 };
 
+type ImageRequests = Arc<Mutex<Vec<(String, Vec<u8>)>>>;
+type ImageState = (Arc<AtomicUsize>, ImageRequests);
+
 struct Images {
     base: String,
     calls: Arc<AtomicUsize>,
+    requests: ImageRequests,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -21,23 +27,28 @@ impl Drop for Images {
 impl Images {
     async fn start() -> Self {
         let calls = Arc::new(AtomicUsize::new(0));
-        let app = Router::new().route("/v1/images/generations", post(
-            |State(calls): State<Arc<AtomicUsize>>, axum::Json(request): axum::Json<Value>| async move {
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let app = Router::new().route("/v1/images/{method}", post(
+            |State((calls, requests)): State<ImageState>, uri: Uri, body: Bytes| async move {
                 calls.fetch_add(1, Ordering::SeqCst);
-                assert_eq!(request["model"], "image-fixture");
-                assert_eq!(request["n"], 1);
+                if uri.path().ends_with("/generations") {
+                    let request: Value = serde_json::from_slice(&body).unwrap();
+                    assert_eq!(request["model"], "image-fixture");
+                    assert_eq!(request["n"], 1);
+                }
+                requests.lock().unwrap().push((uri.path().into(), body.to_vec()));
                 let mut bytes = std::io::Cursor::new(Vec::new());
                 image::RgbaImage::from_pixel(2, 2, image::Rgba([3, 7, 9, 255]))
                     .write_to(&mut bytes, image::ImageFormat::Png).unwrap();
                 axum::Json(json!({"data":[{"b64_json":base64::engine::general_purpose::STANDARD.encode(bytes.into_inner())}]}))
             },
-        )).with_state(Arc::clone(&calls));
+        )).with_state((Arc::clone(&calls), Arc::clone(&requests)));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let task = tokio::spawn(async move {
             let _ = axum::serve(listener, app).await;
         });
-        Self { base, calls, task }
+        Self { base, calls, requests, task }
     }
 }
 

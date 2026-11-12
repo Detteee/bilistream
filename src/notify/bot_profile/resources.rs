@@ -90,6 +90,15 @@ pub(super) fn snapshot(store: &Store) -> io::Result<Snapshot> {
         if let Some(generated) = &item.generated {
             value["generated"] = json!(generated);
         }
+        if let Some(owner) = &item.plugin_owner {
+            value["plugin_owner"] = json!(owner);
+        }
+        if item.disabled {
+            value["disabled"] = json!(true);
+        }
+        if item.state_revision > 0 {
+            value["state_revision"] = json!(item.state_revision);
+        }
         value
     }).collect();
     let fonts = crate::notify::card_font::library(store).ok();

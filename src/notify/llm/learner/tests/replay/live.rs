@@ -116,7 +116,8 @@ pub(super) fn route_from_env() -> Result<Route, String> {
 pub(super) fn route_report(route: &Route) -> Value {
     json!({"protocol":route.protocol,"auth":route.auth,"thinking_format":route.thinking,
         "model":route.model,"effective_max_tokens":route.model.max_tokens.clamp(768,2048),
-        "search_enabled":false,"window_model_attempt_limit":3,"window_input_character_limit":4000,
+        "search_enabled":false,"window_model_attempt_limit":MAX_MODEL_ATTEMPTS,"window_input_character_limit":WINDOW_INPUT_CHARACTER_LIMIT,
+        "extraction_input_character_limit":MODEL_INPUT_CHARACTER_LIMIT,"review_input_character_limit":REVIEW_INPUT_CHARACTER_LIMIT,
         "window_deadline_seconds":20,"raw_model_response_captured":false})
 }
 

@@ -192,6 +192,17 @@ fn db_path(store: &Store) -> PathBuf {
     store.data_dir().join(DB_NAME)
 }
 
+pub(crate) fn open_uncontended(store: &Store) -> Result<Connection, Error> {
+    let conn = Connection::open_with_flags(
+        db_path(store),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(Error::Db)?;
+    conn.busy_timeout(std::time::Duration::ZERO)
+        .map_err(Error::Db)?;
+    Ok(conn)
+}
+
 pub(crate) fn open(store: &Store) -> Result<Connection, Error> {
     let path = db_path(store);
     let mut conn = Connection::open(&path).map_err(Error::Db)?;

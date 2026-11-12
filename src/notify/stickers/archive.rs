@@ -281,6 +281,57 @@ pub(super) fn open<R: Read + Seek>(
     Ok(archive)
 }
 
+pub(crate) fn text_members(
+    bytes: &[u8],
+    max_bytes: usize,
+    max_entries: usize,
+    max_expanded: usize,
+    max_member: usize,
+) -> Result<std::collections::BTreeMap<String, Vec<u8>>, Error> {
+    let metadata = Cell::new(false);
+    let mut archive = open(Cursor::new(bytes), &metadata, max_bytes, max_entries)?;
+    let mut declared = 0u64;
+    let mut paths = std::collections::BTreeSet::new();
+    for index in 0..archive.len() {
+        let file = archive.by_index(index)
+            .map_err(|_| super::invalid("ZIP 无法读取或已损坏"))?;
+        let name = file.name().trim_end_matches('/');
+        super::protocol::relative_path(name)?;
+        if !paths.insert(file.name().to_string())
+            || file.unix_mode().is_some_and(|mode| mode & 0o170000 == 0o120000)
+            || file.size() > max_member as u64
+        {
+            return Err(super::invalid("文本插件成员重复、链接或超过容量"));
+        }
+        declared = declared.checked_add(file.size())
+            .ok_or_else(|| super::invalid("文本插件展开容量无效"))?;
+        if declared > max_expanded as u64 {
+            return Err(super::invalid("文本插件展开内容超过容量"));
+        }
+    }
+    let mut members = std::collections::BTreeMap::new();
+    let mut expanded = 0usize;
+    for index in 0..archive.len() {
+        let mut file = archive.by_index(index)
+            .map_err(|_| super::invalid("ZIP 无法读取或已损坏"))?;
+        if file.is_dir() { continue; }
+        let name = file.name().to_string();
+        let expected = file.size();
+        let mut content = Vec::new();
+        file.by_ref().take(max_member as u64 + 1).read_to_end(&mut content)
+            .map_err(|_| super::invalid("文本插件内容损坏"))?;
+        expanded = expanded.checked_add(content.len())
+            .ok_or_else(|| super::invalid("文本插件展开容量无效"))?;
+        if content.len() as u64 != expected || content.len() > max_member
+            || expanded > max_expanded || std::str::from_utf8(&content).is_err()
+        {
+            return Err(super::invalid("文本插件长度、编码或容量无效"));
+        }
+        members.insert(name, content);
+    }
+    Ok(members)
+}
+
 pub(super) struct BoundedWriter {
     output: Cursor<Vec<u8>>,
     limit: usize,

@@ -1,11 +1,11 @@
 import { sharedRead, sharedWrite, sharedBinding, sameSharedBinding, sharedOutcomeUnknown } from './notify-shared.js';
-import { activateLlmTab } from './notify-llm-tabs.js';
 import { revealNotifyTarget } from './notify-navigation.js';
 import { publishNotifyScope } from './notify-scope-status.js';
 import { formatUtc8 } from './notify-state.js';
 import { openContent } from './notify-content.js';
 import { operationKey, receiptMatches } from './notify-content-state.js';
 import { historyChange, learningGroups, learningRowView, learningTitle, LEARNING_AUTHORS as AUTHORS } from './notify-learning-view.js';
+import { createLearningDebug } from './notify-learning-debug.js';
 
 export const LEARNING_KINDS = { knowledge:'知识', glossary:'术语与梗', episode:'事件记忆', member_note:'成员备注', style:'表达风格', character_association:'角色关联', character_profile:'角色资料', admin_rule:'管理员约束' };
 export const LEARNING_STATUS = { observed:'有来源的观察', user_confirmed:'用户已确认', public_source:'公开来源支持', candidate:'待核对', retracted:'已撤销', disabled:'已停用' };
@@ -121,6 +121,40 @@ export function batchUsageTarget(batch, now = Math.floor(Date.now() / 1000)) {
   return { batchId, from: Math.max(batch.at, to - 730 * 86400), to, scope: 'cluster' };
 }
 
+const USAGE_COUNTERS=['received','retained','processed','lost','model_attempts','search_requests','page_requests','cache_hits'];
+const RESULT_STATUSES=['applied','unchanged','conflict','rejected'];
+const validBatchId=value=>typeof value==='string'&&/^[A-Za-z0-9_-]{1,128}$/.test(value);
+const usageCount=value=>Number.isSafeInteger(value)&&value>=0?value:null;
+
+export function batchDebugContext(batch) {
+  const usage_batch_id=batch?.usage_batch_id;
+  if(!validBatchId(usage_batch_id))return null;
+  const usage={};
+  for(const key of USAGE_COUNTERS){
+    const value=usageCount(batch.usage?.[key]);
+    if(value!==null)usage[key]=value;
+  }
+  const results=Array.isArray(batch.results)?Object.fromEntries([
+    ['total',batch.results.length],
+    ...RESULT_STATUSES.map(status=>[status,batch.results.filter(result=>result?.status===status).length]),
+  ]):null;
+  return {
+    usage_batch_id,
+    finished_at:usageCount(batch.finished_at),
+    usage_complete:batch.usage_complete===true?true:batch.usage_complete===false?false:null,
+    usage,
+    results,
+  };
+}
+
+export function agreedBatchDebugContext(batches,usageBatchId) {
+  if(!validBatchId(usageBatchId)||!Array.isArray(batches))return null;
+  const snapshots=batches.map(batchDebugContext).filter(context=>context?.usage_batch_id===usageBatchId);
+  if(!snapshots.length)return null;
+  const signature=JSON.stringify(snapshots[0]);
+  return snapshots.every(context=>JSON.stringify(context)===signature)?snapshots[0]:null;
+}
+
 export function createReviewState() {
   return {
     changes:[], batches:[], corrections:[], diagnostics:[], diagnosticsScope:null, publication:'unknown', selected:null, detail:null, filter:{}, busy:false, pending:null, revertSelections:new Map(),
@@ -138,6 +172,7 @@ export function createLearningReview({ doc=document, read=sharedRead, write=shar
   let clearPreview=null;
   const rowNodes=new Map();
   const groupNodes=new Map();
+  const debug=createLearningDebug({doc,read,write,getView,canWrite,confirm});
   let detailSignature='';
   const element=id=>doc.getElementById(`notify-learning-${id}`);
   const node=(tag,text,className)=>{ const value=doc.createElement(tag); if(text!=null)value.textContent=text; if(className)value.className=className; return value; };
@@ -149,6 +184,7 @@ export function createLearningReview({ doc=document, read=sharedRead, write=shar
   }
   function closeDetail() {
     const selected=state.selected;
+    debug.detach('detail');
     state.select(null,null);
     paintList();paintDetail();
     rowNodes.get(selected)?.focus?.({preventScroll:true});
@@ -223,6 +259,12 @@ export function createLearningReview({ doc=document, read=sharedRead, write=shar
     batchList.tabIndex=0;
     batchList.setAttribute('role','region');
     batchList.setAttribute('aria-label','执行批次');
+    const debugSlots=new Set();
+    if(state.detail?.debug_batch_id){
+      debug.mount(state.detail.debug_batch_id,state.detail,'detail',agreedBatchDebugContext(state.batches,state.detail.debug_batch_id));
+      debugSlots.add('detail');
+    }
+
     batchList.append(...batches.map(batch=>{
       const view=batchView(batch);
       const row=node('article',null,'notify-learning-batch-row');
@@ -260,8 +302,12 @@ export function createLearningReview({ doc=document, read=sharedRead, write=shar
         head.append(action);
         if(target.from>batch.at)row.append(node('p','仅查看最近 730 天的本批次记录，更早用量不在本次范围内。','notify-learning-batch-note'));
       }else row.append(node('p',batch.usage_batch_id?'批次时间或统计标识不可用。':'此记录未关联 Token 统计。','notify-learning-batch-note'));
+      const debugSlot=`batch:${batch.id}`;
+      const input=debug.mount(batch.usage_batch_id,state.binding,debugSlot,batchDebugContext(batch));
+      if(input){debugSlots.add(debugSlot);row.append(input);}
       return row;
     }));
+    debug.retainSlots(debugSlots);
     batchesContainer?.replaceChildren(...batches.length?[batchList]:[]);
     batchList.scrollTop=batchScrollTop;
     if(batchFocus)doc.getElementById(batchFocus)?.focus?.({preventScroll:true});
@@ -284,14 +330,15 @@ export function createLearningReview({ doc=document, read=sharedRead, write=shar
   function paintDetail() {
     const container=element('detail'); if(!container)return;
     const detail=state.detail;
-    const signature=JSON.stringify([detail,state.selected,state.busy,state.detailLoading,state.stale,state.pending,canWrite()]);
+    const agreed=detail?agreedBatchDebugContext(state.batches,detail.debug_batch_id):null;
+    const signature=JSON.stringify([detail,agreed,state.selected,state.busy,state.detailLoading,state.stale,state.pending,canWrite()]);
     if(detailSignature===signature){availabilityChanged();return;}
     detailSignature=signature;
     const focused=container.contains?.(doc.activeElement)?doc.activeElement?.id:null;
     const scrollTop=container.scrollTop;
     const opened=[...(container.querySelectorAll?.('details[open]') || [])].map(section=>section.dataset.learningSection);
     container.hidden=!detail;
-    if(!detail){ container.replaceChildren(); return; }
+    if(!detail){ debug.detach('detail');container.replaceChildren(); return; }
     const change=detail.change;
     const heading=node('h4',learningTitle(change.after.value,detail.member_display)); heading.tabIndex=-1;
     const metadata=node('p',`${LEARNING_KINDS[change.after.value.kind]} · ${AUTHORS[change.author]} · 修订 ${change.before?.revision || 0} → ${change.after.revision} · ${audienceLabel(change.after.value.audience)}`,'settings-help-text');
@@ -331,6 +378,8 @@ export function createLearningReview({ doc=document, read=sharedRead, write=shar
     actions.append(currentLink,review,revert,close);
     const hint=node('p',canWrite() ? '' : writeHint(),'settings-help-text');hint.dataset.learningAccess='';
     container.replaceChildren(heading,metadata,currentStatus,diff,sources,actions,hint);
+    const input=debug.mount(detail.debug_batch_id,detail,'detail',agreed);
+    if(input)container.append(input);
     if(change.after.value.kind==='member_note'&&detail.member_display)metadata.append(node('span',` · 历史主题：${change.after.value.topic}`));
     sources.dataset.learningSection='evidence';
     if(change.reverts)container.append(node('p',change.revert_fields?.length ? `部分撤销：${change.revert_fields.map(field=>REVERT_FIELDS[field] || field).join('、')}` : '此修订撤销了一次先前变化','settings-help-text'));
@@ -370,6 +419,7 @@ export function createLearningReview({ doc=document, read=sharedRead, write=shar
     if(state.busy)return;
     const moved=state.pending&&(state.pending.moved||sharedBinding(getView())&&!sameSharedBinding(state.pending.binding,getView()));
     if(moved&&!confirm('保存节点已变化。读取当前权威学习内容用于核对？原操作和草稿保留，不会重试。'))return;
+    debug.invalidate();
     state.busy=true; message('');paintList();availabilityChanged();
     if(state.pending)state.pending.checked=false;
     const selectionVersion=state.selectionVersion;
@@ -392,7 +442,7 @@ export function createLearningReview({ doc=document, read=sharedRead, write=shar
         if(receiptMatches(receipt,state.pending.operation)&&state.publication==='current'){const cleared=receipt.result.kind==='history_cleared'?receipt.result.removed_count:null;state.pending=null;message(cleared!=null?`已清理 ${cleared} 条既有变更记录。当前内容保留；各副本同步尚需核验。`:'已通过原回执核对，操作已完成。');}
         else {state.pending.checked=true;message('原操作回执或发布状态尚待核对；不会重复提交。');}
       }
-    } catch(error){if(state.pending){state.pending.checked=true;if(error?.body?.data?.code==='shared_binding_changed')state.pending.moved=true;}state.error=error.message;state.stale=state.loaded;message(`${error.message}${state.loaded?' · 显示上次读取的内容，请重新读取后再修改。':''}`,true);} finally{state.busy=false;paintList();paintDetail();}
+    } catch(error){if(state.pending){state.pending.checked=true;if(error?.body?.data?.code==='shared_binding_changed')state.pending.moved=true;}state.error=error.message;state.stale=state.loaded;message(`${error.message}${state.loaded?' · 显示上次读取的内容，请重新读取后再修改。':''}`,true);} finally{state.busy=false;paintList();paintDetail();if(!state.stale)await debug.refreshOpened();}
   }
   async function open(id) {
     if(state.busy||!filterChanges(state.changes,state.filter).some(change=>change.id===id))return;
@@ -449,6 +499,7 @@ export function createLearningReview({ doc=document, read=sharedRead, write=shar
     finally{state.busy=false;paintList();paintDetail();publish();}
   }
   function availabilityChanged() {
+    debug.availabilityChanged();
     const writable=mutationAllowed();
     for(const button of element('detail')?.querySelectorAll?.('[data-learning-mutation]') || []){
       button.disabled=!writable || button.dataset.learningMutation==='review'&&Boolean(state.detail?.change?.reviewed_at)
@@ -481,14 +532,14 @@ export function createLearningReview({ doc=document, read=sharedRead, write=shar
     for(const button of doc.querySelectorAll?.('[data-learning-review]') || [])button.addEventListener('click',()=>{
       const kind=button.dataset.learningReview;
       if(kind&&Object.hasOwn(LEARNING_KINDS,kind)){changeFilter('kind',kind);if(element('kind'))element('kind').value=kind;}
-      if(!revealNotifyTarget('notify-learning-panel',{focus:true,doc}))activateLlmTab('memory');
+      revealNotifyTarget('notify-learning-panel',{focus:true,doc});
       if(!state.loaded)refresh();
     });
     doc.addEventListener?.('bilistream:notify-page-change',event=>{
-      if(event.detail?.page==='assistants/learning'){if(!state.loaded)refresh();}
-      else {state.selectionVersion++;state.detailLoading=false;}
+      if(event.detail?.page==='assistants/learning'){if(!state.loaded)refresh();else debug.refreshOpened();}
+      else {state.selectionVersion++;state.detailLoading=false;debug.invalidate();}
     });
-    element('panel')?.addEventListener('toggle',()=>{if(element('panel').open){if(!state.loaded)refresh();}else{state.selectionVersion++;state.detailLoading=false;}});
+    element('panel')?.addEventListener('toggle',()=>{if(element('panel').open){if(!state.loaded)refresh();else debug.refreshOpened();}else{state.selectionVersion++;state.detailLoading=false;debug.invalidate();}});
     paintList();paintDetail();
   }
   return {wire,refresh,open,close:closeDetail,changeFilter,state,availabilityChanged,previewHistory,clearHistory};
