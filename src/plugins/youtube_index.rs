@@ -524,6 +524,35 @@ fn live_video(video: Option<&YtVideo>) -> Option<YtVideo> {
     matches!(classify(video), YtLiveState::Live { .. }).then(|| video.clone())
 }
 
+fn stream_ended(video: Option<&YtVideo>) -> bool {
+    matches!(video.map(classify), Some(YtLiveState::Ended))
+}
+
+/// The stored answer for this stream has an `actualEndTime`.
+///
+/// A missing, omitted, still-live, or uploaded video is not an end. The
+/// caller asks the source. Freshness is not required: an end time does not
+/// expire when the next refresh is late.
+pub(crate) fn cached_stream_ended(video_id: &str) -> bool {
+    let video_id = video_id.trim();
+    if video_id.is_empty() {
+        return false;
+    }
+    match crate::cluster::yt_index_role() {
+        crate::cluster::YtIndexRole::Peer(index) => {
+            stream_ended(index.videos.get(video_id).and_then(|video| video.as_ref()))
+        }
+        _ => with_store(|store| {
+            stream_ended(
+                store
+                    .entries
+                    .get(video_id)
+                    .and_then(|entry| entry.video.as_ref()),
+            )
+        }),
+    }
+}
+
 /// The index peers download, once there is one.
 pub(crate) fn published() -> Option<Arc<YtIndexPayload>> {
     STORE
@@ -951,5 +980,50 @@ mod tests {
         store.retry_at = Some(now + RETRY_AFTER);
         assert!(!store_answering(&store, now));
         assert!(store_answering(&store, now + RETRY_AFTER));
+    }
+
+    #[test]
+    fn only_an_end_time_is_a_stored_end() {
+        let ended = video(
+            "ended",
+            Some("2026-09-25T10:00:00Z"),
+            Some("2026-09-25T11:00:00Z"),
+            None,
+        );
+        assert!(stream_ended(Some(&ended)));
+        assert!(!stream_ended(Some(&live("live"))));
+        assert!(!stream_ended(None));
+        let upload = YtVideo {
+            live_streaming_details: None,
+            ..live("upload")
+        };
+        assert!(!stream_ended(Some(&upload)));
+    }
+
+    #[tokio::test]
+    async fn a_peer_uses_the_owners_end_time_and_ignores_a_missing_row() {
+        let ended = video(
+            "ended",
+            Some("2026-09-25T10:00:00Z"),
+            Some("2026-09-25T11:00:00Z"),
+            None,
+        );
+        let mut videos = std::collections::BTreeMap::new();
+        videos.insert(ended.id.clone(), Some(ended));
+        videos.insert("live".to_string(), Some(live("live")));
+        videos.insert("omitted".to_string(), None);
+        let index = std::sync::Arc::new(crate::cluster::YtIndexPayload {
+            version: "1".to_string(),
+            videos,
+            discovered: Vec::new(),
+        });
+        crate::cluster::with_yt_index_role(crate::cluster::YtIndexRole::Peer(index), async {
+            assert!(cached_stream_ended("ended"));
+            assert!(!cached_stream_ended("live"));
+            assert!(!cached_stream_ended("omitted"));
+            assert!(!cached_stream_ended("missing"));
+            assert!(!cached_stream_ended("  "));
+        })
+        .await;
     }
 }

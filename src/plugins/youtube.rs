@@ -176,11 +176,28 @@ impl Youtube {
         ))
     }
 
-    /// The push loop's m3u8 refetch: always a fresh yt-dlp run (never the
-    /// throttled index or cached probe), and "not live" only when yt-dlp says
-    /// the channel is offline or the stream is scheduled. Other yt-dlp errors
-    /// (network, 429/5xx, bot check) are returned as errors.
-    pub async fn get_status_refetch(&self) -> Result<SourceStatus, Box<dyn Error>> {
+    /// The push loop's m3u8 refetch. A stored `actualEndTime` for `video_id`
+    /// is a positive end, so yt-dlp is not run. Otherwise this is a fresh
+    /// yt-dlp run: "not live" only when yt-dlp says the channel is offline or
+    /// the stream is scheduled. A missing index row is not an end. Other
+    /// yt-dlp errors (network, 429/5xx, bot check) are returned as errors.
+    pub async fn get_status_refetch(
+        &self,
+        video_id: Option<&str>,
+    ) -> Result<SourceStatus, Box<dyn Error>> {
+        if let Some(video_id) = video_id.filter(|id| !id.is_empty()) {
+            if super::youtube_index::cached_stream_ended(video_id) {
+                tracing::info!("YouTube 视频 {video_id} 索引已记录结束时间，按直播结束处理");
+                return Ok(SourceStatus {
+                    is_live: false,
+                    topic: None,
+                    title: None,
+                    m3u8_url: None,
+                    start_time: None,
+                    video_id: Some(video_id.to_string()),
+                });
+            }
+        }
         get_youtube_status_with(&self.channel_id, Probe::Refetch).await
     }
 }
@@ -1977,7 +1994,8 @@ mod tests {
         ] {
             assert!(!yt_dlp_says_offline(stderr), "{stderr}");
         }
-        // The refetch never answers from the index or a stored probe.
+        // A channel-level miss still runs yt-dlp. The stored end of the video
+        // being pushed is decided before this choice.
         for view in [
             IndexView::Upcoming,
             IndexView::NoAnswer,
@@ -1993,5 +2011,30 @@ mod tests {
             MonitorAction::ConfirmLive
         );
         assert_eq!(overlay_max_age(Probe::Refetch), None);
+    }
+
+    #[test]
+    fn redacted_offline_stderr_still_says_offline() {
+        let secret = "secret-value";
+        for raw in [
+            format!("ERROR: [youtube:tab] UC123: The channel is not currently live {secret}"),
+            format!("ERROR: [youtube] abc: This live event has ended. {secret}"),
+            format!("ERROR: [youtube] abc: This live event will begin in a few moments. {secret}"),
+            format!("ERROR: [youtube] abc: Premieres in {secret}"),
+            format!("ERROR: [youtube] abc: Premiere will begin {secret}"),
+            format!("ERROR: [youtube] abc: This live event will begin in 12 hours {secret}"),
+        ] {
+            let redacted =
+                String::from_utf8(super::super::youtube_cookies::safe_stderr(raw.as_bytes()))
+                    .expect("canonical stderr is utf-8");
+            assert!(!redacted.contains(secret), "{redacted}");
+            assert!(yt_dlp_says_offline(&redacted), "{raw} -> {redacted}");
+        }
+        let noise = format!("ERROR: [youtube] abc: HTTP Error 503 {secret}");
+        let redacted =
+            String::from_utf8(super::super::youtube_cookies::safe_stderr(noise.as_bytes()))
+                .expect("canonical stderr is utf-8");
+        assert!(!redacted.contains(secret));
+        assert!(!yt_dlp_says_offline(&redacted), "{redacted}");
     }
 }

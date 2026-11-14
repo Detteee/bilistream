@@ -333,13 +333,50 @@ async fn run_owned(
     Ok(output)
 }
 
-fn safe_stderr(bytes: &[u8]) -> Vec<u8> {
+/// Sentences that mean the channel is offline or the broadcast has ended.
+/// Checked before the schedule rewrite: an ended line can also mention a
+/// duration ("ended after 2 hours") and must not become a start time.
+const ENDED_SENTENCE: &[(&str, &str)] = &[
+    (
+        "is not currently live",
+        "ERROR: [youtube] The channel is not currently live",
+    ),
+    (
+        "This live event has ended",
+        "ERROR: [youtube] This live event has ended",
+    ),
+];
+
+/// Start wording kept when it carries no delay the schedule rewrite can use.
+const UNSCHEDULED_SENTENCE: &[(&str, &str)] = &[
+    ("Premieres in", "ERROR: [youtube] Premieres in"),
+    (
+        "Premiere will begin",
+        "ERROR: [youtube] Premiere will begin",
+    ),
+    (
+        "This live event will begin",
+        "ERROR: [youtube] This live event will begin",
+    ),
+];
+
+fn kept_sentence<'a>(text: &str, sentences: &'a [(&str, &str)]) -> Option<&'a str> {
+    sentences
+        .iter()
+        .find(|(marker, _)| text.contains(marker))
+        .map(|(_, line)| *line)
+}
+
+pub(crate) fn safe_stderr(bytes: &[u8]) -> Vec<u8> {
     let text = String::from_utf8_lossy(bytes);
     if !text.contains("ERROR") {
         return Vec::new();
     }
-    // Preserve only the schedule information used by the monitor, never raw
-    // cookie lines, authenticated URLs or upstream diagnostic payloads.
+    // Fixed sentences only. Raw stderr can carry cookie lines, authenticated
+    // URLs and upstream payloads, so nothing else is copied out.
+    if let Some(line) = kept_sentence(&text, ENDED_SENTENCE) {
+        return line.as_bytes().to_vec();
+    }
     if let Ok(pattern) = regex::Regex::new(r"(?i)(\d+)\s+(minutes?|hours?|days?)") {
         if let Some(m) = pattern.captures(&text) {
             return format!(
@@ -348,6 +385,9 @@ fn safe_stderr(bytes: &[u8]) -> Vec<u8> {
             )
             .into_bytes();
         }
+    }
+    if let Some(line) = kept_sentence(&text, UNSCHEDULED_SENTENCE) {
+        return line.as_bytes().to_vec();
     }
     b"ERROR: [youtube] stream unavailable".to_vec()
 }
@@ -380,6 +420,21 @@ mod tests {
         assert_eq!(
             safe_stderr(b"ERROR: [youtube] scheduled in 12 minutes secret"),
             b"ERROR: [youtube] This live event will begin in 12 minutes"
+        );
+    }
+    #[test]
+    fn stderr_keeps_an_ended_sentence_ahead_of_a_duration() {
+        assert_eq!(
+            safe_stderr(b"ERROR: [youtube:tab] UC: The channel is not currently live secret-value"),
+            b"ERROR: [youtube] The channel is not currently live"
+        );
+        assert_eq!(
+            safe_stderr(b"ERROR: [youtube] abc: This live event has ended after 2 hours secret"),
+            b"ERROR: [youtube] This live event has ended"
+        );
+        assert_eq!(
+            safe_stderr(b"ERROR: [youtube] abc: Premieres in secret-value"),
+            b"ERROR: [youtube] Premieres in"
         );
     }
 }

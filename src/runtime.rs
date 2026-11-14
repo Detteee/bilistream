@@ -1122,11 +1122,15 @@ fn selected_source_client<'a>(
 }
 
 impl SourceClient<'_> {
-    /// The strict, always-fresh refetch: "not live" only on a positive source
-    /// statement; every other failure is an `Err`.
-    async fn try_status(&self) -> Result<SourceStatus, Box<dyn std::error::Error>> {
+    /// "not live" only on a positive statement: this stream's stored end
+    /// time, or the source saying it is offline or scheduled. Every other
+    /// failure is an `Err`.
+    async fn try_status(
+        &self,
+        video_id: Option<&str>,
+    ) -> Result<SourceStatus, Box<dyn std::error::Error>> {
         match self {
-            SourceClient::Youtube(client) => client.get_status_refetch().await,
+            SourceClient::Youtube(client) => client.get_status_refetch(video_id).await,
             SourceClient::Twitch(client) => client.get_status_refetch().await,
             SourceClient::Niconico(client) => client.get_status_refetch().await,
         }
@@ -1134,9 +1138,13 @@ impl SourceClient<'_> {
 }
 
 /// The m3u8 refetch after ffmpeg exits. No client means no source: offline.
-async fn refetch_source(client: &Option<SourceClient<'_>>) -> RefetchReading {
+/// `video_id` is the stream being pushed; only YouTube uses it.
+async fn refetch_source(
+    client: &Option<SourceClient<'_>>,
+    video_id: Option<&str>,
+) -> RefetchReading {
     match client {
-        Some(client) => RefetchReading::from_result(client.try_status().await),
+        Some(client) => RefetchReading::from_result(client.try_status(video_id).await),
         None => RefetchReading::Offline,
     }
 }
@@ -2173,10 +2181,11 @@ async fn read_end_live_states(
     cfg: &bilistream::config::Config,
     exit_reason: FfmpegLoopExitReason,
     source_client: &Option<SourceClient<'_>>,
+    video_id: Option<&str>,
 ) -> EndLiveStates {
     let (current_is_live, source_answered_offline) = match exit_reason {
         FfmpegLoopExitReason::SourceEnded => (false, false),
-        _ => match refetch_source(source_client).await {
+        _ => match refetch_source(source_client, video_id).await {
             RefetchReading::Offline => (false, true),
             _ => (true, false),
         },
@@ -2523,7 +2532,7 @@ async fn run_push_loop(
         // source live: no new m3u8. Same signal as the page's 切换.
         let node_active = !cfg.cluster.enabled || cluster::local_monitoring_allowed(cfg);
         state.stream_end.on_push_ended(push_moving.moving);
-        let reading = refetch_source(source_client).await;
+        let reading = refetch_source(source_client, current_video_id).await;
         // A positive offline reading is the program ending even when a stop or
         // restart arrives while the answer is in flight: the cancellation decides
         // how this loop exits, not whether the end is remembered.
@@ -2765,7 +2774,13 @@ async fn run_selected_relay(
         source_answered_offline,
         bili_is_live,
         bili_live_start_ts,
-    } = read_end_live_states(cfg, ffmpeg_loop_exit_reason, source_client).await;
+    } = read_end_live_states(
+        cfg,
+        ffmpeg_loop_exit_reason,
+        source_client,
+        current_video_id.as_deref(),
+    )
+    .await;
     // The loop may have ended without the refetch inside it reaching a
     // positive offline answer (it errored, or ffmpeg died first) and the
     // read above is where the end is finally seen. Record it here too:
