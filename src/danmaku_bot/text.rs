@@ -99,7 +99,7 @@ pub(crate) fn watch_notice(info: &crate::notify::event::LiveInfo, limit: usize) 
     let event = if info.is_premiere { "首映" } else { "开播" };
     let reserved = units(&platforms) + units(event) + 2;
     let name = truncate(&normalize(&info.name), limit.checked_sub(reserved)?)?;
-    let mut message = format!("{platforms} {name} {event}");
+    let mut message = format!("{name}({platforms}){event}");
     let title = info.title.as_deref().map(normalize).unwrap_or_default();
     if let Some(remaining) = limit.checked_sub(units(&message) + units("：")) {
         if let Some(title) = truncate(&title, remaining) {
@@ -245,25 +245,25 @@ mod tests {
         let info = live("小龙", "YouTube TWITCH https://example.invalid/a 新赛季");
         assert_eq!(
             watch_notice(&info, 40).as_deref(),
-            Some("YT 小龙 开播：YT TW 新赛季")
+            Some("小龙(YT)开播：YT TW 新赛季")
         );
         assert_eq!(
             watch_notice(&info, 21).as_deref(),
-            Some("YT 小龙 开播：YT TW…")
+            Some("小龙(YT)开播：YT TW…")
         );
-        assert_eq!(watch_notice(&info, 15).as_deref(), Some("YT 小龙 开播"));
+        assert_eq!(watch_notice(&info, 15).as_deref(), Some("小龙(YT)开播"));
         let exact = live("小龙", "APEX");
         assert_eq!(
             watch_notice(&exact, 18).as_deref(),
-            Some("YT 小龙 开播：APEX")
+            Some("小龙(YT)开播：APEX")
         );
         assert_eq!(
             watch_notice(&exact, 17).as_deref(),
-            Some("YT 小龙 开播：A…")
+            Some("小龙(YT)开播：A…")
         );
         assert_eq!(
             watch_notice(&live("小龙", "https://example.invalid"), 80).as_deref(),
-            Some("YT 小龙 开播")
+            Some("小龙(YT)开播")
         );
     }
 
@@ -273,12 +273,7 @@ mod tests {
         for limit in 0..100 {
             if let Some(message) = watch_notice(&info, limit) {
                 assert!(units(&message) <= limit, "{limit}: {message}");
-                let name = message
-                    .strip_prefix("YT ")
-                    .unwrap()
-                    .split(" 开播")
-                    .next()
-                    .unwrap();
+                let name = message.split("(YT)开播").next().unwrap();
                 let prefix = name.strip_suffix('…').unwrap_or(name);
                 assert!(info.name.starts_with(prefix));
                 assert!(
@@ -294,10 +289,10 @@ mod tests {
         assert!(watch_notice(&live("小龙", "title"), 9).is_none());
         assert_eq!(
             watch_notice(&live("名字特别长的主播", "title"), 20).as_deref(),
-            Some("YT 名字特别长… 开播")
+            Some("名字特别长…(YT)开播")
         );
         let title = live("A", "🇨🇳e\u{301}👨‍👩‍👧‍👦Z");
-        assert_eq!(watch_notice(&title, 23).as_deref(), Some("YT A 开播：🇨🇳…"));
+        assert_eq!(watch_notice(&title, 23).as_deref(), Some("A(YT)开播：🇨🇳…"));
     }
 
     #[test]
@@ -313,7 +308,7 @@ mod tests {
         info.is_premiere = true;
         assert_eq!(
             watch_notice(&info, 40).as_deref(),
-            Some("YT/TW/NC A 首映：B")
+            Some("A(YT/TW/NC)首映：B")
         );
         info.platforms = vec!["unknown".into()];
         assert!(watch_notice(&info, 40).is_none());

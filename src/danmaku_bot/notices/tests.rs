@@ -482,7 +482,7 @@ async fn cached_observation_posts_one_notice_while_qq_caption_is_blocked() {
         let sends = wire.sends.lock().unwrap();
         assert_eq!(sends.len(), 1);
         let form: HashMap<String, String> = serde_urlencoded::from_str(&sends[0]).unwrap();
-        assert_eq!(form["msg"], "YT A 首映：YT TW 新赛季开幕");
+        assert_eq!(form["msg"], "A(YT)首映：YT TW 新赛季开幕");
         assert!(text::units(&form["msg"]) <= text::UNKNOWN_LENGTH);
         assert_eq!(form["roomid"], "777");
         assert!(!form.contains_key("dm_type"));

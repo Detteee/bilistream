@@ -1354,7 +1354,7 @@ mod tests {
         assert!(attempted);
         assert_eq!(report.failure, None);
         assert_eq!(report.accepted.len(), 1);
-        assert_eq!(report.accepted[0].text, "YT A 开播：YT TW APEX 新赛季");
+        assert_eq!(report.accepted[0].text, "A(YT)开播：YT TW APEX 新赛季");
         assert_eq!(report.accepted[0].message_id.as_deref(), Some("wire-id"));
         let rows = seen.lock().unwrap();
         assert_eq!(rows.len(), 1);
@@ -1363,7 +1363,7 @@ mod tests {
             serde_urlencoded::from_str(&rows[0].2).unwrap();
         assert_eq!(form["roomid"], "77");
         assert_eq!(form["csrf"], "watch-csrf");
-        assert_eq!(form["msg"], "YT A 开播：YT TW APEX 新赛季");
+        assert_eq!(form["msg"], "A(YT)开播：YT TW APEX 新赛季");
         assert!(!form.contains_key("dm_type"));
         assert!(text::units(&form["msg"]) <= text::UNKNOWN_LENGTH);
         server.abort();
