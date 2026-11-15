@@ -11,6 +11,11 @@ pub(crate) fn generation(store: &Store, domain: &Domain) -> io::Result<u64> {
             "记忆关联清理待完成",
         ));
     }
+    sealed_generation(store, domain)
+}
+
+/// Caller validates SQL clear heads on its existing connection.
+pub(crate) fn sealed_generation(store: &Store, domain: &Domain) -> io::Result<u64> {
     match domain {
         Domain::QqGroup { .. } => Ok(store
             .read(MEMORY_RECORD)?

@@ -1299,6 +1299,16 @@ pub(crate) fn finish_usage(
     usage: Usage,
     valid: &dyn Fn() -> bool,
 ) -> Result<Batch, Error> {
+    finish_usage_with_debug(store, id, usage, valid, None)
+}
+
+pub(crate) fn finish_usage_with_debug(
+    store: &Store,
+    id: &str,
+    usage: Usage,
+    valid: &dyn Fn() -> bool,
+    completion: Option<&(debug::Token, debug::Completion)>,
+) -> Result<Batch, Error> {
     knowledge::replication::edit_accounting_with(store, |tx| {
         if !valid() {
             return Err(Error::Revoked);
@@ -1315,14 +1325,29 @@ pub(crate) fn finish_usage(
         batch.usage_complete = true;
         batch.revision += 1;
         write(tx, Record::Batch(batch.clone()))?;
+        if let Some((token, completion)) = completion.filter(|(token, _)| {
+            batch.draft.usage_batch_id.as_deref() == Some(token.id.as_str())
+        }) {
+            debug::complete_in(store, tx, token, completion)?;
+        }
         Ok(batch)
     })
 }
 
+#[cfg(test)]
 pub(crate) fn finish_unapplied(
+    store: &Store,
+    draft: BatchDraft,
+    valid: &dyn Fn() -> bool,
+) -> Result<Batch, Error> {
+    finish_unapplied_with_debug(store, draft, valid, None)
+}
+
+pub(crate) fn finish_unapplied_with_debug(
     store: &Store,
     mut draft: BatchDraft,
     valid: &dyn Fn() -> bool,
+    completion: Option<&(debug::Token, debug::Completion)>,
 ) -> Result<Batch, Error> {
     if draft.usage.model_attempts == 0 || !draft.candidates.is_empty() {
         return Err(Error::Invalid("unapplied_usage"));
@@ -1365,6 +1390,11 @@ pub(crate) fn finish_unapplied(
             remove(tx, &finished.draft.id)?;
         }
         enforce_caps(tx)?;
+        if let Some((token, completion)) = completion.filter(|(token, _)| {
+            batch.draft.usage_batch_id.as_deref() == Some(token.id.as_str())
+        }) {
+            debug::complete_in(store, tx, token, completion)?;
+        }
         Ok(batch)
     })
 }

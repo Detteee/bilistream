@@ -7,6 +7,8 @@ pub(super) struct State {
     token: Option<Token>,
     parsed: Option<(u32, u32)>,
     completion: Option<Completion>,
+    #[cfg(test)]
+    pub(in super::super) after_insert: Option<Box<dyn FnOnce() + Send>>,
 }
 
 impl State {
@@ -208,6 +210,17 @@ pub(super) async fn admitted(session: &Session) {
         .ok()
         .flatten();
         let Some(token) = token else { return };
+        #[cfg(test)]
+        let hook = saved
+            .debug
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .after_insert
+            .take();
+        #[cfg(test)]
+        if let Some(hook) = hook {
+            hook();
+        }
         let completion = {
             let mut state = saved
                 .debug
@@ -218,36 +231,38 @@ pub(super) async fn admitted(session: &Session) {
             }
             state.completion.clone()
         };
+        // An admitted blocking insert can outlive execute's timeout. Only this
+        // late arrival needs a separate, zero-wait completion; normal completion
+        // shares the already-required accounting transaction.
         if let Some(completion) = completion {
-            let _ = learning::debug::complete(&saved.store, &token, &completion);
+            learning::debug::complete_late(&saved.store, &token, &completion);
         }
     })
     .await;
 }
 
-pub(super) async fn finish(session: &Session, succeeded: bool) {
-    let (token, completion) = {
-        let mut state = session
-            .debug
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        let completion = Completion {
-            outcome: if !succeeded {
-                "error"
-            } else if state.parsed.is_some_and(|(_, accepted)| accepted > 0) {
-                "succeeded"
-            } else {
-                "zero"
-            },
-            raw_proposals: state.parsed.map(|(raw, _)| raw),
-            accepted_proposals: state.parsed.map(|(_, accepted)| accepted),
-        };
-        state.completion = Some(completion.clone());
-        (state.token.take(), completion)
-    };
-    let Some(token) = token else { return };
-    let store = Arc::clone(&session.store);
-    let _ =
-        tokio::task::spawn_blocking(move || learning::debug::complete(&store, &token, &completion))
-            .await;
+pub(super) fn finish(session: &Session, succeeded: bool) {
+    let mut state = session
+        .debug
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    state.completion = Some(Completion {
+        outcome: if !succeeded {
+            "error"
+        } else if state.parsed.is_some_and(|(_, accepted)| accepted > 0) {
+            "succeeded"
+        } else {
+            "zero"
+        },
+        raw_proposals: state.parsed.map(|(raw, _)| raw),
+        accepted_proposals: state.parsed.map(|(_, accepted)| accepted),
+    });
+}
+
+pub(super) fn completion(session: &Session) -> Option<(Token, Completion)> {
+    let state = session
+        .debug
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    Some((state.token.clone()?, state.completion.clone()?))
 }

@@ -263,7 +263,7 @@ pub(crate) async fn run(request: Request<'_>) -> Result<memory::ConsolidationCou
     let result = tokio::time::timeout_at(deadline, execute(request, session.clone()))
         .await
         .unwrap_or(Err("timeout"));
-    debug::finish(&session, result.is_ok()).await;
+    debug::finish(&session, result.is_ok());
     finish_usage(&session).await?;
     result
 }
@@ -865,6 +865,7 @@ async fn finish_usage(session: &Session) -> Result<(), &'static str> {
         draft.usage.processed,
     );
     let saved = session.clone();
+    let debug = debug::completion(&saved);
     tokio::task::spawn_blocking(move || {
         if learning::batch(&saved.store, &draft.id).is_err() {
             if !saved.accounting_allowed() || draft.usage.model_attempts == 0 {
@@ -879,13 +880,22 @@ async fn finish_usage(session: &Session) -> Result<(), &'static str> {
                     1,
                 );
             }
-            return learning::finish_unapplied(&saved.store, draft, &|| saved.accounting_allowed())
+            return learning::finish_unapplied_with_debug(
+                &saved.store,
+                draft,
+                &|| saved.accounting_allowed(),
+                debug.as_ref(),
+            )
                 .map(|_| ())
                 .map_err(|_| "store");
         }
-        learning::finish_usage(&saved.store, &draft.id, draft.usage, &|| {
-            (saved.accounting_current)()
-        })
+        learning::finish_usage_with_debug(
+            &saved.store,
+            &draft.id,
+            draft.usage,
+            &|| (saved.accounting_current)(),
+            debug.as_ref(),
+        )
         .map(|_| ())
         .map_err(|_| "store")
     })

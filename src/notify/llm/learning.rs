@@ -25,6 +25,7 @@ pub(crate) use storage::lifecycle::{
     initialize_characters_in, initialize_plugins_in,
 };
 pub(crate) use storage::record_usage;
+pub(crate) use storage::{finish_unapplied_with_debug, finish_usage_with_debug};
 pub(crate) use storage::retirement::{
     delete_entries, delete_preview, merge_entries, DeleteRequest, MergeRequest, Target, retire_character_in,
 };
@@ -36,14 +37,14 @@ pub(crate) use storage::{
 };
 pub(crate) use storage::{
     batch, batches, behavior_index, changes, close_workflow, commit_guarded, comparison_candidates,
-    entry, export_public, finish_unapplied, finish_usage, freeze_guarded, generation, kind_entries,
+    entry, export_public, finish_usage, freeze_guarded, generation, kind_entries,
     mark_reviewed_guarded, pending, recall, recall_kinds, reserve_attempt_guarded, retained_batches,
     revert_guarded, revert_preview, rules, update_guarded, update_managed_guarded, AttemptKind,
     update_typed_in,
 };
 #[cfg(test)]
 pub(crate) use storage::{
-    commit, freeze, list, reject_source, reserve_attempt, revert, revoke_domain, update,
+    commit, finish_unapplied, freeze, list, reject_source, reserve_attempt, revert, revoke_domain, update,
 };
 pub(crate) use storage::{initialize, restore, validate_replica};
 pub(crate) use storage::{plugin_record_in, plugin_records_in, plugin_sources_in, save_plugin_in, remove_plugin_sources_in};

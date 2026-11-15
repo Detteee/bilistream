@@ -100,7 +100,10 @@ fn busy_debug_storage_refuses_immediately_without_waiting_for_the_writer() {
         .unwrap();
     let started = std::time::Instant::now();
     let result = insert(&temp.1, "lb_contended", "debug-node", capture, &|| true);
-    assert!(matches!(result, Err(Error::Knowledge(knowledge::Error::Db(_)))));
+    assert!(matches!(
+        result,
+        Err(Error::Knowledge(knowledge::Error::Db(_)))
+    ));
     assert!(started.elapsed() < std::time::Duration::from_millis(500));
     assert!(cleanup(&temp.1).is_err());
     drop(transaction);
@@ -108,6 +111,37 @@ fn busy_debug_storage_refuses_immediately_without_waiting_for_the_writer() {
         read(&temp.1, "lb_contended").unwrap().availability,
         "not_recorded"
     );
+}
+
+#[test]
+fn terminal_capture_uses_the_callers_writer_without_nested_transaction() {
+    let (temp, capture) = setup();
+    let token = insert(&temp.1, "lb_same_writer", "debug-node", capture, &|| true)
+        .unwrap()
+        .unwrap();
+    let before = read(&temp.1, &token.id).unwrap();
+    let receipt = knowledge::replication::receipt(&temp.1).unwrap();
+    let mut conn = knowledge::open(&temp.1).unwrap();
+    conn.busy_timeout(std::time::Duration::ZERO).unwrap();
+    assert_eq!(
+        conn.query_row("PRAGMA journal_mode", [], |row| row.get::<_, String>(0))
+            .unwrap(),
+        "delete"
+    );
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .unwrap();
+    // This same lock refused the old standalone complete(). Completion now
+    // updates on its owning transaction, without extending its busy timeout.
+    assert!(complete(&temp.1, &token, &finish()).is_err());
+    complete_in(&temp.1, &tx, &token, &finish()).unwrap();
+    tx.commit().unwrap();
+    let after = read(&temp.1, &token.id).unwrap();
+    assert_eq!(after.outcome.as_deref(), Some("zero"));
+    assert_eq!(after.counts.unwrap().raw_proposals, Some(2));
+    assert_eq!(after.expires_at, before.expires_at);
+    assert_eq!(after.revision, before.revision);
+    assert_eq!(knowledge::replication::receipt(&temp.1).unwrap(), receipt);
 }
 
 #[test]

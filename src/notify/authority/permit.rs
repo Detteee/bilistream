@@ -122,11 +122,18 @@ impl Permit {
     }
 
     pub(crate) fn is_current(&self) -> bool {
-        self.current(false)
+        self.current(false, false)
     }
 
     pub(crate) fn writer_current(&self) -> bool {
-        self.current(true)
+        self.current(true, false)
+    }
+
+    /// Preserve an admitted assistant task while its own text publication
+    /// temporarily closes execution. Identity, owner, configuration and gateway
+    /// fences still apply; this must never authorize another request or send.
+    pub(crate) fn assistant_current_during_publication(&self) -> bool {
+        self.assistant && self.current(false, true)
     }
 
     pub(crate) fn publication_current(&self) -> bool {
@@ -134,10 +141,10 @@ impl Permit {
             held: Arc::clone(&self.held),
             assistant: false,
         }
-        .current(true)
+        .current(true, false)
     }
 
-    fn current(&self, writing: bool) -> bool {
+    fn current(&self, writing: bool, publishing_text: bool) -> bool {
         let held = &self.held;
         let evidence = held
             .evidence
@@ -171,10 +178,11 @@ impl Permit {
                 .bot_profile
                 .as_ref()
                 .is_none_or(|meta| !crate::notify::bot_profile::supported_schema(meta.schema))
-                || snapshot
-                    .bot_profile
-                    .as_ref()
-                    .is_some_and(|meta| meta.text_pending)
+                || (!publishing_text
+                    && snapshot
+                        .bot_profile
+                        .as_ref()
+                        .is_some_and(|meta| meta.text_pending))
                 || !snapshot.config.0.enabled
                 || !snapshot.config.0.llm.enabled
                 || !crate::notify::llm::ready(&snapshot.config.0.llm, &snapshot.llm_providers))

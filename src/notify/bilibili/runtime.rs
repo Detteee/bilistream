@@ -44,6 +44,7 @@ impl ConsolidationFlight {
             && held.memory_binding == self.memory_binding
             && held.owner == self.owner
         {
+            held.consolidation_current = None;
             held.book
                 .finish_consolidation(&group(self.id), &window, result, now().max(window.now));
         }
@@ -142,7 +143,9 @@ fn progress(room: &Room, at: u64) -> (serde_json::Value, serde_json::Value) {
 
 async fn maintenance(room: &Arc<Mutex<Room>>, alive: &Arc<AtomicBool>) {
     let Some((ctx, account, policy, guard)) = resolve(alive) else {
-        room.lock().unwrap_or_else(|p| p.into_inner()).abort();
+        room.lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .suspend_unavailable();
         *VIEW.lock().unwrap_or_else(|p| p.into_inner()) =
             serde_json::json!({"ready":false,"reason":"qq_holder_or_account_unavailable"});
         return;
@@ -231,6 +234,25 @@ async fn maintenance(room: &Arc<Mutex<Room>>, alive: &Arc<AtomicBool>) {
     let knowledge =
         llm::knowledge::SourcePlan::for_bilibili(&config, policy.knowledge_docs.clone());
     let search = llm::search::Search::new(&config.search, &settings.llm_search_keys);
+    let saved = ctx.clone();
+    let binding = memory_binding.clone();
+    let writing = Arc::clone(&publication_current);
+    // The learner's own freeze/apply temporarily closes ordinary assistant
+    // execution while publishing text. Keep only its existing flight alive
+    // under the same writer, source and permission identity so it can finalize.
+    let consolidation_current: Guard = Arc::new(move || {
+        saved.permit.assistant_current_during_publication()
+            && writing()
+            && llm::memory_binding::snapshot_for_publication(
+                &saved.store,
+                binding.source_scope,
+                binding.source_binding,
+            )
+            .is_ok_and(|current| current == binding)
+    });
+    room.lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .consolidation_current = Some(consolidation_current);
     let task = tokio::spawn(async move {
         let _admission = admission;
         let Some(window) = flight.window.as_ref() else {

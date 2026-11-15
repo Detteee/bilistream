@@ -11,6 +11,7 @@ use std::time::Duration;
 struct ModelState {
     requests: Arc<Mutex<Vec<Value>>>,
     paused: Arc<Mutex<Option<tokio::sync::oneshot::Receiver<()>>>>,
+    result: Arc<Mutex<Option<Value>>>,
     sends: Arc<AtomicU64>,
 }
 
@@ -37,9 +38,9 @@ impl Model {
                 if let Some(paused) = paused {
                     let _ = paused.await;
                 }
-                let result = json!({"changes":[{"kind":"episode","topic":"testgame","predicate":"discussion",
+                let result = state.result.lock().unwrap().clone().unwrap_or_else(|| json!({"changes":[{"kind":"episode","topic":"testgame","predicate":"discussion",
                     "text":"观众在直播间讨论testgame赛季","context":"本次直播间讨论","evidence_ids":["e1"],
-                    "target":null,"member":null,"uncertain":false,"expires_days":7}],"public_claims":[],"search":null});
+                    "target":null,"member":null,"uncertain":false,"expires_days":7}],"public_claims":[],"search":null}));
                 Json(json!({"choices":[{"message":{"role":"assistant","content":result.to_string()},"finish_reason":"stop"}],
                     "usage":{"prompt_tokens":100,"completion_tokens":20,"total_tokens":120}}))
             }))
@@ -259,6 +260,239 @@ async fn main_learn_observes_human_messages_and_runs_learning_http_without_chat(
             assert_eq!(model.state.requests.lock().unwrap().len(), 1);
         })
         .await;
+}
+
+#[tokio::test]
+async fn learning_publication_does_not_cancel_its_own_consolidation() {
+    for empty in [true, false] {
+        let model = Model::start().await;
+        if empty {
+            *model.state.result.lock().unwrap() =
+                Some(json!({"changes":[],"public_claims":[],"search":null}));
+        }
+        let (temporary, context) = fixture(&model, AssistantMode::Learn);
+        let (release, paused) = tokio::sync::oneshot::channel();
+        *model.state.paused.lock().unwrap() = Some(paused);
+        TEST_CONTEXT
+            .scope(context.clone(), async {
+                let room = Arc::new(Mutex::new(Room::default()));
+                let alive = Arc::new(AtomicBool::new(true));
+                observe(&room, &alive).await;
+                maintenance(&room, &alive).await;
+                model.wait_for_request().await;
+                let task = room.lock().unwrap().consolidation.clone().unwrap();
+
+                // Freeze publishes text_pending before acquiring its SQL writer.
+                // Hold that admission so maintenance deterministically observes
+                // the learner's own publication gap rather than relying on a tick.
+                let mut writer = llm::knowledge::open(&temporary.1).unwrap();
+                let transaction = writer
+                    .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                    .unwrap();
+                release.send(()).unwrap();
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    while !context
+                        .settings
+                        .load()
+                        .unwrap()
+                        .bot_profile
+                        .as_ref()
+                        .is_some_and(|meta| meta.text_pending)
+                    {
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    }
+                })
+                .await
+                .expect("freeze reached its pending publication");
+                assert!(resolve(&alive).is_none(), "ordinary execution stays closed");
+                maintenance(&room, &alive).await;
+                drop(transaction);
+                drop(writer);
+                tokio::time::timeout(Duration::from_secs(10), async {
+                    while !task.is_finished() {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+                .expect("original learning flight settles");
+                // A cancelled async owner can leave its blocking freeze finishing.
+                // Join the publication boundary before inspecting durable results.
+                let store = Arc::clone(&temporary.1);
+                tokio::task::spawn_blocking(move || {
+                    drop(llm::knowledge::replication::publication(&store).unwrap());
+                })
+                .await
+                .unwrap();
+
+                let batches = llm::learning::batches(&temporary.1, 10).unwrap();
+                assert_eq!(batches.len(), 1);
+                assert!(
+                    batches[0].usage_complete,
+                    "{empty}: final accounting completed"
+                );
+                assert_eq!(batches[0].usage.model_attempts, 1);
+                let capture =
+                    llm::learning::debug::read(&temporary.1, &batches[0].draft.id).unwrap();
+                assert_eq!(
+                    capture.outcome.as_deref(),
+                    Some(if empty { "zero" } else { "succeeded" })
+                );
+                assert_eq!(
+                    capture.counts.unwrap().accepted_proposals,
+                    Some(u32::from(!empty))
+                );
+                let (observed, memory) = progress(&room.lock().unwrap(), now());
+                assert_eq!(observed["messages"], 20);
+                assert_eq!(memory["pending"], 0);
+                assert_eq!(memory["outcome"], "ok");
+                assert_eq!(model.state.requests.lock().unwrap().len(), 1);
+                assert_eq!(model.state.sends.load(Ordering::Relaxed), 0);
+            })
+            .await;
+    }
+}
+
+#[tokio::test]
+async fn completed_publication_between_resolution_and_suspend_preserves_learning() {
+    let model = Model::start().await;
+    let (temporary, context) = fixture(&model, AssistantMode::Learn);
+    let (release_model, paused) = tokio::sync::oneshot::channel();
+    *model.state.paused.lock().unwrap() = Some(paused);
+    TEST_CONTEXT
+        .scope(context.clone(), async {
+            let room = Arc::new(Mutex::new(Room::default()));
+            let alive = Arc::new(AtomicBool::new(true));
+            observe(&room, &alive).await;
+            maintenance(&room, &alive).await;
+            model.wait_for_request().await;
+
+            let (pending, pending_rx) = tokio::sync::oneshot::channel();
+            let (release_publication, publication_rx) = std::sync::mpsc::channel();
+            let store = Arc::clone(&temporary.1);
+            let publication = tokio::task::spawn_blocking(move || {
+                llm::knowledge::replication::edit_with(&store, |_| {
+                    pending.send(()).unwrap();
+                    publication_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                    Ok::<_, llm::knowledge::Error>(())
+                })
+            });
+            pending_rx.await.unwrap();
+            assert!(resolve(&alive).is_none());
+            release_publication.send(()).unwrap();
+            publication.await.unwrap().unwrap();
+            assert!(resolve(&alive).is_some());
+            // Exercise the stale unavailable branch after publication completed.
+            room.lock().unwrap().suspend_unavailable();
+            assert!(room.lock().unwrap().consolidation.is_some());
+            release_model.send(()).unwrap();
+            settled(&room).await;
+            let batches = llm::learning::batches(&temporary.1, 10).unwrap();
+            assert_eq!(batches.len(), 1);
+            assert!(batches[0].usage_complete);
+            assert_eq!(model.state.requests.lock().unwrap().len(), 1);
+            assert_eq!(progress(&room.lock().unwrap(), now()).1["pending"], 0);
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn pending_learning_publication_does_not_hide_revocation() {
+    for change in ["holder", "account", "policy", "identity"] {
+        let model = Model::start().await;
+        let (temporary, context) = fixture(&model, AssistantMode::Learn);
+        let (release, paused) = tokio::sync::oneshot::channel();
+        *model.state.paused.lock().unwrap() = Some(paused);
+        TEST_CONTEXT
+            .scope(context.clone(), async {
+                let room = Arc::new(Mutex::new(Room::default()));
+                let alive = Arc::new(AtomicBool::new(true));
+                observe(&room, &alive).await;
+                maintenance(&room, &alive).await;
+                model.wait_for_request().await;
+                let task = room.lock().unwrap().consolidation.clone().unwrap();
+                let mut writer = llm::knowledge::open(&temporary.1).unwrap();
+                let transaction = writer
+                    .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                    .unwrap();
+                release.send(()).unwrap();
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    while !context
+                        .settings
+                        .load()
+                        .unwrap()
+                        .bot_profile
+                        .as_ref()
+                        .is_some_and(|meta| meta.text_pending)
+                    {
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    }
+                })
+                .await
+                .expect("freeze reached its pending publication");
+                match change {
+                    "holder" => context.permit.revoke(),
+                    "account" => {
+                        temporary
+                            .1
+                            .write("cookies.json", json!({"changed":true}))
+                            .unwrap();
+                    }
+                    "policy" => {
+                        // Model a committed policy revision arriving while the
+                        // knowledge database's writer is still held.
+                        let policy = temporary.1.read(policy::RECORD).unwrap().unwrap();
+                        temporary.1.write(policy::RECORD, policy.value).unwrap();
+                    }
+                    "identity" => {
+                        let mut meta = temporary
+                            .1
+                            .read(crate::notify::bot_profile::RECORD)
+                            .unwrap()
+                            .unwrap()
+                            .value;
+                        meta["send_revision"] =
+                            (meta["send_revision"].as_u64().unwrap() + 1).into();
+                        temporary
+                            .1
+                            .write(crate::notify::bot_profile::RECORD, meta)
+                            .unwrap();
+                    }
+                    _ => unreachable!(),
+                }
+                maintenance(&room, &alive).await;
+                assert!(room.lock().unwrap().consolidation.is_none(), "{change}");
+                assert!(
+                    room.lock()
+                        .unwrap()
+                        .consolidation_current
+                        .is_none(),
+                    "{change}"
+                );
+                drop(transaction);
+                drop(writer);
+                tokio::time::timeout(Duration::from_secs(10), async {
+                    while !task.is_finished() {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+                .expect("revoked learning flight settles");
+                let store = Arc::clone(&temporary.1);
+                tokio::task::spawn_blocking(move || {
+                    drop(llm::knowledge::replication::publication(&store).unwrap());
+                })
+                .await
+                .unwrap();
+                assert!(
+                    llm::learning::changes(&temporary.1, 10).unwrap().is_empty(),
+                    "{change}"
+                );
+                assert_eq!(room.lock().unwrap().book.consolidating(), 0, "{change}");
+                assert_eq!(model.state.requests.lock().unwrap().len(), 1, "{change}");
+                assert_eq!(model.state.sends.load(Ordering::Relaxed), 0, "{change}");
+            })
+            .await;
+    }
 }
 
 #[tokio::test]

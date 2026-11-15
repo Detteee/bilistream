@@ -135,7 +135,8 @@ pub(super) fn initialize(conn: &Connection) -> Result<(), Error> {
 fn current(store: &Store, conn: &Connection, capture: &Capture, at: u64) -> Result<(), Error> {
     check_guard(conn, &capture.guard)?;
     if authority(store)? != capture.authority
-        || memory::learning::generation(store, &capture.guard.domain).map_err(|_| Error::Revoked)?
+        || memory::learning::sealed_generation(store, &capture.guard.domain)
+            .map_err(|_| Error::Revoked)?
             != capture.guard.memory_generation
     {
         return Err(Error::Revoked);
@@ -155,6 +156,13 @@ fn current(store: &Store, conn: &Connection, capture: &Capture, at: u64) -> Resu
     }
     let pending = memory::cleanup::pending(store).map_err(|_| Error::Revoked)?;
     let mut heads = ReadHeads::new(store, conn);
+    if !heads.current(&capture.guard.domain)
+        || pending
+            .iter()
+            .any(|deletion| deletion.domain == capture.guard.domain)
+    {
+        return Err(Error::Revoked);
+    }
     for source in capture
         .rows
         .iter()
@@ -168,7 +176,8 @@ fn current(store: &Store, conn: &Connection, capture: &Capture, at: u64) -> Resu
     }
     if !heads.unchanged()
         || authority(store)? != capture.authority
-        || memory::learning::generation(store, &capture.guard.domain).map_err(|_| Error::Revoked)?
+        || memory::learning::sealed_generation(store, &capture.guard.domain)
+            .map_err(|_| Error::Revoked)?
             != capture.guard.memory_generation
     {
         return Err(Error::Revoked);
@@ -309,20 +318,23 @@ pub(crate) fn insert(
     Ok((inserted != 0).then_some(token))
 }
 
-pub(crate) fn complete(store: &Store, token: &Token, completion: &Completion) -> Result<(), Error> {
+fn complete_capture(
+    store: &Store,
+    conn: &Connection,
+    token: &Token,
+    completion: &Completion,
+) -> Result<(), Error> {
     if !matches!(completion.outcome, "succeeded" | "zero" | "error") {
         return Err(Error::Invalid("debug_outcome"));
     }
-    let mut conn = knowledge::open_uncontended(store)?;
-    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let at = now();
-    reap(&tx, at)?;
-    if let Some(mut stored) = load_capture(&tx, &token.id)? {
+    reap(conn, at)?;
+    if let Some(mut stored) = load_capture(conn, &token.id)? {
         if stored.token.execution_node == token.execution_node
             && stored.token.revision == token.revision
         {
-            if current(store, &tx, &stored.capture, at).is_err() {
-                tx.execute("DELETE FROM learning_debug WHERE id=?1", [&token.id])?;
+            if current(store, conn, &stored.capture, at).is_err() {
+                conn.execute("DELETE FROM learning_debug WHERE id=?1", [&token.id])?;
             } else {
                 stored.capture.counts.raw_proposals = completion.raw_proposals;
                 stored.capture.counts.accepted_proposals = completion.accepted_proposals;
@@ -331,7 +343,7 @@ pub(crate) fn complete(store: &Store, token: &Token, completion: &Completion) ->
                     .zip(completion.accepted_proposals)
                     .map(|(raw, accepted)| raw.saturating_sub(accepted));
                 let body = json(&stored.capture)?;
-                tx.execute(
+                conn.execute(
                     "UPDATE learning_debug SET outcome=?1,body=?2,bytes=?3
                      WHERE id=?4 AND execution_node=?5 AND revision=?6 AND expires_at>?7",
                     params![
@@ -347,7 +359,49 @@ pub(crate) fn complete(store: &Store, token: &Token, completion: &Completion) ->
             }
         }
     }
-    reap(&tx, at)?;
+    reap(conn, at)?;
+    Ok(())
+}
+
+pub(super) fn complete_in(
+    store: &Store,
+    tx: &Transaction<'_>,
+    token: &Token,
+    completion: &Completion,
+) -> Result<(), Error> {
+    // Diagnostic UPDATE/reaping must never roll back the canonical usage edit.
+    tx.execute_batch("SAVEPOINT learning_debug_completion")?;
+    match complete_capture(store, tx, token, completion) {
+        Ok(()) => tx.execute_batch("RELEASE learning_debug_completion")?,
+        Err(error) => {
+            // If SQLite aborted the whole transaction (e.g. RAISE(ROLLBACK)),
+            // this rollback/release fails too. Propagate that failure so usage
+            // cannot be acknowledged as committed.
+            tx.execute_batch(
+                "ROLLBACK TO learning_debug_completion; RELEASE learning_debug_completion",
+            )?;
+            report_completion(Err(error));
+        }
+    }
+    Ok(())
+}
+
+// Sole standalone path: the blocking insertion returned after the run's
+// accounting snapshot. No retry, new row, expiry renewal or model work.
+pub(crate) fn complete_late(store: &Store, token: &Token, completion: &Completion) {
+    report_completion(complete(store, token, completion));
+}
+
+fn report_completion(result: Result<(), Error>) {
+    if let Err(error) = result {
+        tracing::debug!(code = error.code(), "学习输入诊断终态未写入");
+    }
+}
+
+fn complete(store: &Store, token: &Token, completion: &Completion) -> Result<(), Error> {
+    let mut conn = knowledge::open_uncontended(store)?;
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    complete_capture(store, &tx, token, completion)?;
     tx.commit()?;
     Ok(())
 }

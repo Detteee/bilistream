@@ -169,6 +169,7 @@ struct Room {
     input_seq: u64,
     flight: Option<tokio::task::AbortHandle>,
     consolidation: Option<tokio::task::AbortHandle>,
+    consolidation_current: Option<Guard>,
     emote_job: Option<tokio::task::AbortHandle>,
     emote_next: u64,
     view: view::State,
@@ -199,6 +200,7 @@ impl Room {
         if let Some(task) = self.consolidation.take() {
             task.abort();
         }
+        self.consolidation_current = None;
         let key = group(self.id);
         let control = self.book.control(&key, at);
         self.book = ParticipationBook::default();
@@ -227,17 +229,38 @@ impl Room {
     }
 
     fn abort(&mut self) {
-        self.view.stop("holder_unavailable");
-        if let Some(task) = self.flight.take() {
+        self.abort_participation();
+        if let Some(task) = self.consolidation.take() {
             task.abort();
         }
-        if let Some(task) = self.consolidation.take() {
+        self.consolidation_current = None;
+    }
+
+    fn abort_participation(&mut self) {
+        self.view.stop("holder_unavailable");
+        if let Some(task) = self.flight.take() {
             task.abort();
         }
         if let Some(task) = self.emote_job.take() {
             task.abort();
         }
         self.pending = None;
+    }
+
+    fn suspend_unavailable(&mut self) {
+        if self
+            .consolidation
+            .as_ref()
+            .is_some_and(|task| !task.is_finished())
+            && self
+                .consolidation_current
+                .as_ref()
+                .is_some_and(|current| current())
+        {
+            self.abort_participation();
+        } else {
+            self.abort();
+        }
     }
 }
 

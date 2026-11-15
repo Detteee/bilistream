@@ -46,6 +46,243 @@ async fn learn(
     .await
 }
 
+async fn extracted(
+    temp: &TestStore,
+    config: &LlmConfig,
+    binding: &memory_binding::MemoryBinding,
+    relay: &Relay,
+    captured: &memory::ConsolidationWindow,
+) -> (Session, Result<memory::ConsolidationCounts, &'static str>) {
+    let memory = Arc::new(Mutex::new(memory::Memory::default()));
+    let options = memory::ConsolidationOptions {
+        episodes: true,
+        members: false,
+        policy: config.memory.clone(),
+    };
+    let http = complete::client();
+    let routes = relay.routes_with_fallbacks(2);
+    let request = Request {
+        store: Arc::clone(&temp.1),
+        memory: &memory,
+        http: &http,
+        routes: &routes,
+        search: None,
+        config,
+        knowledge: knowledge::SourcePlan::of(config),
+        binding: binding.clone(),
+        writer: "learning-test".into(),
+        current: Arc::new(|| true),
+        publication_current: Arc::new(|| true),
+        accounting_current: Arc::new(|| true),
+        window: captured,
+        options: &options,
+        related: Vec::new(),
+    };
+    let session = session(
+        &request,
+        tokio::time::Instant::now() + Duration::from_secs(20),
+    )
+    .await
+    .unwrap();
+    let result = execute(request, session.clone()).await;
+    (session, result)
+}
+
+#[tokio::test]
+async fn terminal_capture_survives_writer_between_extraction_and_accounting() {
+    let (temp, config, binding) = setup_bili();
+    let captured = window("testgame 周末有效，平日不适用。", "terminal-writer");
+    let relay = Relay::start(vec![json!({"changes":[],"public_claims":[],"search":null})]).await;
+    let (session, result) = extracted(&temp, &config, &binding, &relay, &captured).await;
+    result.unwrap();
+    let batch = learning::batches(&temp.1, 20).unwrap().remove(0);
+    assert!(batch.complete());
+    assert!(!batch.usage_complete);
+    let before = learning::debug::read(&temp.1, &batch.draft.id).unwrap();
+    assert_eq!(before.outcome.as_deref(), Some("extracting"));
+
+    let mut writer = knowledge::open(&temp.1).unwrap();
+    let transaction = writer
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .unwrap();
+    let started = std::time::Instant::now();
+    debug::finish(&session, true);
+    assert!(started.elapsed() < Duration::from_millis(500));
+    drop(transaction);
+    finish_usage(&session).await.unwrap();
+
+    let batch = learning::batch(&temp.1, &batch.draft.id).unwrap();
+    assert!(batch.complete() && batch.usage_complete);
+    assert_eq!(batch.usage.model_attempts, 1);
+    assert_eq!(relay.state.seen.lock().unwrap().len(), 1);
+    let after = learning::debug::read(&temp.1, &batch.draft.id).unwrap();
+    assert_eq!(after.outcome.as_deref(), Some("zero"));
+    assert_eq!(after.counts.as_ref().unwrap().raw_proposals, Some(0));
+    assert_eq!(after.counts.as_ref().unwrap().accepted_proposals, Some(0));
+    assert_eq!(after.revision, before.revision);
+    assert_eq!(after.expires_at, before.expires_at);
+    assert_eq!(after.rows, before.rows);
+}
+
+#[tokio::test]
+async fn failed_terminal_update_rolls_back_only_diagnostics_and_never_rebuys_http() {
+    for fail_completion in [false, true] {
+        let (temp, config, binding) = setup_bili();
+        let captured = window("testgame 周末才有效。", "terminal-savepoint");
+        if fail_completion {
+            knowledge::open(&temp.1)
+                .unwrap()
+                .execute_batch(
+                    "CREATE TRIGGER reject_debug_completion AFTER UPDATE ON learning_debug
+                 BEGIN SELECT RAISE(FAIL,'synthetic diagnostic failure'); END;",
+                )
+                .unwrap();
+        }
+        let relay =
+            Relay::start(vec![json!({"changes":[],"public_claims":[],"search":null})]).await;
+        learn(&temp, &config, &binding, &relay, &captured)
+            .await
+            .unwrap();
+        let batch = learning::batches(&temp.1, 20).unwrap().remove(0);
+        assert!(batch.complete() && batch.usage_complete);
+        assert_eq!(batch.usage.model_attempts, 1);
+        assert!(batch.usage.processed > 0);
+        let view = learning::debug::read(&temp.1, &batch.draft.id).unwrap();
+        assert_eq!(
+            view.outcome.as_deref(),
+            Some(if fail_completion {
+                "extracting"
+            } else {
+                "zero"
+            })
+        );
+        assert_eq!(
+            view.counts.unwrap().raw_proposals,
+            if fail_completion { None } else { Some(0) }
+        );
+        let receipt = knowledge::replication::receipt(&temp.1).unwrap();
+        let metadata = temp
+            .1
+            .read(crate::notify::bot_profile::RECORD)
+            .unwrap()
+            .unwrap()
+            .value;
+        assert_eq!(metadata["text_pending"], false);
+        assert_eq!(metadata["knowledge_receipt"], receipt);
+        learn(&temp, &config, &binding, &relay, &captured)
+            .await
+            .unwrap();
+        assert_eq!(relay.state.seen.lock().unwrap().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn fallback_and_deadline_expiry_keep_exact_terminal_capture() {
+    let (temp, config, binding) = setup_bili();
+    let captured = window("testgame 周末有效，平日不适用。", "terminal-fallback");
+    let relay = Relay::start_with_failures(
+        vec![json!({"changes":[],"public_claims":[],"search":null})],
+        1,
+    )
+    .await;
+    let (mut session, result) = extracted(&temp, &config, &binding, &relay, &captured).await;
+    result.unwrap();
+    session.deadline = tokio::time::Instant::now();
+    assert!(!session.current());
+    debug::finish(&session, true);
+    finish_usage(&session).await.unwrap();
+    let batch = learning::batches(&temp.1, 20).unwrap().remove(0);
+    assert!(batch.complete() && batch.usage_complete);
+    assert_eq!(batch.usage.model_attempts, 2);
+    assert_eq!(relay.state.seen.lock().unwrap().len(), 2);
+    let view = learning::debug::read(&temp.1, &batch.draft.id).unwrap();
+    assert_eq!(view.outcome.as_deref(), Some("zero"));
+    assert_eq!(view.counts.unwrap().raw_proposals, Some(0));
+}
+
+#[tokio::test]
+async fn late_admission_after_timeout_finishes_error_without_model_or_proposals() {
+    let (temp, config, binding) = setup_bili();
+    let captured = window("testgame 只限周末。", "terminal-cancelled");
+    let relay = Relay::start(Vec::new()).await;
+    let memory = Arc::new(Mutex::new(memory::Memory::default()));
+    let options = memory::ConsolidationOptions {
+        episodes: true,
+        members: false,
+        policy: config.memory.clone(),
+    };
+    let http = complete::client();
+    let routes = relay.routes();
+    let request = Request {
+        store: Arc::clone(&temp.1),
+        memory: &memory,
+        http: &http,
+        routes: &routes,
+        search: None,
+        config: &config,
+        knowledge: knowledge::SourcePlan::of(&config),
+        binding,
+        writer: "learning-test".into(),
+        current: Arc::new(|| true),
+        publication_current: Arc::new(|| true),
+        accounting_current: Arc::new(|| true),
+        window: &captured,
+        options: &options,
+        related: Vec::new(),
+    };
+    let session = session(
+        &request,
+        tokio::time::Instant::now() + Duration::from_secs(20),
+    )
+    .await
+    .unwrap();
+    let (entered, entered_rx) = tokio::sync::oneshot::channel();
+    let (release, release_rx) = std::sync::mpsc::channel();
+    session.debug.lock().unwrap().after_insert = Some(Box::new(move || {
+        entered.send(()).unwrap();
+        release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    }));
+    let mut execute = Box::pin(execute(request, session.clone()));
+    tokio::select! {
+        result = &mut execute => panic!("admission must remain held: {result:?}"),
+        result = entered_rx => result.unwrap(),
+    }
+    assert!(tokio::time::timeout(Duration::from_millis(10), execute)
+        .await
+        .is_err());
+    debug::finish(&session, false);
+    finish_usage(&session).await.unwrap();
+    let batch = learning::batches(&temp.1, 20).unwrap().remove(0);
+    assert!(batch.complete() && batch.usage_complete);
+    assert_eq!(
+        learning::debug::read(&temp.1, &batch.draft.id)
+            .unwrap()
+            .outcome
+            .as_deref(),
+        Some("extracting")
+    );
+    release.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if learning::debug::read(&temp.1, &batch.draft.id)
+                .unwrap()
+                .outcome
+                .as_deref()
+                == Some("error")
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let view = learning::debug::read(&temp.1, &batch.draft.id).unwrap();
+    assert_eq!(view.outcome.as_deref(), Some("error"));
+    assert_eq!(view.counts.unwrap().raw_proposals, None);
+    assert!(relay.state.seen.lock().unwrap().is_empty());
+}
+
 #[tokio::test]
 async fn actual_bili_wire_keeps_prefit_rows_and_exact_final_source_mapping() {
     let (temp, config, binding) = setup_bili();
