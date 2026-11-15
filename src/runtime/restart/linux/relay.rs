@@ -2,6 +2,37 @@ use super::*;
 use crate::runtime::{self as rt, Config, FfmpegSource, FfmpegStreamIdentity, PipedIngest};
 use sha2::{Digest, Sha256};
 
+#[derive(Debug)]
+enum PrepareError {
+    ConfigurationChanged,
+    HistoryUnavailable,
+    MonitoringDenied,
+    SessionChanged,
+}
+
+impl PrepareError {
+    fn message(&self) -> &'static str {
+        match self {
+            Self::ConfigurationChanged => "推流使用的配置已更新，不能接续原会话",
+            Self::HistoryUnavailable => "当前推流的统计记录未能确认接续",
+            Self::MonitoringDenied => "当前节点已失去推流执行许可",
+            Self::SessionChanged => "准备期间推流会话已变化",
+        }
+    }
+
+    fn into_io(self) -> io::Error {
+        io::Error::new(io::ErrorKind::InvalidData, self)
+    }
+}
+
+impl std::fmt::Display for PrepareError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.message())
+    }
+}
+
+impl std::error::Error for PrepareError {}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Selected {
@@ -363,7 +394,11 @@ async fn restart_active(
             "保流重启未完成：{}",
             crate::logging::safe_diagnostic(&error.to_string())
         );
-        set_status("failed", false, Some("保流重启未完成"));
+        let reason = error
+            .get_ref()
+            .and_then(|error| error.downcast_ref::<PrepareError>())
+            .map_or("保流重启未完成", PrepareError::message);
+        set_status("failed", false, Some(reason));
     }
 }
 
@@ -377,14 +412,14 @@ async fn restart_active_inner(
 ) -> io::Result<()> {
     candidate.installed()?;
     if !crate::config::config_is_current(ctx.cfg) {
-        return Err(invalid());
+        return Err(PrepareError::ConfigurationChanged.into_io());
     }
     let relay = Snapshot::capture(ctx, state, moving)?;
     let history = match guard {
         Some(guard) => {
             crate::history::prepare_continuation(guard.seq(), session.id(), STORE_BUDGET)
                 .await
-                .map_err(|_| invalid())?
+                .map_err(|_| PrepareError::HistoryUnavailable.into_io())?
         }
         None => None,
     };
@@ -400,11 +435,14 @@ async fn restart_active_inner(
             tokio::task::spawn_blocking(move || pause_store.pause_for_restart(STORE_BUDGET))
                 .await
                 .map_err(|_| failed())??;
-        if !crate::config::config_is_current(ctx.cfg)
-            || !crate::cluster::local_monitoring_allowed(ctx.cfg)
-            || ffmpeg::current_ffmpeg_session().await != Some(session)
-        {
-            return Err(invalid());
+        if !crate::config::config_is_current(ctx.cfg) {
+            return Err(PrepareError::ConfigurationChanged.into_io());
+        }
+        if !crate::cluster::local_monitoring_allowed(ctx.cfg) {
+            return Err(PrepareError::MonitoringDenied.into_io());
+        }
+        if ffmpeg::current_ffmpeg_session().await != Some(session) {
+            return Err(PrepareError::SessionChanged.into_io());
         }
         let capsule = Capsule {
             version: handoff::PROTOCOL_VERSION,

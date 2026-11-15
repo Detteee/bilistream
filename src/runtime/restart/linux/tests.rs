@@ -532,6 +532,13 @@ fn restart_process() {
             fs::rename(&replacement, &installed).unwrap();
             if let Some(fresh_peer) = fresh_peer { fresh_peer.abort(); }
             assert!(crate::config::config_is_current(&cfg));
+            if scenario == "config-changed" {
+                let mut edited = cfg.clone();
+                edited.interval += 1;
+                crate::config::save_config(&mut edited).await.unwrap();
+                assert!(!crate::config::config_is_current(&cfg));
+                assert!(crate::config::config_is_current(&edited));
+            }
             crate::cluster::restart::prepare(&cfg, session.id(), stream.clone()).unwrap();
             let reservation = reserve_update_restart().unwrap();
             assert!(matches!(reserve_update_restart(), Err(error) if error.kind() == io::ErrorKind::WouldBlock));
@@ -550,7 +557,7 @@ fn restart_process() {
                 Some(&guard),
                 rt::PushMovingTime::default(),
             );
-            if scenario == "exec-error" {
+            if matches!(scenario.as_str(), "exec-error" | "config-changed") {
                 let check = async {
                     let deadline = Instant::now() + Duration::from_secs(8);
                     while crate::runtime::restart::status().state != "failed" {
@@ -559,6 +566,21 @@ fn restart_process() {
                             "exec failure never returned to old runtime"
                         );
                         tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                    if scenario == "config-changed" {
+                        let status = crate::runtime::restart::status();
+                        assert_eq!(
+                            status.reason.as_deref(),
+                            Some("推流使用的配置已更新，不能接续原会话")
+                        );
+                        fs::write(
+                            root.join("refused.json"),
+                            serde_json::to_vec(&status).unwrap(),
+                        )
+                        .unwrap();
+                        // The refusal is immediate; still observe real media
+                        // over the same finite interval as a successful handoff.
+                        tokio::time::sleep(Duration::from_millis(900)).await;
                     }
                     assert_eq!(ffmpeg::current_ffmpeg_session().await, Some(session));
                     report(&root, "after.json", session).await;
@@ -627,6 +649,12 @@ fn coordinator_recovers_exec_error_and_bounds_failed_new_images() {
         }
         assert_scenario("pipe", scenario);
     }
+}
+
+#[test]
+#[ignore = "requires ffmpeg/libx264; verifies a stale config refuses restart while media continues"]
+fn coordinator_refuses_changed_config_without_disturbing_media() {
+    assert_scenario("pipe", "config-changed");
 }
 
 fn assert_scenario(mode: &str, scenario: &str) {
@@ -765,7 +793,7 @@ fn assert_scenario(mode: &str, scenario: &str) {
         before.failures, after.failures,
         "{mode}: restart erased or refreshed failure windows"
     );
-    if scenario == "exec-error" {
+    if matches!(scenario, "exec-error" | "config-changed") {
         assert_eq!(before.executable_inode, after.executable_inode);
         assert_eq!(before.history["boot"], after.history["boot"]);
     } else {
@@ -872,6 +900,7 @@ fn save_fixture_reports(
         "stopped.json",
         "new-image.json",
         "failed-image.json",
+        "refused.json",
     ] {
         if root.join(name).exists() {
             fs::copy(root.join(name), directory.join(name)).unwrap();
