@@ -400,6 +400,56 @@ async fn configured_status_urls_reach_real_posts_under_known_and_unknown_allowan
 }
 
 #[tokio::test]
+async fn banned_keyword_notice_keeps_the_status_url_in_the_second_danmaku() {
+    Box::pin(with_test_status(async {
+        crate::install_crypto_provider();
+        let (temporary, mut cfg, _, _) = watch_fixture();
+        cfg.cluster.public_status.public_url = "status.detteee.xyz".into();
+        temporary
+            .1
+            .write("config.json", serde_json::to_value(&cfg).unwrap())
+            .unwrap();
+        let (url, seen, server) =
+            mock_sender_bodies(vec![accepted("reason"), accepted("status")]).await;
+        TEST_REQUEST
+            .scope(
+                TestRequest {
+                    store: Arc::clone(&temporary.1),
+                    cfg: cfg.clone(),
+                    url,
+                },
+                crate::plugins::danmaku::send_banned_keyword_notice(
+                    &cfg,
+                    "花芽なずな",
+                    "YT",
+                    "talk",
+                ),
+            )
+            .await
+            .unwrap();
+        let messages = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|row| {
+                let form: std::collections::BTreeMap<String, String> =
+                    serde_urlencoded::from_str(&row.2).unwrap();
+                form["msg"].clone()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            messages,
+            [
+                "不可点播：花芽なずな 在 YT 的标题/分区含关键词：talk。",
+                "网页详情：status.detteee.xyz",
+            ]
+        );
+        server.abort();
+    }))
+    .await;
+}
+
+#[tokio::test]
 async fn configured_status_url_or_account_change_during_pacing_prevents_old_post() {
     Box::pin(with_test_status(async {
         crate::install_crypto_provider();

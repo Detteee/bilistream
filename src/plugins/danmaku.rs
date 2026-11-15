@@ -874,25 +874,8 @@ pub(crate) fn banned_keyword_text(channel_name: &str, platform: &str, keyword: &
     )
 }
 
-/// The messages for one banned-keyword hit: the sentence plus `网页详情：<url>`
-/// when both fit the send cap, otherwise the URL as its own send so neither
-/// part is truncated.
-fn banned_keyword_messages(main: String, advert: Option<String>) -> Vec<String> {
-    match advert {
-        Some(advert)
-            if crate::config::danmaku_width(&main) + crate::config::danmaku_width(&advert)
-                <= crate::config::DANMAKU_MAX_WIDTH =>
-        {
-            vec![format!("{main}{advert}")]
-        }
-        Some(advert) => vec![main, advert],
-        None => vec![main],
-    }
-}
-
-/// Send the banned-keyword notice. The detail line rides in the same danmaku
-/// when it fits; otherwise it goes as a second send (Bilibili cooldown) rather
-/// than being cut off.
+/// Send the reason first, then the complete configured status address through
+/// its URL-preserving path. The shared transport handles pacing between them.
 pub(crate) async fn send_banned_keyword_notice(
     cfg: &Config,
     channel_name: &str,
@@ -900,20 +883,15 @@ pub(crate) async fn send_banned_keyword_notice(
     keyword: &str,
 ) -> Result<(), String> {
     let main = banned_keyword_text(channel_name, platform, keyword);
-    let mut last_error = None;
-    for (index, message) in
-        banned_keyword_messages(main, cfg.cluster.public_status.danmaku_advert())
-            .iter()
-            .enumerate()
-    {
-        if index > 0 {
-            tokio::time::sleep(tokio::time::Duration::from_secs(2)).await;
-        }
-        if let Err(error) = send_command_reply(cfg, message).await {
-            last_error = Some(error.to_string());
+    let mut last_error = send_command_reply(cfg, &main).await.err();
+    if cfg.cluster.public_status.danmaku_advert().is_some() {
+        let result =
+            crate::danmaku_bot::transport::send_public_status_guarded(cfg, commands::guard()).await;
+        if let Err(error) = report_command_reply(result) {
+            last_error = Some(error);
         }
     }
-    last_error.map_or(Ok(()), Err)
+    last_error.map_or(Ok(()), |error| Err(error.to_string()))
 }
 
 async fn send_command_reply(
@@ -922,6 +900,12 @@ async fn send_command_reply(
 ) -> Result<serde_json::Value, bilibili::DanmakuError> {
     let result =
         crate::danmaku_bot::transport::send_mechanical_guarded(cfg, text, commands::guard()).await;
+    report_command_reply(result)
+}
+
+fn report_command_reply(
+    result: Result<serde_json::Value, bilibili::DanmakuError>,
+) -> Result<serde_json::Value, bilibili::DanmakuError> {
     if let Err(error) = &result {
         if bilibili::danmaku_diagnostic(error.as_ref()).is_none() {
             tracing::warn!(
@@ -963,13 +947,8 @@ pub(crate) async fn process_danmaku_with_owner(command: &str, is_owner: bool, se
         tokio::time::sleep(tokio::time::Duration::from_secs(2)).await;
         let _ = send_command_reply(&cfg, &format!("TW: {} - {}", channel_name, area_name)).await;
 
-        // Advertising the status page rides on %查询 only: error replies and
-        // switch confirmations already spend the cooldown, and repeating a link
-        // on every failed command would just be spam.
-        //
-        // The advert is sent by whichever node runs the danmaku client, not by
-        // the node serving the page — the two are usually different, and this
-        // is the one in the live chat.
+        // The danmaku client advertises the configured page even when another
+        // node serves it. Banned-keyword notices use this same URL-aware path.
         match query_advert(&cfg) {
             QueryAdvert::Send(_) => {
                 tokio::time::sleep(tokio::time::Duration::from_secs(2)).await;
@@ -2261,28 +2240,9 @@ mod tests {
     }
 
     #[test]
-    fn a_banned_keyword_notice_names_the_channel_and_splits_a_long_detail() {
+    fn a_banned_keyword_notice_names_the_channel_and_platform() {
         let main = banned_keyword_text("英リサ", "YT", "apex");
         assert_eq!(main, "不可点播：英リサ 在 YT 的标题/分区含关键词：apex。");
-        let advert = Some("网页详情：status.detteee.xyz".to_string());
-        assert_eq!(
-            banned_keyword_messages(main.clone(), advert.clone()),
-            vec![
-                "不可点播：英リサ 在 YT 的标题/分区含关键词：apex。网页详情：status.detteee.xyz"
-                    .to_string()
-            ]
-        );
-        // A long sentence pushes the combined line past the cap, so the
-        // detail goes as its own send instead of being truncated.
-        let long = format!(
-            "不可点播：{} 在 YT 的标题/分区含关键词：apex。",
-            "频".repeat(20)
-        );
-        assert_eq!(
-            banned_keyword_messages(long.clone(), advert),
-            vec![long, "网页详情：status.detteee.xyz".to_string()]
-        );
-        assert_eq!(banned_keyword_messages(main, None).len(), 1);
 
         let dirty = banned_keyword_text("频\n道", "YT", "k\u{1b}[31m");
         assert!(!dirty.contains('\n'), "{dirty}");
