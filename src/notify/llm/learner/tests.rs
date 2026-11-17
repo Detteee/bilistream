@@ -7,6 +7,9 @@ use crate::notify::{
 use serde_json::{json, Value};
 use std::sync::atomic::AtomicUsize;
 
+#[path = "live.rs"]
+mod live;
+
 fn setup(
     label: &str,
 ) -> (

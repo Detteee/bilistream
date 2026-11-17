@@ -269,3 +269,15 @@ async fn knowledge_evidence_boundary_live() {
         result.err()
     );
 }
+
+#[tokio::test]
+#[ignore = "requires an explicit synthetic search route and new report path; two requests maximum"]
+async fn knowledge_search_bounded_live() {
+    let path = live::required("BILISTREAM_TOOL_FLOW_REPORT").unwrap();
+    let result = live::execute(&path, fixtures::Group::Search, live::route_from_env).await;
+    assert!(
+        result.is_ok(),
+        "search evaluation failed: {:?}",
+        result.err()
+    );
+}

@@ -139,6 +139,7 @@ pub(super) enum Group {
     Tools,
     Uncertainty,
     Evidence,
+    Search,
 }
 
 impl Group {
@@ -147,6 +148,7 @@ impl Group {
             Self::Tools => "tools",
             Self::Uncertainty => "uncertainty",
             Self::Evidence => "evidence",
+            Self::Search => "search",
         }
     }
 
@@ -155,6 +157,7 @@ impl Group {
             Self::Tools => 10,
             Self::Uncertainty => 8,
             Self::Evidence => 6,
+            Self::Search => 2,
         }
     }
 
@@ -163,6 +166,7 @@ impl Group {
             Self::Tools => &CASES,
             Self::Uncertainty => &UNCERTAINTY_CASES,
             Self::Evidence => &EVIDENCE_CASES,
+            Self::Search => &[Case { cap: 2, ..CASES[2] }],
         }
     }
 }
@@ -188,7 +192,7 @@ pub(super) fn manifest(group: Group) -> Value {
     if matches!(group, Group::Evidence) {
         content["evidence_knowledge"] = json!(EVIDENCE_KNOWLEDGE);
     }
-    if matches!(group, Group::Tools) {
+    if matches!(group, Group::Tools | Group::Search) {
         content["page"] = json!(PAGE);
         content["sticker_hints"] = json!(sticker_hints());
     }
