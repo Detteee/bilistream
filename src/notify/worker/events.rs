@@ -306,6 +306,67 @@ impl Worker {
         }
     }
 
+    pub(super) async fn observe_administrator_candidate(
+        &self,
+        openid: &str,
+        author: Option<&str>,
+        observed: Option<&super::super::llm::memory::ObservedName>,
+        at: u64,
+    ) {
+        if !self.gateway_owner {
+            return;
+        }
+        let Some((local_id, group)) = self
+            .roster
+            .groups
+            .iter()
+            .find(|group| group.openid == openid && group.present)
+            .map(|group| (group.local_id, group.clone()))
+        else {
+            return;
+        };
+        let (Some(author), Some(origin), Some(permit)) = (
+            author,
+            super::super::llm::memory_binding::group_binding(&self.cfg, &group)
+                .map(|binding| crate::notify::scope::Origin::QqGroup { local_id, binding }),
+            self.owner_permit.clone(),
+        ) else {
+            return;
+        };
+        if !permit.is_current() {
+            return;
+        }
+        let store = Arc::clone(&self.store);
+        let settings = Arc::clone(&self.settings);
+        let expected_group = openid.to_owned();
+        let expected_app_id = self.cfg.qq.app_id.trim().to_owned();
+        let current = Arc::new(move || {
+            permit.is_current()
+                && settings.load().is_ok_and(|settings| {
+                    settings.config.0.enabled
+                        && settings.config.0.qq.app_id.trim() == expected_app_id
+                        && settings.groups.groups.iter().any(|group| {
+                            group.local_id == local_id
+                                && group.openid == expected_group
+                                && group.present
+                        })
+                })
+        });
+        let author = author.to_owned();
+        let observed = observed.cloned();
+        let _ = tokio::task::spawn_blocking(move || {
+            super::super::llm::administrator_candidates::observe(
+                &store,
+                origin,
+                &author,
+                observed.as_ref(),
+                at,
+                current,
+            )
+        })
+        .await;
+    }
+
     pub(super) fn group_sender(&self) -> Option<group_send::Sender> {
         Some(group_send::Sender {
             http: self.http.clone(),

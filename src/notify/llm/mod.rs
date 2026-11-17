@@ -16,6 +16,7 @@
 //! [`crate::notify::config::llm_base_url_allowed`]: one guard for the panel and
 //! the wire alike.
 
+pub(crate) mod administrator_candidates;
 pub(crate) mod behavior;
 pub mod brief;
 pub(crate) mod characters;

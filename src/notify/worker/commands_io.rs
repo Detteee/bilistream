@@ -3,6 +3,14 @@
 
 use super::*;
 
+fn administrator_candidate_author(
+    author: Option<&str>,
+    author_bot: bool,
+    addressed: bool,
+) -> Option<&str> {
+    (!author_bot && addressed).then_some(author).flatten()
+}
+
 impl Worker {
     async fn assistant_correction(
         &mut self,
@@ -447,6 +455,16 @@ impl Worker {
             } => {
                 self.note_group(&openid, at, GroupChange::Discovered);
                 self.note_arrival(Chat::Group, &openid, &msg_id, at);
+                if let Some(author) = administrator_candidate_author(author.as_deref(), false, true)
+                {
+                    self.observe_administrator_candidate(
+                        &openid,
+                        Some(author),
+                        observed_name.as_ref(),
+                        at,
+                    )
+                    .await;
+                }
                 self.observe_member_name(&openid, author.as_deref(), observed_name.as_ref())
                     .await;
                 let heard = super::super::voice::heard(&content, attachment.as_ref());
@@ -507,6 +525,17 @@ impl Worker {
                 at,
             } => {
                 self.note_arrival(Chat::Group, &openid, &msg_id, at);
+                if let Some(author) =
+                    administrator_candidate_author(author.as_deref(), author_bot, mentions_bot)
+                {
+                    self.observe_administrator_candidate(
+                        &openid,
+                        Some(author),
+                        observed_name.as_ref(),
+                        at,
+                    )
+                    .await;
+                }
                 if !author_bot {
                     self.observe_member_name(&openid, author.as_deref(), observed_name.as_ref())
                         .await;
@@ -560,8 +589,6 @@ impl Worker {
                     observed_name.as_ref(),
                     at,
                 );
-                if !author_bot {
-                }
             }
             GatewayEvent::Judged {
                 openid,
@@ -945,5 +972,31 @@ impl Worker {
             .as_ref()
             .is_some_and(authority::Permit::writer_current)
             && authority::may_identify(&digest).is_ok()
+    }
+}
+
+#[cfg(test)]
+mod administrator_candidate_tests {
+    use super::administrator_candidate_author;
+
+    #[test]
+    fn candidate_capture_requires_a_group_at_or_a_human_mention() {
+        assert_eq!(
+            administrator_candidate_author(Some("GroupAtMember"), false, true),
+            Some("GroupAtMember")
+        );
+        assert_eq!(
+            administrator_candidate_author(Some("MentionedMember"), false, true),
+            Some("MentionedMember")
+        );
+        assert_eq!(
+            administrator_candidate_author(Some("OrdinaryMember"), false, false),
+            None
+        );
+        assert_eq!(
+            administrator_candidate_author(Some("BotMember"), true, true),
+            None
+        );
+        assert_eq!(administrator_candidate_author(None, false, true), None);
     }
 }

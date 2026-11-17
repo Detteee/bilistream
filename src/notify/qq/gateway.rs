@@ -590,11 +590,16 @@ pub fn parse_dispatch(kind: &str, data: &serde_json::Value, now: u64) -> Option<
         }),
         "GROUP_AT_MESSAGE_CREATE" => {
             let normalized = rich_message::normalize(data);
+            let author_bot = data
+                .get("author")
+                .and_then(|author| author.get("bot"))
+                .and_then(|bot| bot.as_bool())
+                .unwrap_or(false);
             Some(GatewayEvent::GroupAt {
                 openid: text(data, "group_openid")?,
                 msg_id: text(data, "id")?,
-                author: member_of(data),
-                observed_name: observed_name(data, now),
+                author: (!author_bot).then(|| member_of(data)).flatten(),
+                observed_name: (!author_bot).then(|| observed_name(data, now)).flatten(),
                 attachment: current_attachment(&normalized),
                 quote: Quote::of(data, normalized.rich.as_deref()),
                 content: normalized.authored_text,
@@ -1157,6 +1162,18 @@ mod tests {
                 crate::notify::llm::memory::names::NameSource::QqCard
             );
         }
+        let mut bot = data.clone();
+        bot["author"]["bot"] = serde_json::json!(true);
+        let Some(GatewayEvent::GroupAt {
+            author,
+            observed_name: bot_name,
+            ..
+        }) = parse_dispatch("GROUP_AT_MESSAGE_CREATE", &bot, 42)
+        else {
+            panic!("expected one bot-authored GroupAt");
+        };
+        assert!(author.is_none());
+        assert!(bot_name.is_none());
         let mut missing = data.clone();
         missing["author"] = serde_json::json!({"member_openid":"outer-identity"});
         assert!(observed_name(&missing, 42).is_none());
@@ -1165,6 +1182,29 @@ mod tests {
         missing["author"] =
             serde_json::json!({"member_openid":"outer-identity","card":"outer-identity"});
         assert!(observed_name(&missing, 42).is_none());
+    }
+
+    #[test]
+    fn group_message_mention_eligibility_uses_the_server_marked_is_you_flag() {
+        let mut data = serde_json::json!({
+            "group_openid":"group",
+            "id":"message",
+            "content":"hello",
+            "author":{"member_openid":"outer-identity","bot":false}
+        });
+        let parse_mention = |data: &serde_json::Value| {
+            let Some(GatewayEvent::GroupMessage { mentions_bot, .. }) =
+                parse_dispatch("GROUP_MESSAGE_CREATE", data, 42)
+            else {
+                panic!("expected one GroupMessage");
+            };
+            mentions_bot
+        };
+        assert!(!parse_mention(&data));
+        data["mentions"] = serde_json::json!([{"is_you":false}]);
+        assert!(!parse_mention(&data));
+        data["mentions"] = serde_json::json!([{"is_you":true}]);
+        assert!(parse_mention(&data));
     }
 
     #[test]

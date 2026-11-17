@@ -74,13 +74,16 @@ export async function checkSharedSettings({base,context,command,evaluate,waitFor
   await evaluate(`${element('notify-learning-admin-panel')}.open=true`);
   await waitFor(`!${element('notify-learning-admin-reload')}.disabled&&${element('notify-learning-admin-scope')}.options.length>1`);
   await select('notify-learning-admin-scope',`qq:1:${'a'.repeat(64)}`);
-  await input('notify-learning-admin-actor','SharedEditorMember001');
+  await waitFor(`${element('notify-learning-admin-candidate')}.options.length===3`);
+  await select('notify-learning-admin-candidate',`ac_${'4'.repeat(64)}`);
   await input('notify-learning-admin-label','跨节点管理员');
   await evaluate(`${element('notify-learning-admin-save')}.click()`);
   await waitFor(`${element('notify-learning-admin-list')}.textContent.includes('跨节点管理员')`);
   const adminWrite=writes(await snapshot()).findLast(call=>call.operation==='administrator_save');
   assert.deepEqual(adminWrite.binding,switched.binding);
   assert.equal(adminWrite.payload.expected_binding,'a'.repeat(64));
+  assert.equal(adminWrite.payload.candidate_id,`ac_${'4'.repeat(64)}`);
+  assert.equal(Object.hasOwn(adminWrite.payload,'actor'),false);
 
   await page('resources/knowledge');
   await evaluate(`${element('notify-llm-knowledge-new')}.click()`);

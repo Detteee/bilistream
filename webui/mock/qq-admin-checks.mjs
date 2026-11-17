@@ -15,7 +15,7 @@ export async function checkQqMemoryAdministrators({base,context,command,evaluate
     await waitFor("document.documentElement.classList.contains('app-ready')");
     await openNotifyPage({evaluate,waitFor},'assistants/memory');
     await waitFor(`${element('notify-llm-management-text')}.textContent.includes('可在本页编辑')`);
-    await evaluate("document.querySelector('.notify-content-legacy').open=true");
+    await waitFor("document.querySelector('.notify-member-directory').checkVisibility()");
   };
   const screenshots=async(prefix,target)=>{
     for(const width of [320,375,768,1440])for(const theme of ['dark','light']){
@@ -44,7 +44,7 @@ export async function checkQqMemoryAdministrators({base,context,command,evaluate
   };
   await fetch(`${base}/mock/notify-mode?mode=bot-takeover`);
   await control('/mock/qq-memory',{names_only:true});await reload();
-  assert.equal(await evaluate(`${element('notify-llm-memory-summary')}.textContent`),'称呼记录 6 份 · 含备注 0 份 · 事件 0 条');
+  assert.equal(await evaluate(`${element('notify-llm-memory-summary')}.textContent`),'称呼记录 6 份 · 人工备注 0 条');
   assert.equal(await evaluate("document.querySelectorAll('.notify-llm-memory-list-item').length"),0);
   assert.equal(await evaluate(`${element('notify-llm-memory-show-all')}.checkVisibility()`),true);
   await evaluate(`${element('notify-llm-memory-show-all')}.click()`);
@@ -81,7 +81,9 @@ export async function checkQqMemoryAdministrators({base,context,command,evaluate
   const list=await evaluate(`JSON.stringify([...${element('notify-learning-admin-list')}.children].map(row=>row.textContent))`);
   assert.match(JSON.parse(list)[0],/QQ群 1/);assert.match(JSON.parse(list)[1],/QQ群 2/);assert.match(JSON.parse(list)[2],/原授权范围已不可识别/);
   await select('notify-learning-admin-scope',`qq:1:${'a'.repeat(64)}`);
-  await input('notify-learning-admin-actor','GroupMemberOpenid123');
+  await waitFor(`${element('notify-learning-admin-candidate')}.options.length===3`);
+  await select('notify-learning-admin-candidate',`ac_${'4'.repeat(64)}`);
+  await input('notify-learning-admin-label','');
   const beforeInvalidLabel=(await adminWrites()).length;
   await evaluate(`${element('notify-learning-admin-save')}.click()`);
   await waitFor(`${element('notify-learning-admin-message')}.textContent.includes('请填写备注名')`);
@@ -104,9 +106,9 @@ export async function checkQqMemoryAdministrators({base,context,command,evaluate
   assert.equal(Object.hasOwn(revoked.patch,'actor'),false);
   assert.equal(await evaluate(`${element('notify-llm-pins')}.value`),'管理员操作期间保留的共用草稿');
 
-  await select('notify-learning-admin-scope',`qq:1:${'a'.repeat(64)}`);
-  assert.match(await evaluate(`${element('notify-learning-admin-help')}.textContent`),/不是 QQ 号/);
-  await input('notify-learning-admin-actor','GroupMemberOpenid123');await input('notify-learning-admin-label','示例值班管理员');
+  await evaluate(`${element('notify-learning-admin-manual')}.open=true;${element('notify-learning-admin-manual')}.dispatchEvent(new Event('toggle'))`);
+  assert.match(await evaluate(`${element('notify-learning-admin-help')}.textContent`),/member_openid/);
+  await input('notify-learning-admin-actor','GroupMemberOpenid123');
   await control('/mock/qq-admin-control',{binding:'d'.repeat(64)});
   await evaluate(`${element('notify-learning-admin-save')}.click()`);
   await waitFor(`${element('notify-learning-admin-message')}.textContent.includes('范围已变化')`);
@@ -116,6 +118,9 @@ export async function checkQqMemoryAdministrators({base,context,command,evaluate
   assert.equal(await evaluate(`${element('notify-learning-admin-actor')}.value`),'GroupMemberOpenid123');
   assert.equal(await evaluate(`${element('notify-learning-admin-scope')}.value`),`qq:1:${'a'.repeat(64)}`);
   await select('notify-learning-admin-scope',`qq:1:${'d'.repeat(64)}`);
+  await waitFor(`${element('notify-learning-admin-candidate')}.options.length===3`);
+  await select('notify-learning-admin-candidate',`ac_${'4'.repeat(64)}`);
+  await input('notify-learning-admin-label','示例值班管理员');
   await control('/mock/qq-admin-control',{unknown:true});
   await evaluate(`${element('notify-learning-admin-save')}.click()`);
   await waitFor(`${element('notify-learning-admin-message')}.textContent.includes('结果待确认')`);

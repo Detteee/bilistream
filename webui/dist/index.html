@@ -3480,19 +3480,20 @@
                     <p id="notify-learning-admin-implicit" class="notify-admin-help" hidden></p>
                     <div class="notify-admin-toolbar">
                       <label>授权范围<select id="notify-learning-admin-scope" aria-describedby="notify-learning-admin-help"></select></label>
-                      <label><span id="notify-learning-admin-actor-title">平台账号标识</span><input id="notify-learning-admin-actor" type="text" autocomplete="off" maxlength="128" aria-describedby="notify-learning-admin-help"></label>
+                      <label id="notify-learning-admin-candidate-field" hidden>本群最近发言成员<select id="notify-learning-admin-candidate" aria-describedby="notify-learning-admin-candidate-help"></select></label>
                       <label>备注名（添加时必填）<input id="notify-learning-admin-label" type="text" maxlength="64" placeholder="例如：值班管理员"></label>
                     </div>
                     <p id="notify-learning-admin-help" class="notify-admin-help"></p>
+                    <p id="notify-learning-admin-candidate-help" class="notify-admin-help" role="status"></p>
+                    <details class="disclosure-panel disclosure-panel--editor" id="notify-learning-admin-manual">
+                      <summary>手动填写平台标识</summary>
+                      <label><span id="notify-learning-admin-actor-title">平台账号标识</span><input id="notify-learning-admin-actor" type="text" autocomplete="off" maxlength="128" aria-describedby="notify-learning-admin-help"></label>
+                      <button id="notify-learning-admin-remove" type="button" class="btn-ghost btn-danger compact-btn">撤销填写的账号</button>
+                    </details>
                     <div class="notify-llm-actions">
                       <button id="notify-learning-admin-save" type="button" class="btn-secondary">添加管理员</button>
                       <button id="notify-learning-admin-reload" type="button" class="btn-ghost">重新读取授权</button>
                     </div>
-                    <details class="disclosure-panel disclosure-panel--editor">
-                      <summary>按平台标识撤销</summary>
-                      <p class="notify-admin-help">填写上方授权范围和账号标识，可撤销对应授权；通常直接使用列表中的「撤销」即可。</p>
-                      <button id="notify-learning-admin-remove" type="button" class="btn-ghost btn-danger compact-btn">撤销填写的账号</button>
-                    </details>
                     <p id="notify-learning-admin-message" class="settings-help-text" role="status"></p>
                   </details>
                 </section>

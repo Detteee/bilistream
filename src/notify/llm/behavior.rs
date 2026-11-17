@@ -141,7 +141,7 @@ fn conflict(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::WouldBlock, message)
 }
 
-fn principal(origin: &Origin, actor: &str) -> String {
+pub(super) fn principal(origin: &Origin, actor: &str) -> String {
     operations::hash_json(&("bilistream-assistant-administrator-v1", origin, actor))
 }
 
@@ -169,6 +169,7 @@ pub(crate) struct AdministratorView {
     scopes: Vec<AdministratorScope>,
     grants: Vec<AdministratorGrant>,
     implicit_broadcaster: bool,
+    candidates: Vec<super::administrator_candidates::View>,
 }
 
 fn administrator_grant_id(administrator: &AssistantAdministrator) -> String {
@@ -252,6 +253,14 @@ pub(crate) fn administrator_view(store: &Store) -> io::Result<AdministratorView>
             }
         })
         .collect();
+    let candidates = super::administrator_candidates::view(
+        store,
+        &known
+            .iter()
+            .filter(|(_, scope)| scope.available && scope.platform == "qq")
+            .map(|(binding, _)| binding.clone())
+            .collect::<Vec<_>>(),
+    )?;
     Ok(AdministratorView {
         revision,
         scopes: known
@@ -261,6 +270,7 @@ pub(crate) fn administrator_view(store: &Store) -> io::Result<AdministratorView>
             .collect(),
         grants,
         implicit_broadcaster: room_id.is_some(),
+        candidates,
     })
 }
 
@@ -323,6 +333,57 @@ pub(crate) fn set_administrator_guarded(
         ),
         _ => Cow::Borrowed(actor),
     };
+    set_administrator_selection_guarded(
+        store,
+        scope,
+        AdministratorIdentity::Actor(actor.as_ref()),
+        label,
+        expected,
+        remove,
+        current,
+    )
+}
+
+#[derive(Clone, Copy)]
+enum AdministratorIdentity<'a> {
+    Actor(&'a str),
+    Candidate(&'a str),
+}
+
+pub(crate) fn set_administrator_candidate_guarded(
+    store: &Store,
+    scope: Scope,
+    candidate_id: &str,
+    label: &str,
+    expected: AdministratorPrecondition<'_>,
+    current: Current,
+) -> io::Result<u64> {
+    if !matches!(scope, Scope::Group(local_id) if local_id > 0) || expected.binding.is_none() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "请明确选择最近发言成员所在的群",
+        ));
+    }
+    set_administrator_selection_guarded(
+        store,
+        scope,
+        AdministratorIdentity::Candidate(candidate_id),
+        label,
+        expected,
+        false,
+        current,
+    )
+}
+
+fn set_administrator_selection_guarded(
+    store: &Store,
+    scope: Scope,
+    identity: AdministratorIdentity<'_>,
+    label: &str,
+    expected: AdministratorPrecondition<'_>,
+    remove: bool,
+    current: Current,
+) -> io::Result<u64> {
     let records = store.read_many(&[
         store::CONFIG_RECORD,
         crate::notify::groups::GROUPS_RECORD,
@@ -366,7 +427,20 @@ pub(crate) fn set_administrator_guarded(
         }
         _ => None,
     };
-    let principal = principal(&origin, actor.as_ref());
+    let selection = match identity {
+        AdministratorIdentity::Actor(_) => None,
+        AdministratorIdentity::Candidate(id) => {
+            Some(super::administrator_candidates::resolve(store, &origin, id)?)
+        }
+    };
+    let principal = match identity {
+        AdministratorIdentity::Actor(actor) => principal(&origin, actor),
+        AdministratorIdentity::Candidate(_) => selection
+            .as_ref()
+            .expect("selected administrator candidate")
+            .principal
+            .clone(),
+    };
     config
         .llm
         .administrators
@@ -378,12 +452,13 @@ pub(crate) fn set_administrator_guarded(
             label: label.trim().to_string(),
         });
     }
-    save_administrators_guarded(
+    save_administrators_selection_guarded(
         store,
         config,
         revision,
         roster_revision,
         bound_room,
+        selection,
         current,
     )
 }
@@ -431,6 +506,26 @@ fn save_administrators_guarded(
     bound_room: Option<u64>,
     current: Current,
 ) -> io::Result<u64> {
+    save_administrators_selection_guarded(
+        store,
+        config,
+        revision,
+        roster_revision,
+        bound_room,
+        None,
+        current,
+    )
+}
+
+fn save_administrators_selection_guarded(
+    store: &Store,
+    config: crate::notify::config::NotifyConfig,
+    revision: Option<u64>,
+    roster_revision: Option<u64>,
+    bound_room: Option<u64>,
+    selection: Option<super::administrator_candidates::Selection>,
+    current: Current,
+) -> io::Result<u64> {
     crate::notify::config::validate(&config)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
     let value = serde_json::to_value(config).map_err(io::Error::other)?;
@@ -457,7 +552,17 @@ fn save_administrators_guarded(
                 return Err(conflict("所选直播间已变更，请重新读取"));
             }
         }
-        transaction.write(store::CONFIG_RECORD, value)
+        if let Some(selection) = selection {
+            selection.check(transaction)?;
+        }
+        let revision = transaction.write(store::CONFIG_RECORD, value)?;
+        if !current() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "管理会话已失效",
+            ));
+        }
+        Ok(revision)
     })
 }
 

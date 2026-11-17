@@ -3016,6 +3016,109 @@ async fn a_new_unticked_group_answers_query_on_the_first_at() {
     assert_eq!(worker.group_queries.len(), 1);
 }
 
+#[tokio::test]
+async fn administrator_candidates_only_capture_group_at_and_human_mentioned_messages() {
+    crate::install_crypto_provider();
+    let mock = MockQq::start().await;
+    let (_temp, store) = store();
+    configure(&store, &mock, OPENID);
+    let now = now_secs();
+    const GROUP: &str = "G1A2B3C4D5E6F708192A3B4C5D6E7F80";
+    crate::notify::groups::discovered(&store, GROUP, now, "solo").unwrap();
+    let roster = crate::notify::groups::load(&store).unwrap();
+    crate::notify::groups::save_changes(
+        &store,
+        roster.revision,
+        crate::notify::groups::RosterEdit {
+            enabled: &[],
+            assistant: &[],
+            rename: Some((1, Some("候选测试群".into()))),
+        },
+        "solo",
+        now,
+    )
+    .unwrap();
+    let mut worker = ready_worker(&store, "solo").await;
+    worker.apply_digest(&single_node(), false, now);
+    assert!(worker.gateway_owner);
+
+    worker
+        .handle_gateway_event(GatewayEvent::GroupAt {
+            openid: GROUP.into(),
+            msg_id: "admin-candidate-at".into(),
+            author: Some("GroupAtMemberIdentity".into()),
+            observed_name: None,
+            content: "hello".into(),
+            rich: None,
+            attachment: None,
+            quote: None,
+            at: now,
+        })
+        .await;
+    let candidate_count = || {
+        store
+            .read(crate::notify::llm::administrator_candidates::RECORD)
+            .unwrap()
+            .unwrap()
+            .value["candidates"]
+            .as_array()
+            .unwrap()
+            .len()
+    };
+    assert_eq!(candidate_count(), 1);
+
+    worker
+        .handle_gateway_event(GatewayEvent::GroupMessage {
+            openid: GROUP.into(),
+            msg_id: "admin-candidate-ordinary".into(),
+            author: Some("OrdinaryMemberIdentity".into()),
+            observed_name: None,
+            content: "hello".into(),
+            rich: None,
+            author_bot: false,
+            quote: None,
+            attachment: None,
+            mentions_bot: false,
+            at: now,
+        })
+        .await;
+    assert_eq!(candidate_count(), 1);
+
+    worker
+        .handle_gateway_event(GatewayEvent::GroupMessage {
+            openid: GROUP.into(),
+            msg_id: "admin-candidate-bot".into(),
+            author: Some("BotAuthorIdentity".into()),
+            observed_name: None,
+            content: "hello".into(),
+            rich: None,
+            author_bot: true,
+            quote: None,
+            attachment: None,
+            mentions_bot: true,
+            at: now,
+        })
+        .await;
+    assert_eq!(candidate_count(), 1);
+
+    worker
+        .handle_gateway_event(GatewayEvent::GroupMessage {
+            openid: GROUP.into(),
+            msg_id: "admin-candidate-mentioned".into(),
+            author: Some("MentionedMemberIdentity".into()),
+            observed_name: None,
+            content: "hello".into(),
+            rich: None,
+            author_bot: false,
+            quote: None,
+            attachment: None,
+            mentions_bot: true,
+            at: now,
+        })
+        .await;
+    assert_eq!(candidate_count(), 2);
+}
+
 #[test]
 fn each_group_gets_its_own_query_budget() {
     use crate::notify::worker::budget::Allowed;

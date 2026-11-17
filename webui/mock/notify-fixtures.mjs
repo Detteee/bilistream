@@ -109,6 +109,11 @@ export function createNotifyState(now = () => Math.floor(Date.now() / 1000)) {
   ];
   let administratorBinding='a'.repeat(64);
   let administratorUnknown=false;
+  let administratorCandidates=[
+    {id:`ac_${'4'.repeat(64)}`,label:'同名成员',scope_binding:administratorBinding,observed_at:now()-40,expires_at:now()+560},
+    {id:`ac_${'5'.repeat(64)}`,label:'同名成员',scope_binding:administratorBinding,observed_at:now()-20,expires_at:now()+580},
+    {id:`ac_${'6'.repeat(64)}`,label:'最近发言成员',scope_binding:'b'.repeat(64),observed_at:now()-10,expires_at:now()+590},
+  ];
   const administratorScopes=()=>[
     {platform:'qq',local_id:1,room_id:null,binding:administratorBinding,label:'QQ群 1 · 示例群 001',available:true},
     {platform:'qq',local_id:2,room_id:null,binding:'b'.repeat(64),label:'QQ群 2 · 示例群 002',available:true},
@@ -366,7 +371,8 @@ export function createNotifyState(now = () => Math.floor(Date.now() / 1000)) {
         return [200,{success:true,data:{count}}];
       }
       if(path==='/mock/qq-admin-control'){
-        if(body.binding){administratorBinding=body.binding;revision++;}
+        if(body.binding){administratorBinding=body.binding;administratorCandidates=administratorCandidates.map(candidate=>candidate.scope_binding==='b'.repeat(64)?candidate:{...candidate,scope_binding:administratorBinding});revision++;}
+        if(body.candidates==='empty')administratorCandidates=[];
         administratorUnknown=body.unknown===true;
         return [200,{success:true,data:null}];
       }
@@ -378,7 +384,7 @@ export function createNotifyState(now = () => Math.floor(Date.now() / 1000)) {
           ? { code: 'no_writer' } : { code: 'not_owner', owner: 'example-primary' } }];
       }
       if(path==='/api/notify/llm/administrators'){
-        if(method==='GET')return [200,{success:true,data:{revision,scopes:administratorScopes(),grants:structuredClone(administratorGrants),implicit_broadcaster:true}}];
+        if(method==='GET')return [200,{success:true,data:{revision,scopes:administratorScopes(),grants:structuredClone(administratorGrants),candidates:structuredClone(administratorCandidates.filter(candidate=>candidate.expires_at>now())),implicit_broadcaster:true}}];
         if(body.expected_revision!==revision)return [409,{success:false,message:'管理员设置已变化',data:{code:'revision_conflict'}}];
         if(method==='DELETE'){
           if(!administratorGrants.some(grant=>grant.id===body.id))return [409,{success:false,message:'管理员授权已变化'}];
@@ -386,7 +392,10 @@ export function createNotifyState(now = () => Math.floor(Date.now() / 1000)) {
         }else if(method==='PUT'){
           const scope=administratorScopes().find(scope=>scope.platform===body.platform&&scope.local_id===(body.local_id??null)&&scope.room_id===(body.room_id??null));
           if(!scope||body.expected_binding!==scope.binding)return [409,{success:false,message:'授权范围已变化'}];
-          const id=`ag_${createHash('sha256').update(JSON.stringify([scope.binding,body.actor])).digest('hex')}`;
+          if(Boolean(body.actor)===Boolean(body.candidate_id))return [400,{success:false,message:'请选择成员或手动填写账号'}];
+          const candidate=body.candidate_id&&administratorCandidates.find(candidate=>candidate.id===body.candidate_id&&candidate.scope_binding===scope.binding&&candidate.expires_at>now());
+          if(body.candidate_id&&(scope.platform!=='qq'||body.remove||!candidate))return [409,{success:false,message:'最近发言成员已变化，请重新读取'}];
+          const id=`ag_${createHash('sha256').update(JSON.stringify([scope.binding,body.actor||candidate.id])).digest('hex')}`;
           administratorGrants=administratorGrants.filter(grant=>grant.id!==id);
           if(!body.remove)administratorGrants.push({id,label:body.label,resolved:true,scope});
         }else return null;

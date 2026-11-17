@@ -8886,6 +8886,10 @@ html.light-theme .analytics {
 #view-notify .notify-admin-toolbar { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.4fr) minmax(0, 1fr); gap: var(--sp-3); align-items: start; }
 #view-notify .notify-admin-toolbar > label { display: grid; gap: var(--sp-2); min-width: 0; color: var(--text-dim); font-size: var(--fs-sm); }
 #view-notify .notify-admin-toolbar :is(input, select) { width: 100%; min-width: 0; }
+#view-notify #notify-learning-admin-manual { margin: var(--sp-3) 0; }
+#view-notify #notify-learning-admin-manual > label { display: grid; gap: var(--sp-2); max-width: 36rem; margin: var(--sp-3) 0; color: var(--text-dim); font-size: var(--fs-sm); }
+#view-notify #notify-learning-admin-manual input { width: 100%; min-width: 0; min-height: 44px; }
+#view-notify #notify-learning-admin-panel :is(button, select) { min-height: 44px; }
 #view-notify .notify-admin-grant-list { display: grid; gap: var(--sp-2); margin: var(--sp-3) 0; padding: 0; max-height: 24rem; overflow: auto; overscroll-behavior: contain; list-style: none; }
 #view-notify .notify-admin-grant-list > li { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: var(--sp-3); min-width: 0; padding: var(--sp-3); border: 1px solid var(--line); border-radius: var(--r-sm); background: var(--surface-2); }
 #view-notify .notify-admin-grant-list > li > div { display: grid; gap: var(--sp-1); min-width: 0; overflow-wrap: anywhere; }

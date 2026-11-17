@@ -23,7 +23,8 @@ pub(crate) struct AdministratorBody {
     platform: String,
     local_id: Option<u32>,
     room_id: Option<u64>,
-    actor: String,
+    actor: Option<String>,
+    candidate_id: Option<String>,
     label: String,
     remove: bool,
 }
@@ -33,6 +34,11 @@ pub(crate) struct AdministratorBody {
 pub(crate) struct RemoveAdministratorBody {
     expected_revision: u64,
     id: String,
+}
+
+enum AdministratorIdentity {
+    Actor(String),
+    Candidate(String),
 }
 
 pub(crate) async fn list_administrators(
@@ -127,20 +133,55 @@ pub(crate) async fn administrators_authorized(
         _ => return reply(StatusCode::BAD_REQUEST, None, "请选择明确的群或直播间"),
     };
     let store = Arc::clone(auth.runtime().membership.store());
+    let identity = match (
+        body.actor.as_deref(),
+        body.candidate_id.as_deref(),
+        body.remove,
+    ) {
+        (Some(actor), None, _) if !actor.is_empty() => {
+            AdministratorIdentity::Actor(actor.to_owned())
+        }
+        (None, Some(candidate), false) if !candidate.is_empty() => {
+            AdministratorIdentity::Candidate(candidate.to_owned())
+        }
+        _ => {
+            return reply(
+                StatusCode::BAD_REQUEST,
+                None,
+                "请选择最近发言成员，或仅填写一个平台账号标识",
+            )
+        }
+    };
     permit
         .reply(move || {
-            match crate::notify::llm::behavior::set_administrator_guarded(
-                &store,
-                scope,
-                &body.actor,
-                &body.label,
-                crate::notify::llm::behavior::AdministratorPrecondition {
-                    revision: body.expected_revision,
-                    binding: body.expected_binding.as_deref(),
-                },
-                body.remove,
-                auth.guard(),
-            ) {
+            let expected = crate::notify::llm::behavior::AdministratorPrecondition {
+                revision: body.expected_revision,
+                binding: body.expected_binding.as_deref(),
+            };
+            let result = match identity {
+                AdministratorIdentity::Actor(actor) => {
+                    crate::notify::llm::behavior::set_administrator_guarded(
+                        &store,
+                        scope,
+                        &actor,
+                        &body.label,
+                        expected,
+                        body.remove,
+                        auth.guard(),
+                    )
+                }
+                AdministratorIdentity::Candidate(candidate) => {
+                    crate::notify::llm::behavior::set_administrator_candidate_guarded(
+                        &store,
+                        scope,
+                        &candidate,
+                        &body.label,
+                        expected,
+                        auth.guard(),
+                    )
+                }
+            };
+            match result {
                 Ok(revision) => reply(
                     StatusCode::OK,
                     Some(json!({"revision":revision})),
@@ -435,6 +476,75 @@ mod tests {
         .await;
         assert_eq!(listing["data"]["grants"].as_array().unwrap().len(), 1);
         assert_eq!(listing["data"]["grants"][0]["id"], grants[1]["id"]);
+    }
+
+    #[tokio::test]
+    async fn administrator_routes_grant_a_recent_group_member_without_returning_the_member_id() {
+        let temporary = administrator_fixture();
+        let (mut config, config_revision) =
+            crate::notify::store::load_config(&temporary.1).unwrap();
+        config.enabled = true;
+        crate::notify::store::save_config(&temporary.1, &config, config_revision).unwrap();
+        let roster = crate::notify::groups::load(&temporary.1).unwrap();
+        let group = roster
+            .groups
+            .iter()
+            .find(|group| group.local_id == 1)
+            .unwrap();
+        let origin = crate::notify::scope::Origin::QqGroup {
+            local_id: 1,
+            binding: crate::notify::llm::memory_binding::group_binding(&config, group).unwrap(),
+        };
+        let member_openid = "MemberOpenidFromRecentMessage";
+        assert!(crate::notify::llm::administrator_candidates::observe(
+            &temporary.1,
+            origin.clone(),
+            member_openid,
+            None,
+            crate::storage::now(),
+            Arc::new(|| true),
+        )
+        .unwrap());
+
+        let app = administrator_router(Arc::clone(&temporary.1), AuthGeneration(None));
+        let listing = payload(
+            app.clone()
+                .oneshot(request("GET", "/administrators", Value::Null))
+                .await
+                .unwrap(),
+        )
+        .await;
+        let candidate = listing["data"]["candidates"][0]["id"].clone();
+        let binding = listing["data"]["scopes"][0]["binding"].clone();
+        for hidden in [member_openid, "private-group-id", "principal"] {
+            assert!(!listing.to_string().contains(hidden));
+        }
+
+        let response = app
+            .clone()
+            .oneshot(request(
+                "PUT",
+                "/administrators",
+                json!({"expected_revision":listing["data"]["revision"],
+                    "expected_binding":binding,"platform":"qq","local_id":1,
+                    "room_id":null,"candidate_id":candidate,"actor":null,
+                    "label":"近期发言成员","remove":false}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let saved = payload(response).await;
+        assert!(!saved.to_string().contains(member_openid));
+        let (config, _) = crate::notify::store::load_config(&temporary.1).unwrap();
+        assert_eq!(config.llm.administrators.len(), 1);
+        assert_eq!(
+            config.llm.administrators[0].principal,
+            crate::notify::assistant_operations::hash_json(&(
+                "bilistream-assistant-administrator-v1",
+                &origin,
+                member_openid,
+            ))
+        );
     }
 
     #[tokio::test]
