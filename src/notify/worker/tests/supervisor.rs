@@ -43,6 +43,8 @@ async fn gateway_events_reuse_settings_until_a_committed_change() {
 
 mod completion;
 
+mod control;
+
 mod llm;
 
 struct Temp(std::path::PathBuf);

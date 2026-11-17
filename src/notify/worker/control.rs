@@ -140,6 +140,34 @@ impl Worker {
     }
 
     pub(super) fn update_control_status(&mut self, now: u64) {
+        // A retired writer's failed save says nothing about its successor's
+        // checkpoint. Only a fresh, still-valid copy from the selected holder
+        // can retire that failure, including a late old save completion.
+        if self.control_sync_failed
+            && !self.gateway_owner
+            && !self.control_initialized
+            && self.control_snapshot.as_ref().is_some_and(|copy| {
+                copy.source != self.node_id
+                    && self.bot_resolution.selected.as_deref() == Some(copy.source.as_str())
+                    && now.saturating_sub(copy.at) <= 2 * IDLE_TICK_SECS
+            })
+            && [
+                (control::RECORD, self.control_loaded.0),
+                (super::super::bot_profile::RECORD, self.control_loaded.1),
+                (
+                    super::super::bot_profile::PENDING_META_RECORD,
+                    self.control_loaded.2,
+                ),
+            ]
+            .into_iter()
+            .all(|(name, loaded)| {
+                self.store
+                    .revision(name)
+                    .is_ok_and(|current| current == loaded)
+            })
+        {
+            self.control_sync_failed = false;
+        }
         if self.control_initialized {
             self.bot_profile.control_current = Some(
                 !self.control_sync_failed
