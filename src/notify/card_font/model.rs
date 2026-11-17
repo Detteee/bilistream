@@ -236,16 +236,16 @@ pub(super) fn parse_manifest(bytes: &[u8], store: &Store) -> Result<FontLibrary,
     if value.get("version").and_then(|v| v.as_u64()) == Some(LIBRARY_VERSION as u64)
         || value.get("entries").is_some()
     {
-        let mut library: FontLibrary = serde_json::from_value(value)
-            .map_err(|error| format!("字体设置无法解析：{error}"))?;
+        let mut library: FontLibrary =
+            serde_json::from_value(value).map_err(|error| format!("字体设置无法解析：{error}"))?;
         if library.version != LIBRARY_VERSION {
             library.version = LIBRARY_VERSION;
         }
         sanitize_library(&mut library);
         return Ok(library);
     }
-    let legacy: LegacyMeta = serde_json::from_value(value)
-        .map_err(|error| format!("旧字体设置无法解析：{error}"))?;
+    let legacy: LegacyMeta =
+        serde_json::from_value(value).map_err(|error| format!("旧字体设置无法解析：{error}"))?;
     Ok(migrate_legacy(store, legacy))
 }
 
@@ -257,7 +257,9 @@ fn sanitize_library(library: &mut FontLibrary) {
         }
         true
     });
-    library.active.retain(|id| library.entries.iter().any(|e| e.id == *id));
+    library
+        .active
+        .retain(|id| library.entries.iter().any(|e| e.id == *id));
     if library.emoji.as_deref() == Some(EMOJI_SOURCE.id) {
         // ok
     } else if library.emoji.is_some() {
@@ -343,7 +345,9 @@ fn migrate_legacy(store: &Store, legacy: LegacyMeta) -> FontLibrary {
             installed: Some(InstalledAsset {
                 asset: format!("{}.ttf", source.id),
                 sha256: source.sha256.to_string(),
-                bytes: std::fs::metadata(&path).map(|m| m.len()).unwrap_or(source.size),
+                bytes: std::fs::metadata(&path)
+                    .map(|m| m.len())
+                    .unwrap_or(source.size),
                 installed_at: now(),
             }),
             last_error: None,
@@ -378,9 +382,7 @@ fn migrate_legacy(store: &Store, legacy: LegacyMeta) -> FontLibrary {
             .into_iter()
             .filter(|id| id != EMOJI_SOURCE.id)
             .collect(),
-        emoji: legacy
-            .emoji
-            .filter(|id| id == EMOJI_SOURCE.id),
+        emoji: legacy.emoji.filter(|id| id == EMOJI_SOURCE.id),
     };
     sanitize_library(&mut library);
     library
@@ -405,7 +407,9 @@ fn discover_orphan_files(store: &Store, mut library: FontLibrary) -> FontLibrary
             installed: Some(InstalledAsset {
                 asset: format!("{}.ttf", source.id),
                 sha256: source.sha256.to_string(),
-                bytes: std::fs::metadata(&path).map(|m| m.len()).unwrap_or(source.size),
+                bytes: std::fs::metadata(&path)
+                    .map(|m| m.len())
+                    .unwrap_or(source.size),
                 installed_at: now(),
             }),
             last_error: None,
@@ -496,8 +500,7 @@ pub(super) fn emoji_view(store: &Store, library: &FontLibrary) -> EmojiView {
         size: EMOJI_SOURCE.size,
         installed,
         active: library.emoji.as_deref() == Some(EMOJI_SOURCE.id),
-        installed_bytes: installed
-            .then(|| std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0)),
+        installed_bytes: installed.then(|| std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0)),
     }
 }
 
@@ -651,8 +654,11 @@ mod tests {
 
     #[test]
     fn corrupt_manifest_is_a_hard_error() {
-        let err = parse_manifest(b"{not json", &crate::notify::test_support::TestStore::new("bad").1)
-            .unwrap_err();
+        let err = parse_manifest(
+            b"{not json",
+            &crate::notify::test_support::TestStore::new("bad").1,
+        )
+        .unwrap_err();
         assert!(err.contains("损坏") || err.contains("无法解析"));
     }
 

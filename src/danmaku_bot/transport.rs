@@ -226,7 +226,10 @@ async fn prepare_length(snapshot: &AccountSnapshot, deadline: Instant, guard: &G
 
 fn remember_lower_length(snapshot: &AccountSnapshot, rejected: usize, text: &str) -> Option<usize> {
     let cache = capability_cache();
-    let mut entry = cache.entry.lock().unwrap_or_else(|error| error.into_inner());
+    let mut entry = cache
+        .entry
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
     if entry
         .as_ref()
         .is_some_and(|entry| entry.key != Key::of(snapshot))
@@ -788,9 +791,10 @@ async fn send_prepared(
                     && guard()
                     && attempt_account_current(&snapshot).await
                 {
-                    if let Some(lower) = fragment.length_limit.and_then(|limit| {
-                        remember_lower_length(&snapshot, limit, &fragment.text)
-                    }) {
+                    if let Some(lower) = fragment
+                        .length_limit
+                        .and_then(|limit| remember_lower_length(&snapshot, limit, &fragment.text))
+                    {
                         let mut unsent = fragment.text.clone();
                         while pending
                             .front()
@@ -1068,7 +1072,10 @@ fn conversation_guard(
     holder: Guard,
 ) -> Option<Guard> {
     let (policy, revision) = super::policy::load(&store).ok()?;
-    if !snapshot.learning_allowed(&policy, &cfg) || !holder() || !snapshot.is_current_in(&store, &cfg) {
+    if !snapshot.learning_allowed(&policy, &cfg)
+        || !holder()
+        || !snapshot.is_current_in(&store, &cfg)
+    {
         return None;
     }
     Some(Arc::new(move || {
@@ -1098,12 +1105,9 @@ pub(crate) async fn run_conversation_receiver() {
             ) {
                 let cfg = Arc::new(cfg);
                 if let Some(snapshot) = account::snapshot_from(&store, &cfg).ok().flatten() {
-                    if let Some(current) = conversation_guard(
-                        store,
-                        Arc::clone(&cfg),
-                        snapshot.clone(),
-                        holder,
-                    ) {
+                    if let Some(current) =
+                        conversation_guard(store, Arc::clone(&cfg), snapshot.clone(), holder)
+                    {
                         let selected = snapshot.clone();
                         let _ = tokio::join!(
                             refresh_length(&selected),
@@ -1145,9 +1149,13 @@ mod tests {
             super::super::policy::save(
                 &temporary.1,
                 revision,
-                super::super::policy::Policy { mode: Some(mode), ..Default::default() },
+                super::super::policy::Policy {
+                    mode: Some(mode),
+                    ..Default::default()
+                },
                 account::WriterGuard::capture(&temporary.1, &cfg).unwrap(),
-            ).unwrap();
+            )
+            .unwrap();
         };
         save(AssistantMode::Learn);
         let current = capture().unwrap();
@@ -1155,8 +1163,12 @@ mod tests {
         let mut pending = cfg.clone();
         pending.cluster.enabled = true;
         assert!(conversation_guard(
-            Arc::clone(&temporary.1), Arc::new(pending), snapshot.clone(), Arc::clone(&permit),
-        ).is_none());
+            Arc::clone(&temporary.1),
+            Arc::new(pending),
+            snapshot.clone(),
+            Arc::clone(&permit),
+        )
+        .is_none());
         save(AssistantMode::Participate);
         assert!(!current());
         assert!(capture().is_none());
@@ -1167,15 +1179,30 @@ mod tests {
         assert!(capture().is_none());
         holder.store(true, Ordering::Release);
         let current = capture().unwrap();
-        temporary.1.write("cookies.json", serde_json::json!({"changed":true})).unwrap();
+        temporary
+            .1
+            .write("cookies.json", serde_json::json!({"changed":true}))
+            .unwrap();
         assert!(!current());
         assert!(capture().is_none());
         let (url, sends, server) = mock_sender(vec![0]).await;
         let snapshot = account::snapshot_from(&temporary.1, &cfg).unwrap().unwrap();
-        let result = TEST_REQUEST.scope(
-            TestRequest { store: Arc::clone(&temporary.1), cfg, url },
-            send_ai(snapshot, "never send from main", Instant::now() + Duration::from_secs(1), Arc::new(|| true), AiOptions::default()),
-        ).await;
+        let result = TEST_REQUEST
+            .scope(
+                TestRequest {
+                    store: Arc::clone(&temporary.1),
+                    cfg,
+                    url,
+                },
+                send_ai(
+                    snapshot,
+                    "never send from main",
+                    Instant::now() + Duration::from_secs(1),
+                    Arc::new(|| true),
+                    AiOptions::default(),
+                ),
+            )
+            .await;
         assert_eq!(result.failure, Some(DeliveryState::Retired));
         assert!(sends.lock().unwrap().is_empty());
         server.abort();

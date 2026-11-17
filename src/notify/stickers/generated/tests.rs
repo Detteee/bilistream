@@ -1,6 +1,6 @@
 use super::*;
-use crate::notify::{bot_profile, config::NotifyConfig, groups, store};
 use crate::notify::test_support::TestStore;
+use crate::notify::{bot_profile, config::NotifyConfig, groups, store};
 use serde_json::json;
 
 fn fixture() -> TestStore {

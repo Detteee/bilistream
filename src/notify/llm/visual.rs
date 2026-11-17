@@ -6,7 +6,9 @@ use std::sync::Arc;
 
 use super::{characters, complete, image_state, prompt, Image, Picture, ReplyPlan};
 use crate::notify::qq::gateway::Attachment;
-use crate::notify::stickers::understand::{self, CaptureInput, ImageFacts, ImageSource, SourceKind};
+use crate::notify::stickers::understand::{
+    self, CaptureInput, ImageFacts, ImageSource, SourceKind,
+};
 use crate::storage::Store;
 use tokio::time::{timeout_at, Instant};
 
@@ -131,7 +133,16 @@ pub(crate) async fn prepare_context(
             ..Prepared::default()
         };
     };
-    prepare_snapshot(http, plan, url, group, (context.0, &snapshot, context.2), deadline, current).await
+    prepare_snapshot(
+        http,
+        plan,
+        url,
+        group,
+        (context.0, &snapshot, context.2),
+        deadline,
+        current,
+    )
+    .await
 }
 
 pub(crate) async fn prepare_snapshot(
@@ -206,9 +217,7 @@ async fn prepare_for(
             let hash = hash.to_owned();
             timeout_at(
                 until,
-                tokio::task::spawn_blocking(move || {
-                    snapshot.plan(&saved, &hash)
-                }),
+                tokio::task::spawn_blocking(move || snapshot.plan(&saved, &hash)),
             )
             .await
             .ok()
@@ -219,7 +228,10 @@ async fn prepare_for(
         _ => None,
     };
     let mut character_meaning = character_plan.as_ref().and_then(|plan| plan.exact.clone());
-    let mut character_omissions = character_plan.as_ref().map(|plan| plan.exact_omissions.clone()).unwrap_or_default();
+    let mut character_omissions = character_plan
+        .as_ref()
+        .map(|plan| plan.exact_omissions.clone())
+        .unwrap_or_default();
     let character_guard = character_plan
         .as_ref()
         .zip(character_context)
@@ -480,7 +492,8 @@ async fn describe_characters(
         characters,
         FACT_INSTRUCTION
     );
-    let raw = complete::describe_with_measured(http, route, pixels.image, &instruction, omissions).await?;
+    let raw = complete::describe_with_measured(http, route, pixels.image, &instruction, omissions)
+        .await?;
     if raw.len() > 8192 {
         return Err(complete::Fail::Body);
     }

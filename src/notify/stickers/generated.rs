@@ -96,9 +96,12 @@ pub(crate) struct DesignVersion {
 
 impl DesignVersion {
     fn valid(&self) -> bool {
-        !self.character_id.is_empty() && bounded_identifier(&self.character_id, 128)
-            && !self.id.is_empty() && bounded_identifier(&self.id, 128)
-            && self.revision > 0 && self.generation > 0
+        !self.character_id.is_empty()
+            && bounded_identifier(&self.character_id, 128)
+            && !self.id.is_empty()
+            && bounded_identifier(&self.id, 128)
+            && self.revision > 0
+            && self.generation > 0
     }
 }
 
@@ -118,9 +121,12 @@ fn reference_valid(reference: &Reference) -> bool {
                 && bounded_identifier(&character.id, 128)
                 && bounded_identifier(&character.variant, 256)
                 && character.design.as_ref().is_none_or(|design| {
-                    !design.id.is_empty() && bounded_identifier(&design.id, 128)
-                        && design.revision > 0 && design.generation > 0
-                        && !design.binding_id.is_empty() && bounded_identifier(&design.binding_id, 128)
+                    !design.id.is_empty()
+                        && bounded_identifier(&design.id, 128)
+                        && design.revision > 0
+                        && design.generation > 0
+                        && !design.binding_id.is_empty()
+                        && bounded_identifier(&design.binding_id, 128)
                 })
                 && character.association.as_ref().is_none_or(|association| {
                     !association.entry_id.is_empty()
@@ -371,7 +377,14 @@ pub(crate) fn dispatch(
     references: Vec<Reference>,
     current: &dyn Fn() -> bool,
 ) -> Result<(), Error> {
-    dispatch_with_designs(store, operation, prompt_digest, references, Vec::new(), current)
+    dispatch_with_designs(
+        store,
+        operation,
+        prompt_digest,
+        references,
+        Vec::new(),
+        current,
+    )
 }
 
 pub(crate) fn dispatch_with_designs(

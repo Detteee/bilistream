@@ -18,9 +18,11 @@ use serde_json::{json, Value};
 use std::sync::Arc;
 
 pub(crate) fn item_json(item: &stickers::Item) -> Value {
-    let generated = item.generated.as_ref().map(|scope| json!({
-        "local_id":scope.local_id,"operation_id":scope.operation_id,"source":scope.source
-    }));
+    let generated = item.generated.as_ref().map(|scope| {
+        json!({
+            "local_id":scope.local_id,"operation_id":scope.operation_id,"source":scope.source
+        })
+    });
     json!({"id":item.id,"pack_id":item.pack_id,"category":item.category,"name":item.name,"file":item.file,"bytes":item.bytes,"at":item.at,"tags":item.tags,"understanding":item.understanding,"generated":generated,"reference_only":item.reference_only,"plugin_owner":item.plugin_owner,"source_url":item.source_url,"disabled":item.disabled,"state_revision":item.state_revision})
 }
 fn library_json(lib: Library) -> Value {
@@ -495,8 +497,11 @@ pub(crate) async fn install(
             ))
         }
     };
-    let archive = match stickers::download_source(&source, auth.runtime().membership.store().data_dir())
-        .await
+    let archive = match stickers::download_source(
+        &source,
+        auth.runtime().membership.store().data_dir(),
+    )
+    .await
     {
         Ok(archive) => archive,
         Err(error) => return error_reply(error),
@@ -618,7 +623,9 @@ mod tests {
     fn community_archive() -> (Vec<u8>, Vec<u8>) {
         let image = image::RgbaImage::from_pixel(2, 2, image::Rgba([17, 0, 0, 255]));
         let mut encoded = Cursor::new(Vec::new());
-        image.write_to(&mut encoded, image::ImageFormat::Png).unwrap();
+        image
+            .write_to(&mut encoded, image::ImageFormat::Png)
+            .unwrap();
         let image = encoded.into_inner();
         let manifest = json!({
             "schema_version":1,
@@ -674,7 +681,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn file_import_checks_authority_and_expected_id_before_publishing_and_cleans_owned_files() {
+    async fn file_import_checks_authority_and_expected_id_before_publishing_and_cleans_owned_files()
+    {
         let _serial = crate::plugins::http::DOWNLOAD_TEST_LOCK.lock().await;
         crate::install_crypto_provider();
         let store = TestStore::new("sticker-file-import-api");

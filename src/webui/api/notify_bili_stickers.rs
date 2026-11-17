@@ -5,13 +5,13 @@ use crate::danmaku_bot::transport::Guard;
 use crate::notify::{bilibili, stickers::understand::Perspective};
 use crate::webui::listen::{AuthGeneration, AuthState};
 use axum::{
-    Extension, Json,
     extract::rejection::JsonRejection,
     http::{HeaderMap, StatusCode},
     response::Response,
+    Extension, Json,
 };
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use std::{io, sync::Arc};
 
 fn error(error: io::Error) -> Response {
@@ -174,7 +174,7 @@ mod tests {
     use crate::notify::{stickers::bilibili::RECORD, test_support::TestStore};
     use axum::{
         body::Body,
-        http::{Request, header},
+        http::{header, Request},
     };
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::sync::Semaphore;

@@ -1,7 +1,5 @@
 use super::setup_data::{save_setup_bundle, setup_channel, SetupArea, SetupChannel};
 use super::*;
-#[cfg(not(all(target_os = "linux", not(feature = "tauri-build"))))]
-use std::path::PathBuf;
 use crate::plugins::holodex::HolodexFavoriteChannel;
 use crate::webui::listen::{session_set_cookie_header, AuthState};
 use axum::{
@@ -10,6 +8,8 @@ use axum::{
     response::{IntoResponse, Response},
     Extension,
 };
+#[cfg(not(all(target_os = "linux", not(feature = "tauri-build"))))]
+use std::path::PathBuf;
 use std::{net::SocketAddr, sync::Arc};
 
 #[derive(Serialize)]

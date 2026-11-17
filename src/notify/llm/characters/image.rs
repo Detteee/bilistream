@@ -51,18 +51,22 @@ pub(super) async fn prepare(
                     _ => None,
                 }
             }
-            Reference::Shared { character_id, handle } => {
-                match assets::read_current(store, handle, deadline, &*current).await {
-                    Some(bytes) => crate::notify::media::run_admitted_until(
-                        deadline,
-                        std::future::pending(),
-                        move || super::super::picture::prepare(&bytes),
-                    ).await.ok().flatten()
-                        .filter(|image| matches!(image.picture, Picture::Still))
-                        .map(|image| (character_id.clone(), image)),
-                    None => None,
-                }
-            }
+            Reference::Shared {
+                character_id,
+                handle,
+            } => match assets::read_current(store, handle, deadline, &*current).await {
+                Some(bytes) => crate::notify::media::run_admitted_until(
+                    deadline,
+                    std::future::pending(),
+                    move || super::super::picture::prepare(&bytes),
+                )
+                .await
+                .ok()
+                .flatten()
+                .filter(|image| matches!(image.picture, Picture::Still))
+                .map(|image| (character_id.clone(), image)),
+                None => None,
+            },
         };
         if !current() {
             return fallback();

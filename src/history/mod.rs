@@ -24,9 +24,9 @@ use bili::summary_sync;
 #[cfg(test)]
 pub(crate) use bili::{note_live_key_unavailable, room_key_or_note};
 pub use bili::{on_bili_started, on_bili_stopped};
-pub(crate) use continuation::Continuation;
 #[cfg(target_os = "linux")]
 pub(crate) use continuation::prepare_continuation;
+pub(crate) use continuation::Continuation;
 use event::Event;
 pub use event::{BiliTotals, EndReason, EventKind, Severity};
 pub(crate) use writer::VIOLATION_WINDOW_SECS;

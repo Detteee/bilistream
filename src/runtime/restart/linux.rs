@@ -485,10 +485,8 @@ pub(in crate::runtime) fn take_pending() -> Option<ResumedRelay> {
 
 #[cfg(any(test, not(feature = "tauri-build")))]
 async fn restart_idle(candidate: PinnedCandidate) -> io::Result<()> {
-    let _capture_pause = ffmpeg::frame::pause_for_restart(
-        tokio::time::Instant::now() + REQUEST_BUDGET,
-    )
-    .await?;
+    let _capture_pause =
+        ffmpeg::frame::pause_for_restart(tokio::time::Instant::now() + REQUEST_BUDGET).await?;
     let store = crate::storage::global()?;
     let lock = store.export_restart_lock()?;
     let pause_store = store.clone();

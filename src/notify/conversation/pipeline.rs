@@ -4,8 +4,8 @@
 //! observation strip. Book keeps social Ignore→Reason mapping; events only
 //! translate the gateway. See `10-30-llm-reply-gate`.
 
-use crate::notify::llm::Trigger;
 pub(crate) use crate::notify::llm::decide::{Purpose, Sampling};
+use crate::notify::llm::Trigger;
 
 /// Fail-closed ladder layer. Strip columns left→right match this order.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

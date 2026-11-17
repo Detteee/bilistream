@@ -515,7 +515,13 @@ pub(crate) fn history(store: &Arc<Store>, room: u64, unique: &str, name: &str) -
                 record
                     .as_ref()?
                     .facts(row.content_hash.as_deref())
-                    .map(|facts| if facts.suggested_usage.is_empty() { facts.visual.as_str() } else { facts.suggested_usage.as_str() })
+                    .map(|facts| {
+                        if facts.suggested_usage.is_empty() {
+                            facts.visual.as_str()
+                        } else {
+                            facts.suggested_usage.as_str()
+                        }
+                    })
             }
         })
         .map(|text| clean(text, 80))

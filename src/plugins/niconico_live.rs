@@ -576,7 +576,9 @@ fn withhold_ended(answers: &Answers) -> Answers {
 /// display filters and another channel's fresh response cannot prove it idle.
 pub(crate) fn offline_at(channel_id: &str) -> Option<Instant> {
     #[cfg(test)]
-    return watch_test::with_lock(|| with_state(|state| state.offline_at(channel_id, Instant::now())));
+    return watch_test::with_lock(|| {
+        with_state(|state| state.offline_at(channel_id, Instant::now()))
+    });
     #[cfg(not(test))]
     with_state(|state| state.offline_at(channel_id, Instant::now()))
 }
@@ -830,7 +832,9 @@ pub(crate) fn publish_offline(answered_at: Instant, roster: &[(&str, &str)]) {
             state.answers = Answers {
                 listings: roster
                     .iter()
-                    .map(|(channel_id, _)| (niconico_channel_id_of(channel_id), ChannelLiveListing::Idle))
+                    .map(|(channel_id, _)| {
+                        (niconico_channel_id_of(channel_id), ChannelLiveListing::Idle)
+                    })
                     .collect(),
                 roster: roster
                     .iter()
@@ -1646,12 +1650,22 @@ mod tests {
 
         state.record(idle("vspo"), Vec::new(), &vspo, &retained, None, stale);
         state.record(HashMap::new(), Vec::new(), &vspo, &retained, None, stale);
-        assert!(matches!(state.answers.listings.get("vspo"), Some(ChannelLiveListing::Idle)));
+        assert!(matches!(
+            state.answers.listings.get("vspo"),
+            Some(ChannelLiveListing::Idle)
+        ));
         assert_eq!(state.offline_at("vspo", stale), None);
         state.record(idle("vspo"), Vec::new(), &vspo, &retained, None, stale);
         state.failed.insert("vspo".into());
         assert_eq!(state.offline_at("vspo", stale), None);
-        state.record(idle("other"), Vec::new(), &other, &keep(&other), None, stale);
+        state.record(
+            idle("other"),
+            Vec::new(),
+            &other,
+            &keep(&other),
+            None,
+            stale,
+        );
         assert!(!state.successful_at.contains_key("vspo"));
         assert_eq!(state.successful_at.len(), 1);
     }

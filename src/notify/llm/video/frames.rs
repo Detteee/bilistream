@@ -9,7 +9,9 @@ use serde::Deserialize;
 use tokio::time::Instant;
 
 use crate::notify::media;
-use crate::plugins::subprocess::{command_output_cancellable, configure_no_window, executable_command};
+use crate::plugins::subprocess::{
+    command_output_cancellable, configure_no_window, executable_command,
+};
 
 pub(super) const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
 pub(super) const MAX_INTERVAL_SECONDS: f64 = 300.0;

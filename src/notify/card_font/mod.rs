@@ -70,7 +70,9 @@ mod tests {
 
     #[test]
     fn emoji_bytes_are_not_accepted_as_cjk() {
-        assert!(!crate::notify::qq::card::validate_emoji_font_bytes(b"not a font"));
+        assert!(!crate::notify::qq::card::validate_emoji_font_bytes(
+            b"not a font"
+        ));
         assert!(!crate::notify::qq::card::validate_font_bytes(b"not a font"));
     }
 

@@ -2397,7 +2397,9 @@ fn attach_stderr_monitor(
     }
     // Failure to reserve an optional restart descriptor must not interrupt
     // ordinary publishing. Restart admission checks every child's descriptor.
-    tasks.0.push(spawn_ffmpeg_stderr_monitor(stderr, level, context));
+    tasks
+        .0
+        .push(spawn_ffmpeg_stderr_monitor(stderr, level, context));
 }
 
 fn spawn_ffmpeg_stderr_monitor(

@@ -90,7 +90,11 @@ pub(crate) async fn select_fonts(
     match tokio::spawn(async move { notify::card_font::select_fonts(&http, &store, body).await })
         .await
     {
-        Ok(Ok(view)) => reply(StatusCode::OK, Some(json!({"fonts": view})), "已应用字体选择"),
+        Ok(Ok(view)) => reply(
+            StatusCode::OK,
+            Some(json!({"fonts": view})),
+            "已应用字体选择",
+        ),
         Ok(Err(error)) => reply(
             error.status,
             Some(json!({"code": error.code})),
@@ -159,9 +163,9 @@ pub(crate) async fn install_font(
             )
         }
     };
-    match tokio::spawn(async move {
-        notify::card_font::install_entry(&http, &store, &id, body).await
-    })
+    match tokio::spawn(
+        async move { notify::card_font::install_entry(&http, &store, &id, body).await },
+    )
     .await
     {
         Ok(Ok(view)) => reply(StatusCode::OK, Some(json!({"fonts": view})), "字体已安装"),

@@ -575,9 +575,15 @@ fn publish_prepared<R: Read + Seek>(
     let mut next = old.clone();
     next.packs.push(prepared.pack.clone());
     next.items.extend(prepared.items);
-    super::publish_iter(store, &old, &mut next, prepared.blobs.iter().map(|blob| {
-        read_blob(archive, blob).map(|body| (&blob.asset, body))
-    }))?;
+    super::publish_iter(
+        store,
+        &old,
+        &mut next,
+        prepared
+            .blobs
+            .iter()
+            .map(|blob| read_blob(archive, blob).map(|body| (&blob.asset, body))),
+    )?;
     Ok(prepared.pack)
 }
 
@@ -609,11 +615,14 @@ fn export_pack_limited(store: &Store, id: &str, max_bytes: usize) -> Result<Vec<
         zip.add_directory(format!("{root}memes/{category}/"), options)
             .map_err(export_error)?;
     }
-    for item in lib
-        .items
-        .iter()
-        .filter(|item| item.pack_id == id && !item.reference_only && !item.disabled && item.understanding.is_none() && item.generated.is_none() && item.plugin_owner.is_none())
-    {
+    for item in lib.items.iter().filter(|item| {
+        item.pack_id == id
+            && !item.reference_only
+            && !item.disabled
+            && item.understanding.is_none()
+            && item.generated.is_none()
+            && item.plugin_owner.is_none()
+    }) {
         zip.start_file(
             format!(
                 "{root}memes/{}/{}.{}",

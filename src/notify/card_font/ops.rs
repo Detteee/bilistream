@@ -2,7 +2,7 @@
 
 use super::download::{download_any, sha256_hex, Accept, EMOJI_SOURCE, MAX_BYTES};
 use super::model::{
-    asset_path, assets_dir, backup_path, dir, entry_file, emoji_view, legacy_font_path,
+    asset_path, assets_dir, backup_path, dir, emoji_view, entry_file, legacy_font_path,
     library_view, load_library, meta_path, new_entry_id, normalize_label, now, status_from,
     template_source, templates, validate_download_urls, CardFontStatus, FontEntry, FontLibrary,
     FontSource, InstalledAsset, LibraryView, MAX_ENTRIES, MAX_INSTALLED_BYTES,
@@ -70,10 +70,7 @@ pub struct SelectFontsBody {
 }
 
 fn installing_set() -> BTreeSet<String> {
-    INSTALLING
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .clone()
+    INSTALLING.lock().unwrap_or_else(|p| p.into_inner()).clone()
 }
 
 fn mark_installing(id: &str, on: bool) {
@@ -106,7 +103,11 @@ fn store_error(error: impl std::fmt::Display) -> InstallError {
 
 fn load_or_err(store: &Store) -> Result<FontLibrary, InstallError> {
     load_library(store).map_err(|message| {
-        InstallError::new(StatusCode::INTERNAL_SERVER_ERROR, "card_font_manifest", message)
+        InstallError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "card_font_manifest",
+            message,
+        )
     })
 }
 
@@ -202,7 +203,11 @@ fn installed_bytes_total(library: &FontLibrary) -> u64 {
         .sum()
 }
 
-fn ensure_capacity(library: &FontLibrary, add_bytes: u64, replacing: u64) -> Result<(), InstallError> {
+fn ensure_capacity(
+    library: &FontLibrary,
+    add_bytes: u64,
+    replacing: u64,
+) -> Result<(), InstallError> {
     let next = installed_bytes_total(library)
         .saturating_sub(replacing)
         .saturating_add(add_bytes);
@@ -307,8 +312,9 @@ pub async fn create_entry(
             format!("字体条目最多 {MAX_ENTRIES} 个"),
         ));
     }
-    let label = normalize_label(&body.label)
-        .map_err(|message| InstallError::new(StatusCode::BAD_REQUEST, "card_font_label", message))?;
+    let label = normalize_label(&body.label).map_err(|message| {
+        InstallError::new(StatusCode::BAD_REQUEST, "card_font_label", message)
+    })?;
     let source = if let Some(template_id) = body.from_template.as_deref() {
         let template = template_source(template_id).ok_or_else(|| {
             InstallError::new(
@@ -334,8 +340,9 @@ pub async fn create_entry(
             filename: filename.to_string(),
         }
     } else {
-        let urls = validate_download_urls(&body.urls)
-            .map_err(|message| InstallError::new(StatusCode::BAD_REQUEST, "card_font_url", message))?;
+        let urls = validate_download_urls(&body.urls).map_err(|message| {
+            InstallError::new(StatusCode::BAD_REQUEST, "card_font_url", message)
+        })?;
         FontSource::Download {
             urls,
             expected_sha256: body
@@ -376,8 +383,9 @@ pub async fn patch_entry(
         })?;
     }
     if let Some(urls) = body.urls {
-        let urls = validate_download_urls(&urls)
-            .map_err(|message| InstallError::new(StatusCode::BAD_REQUEST, "card_font_url", message))?;
+        let urls = validate_download_urls(&urls).map_err(|message| {
+            InstallError::new(StatusCode::BAD_REQUEST, "card_font_url", message)
+        })?;
         let expected = body
             .expected_sha256
             .map(|sha| sha.trim().to_ascii_lowercase())
@@ -654,7 +662,11 @@ async fn ensure_emoji(http: &reqwest::Client, store: &Store) -> Result<(), Insta
     Ok(())
 }
 
-pub async fn delete_entry(store: &Store, id: &str, expected_revision: u64) -> Result<LibraryView, InstallError> {
+pub async fn delete_entry(
+    store: &Store,
+    id: &str,
+    expected_revision: u64,
+) -> Result<LibraryView, InstallError> {
     let _guard = APPLY.lock().await;
     let mut library = load_or_err(store)?;
     require_revision(&library, expected_revision)?;
@@ -818,11 +830,17 @@ async fn ensure_legacy_catalog(
     }
     let path = legacy_font_path(store, source.id);
     if path.is_file() {
-        if let Some(entry) = library.entries.iter_mut().find(|entry| entry.id == source.id) {
+        if let Some(entry) = library
+            .entries
+            .iter_mut()
+            .find(|entry| entry.id == source.id)
+        {
             entry.installed = Some(InstalledAsset {
                 asset: format!("{}.ttf", source.id),
                 sha256: source.sha256.to_string(),
-                bytes: std::fs::metadata(&path).map(|m| m.len()).unwrap_or(source.size),
+                bytes: std::fs::metadata(&path)
+                    .map(|m| m.len())
+                    .unwrap_or(source.size),
                 installed_at: now(),
             });
         }
@@ -831,7 +849,11 @@ async fn ensure_legacy_catalog(
     let urls: Vec<String> = source.urls.iter().map(|url| (*url).to_string()).collect();
     let bytes = download_any(http, &urls, Some(source.sha256), Accept::Cjk).await?;
     let asset = write_legacy_named(store, source.id, &bytes).await?;
-    if let Some(entry) = library.entries.iter_mut().find(|entry| entry.id == source.id) {
+    if let Some(entry) = library
+        .entries
+        .iter_mut()
+        .find(|entry| entry.id == source.id)
+    {
         entry.installed = Some(InstalledAsset {
             asset,
             sha256: source.sha256.to_string(),
@@ -855,7 +877,9 @@ async fn ensure_legacy_custom(
             id: "custom".to_string(),
             label: "自定义字体".to_string(),
             source: FontSource::Download {
-                urls: custom_url.map(|url| vec![url.to_string()]).unwrap_or_default(),
+                urls: custom_url
+                    .map(|url| vec![url.to_string()])
+                    .unwrap_or_default(),
                 expected_sha256: None,
             },
             installed: None,
@@ -895,10 +919,7 @@ async fn ensure_legacy_custom(
         ));
     }
     let path = legacy_font_path(store, "custom");
-    let same_url = entry
-        .installed
-        .as_ref()
-        .is_some_and(|_| path.is_file())
+    let same_url = entry.installed.as_ref().is_some_and(|_| path.is_file())
         && matches!(&entry.source, FontSource::Download { urls: u, .. } if u == &urls);
     if same_url && path.is_file() {
         if entry.installed.is_none() {

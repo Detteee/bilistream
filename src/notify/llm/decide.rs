@@ -1008,7 +1008,11 @@ pub(crate) fn request(model: &str, situation: &Situation) -> Value {
     } else {
         SHOULD_REPLY_UNARMED
     };
-    let instructions = if situation.bilibili { format!("{} Current scene is a Bilibili live-room text chat; quoting is actual message reply metadata, not a QQ mention.", instructions.replace("a QQ reply", "a platform reply")) } else {instructions.to_owned()};
+    let instructions = if situation.bilibili {
+        format!("{} Current scene is a Bilibili live-room text chat; quoting is actual message reply metadata, not a QQ mention.", instructions.replace("a QQ reply", "a platform reply"))
+    } else {
+        instructions.to_owned()
+    };
     json!({
         "model": model,
         "state": state(situation),
@@ -1078,7 +1082,11 @@ pub(crate) fn chat_request(model: &str, situation: &Situation) -> Value {
     } else {
         CHAT_SYSTEM.to_string()
     };
-    let system = if situation.bilibili { format!("{}\nCurrent scene: Bilibili live-room chat with short text and available native room emotes; no QQ uploads or image-query command.", system.replace("a QQ reply", "a platform reply")) } else {system};
+    let system = if situation.bilibili {
+        format!("{}\nCurrent scene: Bilibili live-room chat with short text and available native room emotes; no QQ uploads or image-query command.", system.replace("a QQ reply", "a platform reply"))
+    } else {
+        system
+    };
     json!({
         "model": model,
         "temperature": 0,
@@ -1539,14 +1547,18 @@ mod tests {
                     chat["messages"][0]["content"].as_str().unwrap(),
                 ] {
                     assert!(rules.contains("casual surprise or a joke"), "{rules}");
-                    assert!(rules.contains("Do not invent a streamer's motives"), "{rules}");
-                    assert!(rules.contains("assistant's earlier claims as proof"), "{rules}");
+                    assert!(
+                        rules.contains("Do not invent a streamer's motives"),
+                        "{rules}"
+                    );
+                    assert!(
+                        rules.contains("assistant's earlier claims as proof"),
+                        "{rules}"
+                    );
                 }
                 assert_eq!(typed["state"]["candidate"], s.line);
-                let chat_state: Value = serde_json::from_str(
-                    chat["messages"][1]["content"].as_str().unwrap(),
-                )
-                .unwrap();
+                let chat_state: Value =
+                    serde_json::from_str(chat["messages"][1]["content"].as_str().unwrap()).unwrap();
                 assert_eq!(chat_state["candidate"], s.line);
             }
         }

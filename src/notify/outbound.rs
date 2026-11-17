@@ -139,10 +139,23 @@ impl Gate {
         now: u64,
     ) -> crate::notify::bot_control::Outbound {
         let active = if self.day == now / DAY {
-            roster.groups.iter().filter_map(|group| self.active.get(&group.openid)
-                .map(|used| (group.local_id, *used))).collect()
-        } else { Default::default() };
-        crate::notify::bot_control::Outbound { cooldown_until: self.cooldown_until, day: now / DAY, active }
+            roster
+                .groups
+                .iter()
+                .filter_map(|group| {
+                    self.active
+                        .get(&group.openid)
+                        .map(|used| (group.local_id, *used))
+                })
+                .collect()
+        } else {
+            Default::default()
+        };
+        crate::notify::bot_control::Outbound {
+            cooldown_until: self.cooldown_until,
+            day: now / DAY,
+            active,
+        }
     }
 
     pub(crate) fn restore_control(

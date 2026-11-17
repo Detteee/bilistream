@@ -2,12 +2,12 @@
 //!
 //! Submodules are layered so heartbeat can call sync, but sync never calls heartbeat.
 
-mod election;
 pub(crate) mod danmaku_bot;
-pub(crate) mod live_frame;
+mod election;
 mod external_api;
 mod fencing;
 mod heartbeat;
+pub(crate) mod live_frame;
 pub mod membership;
 pub mod peer_auth;
 pub(crate) mod peer_call;

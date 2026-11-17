@@ -229,18 +229,19 @@ pub(crate) fn caption_query(brief: &Brief<'_>) -> String {
             parts.push(alias);
         }
     }
-    let title_owned: Option<String> = brief
-        .title
-        .map(str::trim)
-        .filter(|t| !t.is_empty())
-        .map(|t| {
-            t.chars()
-                .map(|c| match c {
-                    '【' | '】' | '[' | ']' | '「' | '」' | '『' | '』' => ' ',
-                    other => other,
-                })
-                .collect::<String>()
-        });
+    let title_owned: Option<String> =
+        brief
+            .title
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(|t| {
+                t.chars()
+                    .map(|c| match c {
+                        '【' | '】' | '[' | ']' | '「' | '」' | '『' | '』' => ' ',
+                        other => other,
+                    })
+                    .collect::<String>()
+            });
     if let Some(ref cleaned) = title_owned {
         for tok in cleaned.split_whitespace() {
             if tok.chars().count() >= 2 {
@@ -258,7 +259,8 @@ pub(crate) fn caption_query(brief: &Brief<'_>) -> String {
 /// the notice with the same words in the same order. Facts stay labelled, and
 /// the last paragraph asks for the one thing the notice does not already say.
 fn ask(brief: &Brief<'_>, has_cover: bool) -> String {
-    let mut out = String::from("这条开播通知已经发出去了。以下是参考材料，不是需要逐项讲解的内容：\n");
+    let mut out =
+        String::from("这条开播通知已经发出去了。以下是参考材料，不是需要逐项讲解的内容：\n");
     out.push_str(&format!("主播：{}", brief.name.trim()));
     out.push_str(if brief.is_premiere {
         "\n类型：视频首映。播放的是预先制作的视频，不代表主播此刻在直播或现场演出。"
@@ -471,12 +473,12 @@ mod tests {
         assert!(text.contains("按语境选自然叫法"), "{text}");
         assert!(!text.contains("你那句话里就这么叫"), "{text}");
         assert!(text.contains("《周末歌回》"), "{text}");
+        assert!(text.contains("本次标题"), "{text}");
+        // One line each, newest first, since when and who with are the material.
         assert!(
-            text.contains("本次标题"),
+            text.contains("历史直播或投稿条目（新的在前，可能不完整"),
             "{text}"
         );
-        // One line each, newest first, since when and who with are the material.
-        assert!(text.contains("历史直播或投稿条目（新的在前，可能不完整"), "{text}");
         assert!(text.contains("\n- 昨天 《第一次歌回》"), "{text}");
         assert!(text.contains("\n- 3 天前 《杂谈》"), "{text}");
         // Who they are live with right now is its own fact, not a title.
@@ -530,9 +532,15 @@ mod tests {
             cover: None,
         };
         let text = ask(&brief, false);
-        assert!(text.contains("常用称呼（已配置候选）：译名优先、口语昵称、かみと"), "{text}");
+        assert!(
+            text.contains("常用称呼（已配置候选）：译名优先、口语昵称、かみと"),
+            "{text}"
+        );
         assert!(text.contains("按语境选自然叫法"), "{text}");
-        assert!(text.contains("正式介绍或消歧用全称「紡木こかげ」"), "{text}");
+        assert!(
+            text.contains("正式介绍或消歧用全称「紡木こかげ」"),
+            "{text}"
+        );
         assert!(!text.contains("你那句话里就这么叫"), "{text}");
         assert!(!text.contains("群里叫他「译名优先」"), "{text}");
     }

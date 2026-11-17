@@ -1072,7 +1072,10 @@ async fn query_status() {
         )
         .unwrap();
     let (url, seen, server) = sender().await;
-    for address in ["status.detteee.xyz", "this-address-is-too-long-even-for-the-eighty-unit-limit-so-it-cannot-be-sent.example.org"] {
+    for address in [
+        "status.detteee.xyz",
+        "this-address-is-too-long-even-for-the-eighty-unit-limit-so-it-cannot-be-sent.example.org",
+    ] {
         seen.lock().unwrap().clear();
         let mut cfg = load_config().await.unwrap();
         cfg.cluster.public_status.public_url = address.into();

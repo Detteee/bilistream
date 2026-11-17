@@ -5,8 +5,8 @@
 //! the worker over a channel; it never sends a message itself. Reconnect
 //! backoff lives in this task, not in the worker loop.
 
-use super::token::{AccessToken, TokenCache};
 use super::rich_message::{self, RichContent};
+use super::token::{AccessToken, TokenCache};
 use crate::notify::format::MAX_CHARS;
 use futures_util::{SinkExt, StreamExt};
 use std::collections::VecDeque;

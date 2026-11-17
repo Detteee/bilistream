@@ -52,39 +52,54 @@ async fn warning_checks_account_allowance_before_splitting_and_keeps_short_notic
         crate::install_crypto_provider();
         for allowance in [Some(80), None] {
             let (temporary, cfg, snapshot, _) = watch_fixture();
-            temporary.1.write("config.json", serde_json::to_value(&cfg).unwrap()).unwrap();
+            temporary
+                .1
+                .write("config.json", serde_json::to_value(&cfg).unwrap())
+                .unwrap();
             let trace = Arc::new(Mutex::new(Vec::new()));
             let response = allowance.map_or_else(
                 || json!({"code": -101}),
                 |value| json!({"code":0,"data":{"property":{"danmu":{"length":value}}}}),
             );
-            let (lookup, lookup_server) = capability_server(vec![response], Arc::clone(&trace)).await;
+            let (lookup, lookup_server) =
+                capability_server(vec![response], Arc::clone(&trace)).await;
             let (url, sent, sender) = mock_sender_bodies(vec![accepted("warning-whole")]).await;
             let cache = Arc::new(CapabilityCache::default());
-            let fixture = TestCapability { cache: Arc::clone(&cache), url: lookup };
+            let fixture = TestCapability {
+                cache: Arc::clone(&cache),
+                url: lookup,
+            };
             let notice = "🚫挂机判定，稍后自动恢复。";
-            let result = TEST_CAPABILITY.scope(
-                fixture,
-                TEST_REQUEST.scope(
-                    TestRequest { store: Arc::clone(&temporary.1), cfg: cfg.clone(), url },
-                    async {
-                        send_mechanical(&cfg, notice).await.unwrap();
-                        length(&snapshot)
-                    },
-                ),
-            ).await;
+            let result = TEST_CAPABILITY
+                .scope(
+                    fixture,
+                    TEST_REQUEST.scope(
+                        TestRequest {
+                            store: Arc::clone(&temporary.1),
+                            cfg: cfg.clone(),
+                            url,
+                        },
+                        async {
+                            send_mechanical(&cfg, notice).await.unwrap();
+                            length(&snapshot)
+                        },
+                    ),
+                )
+                .await;
             assert_eq!(trace.lock().unwrap().as_slice(), ["length"]);
             assert_eq!(result.units, allowance.unwrap_or(80));
             assert_eq!(result.confirmed, allowance.is_some());
             let rows = sent.lock().unwrap();
             assert_eq!(rows.len(), 1);
-            let form: std::collections::BTreeMap<String, String> = serde_urlencoded::from_str(&rows[0].2).unwrap();
+            let form: std::collections::BTreeMap<String, String> =
+                serde_urlencoded::from_str(&rows[0].2).unwrap();
             assert_eq!(form["msg"], notice);
             drop(rows);
             lookup_server.abort();
             sender.abort();
         }
-    })).await;
+    }))
+    .await;
 }
 
 #[tokio::test]
@@ -93,36 +108,57 @@ async fn confirmed_allowance_survives_failed_refresh_and_accepts_real_downgrade(
     let (temporary, cfg, snapshot, _) = watch_fixture();
     let seen = Arc::new(Mutex::new(Vec::new()));
     let (url, server) = capability_server(
-        vec![json!({"code": -101}), json!({"code":0,"data":{"property":{"danmu":{"length":40}}}})],
+        vec![
+            json!({"code": -101}),
+            json!({"code":0,"data":{"property":{"danmu":{"length":40}}}}),
+        ],
         Arc::clone(&seen),
-    ).await;
+    )
+    .await;
     let cache = Arc::new(CapabilityCache::default());
     *cache.entry.lock().unwrap() = Some(Capability {
         key: Key::of(&snapshot),
-        value: LengthCapability { units: 80, confirmed: true },
+        value: LengthCapability {
+            units: 80,
+            confirmed: true,
+        },
         at: Instant::now() - CAPABILITY_TTL,
     });
-    TEST_CAPABILITY.scope(
-        TestCapability { cache: Arc::clone(&cache), url },
-        TEST_REQUEST.scope(
-            TestRequest { store: Arc::clone(&temporary.1), cfg, url: "http://127.0.0.1:1/no-send".into() },
-            async {
-                assert_eq!(length(&snapshot).units, 80);
-                let retained = refresh_length(&snapshot).await;
-                assert!(retained.confirmed);
-                assert_eq!(retained.units, 80);
-                refresh_length(&snapshot).await;
-                assert_eq!(seen.lock().unwrap().len(), 1, "failed discovery is backoff-limited");
-                cache.entry.lock().unwrap().as_mut().unwrap().at = Instant::now() - CAPABILITY_TTL;
-                let lower = refresh_length(&snapshot).await;
-                assert!(lower.confirmed);
-                assert_eq!(lower.units, 40);
-                let mut changed = snapshot.clone();
-                changed.credential_revision += 1;
-                assert_eq!(length(&changed), LengthCapability::default());
+    TEST_CAPABILITY
+        .scope(
+            TestCapability {
+                cache: Arc::clone(&cache),
+                url,
             },
-        ),
-    ).await;
+            TEST_REQUEST.scope(
+                TestRequest {
+                    store: Arc::clone(&temporary.1),
+                    cfg,
+                    url: "http://127.0.0.1:1/no-send".into(),
+                },
+                async {
+                    assert_eq!(length(&snapshot).units, 80);
+                    let retained = refresh_length(&snapshot).await;
+                    assert!(retained.confirmed);
+                    assert_eq!(retained.units, 80);
+                    refresh_length(&snapshot).await;
+                    assert_eq!(
+                        seen.lock().unwrap().len(),
+                        1,
+                        "failed discovery is backoff-limited"
+                    );
+                    cache.entry.lock().unwrap().as_mut().unwrap().at =
+                        Instant::now() - CAPABILITY_TTL;
+                    let lower = refresh_length(&snapshot).await;
+                    assert!(lower.confirmed);
+                    assert_eq!(lower.units, 40);
+                    let mut changed = snapshot.clone();
+                    changed.credential_revision += 1;
+                    assert_eq!(length(&changed), LengthCapability::default());
+                },
+            ),
+        )
+        .await;
     server.abort();
 }
 
@@ -134,19 +170,36 @@ async fn simultaneous_allowance_checks_share_one_read_and_both_observe_confirmed
     let (url, server) = capability_server(
         vec![json!({"code":0,"data":{"property":{"danmu":{"length":80}}}})],
         Arc::clone(&seen),
-    ).await;
-    TEST_CAPABILITY.scope(
-        TestCapability { cache: Arc::default(), url },
-        TEST_REQUEST.scope(
-            TestRequest { store: Arc::clone(&temporary.1), cfg, url: "http://127.0.0.1:1/no-send".into() },
-            async {
-                let (first, second) = tokio::join!(refresh_length(&snapshot), refresh_length(&snapshot));
-                assert_eq!(first, LengthCapability { units: 80, confirmed: true });
-                assert_eq!(second, first);
-                assert_eq!(seen.lock().unwrap().len(), 1);
+    )
+    .await;
+    TEST_CAPABILITY
+        .scope(
+            TestCapability {
+                cache: Arc::default(),
+                url,
             },
-        ),
-    ).await;
+            TEST_REQUEST.scope(
+                TestRequest {
+                    store: Arc::clone(&temporary.1),
+                    cfg,
+                    url: "http://127.0.0.1:1/no-send".into(),
+                },
+                async {
+                    let (first, second) =
+                        tokio::join!(refresh_length(&snapshot), refresh_length(&snapshot));
+                    assert_eq!(
+                        first,
+                        LengthCapability {
+                            units: 80,
+                            confirmed: true
+                        }
+                    );
+                    assert_eq!(second, first);
+                    assert_eq!(seen.lock().unwrap().len(), 1);
+                },
+            ),
+        )
+        .await;
     server.abort();
 }
 
@@ -163,45 +216,83 @@ async fn explicit_length_rejections_downgrade_eighty_sixty_forty_without_replayi
             accepted("second-forty"),
             accepted("third-forty"),
             accepted("later-forty"),
-        ]).await;
+        ])
+        .await;
         let cache = Arc::new(CapabilityCache::default());
         *cache.entry.lock().unwrap() = Some(Capability {
             key: Key::of(&snapshot),
-            value: LengthCapability { units: 80, confirmed: true },
+            value: LengthCapability {
+                units: 80,
+                confirmed: true,
+            },
             at: Instant::now(),
         });
-        TEST_CAPABILITY.scope(
-            TestCapability { cache: Arc::clone(&cache), url: "http://127.0.0.1:1/no-lookup".into() },
-            TEST_REQUEST.scope(
-                TestRequest { store: Arc::clone(&temporary.1), cfg, url },
-                async {
-                    let (report, _, error) = send(
-                        snapshot.clone(), &text, Instant::now() + SEND_DEADLINE,
-                        Arc::new(|| true), Origin::Mechanical, AiOptions::default(),
-                    ).await;
-                    assert!(error.is_none());
-                    assert_eq!(report.failure, None);
-                    assert_eq!(report.http_attempts, 5);
-                    assert_eq!(report.accepted.len(), 3);
-                    assert_eq!(report.accepted.iter().map(|part| part.text.as_str()).collect::<String>(), text);
-                    assert_eq!(report.accepted.iter().filter(|part| part.text == "甲".repeat(40)).count(), 1);
-                    assert_eq!(length(&snapshot).units, 40);
-                    let guard: Guard = Arc::new(|| true);
-                    let later = fragments(&snapshot, &"丙".repeat(30), &AiOptions::default(), &guard);
-                    assert_eq!(later.len(), 2);
-                    assert!(later.iter().all(|part| text::units(&part.text) <= 40));
+        TEST_CAPABILITY
+            .scope(
+                TestCapability {
+                    cache: Arc::clone(&cache),
+                    url: "http://127.0.0.1:1/no-lookup".into(),
                 },
-            ),
-        ).await;
+                TEST_REQUEST.scope(
+                    TestRequest {
+                        store: Arc::clone(&temporary.1),
+                        cfg,
+                        url,
+                    },
+                    async {
+                        let (report, _, error) = send(
+                            snapshot.clone(),
+                            &text,
+                            Instant::now() + SEND_DEADLINE,
+                            Arc::new(|| true),
+                            Origin::Mechanical,
+                            AiOptions::default(),
+                        )
+                        .await;
+                        assert!(error.is_none());
+                        assert_eq!(report.failure, None);
+                        assert_eq!(report.http_attempts, 5);
+                        assert_eq!(report.accepted.len(), 3);
+                        assert_eq!(
+                            report
+                                .accepted
+                                .iter()
+                                .map(|part| part.text.as_str())
+                                .collect::<String>(),
+                            text
+                        );
+                        assert_eq!(
+                            report
+                                .accepted
+                                .iter()
+                                .filter(|part| part.text == "甲".repeat(40))
+                                .count(),
+                            1
+                        );
+                        assert_eq!(length(&snapshot).units, 40);
+                        let guard: Guard = Arc::new(|| true);
+                        let later =
+                            fragments(&snapshot, &"丙".repeat(30), &AiOptions::default(), &guard);
+                        assert_eq!(later.len(), 2);
+                        assert!(later.iter().all(|part| text::units(&part.text) <= 40));
+                    },
+                ),
+            )
+            .await;
         let rows = sent.lock().unwrap();
-        let units = rows.iter().map(|row| {
-            let form: std::collections::BTreeMap<String, String> = serde_urlencoded::from_str(&row.2).unwrap();
-            text::units(&form["msg"])
-        }).collect::<Vec<_>>();
+        let units = rows
+            .iter()
+            .map(|row| {
+                let form: std::collections::BTreeMap<String, String> =
+                    serde_urlencoded::from_str(&row.2).unwrap();
+                text::units(&form["msg"])
+            })
+            .collect::<Vec<_>>();
         assert_eq!(units, [80, 80, 60, 40, 40]);
         drop(rows);
         server.abort();
-    })).await;
+    }))
+    .await;
 }
 
 #[tokio::test]
@@ -215,28 +306,52 @@ async fn length_downgrade_stops_at_forty_and_other_refusals_never_trigger_it() {
         ] {
             let (temporary, cfg, snapshot, _) = watch_fixture();
             let (url, sent, server) = mock_sender_bodies(
-                (0..attempts).map(|_| json!({"code":code}).to_string()).collect(),
-            ).await;
+                (0..attempts)
+                    .map(|_| json!({"code":code}).to_string())
+                    .collect(),
+            )
+            .await;
             let cache = Arc::new(CapabilityCache::default());
             *cache.entry.lock().unwrap() = Some(Capability {
                 key: Key::of(&snapshot),
-                value: LengthCapability { units: initial, confirmed: true },
+                value: LengthCapability {
+                    units: initial,
+                    confirmed: true,
+                },
                 at: Instant::now(),
             });
-            let report = TEST_CAPABILITY.scope(
-                TestCapability { cache, url: "http://127.0.0.1:1/no-lookup".into() },
-                TEST_REQUEST.scope(
-                    TestRequest { store: Arc::clone(&temporary.1), cfg, url },
-                    send(snapshot, &content, Instant::now() + SEND_DEADLINE, Arc::new(|| true), Origin::Mechanical, AiOptions::default()),
-                ),
-            ).await.0;
+            let report = TEST_CAPABILITY
+                .scope(
+                    TestCapability {
+                        cache,
+                        url: "http://127.0.0.1:1/no-lookup".into(),
+                    },
+                    TEST_REQUEST.scope(
+                        TestRequest {
+                            store: Arc::clone(&temporary.1),
+                            cfg,
+                            url,
+                        },
+                        send(
+                            snapshot,
+                            &content,
+                            Instant::now() + SEND_DEADLINE,
+                            Arc::new(|| true),
+                            Origin::Mechanical,
+                            AiOptions::default(),
+                        ),
+                    ),
+                )
+                .await
+                .0;
             assert_eq!(report.http_attempts, attempts as u8);
             assert!(report.accepted.is_empty());
             assert_eq!(report.failure, Some(DeliveryState::Rejected));
             assert_eq!(sent.lock().unwrap().len(), attempts);
             server.abort();
         }
-    })).await;
+    }))
+    .await;
 }
 
 #[test]
@@ -245,14 +360,26 @@ fn concurrent_sends_reuse_an_already_lowered_limit_without_crossing_account_boun
     let cache = Arc::new(CapabilityCache::default());
     *cache.entry.lock().unwrap() = Some(Capability {
         key: Key::of(&snapshot),
-        value: LengthCapability { units: 60, confirmed: false },
+        value: LengthCapability {
+            units: 60,
+            confirmed: false,
+        },
         at: Instant::now(),
     });
     TEST_CAPABILITY.sync_scope(
-        TestCapability { cache, url: "http://127.0.0.1:1/no-lookup".into() },
+        TestCapability {
+            cache,
+            url: "http://127.0.0.1:1/no-lookup".into(),
+        },
         || {
-            assert_eq!(remember_lower_length(&snapshot, 80, &"中".repeat(40)), Some(60));
-            assert_eq!(remember_lower_length(&snapshot, 60, &"中".repeat(30)), Some(40));
+            assert_eq!(
+                remember_lower_length(&snapshot, 80, &"中".repeat(40)),
+                Some(60)
+            );
+            assert_eq!(
+                remember_lower_length(&snapshot, 60, &"中".repeat(30)),
+                Some(40)
+            );
             let mut changed = snapshot.clone();
             changed.credential_revision += 1;
             assert_eq!(remember_lower_length(&changed, 80, &"中".repeat(40)), None);

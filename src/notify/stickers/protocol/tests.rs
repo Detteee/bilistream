@@ -1,5 +1,5 @@
-use super::*;
 use super::super::{library, read, Rules};
+use super::*;
 use crate::notify::test_support::TestStore;
 use std::fs;
 use std::io::{SeekFrom, Write};

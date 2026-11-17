@@ -351,7 +351,8 @@ impl BackendRuntime {
         let (watch_index, qq_watch, bili_watch) = crate::notify::watch_index::Service::start();
         let notify_worker = crate::notify::start(qq_watch);
         let bili_worker = crate::notify::bilibili::start();
-        let bili_receiver = tokio::spawn(crate::danmaku_bot::transport::run_conversation_receiver());
+        let bili_receiver =
+            tokio::spawn(crate::danmaku_bot::transport::run_conversation_receiver());
         let bili_sync = tokio::spawn(crate::cluster::danmaku_bot::run());
         let bili_notices = crate::danmaku_bot::notices::start(bili_watch);
         crate::events::seal();

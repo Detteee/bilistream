@@ -656,10 +656,13 @@ impl Worker {
     fn publish_status(&self, status: serde_json::Value) {
         if self.running {
             super::bilibili::publish_context(
-                self.owner_permit.clone(), Arc::clone(&self.store),
-                Arc::clone(&self.settings), Arc::clone(&self.llm_memory),
+                self.owner_permit.clone(),
+                Arc::clone(&self.store),
+                Arc::clone(&self.settings),
+                Arc::clone(&self.llm_memory),
                 Arc::clone(&self.llm_images),
-                self.llm_http.clone(), self.cluster_cfg.clone(),
+                self.llm_http.clone(),
+                self.cluster_cfg.clone(),
             );
         }
         let signature = format!(

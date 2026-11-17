@@ -40,12 +40,20 @@ pub(crate) struct Emoticon {
 
 impl ChatEvent {
     fn wire_text(&self) -> &str {
-        self.emoticon.as_ref().map(|emote| emote.unique.as_str()).unwrap_or(&self.text)
+        self.emoticon
+            .as_ref()
+            .map(|emote| emote.unique.as_str())
+            .unwrap_or(&self.text)
     }
 
     fn retained_bytes(&self) -> usize {
-        self.text.len() + self.name.len() + MAX_ID_BYTES
-            + self.emoticon.as_ref().map_or(0, |emote| emote.unique.len() + emote.name.len())
+        self.text.len()
+            + self.name.len()
+            + MAX_ID_BYTES
+            + self
+                .emoticon
+                .as_ref()
+                .map_or(0, |emote| emote.unique.len() + emote.name.len())
     }
 }
 
@@ -98,11 +106,18 @@ pub(crate) fn parse(room_id: u64, info: &Value, at: u64) -> Option<ChatEvent> {
         _ => Value::Null,
     };
     let text = bounded(text, MAX_TEXT_BYTES);
-    let emoticon = (info[0][12].as_u64() == Some(1)).then(|| {
-        let unique = info[0][13]["emoticon_unique"].as_str()?;
-        if unique.is_empty() || unique.len() > 256 || unique.chars().any(char::is_control) { return None; }
-        Some(Emoticon { unique: unique.to_owned(), name: bounded(&text, 128) })
-    }).flatten();
+    let emoticon = (info[0][12].as_u64() == Some(1))
+        .then(|| {
+            let unique = info[0][13]["emoticon_unique"].as_str()?;
+            if unique.is_empty() || unique.len() > 256 || unique.chars().any(char::is_control) {
+                return None;
+            }
+            Some(Emoticon {
+                unique: unique.to_owned(),
+                name: bounded(&text, 128),
+            })
+        })
+        .flatten();
     let command_text = text.replace('％', "%");
     Some(ChatEvent {
         room_id,
@@ -114,7 +129,8 @@ pub(crate) fn parse(room_id: u64, info: &Value, at: u64) -> Option<ChatEvent> {
         reply_message_id: id(&extra["reply_dmid"]).or_else(|| id(&extra["replay_dmid"])),
         reply_uid: positive(&extra["reply_mid"]),
         at,
-        command: info[0][12].as_u64() != Some(1) && (command_text.contains("%查询") || command_text.contains("%转播")),
+        command: info[0][12].as_u64() != Some(1)
+            && (command_text.contains("%查询") || command_text.contains("%转播")),
         automation: false,
         automation_reply: false,
         automation_generation: None,
@@ -230,7 +246,9 @@ impl Tracker {
             && self.early.len() < MAX_PENDING
             && self.bytes() + event.retained_bytes() <= MAX_RETAINED_BYTES
             && self.flights.iter().any(|row| {
-                row.room == event.room_id && Some(row.uid) == event.uid && row.text == event.wire_text()
+                row.room == event.room_id
+                    && Some(row.uid) == event.uid
+                    && row.text == event.wire_text()
             })
         {
             self.early.push_back(Early {
@@ -577,19 +595,37 @@ mod tests {
 
     #[test]
     fn native_emote_echo_uses_unique_and_real_id_not_display_label_or_sender_alone() {
-        let mut info = serde_json::json!([[],"[困猫]",[2,"观众"]]);
+        let mut info = serde_json::json!([[], "[困猫]", [2, "观众"]]);
         info[0] = serde_json::json!([0,0,0,0,0,0,0,0,0,0,0,0,1,{"emoticon_unique":"room_exact","url":"https://i0.hdslb.com/a.png"},0,{"extra":"{\"id_str\":\"native-id\"}"}]);
-        let received = parse(1,&info,10).unwrap();
-        assert_eq!(received.emoticon.as_ref().unwrap().unique,"room_exact");
-        assert_eq!(received.text,"[困猫]");
+        let received = parse(1, &info, 10).unwrap();
+        assert_eq!(received.emoticon.as_ref().unwrap().unique, "room_exact");
+        assert_eq!(received.text, "[困猫]");
         let mut tracker = Tracker::default();
-        tracker.flights.push_back(Flight{key:1,room:1,uid:2,text:"room_exact".into(),at:10});
-        assert!(tracker.observe(received.clone(),Some(2)).is_none());
-        let released = tracker.accept(Accepted{room_id:1,uid:2,generation:1,credential_revision:1,message_id:"native-id".into(),text:"room_exact".into(),at:10,origin:Origin::Ai});
-        assert_eq!(released.len(),1);
+        tracker.flights.push_back(Flight {
+            key: 1,
+            room: 1,
+            uid: 2,
+            text: "room_exact".into(),
+            at: 10,
+        });
+        assert!(tracker.observe(received.clone(), Some(2)).is_none());
+        let released = tracker.accept(Accepted {
+            room_id: 1,
+            uid: 2,
+            generation: 1,
+            credential_revision: 1,
+            message_id: "native-id".into(),
+            text: "room_exact".into(),
+            at: 10,
+            origin: Origin::Ai,
+        });
+        assert_eq!(released.len(), 1);
         assert!(released[0].automation && released[0].automation_reply);
         let mut manual = received;
         manual.message_id = Some("manual-id".into());
-        assert!(!matches_accepted(tracker.accepted.front().unwrap(),&manual));
+        assert!(!matches_accepted(
+            tracker.accepted.front().unwrap(),
+            &manual
+        ));
     }
 }

@@ -1,21 +1,21 @@
 //! Local content-addressed sticker packs and per-reply scoped catalogs.
 //! Pack resources use the AstrBot interchange format; QQ delivery stays native.
-mod community;
-mod protocol;
 mod archive;
 pub(crate) mod bilibili;
-pub mod understand;
+mod community;
 pub mod generated;
-pub(crate) mod references;
 pub(crate) mod plugin;
+mod protocol;
+pub(crate) mod references;
+pub mod understand;
+pub(crate) use archive::text_members as read_text_archive;
+pub(crate) use community::download_source;
 pub use community::{
     community_index, community_index_view, CommunityIndexMeta, CommunityIndexView, CommunityPack,
     CommunitySourceMeta, Source,
 };
-pub(crate) use community::download_source;
 pub use protocol::{export_pack, import_archive, Category, PackManifest, MAX_ARCHIVE_BYTES};
 pub(crate) use protocol::{import_archive_file, MAX_COMMUNITY_ARCHIVE_BYTES};
-pub(crate) use archive::text_members as read_text_archive;
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
@@ -204,7 +204,9 @@ impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Unsupported => f.write_str("图片无法读取，只收有效的 PNG / JPEG / GIF / WebP"),
-            Self::TooLarge => f.write_str("单张图片最多 8 MiB，边长最多 16384 像素，总像素最多 3200 万"),
+            Self::TooLarge => {
+                f.write_str("单张图片最多 8 MiB，边长最多 16384 像素，总像素最多 3200 万")
+            }
             Self::Full => f.write_str("图库最多 2000 张图片、64 个包，每包最多 128 个分类"),
             Self::Total => f.write_str("图库总量不能超过 512 MiB"),
             Self::Name(why) | Self::Tag(why) => f.write_str(why),
@@ -298,24 +300,34 @@ pub fn library(store: &Store) -> Result<Library, Error> {
         return Err(Error::Corrupt);
     }
     if !matches!(raw["version"].as_u64(), Some(4..=6))
-        && (raw.get("generated_artifacts").is_some_and(|value| {
-            value.as_array().is_none_or(|rows| !rows.is_empty())
-        }) || raw["items"].as_array().is_some_and(|items| {
-            items.iter().any(|item| item.get("generated").is_some_and(|value| !value.is_null()))
-        }))
+        && (raw
+            .get("generated_artifacts")
+            .is_some_and(|value| value.as_array().is_none_or(|rows| !rows.is_empty()))
+            || raw["items"].as_array().is_some_and(|items| {
+                items
+                    .iter()
+                    .any(|item| item.get("generated").is_some_and(|value| !value.is_null()))
+            }))
     {
         return Err(Error::Corrupt);
     }
     if !matches!(raw["version"].as_u64(), Some(5 | 6))
-        && raw["items"].as_array().is_some_and(|items| {
-            items.iter().any(|item| item["reference_only"] == true)
-        })
+        && raw["items"]
+            .as_array()
+            .is_some_and(|items| items.iter().any(|item| item["reference_only"] == true))
     {
         return Err(Error::Corrupt);
     }
     if raw["version"].as_u64() != Some(6)
         && raw["items"].as_array().is_some_and(|items| {
-            items.iter().any(|item| item.get("plugin_owner").is_some_and(|owner| !owner.is_null()) || item["disabled"] == true || item["state_revision"].as_u64().is_some_and(|revision| revision > 0))
+            items.iter().any(|item| {
+                item.get("plugin_owner")
+                    .is_some_and(|owner| !owner.is_null())
+                    || item["disabled"] == true
+                    || item["state_revision"]
+                        .as_u64()
+                        .is_some_and(|revision| revision > 0)
+            })
         })
     {
         return Err(Error::Corrupt);
@@ -499,7 +511,12 @@ fn publish_iter_locked<'a, B: AsRef<[u8]>>(
     quota(next)?;
     references::protect_pins(store, old, next)?;
     backup_legacy(store, old)?;
-    next.version = if old.version == 6 || next.items.iter().any(|item| item.plugin_owner.is_some() || item.disabled || item.state_revision > 0) {
+    next.version = if old.version == 6
+        || next
+            .items
+            .iter()
+            .any(|item| item.plugin_owner.is_some() || item.disabled || item.state_revision > 0)
+    {
         6
     } else if old.version == 5 || next.items.iter().any(|item| item.reference_only) {
         5
@@ -939,9 +956,11 @@ fn read_asset(store: &Store, asset: &Asset) -> Option<Vec<u8>> {
 pub fn read(store: &Store, file: &str) -> Option<(Vec<u8>, &'static str)> {
     let mut lib = library(store).ok()?;
     lib.generated_artifacts.clear();
-    lib.items.retain(|item| item.generated.as_ref().is_none_or(|scope| {
-        generated::visible(store, Some(scope), Some(scope.local_id))
-    }));
+    lib.items.retain(|item| {
+        item.generated
+            .as_ref()
+            .is_none_or(|scope| generated::visible(store, Some(scope), Some(scope.local_id)))
+    });
     let asset = assets(&lib).remove(file)?;
     Some((read_asset(store, &asset)?, media_type(file)?))
 }
@@ -1000,7 +1019,9 @@ impl Catalog {
         Some((item, bytes))
     }
     pub(crate) fn item_current(&self, store: &Store, item: &Item) -> bool {
-        let Ok(current) = library(store) else { return false; };
+        let Ok(current) = library(store) else {
+            return false;
+        };
         if !current.items.contains(item)
             || item.reference_only
             || item.disabled
@@ -1014,9 +1035,10 @@ impl Catalog {
             return false;
         }
         if item.plugin_owner.is_some() {
-            return self.plugin_snapshots.get(&item.id).is_some_and(|captured| {
-                plugin::snapshot(store, item).as_ref() == Some(captured)
-            });
+            return self
+                .plugin_snapshots
+                .get(&item.id)
+                .is_some_and(|captured| plugin::snapshot(store, item).as_ref() == Some(captured));
         }
         true
     }
@@ -1042,8 +1064,12 @@ pub fn catalog_for(store: &Store, local_id: Option<u32>, query: &str) -> Catalog
     };
     let mut plugin_snapshots = BTreeMap::new();
     lib.items.retain(|item| {
-        if item.disabled { return false; }
-        if item.plugin_owner.is_none() { return true; }
+        if item.disabled {
+            return false;
+        }
+        if item.plugin_owner.is_none() {
+            return true;
+        }
         if let Some(snapshot) = plugin::snapshot(store, item) {
             plugin_snapshots.insert(item.id.clone(), snapshot);
             true
@@ -1180,11 +1206,14 @@ pub fn keys(store: &Store) -> Vec<String> {
     names(store)
 }
 pub fn by_name(store: &Store, name: &str) -> Option<Item> {
-    pick_rotating(
-        items(store)
-            .into_iter()
-            .filter(|item| item.name == name && !item.reference_only && !item.disabled && item.understanding.is_none() && item.generated.is_none() && plugin::visible(store, item)),
-    )
+    pick_rotating(items(store).into_iter().filter(|item| {
+        item.name == name
+            && !item.reference_only
+            && !item.disabled
+            && item.understanding.is_none()
+            && item.generated.is_none()
+            && plugin::visible(store, item)
+    }))
 }
 pub fn by_key(store: &Store, key: &str) -> Option<Item> {
     catalog(store, None).pick(key)

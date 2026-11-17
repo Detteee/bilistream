@@ -208,7 +208,12 @@ fn now_rfc3339() -> String {
     chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
 }
 
-fn source_meta(pack_count: usize, ok: bool, error_zh: Option<String>, refreshed_at: String) -> CommunitySourceMeta {
+fn source_meta(
+    pack_count: usize,
+    ok: bool,
+    error_zh: Option<String>,
+    refreshed_at: String,
+) -> CommunitySourceMeta {
     CommunitySourceMeta {
         id: INDEX_SOURCE_ID.into(),
         label: INDEX_SOURCE_LABEL.into(),
@@ -315,11 +320,19 @@ pub fn index_view_from_packs(
 
 /// Failed-index fixture for health-bar tests.
 #[cfg(test)]
-pub fn index_view_failed(error_zh: impl Into<String>, refreshed_at: impl Into<String>) -> CommunityIndexView {
+pub fn index_view_failed(
+    error_zh: impl Into<String>,
+    refreshed_at: impl Into<String>,
+) -> CommunityIndexView {
     CommunityIndexView {
         packs: Vec::new(),
         meta: CommunityIndexMeta {
-            sources: vec![source_meta(0, false, Some(error_zh.into()), refreshed_at.into())],
+            sources: vec![source_meta(
+                0,
+                false,
+                Some(error_zh.into()),
+                refreshed_at.into(),
+            )],
             total: 0,
         },
     }
@@ -333,7 +346,12 @@ mod tests {
         std::fs::read_dir(directory)
             .unwrap()
             .map(Result::unwrap)
-            .filter(|entry| entry.file_name().to_string_lossy().starts_with(".download-"))
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".download-")
+            })
             .map(|entry| entry.path())
             .collect()
     }
@@ -389,7 +407,9 @@ mod tests {
         assert_eq!(archive.bytes(), 768);
         assert_eq!(
             std::fs::read(archive.path()).unwrap(),
-            (0..3).flat_map(|color| vec![color; 256]).collect::<Vec<_>>()
+            (0..3)
+                .flat_map(|color| vec![color; 256])
+                .collect::<Vec<_>>()
         );
         assert_eq!(download_paths(directory), [archive.path().to_path_buf()]);
         #[cfg(unix)]
@@ -411,7 +431,11 @@ mod tests {
         drop(archive);
         assert!(download_paths(directory).is_empty());
         for (route, code, message) in [
-            ("declared", "invalid_pack", "下载内容超过 1 MiB 上限，未安装"),
+            (
+                "declared",
+                "invalid_pack",
+                "下载内容超过 1 MiB 上限，未安装",
+            ),
             ("chunked", "invalid_pack", "下载内容超过 1 MiB 上限，未安装"),
             ("empty", "invalid_pack", "下载文件为空，未安装"),
             (
@@ -463,8 +487,8 @@ mod tests {
             }),
         );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url =
-            reqwest::Url::parse(&format!("http://{}/held", listener.local_addr().unwrap())).unwrap();
+        let url = reqwest::Url::parse(&format!("http://{}/held", listener.local_addr().unwrap()))
+            .unwrap();
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let error = download_archive(url.clone(), directory, 2048, Duration::from_millis(100))
             .await
@@ -588,8 +612,8 @@ mod tests {
         let url = reqwest::Url::parse(&format!("http://{address}/archive")).unwrap();
         let oversized =
             download_archive(url.clone(), directory, 1024 * 1024, Duration::from_secs(3))
-            .await
-            .unwrap_err();
+                .await
+                .unwrap_err();
         assert_eq!(oversized.code(), "invalid_pack");
         assert_eq!(oversized.to_string(), "下载内容超过 1 MiB 上限，未安装");
         assert!(download_paths(directory).is_empty());

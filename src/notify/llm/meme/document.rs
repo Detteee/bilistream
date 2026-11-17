@@ -324,7 +324,8 @@ pub(crate) fn parse_glossary(body: &str) -> Result<ParsedDocument, Vec<LineIssue
         } else {
             (
                 split_at(raw, &['=', '＝', '：', ':']).map(|(term, tail)| {
-                    let (meaning, how) = split_at(&tail, &['|', '｜']).unwrap_or((tail, String::new()));
+                    let (meaning, how) =
+                        split_at(&tail, &['|', '｜']).unwrap_or((tail, String::new()));
                     (term, meaning, how)
                 }),
                 String::new(),
@@ -366,13 +367,15 @@ pub(crate) fn parse_glossary(body: &str) -> Result<ParsedDocument, Vec<LineIssue
         let mut used: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
         for entry in &entries {
             let mut names = vec![super::normalize_term(&entry.term)];
-            names.extend(entry.aliases.iter().map(|alias| super::normalize_term(alias)));
+            names.extend(
+                entry
+                    .aliases
+                    .iter()
+                    .map(|alias| super::normalize_term(alias)),
+            );
             for name in names {
                 if let Some(first) = used.insert(name, entry.line) {
-                    issues.push(issue(
-                        entry.line,
-                        &format!("别名或词条与第 {first} 行重复"),
-                    ));
+                    issues.push(issue(entry.line, &format!("别名或词条与第 {first} 行重复")));
                 }
             }
         }
@@ -413,12 +416,9 @@ pub(crate) fn prepare_alias_marker(body: &str) -> Result<String, Vec<LineIssue>>
             continue;
         };
         let trimmed = line.trim();
-        let needs_term_escape = trailing_alias_group(
-            parse_raw_term_field(trimmed)
-                .as_deref()
-                .unwrap_or(trimmed),
-        )
-        .is_some();
+        let needs_term_escape =
+            trailing_alias_group(parse_raw_term_field(trimmed).as_deref().unwrap_or(trimmed))
+                .is_some();
         let fourth = table_fourth_cell(trimmed);
         if !needs_term_escape && fourth.trim().is_empty() {
             continue;
@@ -430,7 +430,10 @@ pub(crate) fn prepare_alias_marker(body: &str) -> Result<String, Vec<LineIssue>>
             entry.enabled,
         );
         if !fourth.trim().is_empty() {
-            rewritten = format!("{rewritten}\n{}", historical_fourth_comment(&decode(&fourth)));
+            rewritten = format!(
+                "{rewritten}\n{}",
+                historical_fourth_comment(&decode(&fourth))
+            );
         }
         *line = rewritten;
     }
@@ -471,10 +474,7 @@ pub(crate) fn prepare_alias_marker(body: &str) -> Result<String, Vec<LineIssue>>
 }
 
 fn table_fourth_cell(trimmed: &str) -> String {
-    let raw = trimmed
-        .strip_prefix("# 停用：")
-        .unwrap_or(trimmed)
-        .trim();
+    let raw = trimmed.strip_prefix("# 停用：").unwrap_or(trimmed).trim();
     let raw = raw
         .strip_prefix("- ")
         .or_else(|| raw.strip_prefix("* "))
@@ -499,10 +499,7 @@ fn table_fourth_cell(trimmed: &str) -> String {
 }
 
 fn parse_raw_term_field(trimmed: &str) -> Option<String> {
-    let mut raw = trimmed
-        .strip_prefix("# 停用：")
-        .unwrap_or(trimmed)
-        .trim();
+    let mut raw = trimmed.strip_prefix("# 停用：").unwrap_or(trimmed).trim();
     raw = raw
         .strip_prefix("- ")
         .or_else(|| raw.strip_prefix("* "))
@@ -555,10 +552,9 @@ fn upsert_entry(
     let mut parsed =
         parse_glossary(body).map_err(crate::notify::llm::knowledge::Error::Glossary)?;
     if aliases.is_some_and(|names| !names.is_empty()) && !parsed.aliases_format {
-        *body = prepare_alias_marker(body)
-            .map_err(crate::notify::llm::knowledge::Error::Glossary)?;
-        parsed = parse_glossary(body)
-            .map_err(crate::notify::llm::knowledge::Error::Glossary)?;
+        *body =
+            prepare_alias_marker(body).map_err(crate::notify::llm::knowledge::Error::Glossary)?;
+        parsed = parse_glossary(body).map_err(crate::notify::llm::knowledge::Error::Glossary)?;
     }
     let marked = parsed.aliases_format;
     let norm = super::normalize_term(term);
@@ -685,9 +681,7 @@ mod tests {
 
     #[test]
     fn same_document_alias_collision_is_an_issue() {
-        let body = format!(
-            "{ALIAS_MARKER}\nYYDS（别名 月桥） = 永远的神\n月桥 = 夜间计划\n"
-        );
+        let body = format!("{ALIAS_MARKER}\nYYDS（别名 月桥） = 永远的神\n月桥 = 夜间计划\n");
         let err = parse_glossary(&body).unwrap_err();
         assert!(err.iter().any(|issue| issue.line == 3));
     }

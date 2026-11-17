@@ -59,8 +59,8 @@ fn plain_http_is_only_allowed_on_this_machine() {
 }
 #[test]
 fn the_participation_view_maps_openids_to_roster_labels_without_leaking_them() {
-    use crate::notify::llm::room::LogLine;
     use crate::notify::conversation::participation::{DecisionOutcome, ParticipationBook, Signal};
+    use crate::notify::llm::room::LogLine;
     use std::sync::{Arc, Mutex};
 
     let mut book = ParticipationBook::default();

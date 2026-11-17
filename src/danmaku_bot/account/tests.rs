@@ -83,7 +83,7 @@ fn selected_identity_and_room_do_not_replace_broadcaster_and_clearing_is_cas() {
 
 #[test]
 fn validation_does_not_turn_network_business_or_identity_mismatch_into_invalid() {
-    use login::{Validation, parse_validation};
+    use login::{parse_validation, Validation};
     assert!(matches!(
         parse_validation(&serde_json::json!({"code":-101}), 222),
         Validation::Invalid
@@ -138,7 +138,11 @@ fn main_learning_readiness_requires_learn_without_granting_ai_sending() {
     use crate::notify::config::AssistantMode;
     let temporary = TestStore::new("main-learning-status");
     let cfg = config();
-    for mode in [AssistantMode::Off, AssistantMode::Learn, AssistantMode::Participate] {
+    for mode in [
+        AssistantMode::Off,
+        AssistantMode::Learn,
+        AssistantMode::Participate,
+    ] {
         let (_, revision) = super::super::policy::load(&temporary.1).unwrap();
         super::super::policy::save(
             &temporary.1,
