@@ -1413,12 +1413,12 @@ mod tests {
 
         let roster = ChannelsData {
             channels: vec![Channel {
-                name: "星海频道".into(),
+                name: "示例甲频道".into(),
                 niconico_name: None,
                 aliases: vec![],
                 platforms: ChannelPlatforms {
                     youtube: Some("UC1".into()),
-                    twitch: Some("StarSea".into()),
+                    twitch: Some("Example_Channel_A".into()),
                     niconico: None,
                 },
                 riot_puuid: None,
@@ -1433,12 +1433,12 @@ mod tests {
                 },
                 ExemptChannel {
                     platform: "TW".into(),
-                    channel_id: "STARSEA".into(),
+                    channel_id: "EXAMPLE_CHANNEL_A".into(),
                     name: String::new(),
                 },
                 ExemptChannel {
                     platform: "TW".into(),
-                    channel_id: "starsea".into(),
+                    channel_id: "example_channel_a".into(),
                     name: "重复".into(),
                 },
             ],
@@ -1447,8 +1447,8 @@ mod tests {
         .unwrap();
         assert_eq!(entries.len(), 2, "duplicate identities collapse");
         assert_eq!(entries[0].platform, "YT");
-        assert_eq!(entries[0].name, "星海频道", "the roster name wins");
-        assert_eq!(entries[1].channel_id, "starsea", "TW ids canonicalize");
+        assert_eq!(entries[0].name, "示例甲频道", "the roster name wins");
+        assert_eq!(entries[1].channel_id, "example_channel_a", "TW ids canonicalize");
         assert_eq!(
             validated_exempt_reasons(vec!["idle_recording".into(), "idle_recording".into()]),
             Ok(vec!["idle_recording".to_string()])
@@ -1469,7 +1469,7 @@ mod tests {
         cfg.warning_hold_exempt = vec![crate::plugins::warning_exempt::ExemptChannel {
             platform: "YT".into(),
             channel_id: "UC1".into(),
-            name: "星海频道".into(),
+            name: "示例甲频道".into(),
         }];
         cfg.warning_hold_exempt_reasons = vec!["game_mode_off".into()];
         let response = config_response(&cfg);
@@ -1494,13 +1494,13 @@ mod tests {
         cfg.warning_hold_exempt = vec![crate::plugins::warning_exempt::ExemptChannel {
             platform: "YT".into(),
             channel_id: "UC1".into(),
-            name: "星海频道".into(),
+            name: "示例甲频道".into(),
         }];
         cfg.warning_hold_exempt_reasons = vec!["game_mode_off".into()];
         let values = config_form_values(&cfg);
         assert_eq!(values["warning_hold_exempt"][0]["platform"], "YT");
         assert_eq!(values["warning_hold_exempt"][0]["channel_id"], "UC1");
-        assert_eq!(values["warning_hold_exempt"][0]["name"], "星海频道");
+        assert_eq!(values["warning_hold_exempt"][0]["name"], "示例甲频道");
         assert_eq!(
             values["warning_hold_exempt_reasons"],
             json!(["game_mode_off"])

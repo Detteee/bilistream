@@ -23,6 +23,7 @@ fn slot(id: &str, fresh: bool, flags: (bool, bool, bool)) -> NodeSlot {
         appid_set: Some(flags.0),
         appsecret_set: Some(flags.1),
         openid_set: Some(flags.2),
+        credentials_generation: Some(0),
         ..Default::default()
     }
 }

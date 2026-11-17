@@ -67,10 +67,21 @@ impl Asked {
         }
     }
 
-    /// What a knowledge search should look for: the judge's phrasing when it
-    /// gave one (it read the room), otherwise the focus.
+    /// Keep the member's exact words and quote. The bounded recent topic and
+    /// judge phrase add retrieval context; neither replaces the original ask.
     pub(crate) fn knowledge_query(&self) -> String {
-        self.brief_query.clone().unwrap_or_else(|| self.focus())
+        let mut query = self.focus();
+        for hint in [Some(self.window.as_str()), self.brief_query.as_deref()]
+            .into_iter()
+            .flatten()
+        {
+            let hint = hint.trim();
+            if !hint.is_empty() && !query.contains(hint) {
+                query.push(' ');
+                query.extend(hint.chars().take(WINDOW_CHARS));
+            }
+        }
+        query
     }
 }
 
@@ -146,7 +157,8 @@ pub(crate) fn section_label(key: &str) -> &'static str {
 }
 
 fn manifests() -> &'static Mutex<HashMap<super::memory::Scope, VecDeque<Manifest>>> {
-    static RING: OnceLock<Mutex<HashMap<super::memory::Scope, VecDeque<Manifest>>>> = OnceLock::new();
+    static RING: OnceLock<Mutex<HashMap<super::memory::Scope, VecDeque<Manifest>>>> =
+        OnceLock::new();
     RING.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -193,7 +205,7 @@ pub(crate) fn recent() -> Vec<(u32, Vec<Manifest>)> {
 }
 
 pub(crate) fn bili_recent(room: u64) -> serde_json::Value {
-    let ring = manifests().lock().unwrap_or_else(|p|p.into_inner());
+    let ring = manifests().lock().unwrap_or_else(|p| p.into_inner());
     let rows=ring.get(&super::memory::Scope::Bilibili(room)).into_iter().flatten().rev()
         .map(|manifest|serde_json::json!({"at":manifest.at,"trigger":manifest.trigger,"total":manifest.total,
             "sections":manifest.sections.iter().map(|s|serde_json::json!({"key":s.key,"chars":s.chars,"items":s.items})).collect::<Vec<_>>()})).collect::<Vec<_>>();
@@ -234,17 +246,18 @@ mod tests {
         let asked = Asked::new("真的吗", Some(&quote), &room, None);
         assert_eq!(asked.focus(), "真的吗 OreApo 是两个人的组合");
         assert_eq!(asked.window, "OreApo 今晚播吗 某某开播了");
-        assert_eq!(asked.knowledge_query(), asked.focus());
+        assert!(asked.knowledge_query().starts_with(&asked.focus()));
+        assert!(asked.knowledge_query().contains(&asked.window));
     }
 
     #[test]
-    fn the_judges_phrasing_wins_the_knowledge_query() {
+    fn the_judges_hint_augments_original_words_and_quote() {
         let brief = super::super::brief::Brief {
             search_query: "OreApo 成员".to_string(),
             ..Default::default()
         };
         let asked = Asked::new("那俩是谁", None, &room::Transcript::default(), Some(&brief));
-        assert_eq!(asked.knowledge_query(), "OreApo 成员");
+        assert_eq!(asked.knowledge_query(), "那俩是谁 OreApo 成员");
         assert_eq!(asked.focus(), "那俩是谁");
     }
 

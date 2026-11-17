@@ -18,6 +18,7 @@ const MAX_META_BYTES: usize = 8192;
 const MAX_DOCUMENTS: u64 = 16_384;
 const MAX_CORPUS_BYTES: u64 = 1024 * 1024 * 1024;
 const RECEIPT: &str = "replication_receipt_v1";
+const REPLICA_ADOPTED: &str = "replication_adopted_v1";
 static PUBLICATION: Mutex<()> = Mutex::new(());
 
 /// Lock order: publication -> knowledge transaction (commit) -> Store transaction.
@@ -129,6 +130,17 @@ fn held_receipt(conn: &Connection) -> io::Result<Option<String>> {
     .map_err(sql)
 }
 
+fn seal_bootstrap(tx: &Transaction<'_>) -> io::Result<()> {
+    // This local marker is deliberately outside the replicated inventory. An
+    // adopted default-only corpus must never regain fresh-install privileges.
+    tx.execute(
+        "INSERT OR IGNORE INTO knowledge_meta(name,value) VALUES (?1,'1')",
+        [REPLICA_ADOPTED],
+    )
+    .map_err(sql)?;
+    Ok(())
+}
+
 /// A one-time streaming backfill for existing corpora. Subsequent reads look up
 /// one marker; document bodies are hashed only when that document changes.
 pub(super) fn initialize(conn: &mut Connection) -> Result<(), Error> {
@@ -190,7 +202,7 @@ fn inventory_digest(conn: &Connection, staged: bool) -> io::Result<String> {
     let query = if staged {
         "SELECT id,digest FROM knowledge_staging ORDER BY id"
     } else {
-        "SELECT doc_id,digest FROM knowledge_digests UNION ALL SELECT id,digest FROM learning_records ORDER BY 1"
+        "SELECT doc_id,digest FROM knowledge_digests UNION ALL SELECT id,digest FROM plugin_inventory UNION ALL SELECT id,digest FROM assistant_operation_inventory UNION ALL SELECT id,digest FROM assistant_rule_inventory UNION ALL SELECT id,digest FROM learned_inventory UNION ALL SELECT id,digest FROM publication_inventory UNION ALL SELECT id,digest FROM character_inventory UNION ALL SELECT id,digest FROM learning_run_inventory ORDER BY 1"
     };
     query_digest(conn, query)
 }
@@ -210,9 +222,9 @@ fn query_digest(conn: &Connection, query: &str) -> io::Result<String> {
     Ok(format!("{:x}", hash.finalize()))
 }
 
-pub(super) fn refresh_receipt(tx: &Transaction<'_>) -> Result<String, Error> {
+pub(crate) fn refresh_receipt(tx: &Transaction<'_>) -> Result<String, Error> {
     let (count, bytes): (u64, u64) = tx.query_row(
-        "SELECT COUNT(*),COALESCE(SUM(bytes),0) FROM (SELECT bytes FROM docs UNION ALL SELECT bytes FROM learning_records)", [],
+        "SELECT COUNT(*),COALESCE(SUM(bytes),0) FROM (SELECT bytes FROM docs UNION ALL SELECT bytes FROM plugin_inventory UNION ALL SELECT bytes FROM assistant_operation_inventory UNION ALL SELECT bytes FROM assistant_rule_inventory UNION ALL SELECT bytes FROM learned_inventory UNION ALL SELECT bytes FROM publication_inventory UNION ALL SELECT bytes FROM character_inventory UNION ALL SELECT bytes FROM learning_run_inventory)", [],
         |row| Ok((row.get(0)?, row.get(1)?)),
     ).map_err(Error::Db)?;
     if count > MAX_DOCUMENTS || bytes > MAX_CORPUS_BYTES {
@@ -237,10 +249,12 @@ pub(crate) fn receipt(store: &Store) -> io::Result<String> {
     Ok(held)
 }
 
+#[cfg(test)]
 pub(crate) fn documents_stamp(store: &Store) -> io::Result<String> {
     documents_stamp_in(&super::open(store).map_err(domain)?)
 }
 
+#[cfg(test)]
 pub(crate) fn documents_stamp_in(conn: &Connection) -> io::Result<String> {
     query_digest(
         conn,
@@ -259,6 +273,7 @@ pub(crate) fn edit<T>(
     edit_with(store, change)
 }
 
+#[cfg(test)]
 pub(crate) fn edit_with<T, Failure: From<Error>>(
     store: &Store,
     change: impl FnOnce(&Transaction<'_>) -> Result<T, Failure>,
@@ -324,13 +339,16 @@ fn edit_internal<T, Failure: From<Error>>(
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(Error::Db)?;
-        let semantic_query = "SELECT doc_id,digest FROM knowledge_digests UNION ALL SELECT id,digest FROM learning_records WHERE kind NOT IN ('batch','budget') ORDER BY 1";
-        let before = (kind == EditKind::Accounting)
+        let semantic_query = match kind {
+            EditKind::Audit => "SELECT doc_id,digest FROM knowledge_digests UNION ALL SELECT id,digest FROM plugin_inventory UNION ALL SELECT id,digest FROM assistant_rule_inventory UNION ALL SELECT id,digest FROM learned_inventory UNION ALL SELECT id,digest FROM publication_inventory UNION ALL SELECT id,digest FROM character_inventory UNION ALL SELECT id,digest FROM learning_run_inventory ORDER BY 1",
+            _ => "SELECT doc_id,digest FROM knowledge_digests UNION ALL SELECT id,digest FROM plugin_inventory UNION ALL SELECT id,digest FROM assistant_operation_inventory UNION ALL SELECT id,digest FROM assistant_rule_inventory UNION ALL SELECT id,digest FROM learned_inventory UNION ALL SELECT id,digest FROM publication_inventory UNION ALL SELECT id,digest FROM character_inventory ORDER BY 1",
+        };
+        let before = (kind != EditKind::Content)
             .then(|| query_digest(&tx, semantic_query))
             .transpose()
             .map_err(Error::Sync)?;
         let audit = (kind == EditKind::Audit)
-            .then(|| super::super::learning::audit_snapshot(&tx))
+            .then(|| crate::notify::assistant_operations::baseline_in(&tx, false))
             .transpose()
             .map_err(|_| Error::Sync(invalid("audit_snapshot_invalid")))?;
         check()?;
@@ -343,7 +361,7 @@ fn edit_internal<T, Failure: From<Error>>(
             ))));
         }
         if let Some(audit) = audit {
-            super::super::learning::validate_audit(&tx, &audit)
+            crate::notify::assistant_operations::validate_transition_in(&tx, &audit)
                 .map_err(|_| Error::Sync(invalid("audit_content_changed")))?;
         }
         let next = refresh_receipt(&tx)?;
@@ -380,6 +398,17 @@ fn expect_receipt(conn: &Connection, expected: &str) -> io::Result<()> {
 
 fn validate_entry(entry: &Entry) -> io::Result<String> {
     let meta = &entry.meta;
+    let internal_prefix = match meta.kind {
+        super::DocKind::Learning => return Err(invalid("knowledge_kind_unsupported")),
+        super::DocKind::Plugin => Some("plugin_"),
+        super::DocKind::Operation => Some("operations_"),
+        super::DocKind::Rule => Some("rules_"),
+        super::DocKind::Learned => Some("learned_"),
+        super::DocKind::LearningRun => Some("learning_run_"),
+        super::DocKind::Character => Some("character_"),
+        super::DocKind::Publication => Some("publication_"),
+        _ => None,
+    };
     if !valid_id(&meta.id)
         || !valid_receipt(&entry.digest)
         || meta.bytes == 0
@@ -388,15 +417,25 @@ fn validate_entry(entry: &Entry) -> io::Result<String> {
         || meta.revision > i64::MAX as u64
         || meta.created_at > i64::MAX as u64
         || meta.updated_at > i64::MAX as u64
-        || (meta.kind != super::DocKind::Learning && !super::extension_ok(&meta.filename))
-        || (meta.kind == super::DocKind::Learning
-            && (!meta.id.starts_with("learning_")
+        || (internal_prefix.is_none() && !super::extension_ok(&meta.filename))
+        || (internal_prefix.is_some_and(|prefix| !meta.id.starts_with(prefix)))
+        || (internal_prefix.is_some()
+            && (!meta.title.is_empty()
+                || !meta.filename.is_empty()
                 || meta.scope != Scope::local_ids(Vec::new())
                 || meta.chunk_count != 0
                 || !meta.source_pack.is_empty()
                 || !meta.source_path.is_empty()
-                || !meta.pack_version.is_empty()))
-        || (meta.kind != super::DocKind::Learning && meta.id.starts_with("learning_"))
+                || !meta.pack_version.is_empty()
+                || meta.publication.is_some()))
+        || (internal_prefix.is_none()
+            && (meta.id.starts_with("learning_")
+                || meta.id.starts_with("plugin_")
+                || meta.id.starts_with("operations_")
+                || meta.id.starts_with("rules_")
+                || meta.id.starts_with("learned_")
+                || meta.id.starts_with("character_")
+                || meta.id.starts_with("publication_")))
         || matches!(&meta.scope, Scope::Local { local_ids } if local_ids.contains(&0))
     {
         return Err(invalid("knowledge_manifest_invalid"));
@@ -421,7 +460,7 @@ pub(crate) fn manifest(
     expect_receipt(&tx, expected)?;
     let (count, bytes): (u64, u64) = tx
         .query_row(
-            "SELECT COUNT(*),COALESCE(SUM(bytes),0) FROM (SELECT bytes FROM docs UNION ALL SELECT bytes FROM learning_records)",
+            "SELECT COUNT(*),COALESCE(SUM(bytes),0) FROM (SELECT bytes FROM docs UNION ALL SELECT bytes FROM plugin_inventory UNION ALL SELECT bytes FROM assistant_operation_inventory UNION ALL SELECT bytes FROM assistant_rule_inventory UNION ALL SELECT bytes FROM learned_inventory UNION ALL SELECT bytes FROM publication_inventory UNION ALL SELECT bytes FROM character_inventory UNION ALL SELECT bytes FROM learning_run_inventory)",
             [],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
@@ -435,7 +474,7 @@ pub(crate) fn manifest(
         entries: Vec::new(),
         complete: true,
     };
-    let mut stmt = tx.prepare("SELECT meta_json,digest FROM (SELECT doc_id AS id,meta_json,digest FROM knowledge_digests UNION ALL SELECT id,meta_json,digest FROM learning_records) WHERE id>?1 ORDER BY id LIMIT ?2").map_err(sql)?;
+    let mut stmt = tx.prepare("SELECT meta_json,digest FROM (SELECT doc_id AS id,meta_json,digest FROM knowledge_digests UNION ALL SELECT id,meta_json,digest FROM plugin_inventory UNION ALL SELECT id,meta_json,digest FROM assistant_operation_inventory UNION ALL SELECT id,meta_json,digest FROM assistant_rule_inventory UNION ALL SELECT id,meta_json,digest FROM learned_inventory UNION ALL SELECT id,meta_json,digest FROM publication_inventory UNION ALL SELECT id,meta_json,digest FROM character_inventory UNION ALL SELECT id,meta_json,digest FROM learning_run_inventory) WHERE id>?1 ORDER BY id LIMIT ?2").map_err(sql)?;
     let mut rows = stmt
         .query(params![after.unwrap_or_default(), (MAX_PAGE + 1) as i64])
         .map_err(sql)?;
@@ -474,7 +513,7 @@ pub(crate) fn body(store: &Store, expected: &str, id: &str) -> io::Result<Body> 
     let mut conn = super::open(store).map_err(domain)?;
     let tx = conn.transaction().map_err(sql)?;
     expect_receipt(&tx, expected)?;
-    let (digest, body): (String, String) = tx.query_row("SELECT h.digest,d.body FROM docs d JOIN knowledge_digests h ON h.doc_id=d.id WHERE d.id=?1 UNION ALL SELECT digest,body FROM learning_records WHERE id=?1", [id], |row| Ok((row.get(0)?, row.get(1)?))).optional().map_err(sql)?.ok_or_else(|| invalid("knowledge_document_missing"))?;
+    let (digest, body): (String, String) = tx.query_row("SELECT h.digest,d.body FROM docs d JOIN knowledge_digests h ON h.doc_id=d.id WHERE d.id=?1 UNION ALL SELECT digest,body FROM plugin_inventory WHERE id=?1 UNION ALL SELECT digest,body FROM assistant_operation_inventory WHERE id=?1 UNION ALL SELECT digest,body FROM assistant_rule_inventory WHERE id=?1 UNION ALL SELECT digest,body FROM learned_inventory WHERE id=?1 UNION ALL SELECT digest,body FROM publication_inventory WHERE id=?1 UNION ALL SELECT digest,body FROM character_inventory WHERE id=?1 UNION ALL SELECT digest,body FROM learning_run_inventory WHERE id=?1", [id], |row| Ok((row.get(0)?, row.get(1)?))).optional().map_err(sql)?.ok_or_else(|| invalid("knowledge_document_missing"))?;
     if body.len() > MAX_DOC_BYTES {
         return Err(invalid("knowledge_body_too_large"));
     }
@@ -589,7 +628,7 @@ pub(crate) fn stage_manifest(store: &Store, page: &ManifestPage) -> io::Result<V
                 return Err(invalid("knowledge_corpus_too_large"));
             }
             tx.execute("INSERT INTO knowledge_staging(id,digest,meta_json,body) VALUES (?1,?2,?3,
-                (SELECT d.body FROM docs d JOIN knowledge_digests h ON h.doc_id=d.id WHERE d.id=?1 AND h.digest=?2 UNION ALL SELECT body FROM learning_records WHERE id=?1 AND digest=?2))", params![entry.meta.id, entry.digest, raw]).map_err(sql)?;
+                (SELECT d.body FROM docs d JOIN knowledge_digests h ON h.doc_id=d.id WHERE d.id=?1 AND h.digest=?2 UNION ALL SELECT body FROM plugin_inventory WHERE id=?1 AND digest=?2 UNION ALL SELECT body FROM assistant_operation_inventory WHERE id=?1 AND digest=?2 UNION ALL SELECT body FROM assistant_rule_inventory WHERE id=?1 AND digest=?2 UNION ALL SELECT body FROM learned_inventory WHERE id=?1 AND digest=?2 UNION ALL SELECT body FROM publication_inventory WHERE id=?1 AND digest=?2 UNION ALL SELECT body FROM character_inventory WHERE id=?1 AND digest=?2 UNION ALL SELECT body FROM learning_run_inventory WHERE id=?1 AND digest=?2))", params![entry.meta.id, entry.digest, raw]).map_err(sql)?;
         }
         let needed: bool = tx
             .query_row(
@@ -670,6 +709,12 @@ pub(crate) fn apply(store: &Store, expected: &str) -> io::Result<bool> {
 /// The notifier has already acquired publication and checked its pending
 /// profile/membership. Keep that check and the corpus replacement indivisible.
 pub(crate) fn apply_locked(store: &Store, expected: &str) -> io::Result<bool> {
+    if crate::notify::assistant_transition::pending(store)? {
+        return Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "assistant_transition_pending",
+        ));
+    }
     if !valid_receipt(expected) {
         return Err(invalid("knowledge_receipt_invalid"));
     }
@@ -679,6 +724,7 @@ pub(crate) fn apply_locked(store: &Store, expected: &str) -> io::Result<bool> {
         .map_err(sql)?;
     if held_receipt(&tx)?.as_deref() == Some(expected) {
         if staged_receipt(&tx, expected).is_ok() {
+            seal_bootstrap(&tx)?;
             tx.execute("DELETE FROM knowledge_staging", [])
                 .map_err(sql)?;
             tx.execute("DELETE FROM knowledge_transfer", [])
@@ -708,12 +754,45 @@ pub(crate) fn apply_locked(store: &Store, expected: &str) -> io::Result<bool> {
     if inventory_digest(&tx, true)? != expected {
         return Err(invalid("knowledge_inventory_mismatch"));
     }
-    let lifecycle_before = super::super::learning::lifecycle_baseline(&tx)
-        .map_err(|_| invalid("learning_copy_invalid"))?;
-    for learning in [true, false] {
+    let content_pristine: bool = tx.query_row("SELECT NOT EXISTS(SELECT 1 FROM docs UNION ALL SELECT 1 FROM assistant_rule_inventory UNION ALL SELECT 1 FROM learned_inventory UNION ALL SELECT 1 FROM assistant_operation_receipts UNION ALL SELECT 1 FROM publication_inventory UNION ALL SELECT 1 FROM knowledge_meta WHERE name=?1)",[REPLICA_ADOPTED],|row|row.get(0)).map_err(sql)?;
+    let pristine = content_pristine
+        && crate::notify::assistant_plugins::pristine_in(&tx)
+            .map_err(|_| invalid("plugin_copy_invalid"))?
+        && super::super::learner::storage::pristine_in(&tx)
+            .map_err(|_| invalid("learning_run_copy_invalid"))?
+        && super::super::characters::storage::pristine_in(&tx)
+            .map_err(|_| invalid("character_copy_invalid"))?;
+    let runs_before = super::super::learner::storage::baseline_in(&tx, pristine)
+        .map_err(|_| invalid("learning_run_copy_invalid"))?;
+    let characters_before = super::super::characters::storage::baseline_in(&tx, pristine)
+        .map_err(|_| invalid("character_copy_invalid"))?;
+    let operations_before = crate::notify::assistant_operations::baseline_in(&tx, pristine)
+        .map_err(|_| invalid("operation_copy_invalid"))?;
+    let rules_before = crate::notify::assistant_rules::baseline_in(&tx)
+        .map_err(|_| invalid("rule_copy_invalid"))?;
+    let plugins_before = crate::notify::assistant_plugins::baseline_in(&tx, pristine)
+        .map_err(|_| invalid("plugin_copy_invalid"))?;
+    super::super::learner::storage::adopt_pristine_in(&tx, &runs_before)
+        .map_err(|_| invalid("learning_run_copy_invalid"))?;
+    super::super::characters::storage::adopt_pristine_in(&tx, &characters_before)
+        .map_err(|_| invalid("character_copy_invalid"))?;
+    crate::notify::assistant_plugins::adopt_pristine_in(&tx, &plugins_before)
+        .map_err(|_| invalid("plugin_copy_invalid"))?;
+    // Domain bodies precede authored documents so provenance validation observes
+    // the same staged corpus. Each closed domain restores its own typed rows.
+    for kind in [
+        "operation",
+        "plugin",
+        "rule",
+        "learned",
+        "learning_run",
+        "character",
+        "publication",
+        "document",
+    ] {
         let mut cursor = String::new();
         loop {
-            let row: Option<(String, String, String, String)> = tx.query_row("SELECT id,meta_json,digest,body FROM knowledge_staging WHERE id>?1 AND (json_extract(meta_json,'$.kind')='learning')=?2 ORDER BY id LIMIT 1", params![cursor, learning], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))).optional().map_err(sql)?;
+            let row: Option<(String, String, String, String)> = tx.query_row("SELECT id,meta_json,digest,body FROM knowledge_staging WHERE id>?1 AND CASE WHEN json_extract(meta_json,'$.kind') IN ('plugin','operation','rule','learned','learning_run','character','publication') THEN json_extract(meta_json,'$.kind') ELSE 'document' END=?2 ORDER BY id LIMIT 1", params![cursor, kind], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))).optional().map_err(sql)?;
             let Some((id, raw, digest, body)) = row else {
                 break;
             };
@@ -724,28 +803,60 @@ pub(crate) fn apply_locked(store: &Store, expected: &str) -> io::Result<bool> {
             }
             let unchanged: bool = tx
             .query_row(
-                "SELECT EXISTS(SELECT 1 FROM knowledge_digests WHERE doc_id=?1 AND digest=?2 UNION ALL SELECT 1 FROM learning_records WHERE id=?1 AND digest=?2)",
+                "SELECT EXISTS(SELECT 1 FROM knowledge_digests WHERE doc_id=?1 AND digest=?2 UNION ALL SELECT 1 FROM plugin_inventory WHERE id=?1 AND digest=?2 UNION ALL SELECT 1 FROM assistant_operation_inventory WHERE id=?1 AND digest=?2 UNION ALL SELECT 1 FROM assistant_rule_inventory WHERE id=?1 AND digest=?2 UNION ALL SELECT 1 FROM learned_inventory WHERE id=?1 AND digest=?2 UNION ALL SELECT 1 FROM publication_inventory WHERE id=?1 AND digest=?2 UNION ALL SELECT 1 FROM character_inventory WHERE id=?1 AND digest=?2 UNION ALL SELECT 1 FROM learning_run_inventory WHERE id=?1 AND digest=?2)",
                 params![id, digest],
                 |row| row.get(0),
             )
             .map_err(sql)?;
             if !unchanged {
-                if meta.kind == super::DocKind::Learning {
-                    super::super::learning::restore(&tx, &meta, &body, &digest)
-                        .map_err(|_| invalid("learning_copy_invalid"))?;
+                if meta.kind == super::DocKind::Operation {
+                    crate::notify::assistant_operations::restore_in(&tx, &meta, &body, &digest)
+                        .map_err(|_| invalid("operation_copy_invalid"))?;
+                } else if meta.kind == super::DocKind::Rule {
+                    crate::notify::assistant_rules::restore_in(&tx, &meta, &body, &digest)
+                        .map_err(|_| invalid("rule_copy_invalid"))?;
+                } else if meta.kind == super::DocKind::Learned {
+                    super::super::learned::restore_in(&tx, &meta, &body, &digest)
+                        .map_err(|_| invalid("learned_copy_invalid"))?;
+                } else if meta.kind == super::DocKind::LearningRun {
+                    super::super::learner::storage::restore_in(&tx, &meta, &body, &digest)
+                        .map_err(|_| invalid("learning_run_copy_invalid"))?;
+                } else if meta.kind == super::DocKind::Character {
+                    super::super::characters::storage::restore_in(&tx, &meta, &body, &digest)
+                        .map_err(|_| invalid("character_copy_invalid"))?;
+                } else if meta.kind == super::DocKind::Publication {
+                    super::publication::restore_in(&tx, &meta, &body, &digest)
+                        .map_err(|_| invalid("publication_copy_invalid"))?;
+                } else if meta.kind == super::DocKind::Plugin {
+                    crate::notify::assistant_plugins::restore_in(&tx, &meta, &body, &digest)
+                        .map_err(|_| invalid("plugin_copy_invalid"))?;
                 } else {
                     documents::restore(&tx, &meta, &body).map_err(domain)?;
                 }
             }
             cursor = id;
         }
-        if learning {
-            tx.execute("DELETE FROM learning_fts WHERE entry_id NOT IN (SELECT substr(id,10) FROM knowledge_staging)", []).map_err(sql)?;
-            tx.execute(
-                "DELETE FROM learning_records WHERE id NOT IN (SELECT id FROM knowledge_staging)",
-                [],
-            )
-            .map_err(sql)?;
+        if kind == "operation" {
+            crate::notify::assistant_operations::retain_staged_in(&tx)
+                .map_err(|_| invalid("operation_copy_invalid"))?;
+        } else if kind == "rule" {
+            crate::notify::assistant_rules::retain_staged_in(&tx)
+                .map_err(|_| invalid("rule_copy_invalid"))?;
+        } else if kind == "learned" {
+            super::super::learned::retain_staged_in(&tx)
+                .map_err(|_| invalid("learned_copy_invalid"))?;
+        } else if kind == "learning_run" {
+            super::super::learner::storage::retain_staged_in(&tx)
+                .map_err(|_| invalid("learning_run_copy_invalid"))?;
+        } else if kind == "character" {
+            super::super::characters::storage::retain_staged_in(&tx)
+                .map_err(|_| invalid("character_copy_invalid"))?;
+        } else if kind == "publication" {
+            super::publication::retain_staged_in(&tx)
+                .map_err(|_| invalid("publication_copy_invalid"))?;
+        } else if kind == "plugin" {
+            crate::notify::assistant_plugins::retain_staged_in(&tx)
+                .map_err(|_| invalid("plugin_copy_invalid"))?;
         }
     }
     tx.execute(
@@ -758,21 +869,29 @@ pub(crate) fn apply_locked(store: &Store, expected: &str) -> io::Result<bool> {
         [],
     )
     .map_err(sql)?;
-    tx.execute("DELETE FROM learning_fts WHERE entry_id NOT IN (SELECT substr(id,10) FROM knowledge_staging)", [])
-        .map_err(sql)?;
-    tx.execute(
-        "DELETE FROM learning_records WHERE id NOT IN (SELECT id FROM knowledge_staging)",
-        [],
-    )
-    .map_err(sql)?;
-    super::super::learning::validate_replica(&tx)
-        .map_err(|_| invalid("learning_copy_incomplete"))?;
-    super::super::learning::validate_lifecycle_transition(&tx, &lifecycle_before)
-        .map_err(|_| invalid("learning_copy_downgrade"))?;
+    crate::notify::assistant_operations::validate_transition_in(&tx, &operations_before)
+        .map_err(|_| invalid("operation_copy_downgrade"))?;
+    crate::notify::assistant_rules::validate_transition_in(&tx, &rules_before)
+        .map_err(|_| invalid("rule_copy_downgrade"))?;
+    crate::notify::assistant_plugins::validate_transition_in(&tx, &plugins_before)
+        .map_err(|_| invalid("plugin_copy_downgrade"))?;
+    super::super::learned::validate_inventory_in(&tx)
+        .map_err(|_| invalid("learned_copy_invalid"))?;
+    super::super::learner::storage::validate_inventory_in(&tx)
+        .map_err(|_| invalid("learning_run_copy_invalid"))?;
+    super::super::characters::storage::validate_inventory_in(&tx)
+        .map_err(|_| invalid("character_copy_invalid"))?;
+    super::publication::validate_inventory_in(&tx)
+        .map_err(|_| invalid("publication_copy_invalid"))?;
+    super::super::learner::storage::validate_transition_in(&tx, &runs_before)
+        .map_err(|_| invalid("learning_run_copy_downgrade"))?;
+    super::super::characters::storage::validate_transition_in(&tx, &characters_before)
+        .map_err(|_| invalid("character_copy_downgrade"))?;
     let published = refresh_receipt(&tx).map_err(domain)?;
     if published != expected {
         return Err(invalid("knowledge_inventory_mismatch"));
     }
+    seal_bootstrap(&tx)?;
     tx.execute("DELETE FROM knowledge_staging", [])
         .map_err(sql)?;
     tx.execute("DELETE FROM knowledge_transfer", [])
@@ -845,6 +964,8 @@ mod tests {
         let source = source_dir.open();
         let target_dir = Temp::new();
         let target = target_dir.open();
+        // The nodes share one installation before independent offline changes.
+        transfer(&source, &target);
         let unrelated = create_document(&target, draft("本地旧的 unrelated 文档")).unwrap();
         let pack = super::super::upload_with_meta(
             &source,
@@ -914,11 +1035,87 @@ mod tests {
     }
 
     #[test]
+    fn used_installation_cannot_adopt_another_operation_origin() {
+        let source_dir = Temp::new();
+        let source = source_dir.open();
+        let target_dir = Temp::new();
+        let target = target_dir.open();
+        let retained = create_document(&target, draft("本安装的文档")).unwrap();
+        let expected = receipt(&source).unwrap();
+        let before = receipt(&target).unwrap();
+        begin(&target, &expected).unwrap();
+        let page = manifest(&source, &expected, None).unwrap();
+        for id in stage_manifest(&target, &page).unwrap() {
+            stage_body(&target, &body(&source, &expected, &id).unwrap()).unwrap();
+        }
+        assert!(apply(&target, &expected).is_err());
+        assert_eq!(receipt(&target).unwrap(), before);
+        assert_eq!(get_document(&target, &retained.id).unwrap().meta, retained);
+    }
+
+    #[test]
+    fn replica_bootstrap_seal_commits_with_the_corpus_and_survives_later_copies() {
+        let source_dir = Temp::new();
+        let source = source_dir.open();
+        let target_dir = Temp::new();
+        let target = target_dir.open();
+        let before = receipt(&target).unwrap();
+        let expected = receipt(&source).unwrap();
+        assert_ne!(before, expected);
+        begin(&target, &expected).unwrap();
+        let page = manifest(&source, &expected, None).unwrap();
+        assert!(page.complete);
+        for id in stage_manifest(&target, &page).unwrap() {
+            stage_body(&target, &body(&source, &expected, &id).unwrap()).unwrap();
+        }
+        let conn = super::super::open(&target).unwrap();
+        // Fail after restoring all domains and writing the local adoption seal.
+        conn.execute_batch(
+            "CREATE TRIGGER fail_copy_finish BEFORE DELETE ON knowledge_transfer
+             BEGIN SELECT RAISE(ABORT,'copy_finish_failed'); END;",
+        )
+        .unwrap();
+        assert!(apply(&target, &expected).is_err());
+        assert_eq!(receipt(&target).unwrap(), before);
+        assert_eq!(
+            conn.query_row(
+                "SELECT COUNT(*) FROM knowledge_meta WHERE name=?1",
+                [REPLICA_ADOPTED],
+                |row| row.get::<_, u64>(0),
+            )
+            .unwrap(),
+            0
+        );
+        conn.execute_batch("DROP TRIGGER fail_copy_finish").unwrap();
+        assert!(apply(&target, &expected).unwrap());
+        let sealed: String = conn
+            .query_row(
+                "SELECT value FROM knowledge_meta WHERE name=?1",
+                [REPLICA_ADOPTED],
+                |row| row.get(0),
+            )
+            .unwrap();
+        create_document(&source, draft("后续合法同步")).unwrap();
+        transfer(&source, &target);
+        assert_eq!(
+            conn.query_row(
+                "SELECT value FROM knowledge_meta WHERE name=?1",
+                [REPLICA_ADOPTED],
+                |row| row.get::<_, String>(0),
+            )
+            .unwrap(),
+            sealed
+        );
+    }
+
+    #[test]
     fn partial_inventory_missing_body_and_corrupt_body_leave_live_corpus_untouched() {
         let source_dir = Temp::new();
         let source = source_dir.open();
         let target_dir = Temp::new();
         let target = target_dir.open();
+        // The nodes share one installation before independent offline changes.
+        transfer(&source, &target);
         let old = create_document(&target, draft("old information 保留到完整提交")).unwrap();
         let next = create_document(&source, draft("new information 完整正文")).unwrap();
         let expected = receipt(&source).unwrap();
@@ -954,6 +1151,8 @@ mod tests {
         let source = source_dir.open();
         let target_dir = Temp::new();
         let target = target_dir.open();
+        // The nodes share one installation before independent offline changes.
+        transfer(&source, &target);
         let first = create_document(&source, draft("first version of source")).unwrap();
         let old_receipt = receipt(&source).unwrap();
         let old_page = manifest(&source, &old_receipt, None).unwrap();
@@ -1014,7 +1213,13 @@ mod tests {
         begin(&target, &empty).unwrap();
         assert!(apply(&target, &empty).is_err());
         let page = manifest(&source, &empty, None).unwrap();
-        assert!(page.complete && page.entries.is_empty());
+        assert!(
+            page.complete
+                && page
+                    .entries
+                    .iter()
+                    .all(|entry| !matches!(entry.meta.kind, DocKind::Document | DocKind::Glossary))
+        );
         stage_manifest(&target, &page).unwrap();
         stage_manifest(&target, &page).unwrap();
         assert!(apply(&target, &empty).unwrap());
@@ -1032,6 +1237,12 @@ mod tests {
         let source = source_dir.open();
         let target_dir = Temp::new();
         let target = target_dir.open();
+        // The nodes share one installation before independent offline changes.
+        transfer(&source, &target);
+        let initialized = manifest(&source, &receipt(&source).unwrap(), None)
+            .unwrap()
+            .entries
+            .len();
         edit(&source, |tx| {
             for index in 0..130 {
                 documents::write(
@@ -1056,12 +1267,19 @@ mod tests {
             first.entries.last().map(|entry| entry.meta.id.as_str()),
         )
         .unwrap();
-        assert_eq!(next.entries.len(), 2);
+        assert_eq!(next.entries.len(), 130 + initialized - MAX_PAGE);
         assert!(next.complete);
         begin(&target, &expected).unwrap();
         assert!(stage_manifest(&target, &next).is_err());
-        assert_eq!(stage_manifest(&target, &first).unwrap().len(), MAX_PAGE);
-        assert_eq!(stage_manifest(&target, &next).unwrap().len(), 2);
+        for page in [&first, &next] {
+            let expected = page
+                .entries
+                .iter()
+                .filter(|entry| entry.meta.kind == DocKind::Document)
+                .map(|entry| entry.meta.id.clone())
+                .collect::<Vec<_>>();
+            assert_eq!(stage_manifest(&target, page).unwrap(), expected);
+        }
         assert!(apply(&target, &expected).is_err());
         // Metadata-heavy but individually valid documents also obey the byte cap.
         edit(&source, |tx| {
@@ -1195,14 +1413,14 @@ mod tests {
         assert_eq!(repaired.send_revision, profile.send_revision);
     }
 
-    #[test]
-    fn backfill_is_complete_and_read_only_hits_do_not_change_the_semantic_receipt() {
+    #[tokio::test]
+    async fn backfill_is_complete_and_reference_observations_do_not_change_the_semantic_receipt() {
         let root = Temp::new();
         let store = root.open();
         let first = create_document(&store, draft("an existing document")).unwrap();
         let mut glossary = draft("OTBN = meaning for testing\n");
         glossary.kind = DocKind::Glossary;
-        let terms = create_document(&store, glossary).unwrap();
+        create_document(&store, glossary).unwrap();
         let expected = receipt(&store).unwrap();
         let conn = super::super::open(&store).unwrap();
         conn.execute("DELETE FROM knowledge_digests WHERE doc_id=?1", [&first.id])
@@ -1210,11 +1428,10 @@ mod tests {
         conn.execute("DELETE FROM knowledge_meta WHERE name=?1", [RECEIPT])
             .unwrap();
         assert_eq!(receipt(&store).unwrap(), expected);
-        conn.execute(
-            "UPDATE glossary_entries SET hit_count=hit_count+1,last_hit_at=100 WHERE doc_id=?1",
-            [&terms.id],
-        )
-        .unwrap();
+        super::super::reference_usage::successful_fixture(Arc::clone(&store)).await;
+        assert!(!super::super::reference_usage::snapshot(&store)
+            .unwrap()
+            .is_empty());
         assert_eq!(receipt(&store).unwrap(), expected);
         let before = get_document(&store, &first.id).unwrap();
         assert!(matches!(

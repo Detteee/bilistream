@@ -1,8 +1,12 @@
 use super::*;
 use crate::danmaku_bot::account::WriterGuard;
 use crate::notify::groups;
-use crate::notify::llm::{learning::Domain, memory};
+use crate::notify::llm::{knowledge, learned, memory, memory_binding};
 use crate::notify::test_support::TestStore;
+use crate::notify::{
+    assistant_operations as operations,
+    scope::{Audience, Domain},
+};
 
 #[test]
 fn preview_and_memory_view_follow_the_same_saved_group_link() {
@@ -37,26 +41,43 @@ fn preview_and_memory_view_follow_the_same_saved_group_link() {
         now(),
     )
     .unwrap();
-    memory::save_episodes(
-        store,
-        &[
-            memory::Episode {
-                local_id: 1,
-                text: "APEX 共享社区举办了比赛".into(),
-                at: now(),
-                ..Default::default()
+    for (local_id, statement) in [
+        (1, "APEX 共享社区举办了比赛"),
+        (2, "APEX 另一社区的独立经历"),
+    ] {
+        memory::observe_member(
+            store,
+            local_id,
+            &format!("member-{local_id}"),
+            memory::ObservedName::new("测试成员", memory::names::NameSource::QqNickname, now())
+                .unwrap(),
+            Arc::new(|| true),
+        )
+        .unwrap();
+        let binding =
+            memory_binding::snapshot(store, memory::Scope::Group(local_id), (0, 0, 0, 0)).unwrap();
+        learned::create(
+            store,
+            &learned::Create {
+                operation: operations::OperationKey {
+                    epoch: operations::epoch_in(&knowledge::open(store).unwrap()).unwrap(),
+                    id: format!("group_fact_{local_id}"),
+                },
+                content: learned::Content::Fact {
+                    subject: "APEX".into(),
+                    statement: statement.into(),
+                    qualifiers: vec![],
+                    retrieval_phrases: vec![],
+                },
+                audience: Audience::Community {
+                    domain: binding.domain,
+                },
             },
-            memory::Episode {
-                local_id: 2,
-                text: "APEX 另一社区的独立经历".into(),
-                at: now(),
-                ..Default::default()
-            },
-        ],
-    )
-    .unwrap();
+            &|| true,
+        )
+        .unwrap();
+    }
     let (mut policy, revision) = policy::load(store).unwrap();
-    policy.episodic = true;
     let settings = store::load_settings(store).unwrap();
     let group = settings
         .groups
@@ -79,12 +100,14 @@ fn preview_and_memory_view_follow_the_same_saved_group_link() {
     let view = memory_view(store, 77).unwrap();
     assert_eq!(view["shared_with_qq"], true);
     assert_eq!(view["domain"]["local_id"], 1);
+    assert_eq!(view["members"].as_array().unwrap().len(), 1);
+    assert_eq!(view["members"][0]["local_id"], 1);
     let result = preview(store, 77, "APEX").unwrap();
-    let recalled = result["memory"]
+    let recalled = result["preview"]["selected"]
         .as_array()
         .unwrap()
         .iter()
-        .map(|row| row.as_str().unwrap())
+        .map(|row| row["text"].as_str().unwrap())
         .collect::<Vec<_>>()
         .join("\n");
     assert!(recalled.contains("共享社区举办了比赛"));
@@ -102,9 +125,9 @@ fn preview_and_memory_view_follow_the_same_saved_group_link() {
         memory_view(store, 77).unwrap()["domain"],
         serde_json::to_value(Domain::BiliRoom { room_id: 77 }).unwrap()
     );
-    assert!(preview(store, 77, "APEX").unwrap()["memory"]
+    assert!(preview(store, 77, "APEX").unwrap()["preview"]["selected"]
         .as_array()
         .unwrap()
         .is_empty());
-    assert_eq!(memory::load_episodes(store).unwrap().len(), 2);
+    assert_eq!(memory::load_members(store).unwrap().len(), 2);
 }

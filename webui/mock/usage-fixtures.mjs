@@ -1,4 +1,5 @@
-import { LEARNING_USAGE_FIXTURE_ID, LEARNING_USAGE_FIXTURE_AT } from './learning-fixtures.mjs';
+export const LEARNING_USAGE_FIXTURE_ID='lr_usage_fixture_001';
+export const LEARNING_USAGE_FIXTURE_AT=Math.floor(Date.now()/60000)*60-7200;
 
 const DAY = 86400;
 const ANCHOR = Math.floor(Date.now() / 60000) * 60;

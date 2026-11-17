@@ -5,7 +5,7 @@ mod tests;
 #[cfg(test)]
 mod transport_tests;
 
-pub(crate) use authority::{Current, Mutation};
+pub(crate) use authority::Mutation;
 
 use std::{io, sync::Arc, time::Duration};
 
@@ -149,7 +149,7 @@ fn binding(store: &Store) -> io::Result<Binding> {
     })
 }
 
-pub(crate) fn learning_namespace(store: &Store) -> io::Result<String> {
+pub(crate) fn assistant_namespace(store: &Store) -> io::Result<String> {
     binding(store).map(|binding| binding.namespace)
 }
 

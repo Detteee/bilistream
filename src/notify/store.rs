@@ -35,7 +35,7 @@ pub const OPENID_RECORD: &str = "notify-openid";
 pub const STATE_RECORD: &str = "notify-state";
 pub const MAX_SECRET_LEN: usize = 256;
 
-const SETTINGS_RECORDS: [&str; 9] = [
+const SETTINGS_RECORDS: [&str; 11] = [
     CONFIG_RECORD,
     SECRETS_RECORD,
     OPENID_RECORD,
@@ -45,11 +45,13 @@ const SETTINGS_RECORDS: [&str; 9] = [
     super::groups::GROUPS_RECORD,
     super::bot_profile::RECORD,
     super::bot_profile::PENDING_META_RECORD,
+    PERSONA_RECORD,
+    super::assistant_transition::RECORD,
 ];
 
 // Permit identity already depends on these three revisions. Observe them in
 // the same committed generation as the bot, rather than reading them later.
-const SETTINGS_AND_AUTHORITY: [&str; 12] = [
+const SETTINGS_AND_AUTHORITY: [&str; 14] = [
     SETTINGS_RECORDS[0],
     SETTINGS_RECORDS[1],
     SETTINGS_RECORDS[2],
@@ -59,6 +61,8 @@ const SETTINGS_AND_AUTHORITY: [&str; 12] = [
     SETTINGS_RECORDS[6],
     SETTINGS_RECORDS[7],
     SETTINGS_RECORDS[8],
+    SETTINGS_RECORDS[9],
+    SETTINGS_RECORDS[10],
     "config.json",
     crate::cluster::membership::MANIFEST_RECORD,
     crate::cluster::membership::LOCAL_RECORD,
@@ -89,7 +93,21 @@ pub(crate) const EXPORT_RECORDS: &[&str] = &[
 ];
 
 fn export_records(store: &Store) -> io::Result<std::collections::HashMap<String, Document>> {
-    store.read_many(EXPORT_RECORDS)
+    let records = EXPORT_RECORDS
+        .iter()
+        .copied()
+        .chain(std::iter::once(super::assistant_transition::RECORD))
+        .collect::<Vec<_>>();
+    let mut snapshot = store.read_many(&records)?;
+    if super::assistant_transition::pending_document(
+        snapshot.remove(super::assistant_transition::RECORD),
+    )? {
+        return Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "assistant_transition_pending",
+        ));
+    }
+    Ok(snapshot)
 }
 
 #[derive(Clone)]
@@ -110,6 +128,14 @@ pub struct SettingsSnapshot {
     pub groups: super::groups::Roster,
     pub bot_profile: Option<super::bot_profile::Meta>,
     pub profile_pending: bool,
+}
+
+impl SettingsSnapshot {
+    pub(crate) fn authority_revisions(&self) -> [Option<u64>; 3] {
+        self.stamp[SETTINGS_RECORDS.len()..]
+            .try_into()
+            .expect("three authority records")
+    }
 }
 
 pub fn load_settings(store: &Store) -> io::Result<SettingsSnapshot> {
@@ -162,17 +188,34 @@ impl SettingsReader {
     }
 }
 
-fn parse_settings(snapshot: crate::storage::DocumentSnapshot<12>) -> io::Result<SettingsSnapshot> {
+fn parse_settings(snapshot: crate::storage::DocumentSnapshot<14>) -> io::Result<SettingsSnapshot> {
     let mut records = snapshot.documents;
+    if super::assistant_transition::pending_document(
+        records.remove(super::assistant_transition::RECORD),
+    )? {
+        return Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "assistant_transition_pending",
+        ));
+    }
     let secrets = records.remove(SECRETS_RECORD);
     let secret_revision = secrets.as_ref().map(|doc| doc.revision);
     let sealed = SecretDocState::from_doc(secrets)?;
-    let llm_providers = with_ids(sealed.llm);
+    let llm_providers = sealed.llm;
     let llm_search_keys = sealed.search_keys;
     let llm_decide_key = sealed.decide;
+    let mut config = parse_config(records.remove(CONFIG_RECORD))?;
+    let persona = persona_copy(records.remove(PERSONA_RECORD))?;
+    config.0.llm.aliases = persona
+        .cards
+        .iter()
+        .find(|card| card.id == persona.default_id)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "当前人格不可用"))?
+        .aliases
+        .clone();
     Ok(SettingsSnapshot {
         stamp: snapshot.revisions,
-        config: parse_config(records.remove(CONFIG_RECORD))?,
+        config,
         secret: (sealed.qq, secret_revision),
         llm_providers,
         llm_search_keys,
@@ -255,11 +298,6 @@ struct LlmSecrets {
     /// Search provider keys, keyed by the same id as `LlmSearch::providers`.
     #[serde(default)]
     search_keys: BTreeMap<String, String>,
-    /// Pre-multi-provider single key. Read into `search_keys["s1"]` when the
-    /// map is empty; never written back.
-    #[serde(default)]
-    #[serde(skip_serializing)]
-    search: String,
     /// The decision model's key: one more credential, sealed like the rest.
     #[serde(default)]
     decide: String,
@@ -269,8 +307,7 @@ struct LlmSecrets {
 /// entry of the same `id`. `Debug` never prints the key.
 #[derive(Default, PartialEq, Eq)]
 pub struct LlmProvider {
-    /// The handle the panel and the config entry share. Empty only in records
-    /// written before ids existed; [`load_llm_providers`] fills those in.
+    /// Permanent handle shared with the provider catalogue entry.
     pub id: String,
     pub base_url: String,
     pub api_key: Zeroizing<String>,
@@ -280,7 +317,6 @@ impl<'de> Deserialize<'de> for LlmProvider {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         #[derive(Deserialize)]
         struct Raw {
-            #[serde(default)]
             id: String,
             #[serde(default)]
             base_url: String,
@@ -288,6 +324,15 @@ impl<'de> Deserialize<'de> for LlmProvider {
             api_key: String,
         }
         let raw = Raw::deserialize(deserializer)?;
+        if raw.id.is_empty()
+            || raw.id.chars().count() > 16
+            || raw
+                .id
+                .chars()
+                .any(|character| character.is_control() || character.is_whitespace())
+        {
+            return Err(serde::de::Error::custom("提供商标识无效"));
+        }
         Ok(Self {
             id: raw.id,
             base_url: raw.base_url,
@@ -571,23 +616,21 @@ pub struct OpenidCopy {
     pub revision: u64,
     #[serde(default)]
     pub writer: String,
-    /// Addendum F: the synced AppID/AppSecret set. Only sent to peers that
-    /// advertise `credentials_sync` (older nodes refuse unknown fields).
+    /// The synced AppID/AppSecret set, absent before its first save.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credentials: Option<super::credentials::CredentialsCopy>,
-    /// The shared follow list. Omitted for peers that do not advertise
-    /// `watch_sync`, and omitted while this node has never saved one
+    /// The shared follow list, omitted while this node has never saved one
     /// (`watch_revision` 0 and an empty disabled list).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub watch: Option<super::watch_sync::WatchCopy>,
-    /// The shared group follow list, with its own capability gate.
+    /// The independently versioned shared group follow list.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group_watch: Option<super::watch_sync::WatchCopy>,
-    /// Legacy discovered-group roster. Full bot-profile peers apply the
+    /// Discovered-group roster. Profile copies apply the
     /// canonical identity map and shared enabled/assistant flags atomically.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub groups: Option<super::groups::GroupCopy>,
-    /// Shared assistant settings and text-state receipt. New capability only;
+    /// Shared assistant settings and text-state receipt;
     /// the receiver stages it until every dependency is available.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bot_profile: Option<super::bot_profile::Copy>,
@@ -639,31 +682,6 @@ const COPY_VIA: [&str; 3] = ["manual", "message", "friend_add"];
 
 /// This node's record as a peer copy.
 pub fn export_copy(store: &Store) -> io::Result<OpenidCopy> {
-    export_copy_with_schema(store).map(|exported| exported.copy)
-}
-
-pub(crate) struct ExportedCopy {
-    pub copy: OpenidCopy,
-    pub bot_profile_schema: u8,
-}
-
-pub(crate) fn export_copy_with_schema(store: &Store) -> io::Result<ExportedCopy> {
-    let node = super::local_node_id();
-    if !node.is_empty() {
-        // A non-empty revision-0 list becomes revision 1 before it can travel.
-        super::watch_sync::seed_if_needed(
-            super::watch_sync::List::Private,
-            store,
-            &node,
-            crate::storage::now(),
-        )?;
-        super::watch_sync::seed_if_needed(
-            super::watch_sync::List::Group,
-            store,
-            &node,
-            crate::storage::now(),
-        )?;
-    }
     // A standby cannot seed over an existing holder; refusal simply leaves
     // this optional capability uninitialized until the holder's copy arrives.
     if let Err(error) = super::bot_profile::seed(store) {
@@ -675,12 +693,11 @@ pub(crate) fn export_copy_with_schema(store: &Store) -> io::Result<ExportedCopy>
     let receipt = super::llm::knowledge::replication::receipt(store)?;
     let mut exported = export_copy_snapshot_with(store, || Ok(()))?;
     if exported
-        .copy
         .bot_profile
         .as_ref()
         .is_some_and(|profile| profile.meta.knowledge_receipt != receipt)
     {
-        exported.copy.bot_profile = None;
+        exported.bot_profile = None;
     }
     Ok(exported)
 }
@@ -693,20 +710,15 @@ pub(crate) fn export_copy_with(
     store: &Store,
     after_snapshot: impl FnOnce() -> io::Result<()>,
 ) -> io::Result<OpenidCopy> {
-    export_copy_snapshot_with(store, after_snapshot).map(|exported| exported.copy)
+    export_copy_snapshot_with(store, after_snapshot)
 }
 
 fn export_copy_snapshot_with(
     store: &Store,
     after_snapshot: impl FnOnce() -> io::Result<()>,
-) -> io::Result<ExportedCopy> {
+) -> io::Result<OpenidCopy> {
     let snapshot = export_records(store)?;
     after_snapshot()?;
-    let bot_profile_schema =
-        super::bot_profile::parse_meta(snapshot.get(super::bot_profile::RECORD).cloned())?
-            .map_or(super::bot_profile::SCHEMA, |meta| {
-                meta.schema.max(super::bot_profile::SCHEMA)
-            });
     let state = parse_openid(snapshot.get(OPENID_RECORD).cloned())?;
     let copy = OpenidCopy {
         state: if state.is_set() {
@@ -734,10 +746,7 @@ fn export_copy_snapshot_with(
     {
         return Err(super::bot_profile::too_large());
     }
-    Ok(ExportedCopy {
-        copy,
-        bot_profile_schema,
-    })
+    Ok(copy)
 }
 
 /// What a received copy did here.
@@ -747,8 +756,6 @@ pub struct CopyOutcome {
     pub applied: bool,
     /// Local logical revision afterwards.
     pub revision: u64,
-    /// Addendum F rev 2 item 12: the holder re-stamped its seed (push).
-    pub restamped: bool,
 }
 
 fn invalid_copy() -> io::Error {
@@ -759,15 +766,7 @@ fn invalid_copy() -> io::Error {
 /// `(openid_revision, writer_node_id)`, in one transaction. An `unbound`
 /// copy that wins clears the local value (unbind propagation).
 pub fn accept_copy(store: &Store, copy: &OpenidCopy) -> io::Result<CopyOutcome> {
-    let holder = super::local_gateway_held().then(super::local_node_id);
-    let outcome = accept_copy_as(store, copy, holder.as_deref(), crate::storage::now())?;
-    if outcome.restamped {
-        // Rev 2 item 12: the holder kept its values; push them.
-        if let (Ok(global), Some(local)) = (crate::storage::global(), holder) {
-            super::openid_sync::spawn_push(global, local);
-        }
-    }
-    Ok(outcome)
+    accept_copy_with(store, copy, |_| Ok(()))
 }
 
 pub(crate) fn accept_copy_guarded(
@@ -775,40 +774,15 @@ pub(crate) fn accept_copy_guarded(
     copy: &OpenidCopy,
     guard: super::openid_sync::MemberGuard,
 ) -> io::Result<CopyOutcome> {
-    let holder = super::local_gateway_held().then(super::local_node_id);
-    let outcome = accept_copy_as_with(
-        store,
-        copy,
-        holder.as_deref(),
-        crate::storage::now(),
-        move |tx| guard.check(tx),
-    )?;
-    if outcome.restamped {
-        if let (Ok(global), Some(local)) = (crate::storage::global(), holder) {
-            super::openid_sync::spawn_push(global, local);
-        }
-    }
-    Ok(outcome)
-}
-
-/// `accept_copy` with the holder role and clock passed in (tests).
-pub fn accept_copy_as(
-    store: &Store,
-    copy: &OpenidCopy,
-    holder: Option<&str>,
-    now: u64,
-) -> io::Result<CopyOutcome> {
-    accept_copy_as_with(store, copy, holder, now, |_| Ok(()))
+    accept_copy_with(store, copy, move |tx| guard.check(tx))
 }
 
 /// Apply the holder's copy with an optional local settings write in the
 /// same transaction. A cache failure after a forwarded commit must roll
 /// back the complete local copy, without undoing the holder's commit.
-pub(crate) fn accept_copy_as_with<F>(
+pub(crate) fn accept_copy_with<F>(
     store: &Store,
     copy: &OpenidCopy,
-    holder: Option<&str>,
-    now: u64,
     after: F,
 ) -> io::Result<CopyOutcome>
 where
@@ -835,6 +809,12 @@ where
         profile.validate()?;
     }
     let _publication = super::llm::knowledge::replication::publication(store)?;
+    if super::assistant_transition::pending(store)? {
+        return Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "assistant_transition_pending",
+        ));
+    }
     let receipt = super::llm::knowledge::replication::receipt(store)?;
     super::bot_profile::preserve_resource_binding(store)?;
     if copy
@@ -842,7 +822,7 @@ where
         .as_ref()
         .is_some_and(|profile| profile.meta.knowledge_receipt == receipt)
     {
-        let behavior = super::llm::learning::behavior_index(store)
+        let behavior = super::assistant_rules::fingerprints(store)
             .map_err(|error| io::Error::other(error.to_string()))?;
         if copy
             .bot_profile
@@ -853,49 +833,38 @@ where
         }
     }
     let copy = copy.clone();
-    let holder = holder.map(str::to_string);
     store.transaction(move |tx| {
+        if super::assistant_transition::pending_document(
+            tx.read(super::assistant_transition::RECORD)?,
+        )? {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "assistant_transition_pending",
+            ));
+        }
         let current = parse_openid(tx.read(OPENID_RECORD)?)?;
         let current_appid = super::credentials::binding_appid_tx(tx)?;
         // Addendum F: the set rides in the same transaction, so the openid
         // and the AppID it belongs to never land apart.
-        let set = match copy.credentials.as_ref() {
-            Some(set) => super::credentials::accept_tx(
-                tx,
-                set,
-                holder.as_deref(),
-                copy.state == CopyState::Bound,
-                now,
-            )?,
-            None => Default::default(),
+        let credentials = match copy.credentials.as_ref() {
+            Some(set) => super::credentials::accept_tx(tx, set)?,
+            None => false,
         };
-        let credentials = set.applied;
         let watch = match copy.watch.as_ref() {
-            Some(watch) => super::watch_sync::accept_tx(
-                super::watch_sync::List::Private,
-                tx,
-                watch,
-                holder.as_deref(),
-                now,
-            )?,
-            None => Default::default(),
+            Some(watch) => {
+                super::watch_sync::accept_tx(super::watch_sync::List::Private, tx, watch)?
+            }
+            None => false,
         };
         let group_watch = match copy.group_watch.as_ref() {
-            Some(watch) => super::watch_sync::accept_tx(
-                super::watch_sync::List::Group,
-                tx,
-                watch,
-                holder.as_deref(),
-                now,
-            )?,
-            None => Default::default(),
+            Some(watch) => super::watch_sync::accept_tx(super::watch_sync::List::Group, tx, watch)?,
+            None => false,
         };
         let groups_applied = match copy.groups.as_ref().filter(|_| copy.bot_profile.is_none()) {
             Some(_) if tx.read(super::bot_profile::RECORD)?.is_some() => false,
             Some(roster) => super::groups::accept_tx(tx, roster)?,
             None => false,
         };
-        let restamped = set.restamped || watch.restamped || group_watch.restamped;
         // revision 0 = "never written": nothing to adopt.
         let mut outcome =
             if copy.revision == 0 || copy.key() <= (current.revision, current.writer.as_str()) {
@@ -905,9 +874,8 @@ where
                 // explicit bind; a peer copy never fills it in.
                 super::credentials::associate_binding_tx(tx, &current_appid)?;
                 CopyOutcome {
-                    applied: credentials || watch.applied || group_watch.applied || groups_applied,
+                    applied: credentials || watch || group_watch || groups_applied,
                     revision: current.revision,
-                    restamped,
                 }
             } else {
                 let bound = copy.state == CopyState::Bound;
@@ -939,7 +907,6 @@ where
                 CopyOutcome {
                     applied: true,
                     revision: copy.revision,
-                    restamped,
                 }
             };
         if let Some(profile) = &copy.bot_profile {
@@ -1060,20 +1027,12 @@ impl SecretDocState {
         };
         let parsed: SecretsDoc = serde_json::from_value(doc.value)
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "通知密钥记录无效"))?;
-        let mut search_keys: BTreeMap<String, Zeroizing<String>> = parsed
+        let search_keys: BTreeMap<String, Zeroizing<String>> = parsed
             .llm
             .search_keys
             .into_iter()
             .map(|(id, key)| (id, Zeroizing::new(key)))
             .collect();
-        // One-version migrate: old single `search` string → s1, matching the
-        // config-side migrate that invents provider id `s1`.
-        if search_keys.is_empty() {
-            let legacy = parsed.llm.search.trim();
-            if !legacy.is_empty() {
-                search_keys.insert("s1".to_string(), Zeroizing::new(legacy.to_string()));
-            }
-        }
         Ok(Self {
             qq: (!parsed.qq.app_secret.is_empty()).then(|| AppSecret::new(&parsed.qq.app_secret)),
             llm: parsed.llm.providers,
@@ -1098,7 +1057,6 @@ impl SecretDocState {
                     .iter()
                     .map(|(id, key)| (id.clone(), key.to_string()))
                     .collect(),
-                search: String::new(),
                 decide: self.decide.to_string(),
             },
         };
@@ -1113,18 +1071,7 @@ impl SecretDocState {
 pub fn load_llm_providers(store: &Store) -> io::Result<(Vec<LlmProvider>, Option<u64>)> {
     let doc = store.read(SECRETS_RECORD)?;
     let revision = doc.as_ref().map(|doc| doc.revision);
-    Ok((with_ids(SecretDocState::from_doc(doc)?.llm), revision))
-}
-
-/// Records written before ids existed hold the same order as the config's
-/// provider list, so a positional id keeps the two halves paired.
-fn with_ids(mut providers: Vec<LlmProvider>) -> Vec<LlmProvider> {
-    for (index, provider) in providers.iter_mut().enumerate() {
-        if provider.id.trim().is_empty() {
-            provider.id = provider_id(index);
-        }
-    }
-    providers
+    Ok((SecretDocState::from_doc(doc)?.llm, revision))
 }
 
 /// The handle a fresh provider gets: `p1`, `p2`, … — stable across edits.
@@ -1167,7 +1114,14 @@ pub fn save_providers(
     providers: Vec<LlmProvider>,
     expected_secret: Option<u64>,
 ) -> io::Result<SavedRevisions> {
-    save_providers_checked(store, cfg, expected_config, providers, expected_secret, std::sync::Arc::new(|| true))
+    save_providers_checked(
+        store,
+        cfg,
+        expected_config,
+        providers,
+        expected_secret,
+        std::sync::Arc::new(|| true),
+    )
 }
 
 pub(crate) fn save_providers_checked(
@@ -1230,7 +1184,14 @@ pub fn save_llm_decide(
     key: Option<&str>,
     expected_secret: Option<u64>,
 ) -> io::Result<SavedRevisions> {
-    save_llm_decide_checked(store, cfg, expected_config, key, expected_secret, std::sync::Arc::new(|| true))
+    save_llm_decide_checked(
+        store,
+        cfg,
+        expected_config,
+        key,
+        expected_secret,
+        std::sync::Arc::new(|| true),
+    )
 }
 
 pub(crate) fn save_llm_decide_checked(
@@ -1275,7 +1236,14 @@ pub fn save_llm_search(
     search_keys: BTreeMap<String, String>,
     expected_secret: Option<u64>,
 ) -> io::Result<SavedRevisions> {
-    save_llm_search_checked(store, cfg, expected_config, search_keys, expected_secret, std::sync::Arc::new(|| true))
+    save_llm_search_checked(
+        store,
+        cfg,
+        expected_config,
+        search_keys,
+        expected_secret,
+        std::sync::Arc::new(|| true),
+    )
 }
 
 pub(crate) fn save_llm_search_checked(
@@ -1313,6 +1281,8 @@ pub(crate) fn save_llm_search_checked(
 /// Save settings. With `expected`, fails with `WouldBlock` when the record
 /// changed since the caller read it (the API maps that to 409).
 pub fn save_config(store: &Store, cfg: &NotifyConfig, expected: Option<u64>) -> io::Result<u64> {
+    super::config::validate_knowledge_sources(&cfg.llm.knowledge_sources)
+        .map_err(|message| io::Error::new(io::ErrorKind::InvalidData, message))?;
     let value = serde_json::to_value(cfg).map_err(|_| io::Error::other("通知设置无法保存"))?;
     super::bot_profile::mutate(store, move |tx| match expected {
         Some(expected) => cas(tx, "config", CONFIG_RECORD, expected, value),
@@ -1321,7 +1291,12 @@ pub fn save_config(store: &Store, cfg: &NotifyConfig, expected: Option<u64>) -> 
 }
 
 /// Replace (`Some`) or clear (`None`) the AppSecret.
-pub fn save_secret(store: &Store, secret: Option<&str>, expected: Option<u64>) -> io::Result<u64> {
+#[cfg(test)]
+pub(crate) fn save_secret(
+    store: &Store,
+    secret: Option<&str>,
+    expected: Option<u64>,
+) -> io::Result<u64> {
     // Read-modify-write: the relay keys live in the same record and must
     // survive an AppSecret edit untouched.
     let secret = secret.map(str::to_string);
@@ -1387,7 +1362,8 @@ fn cas(
 /// Store transaction (review L7): all land or none does. Each record is
 /// checked against the revision the caller loaded (0 = absent), so a
 /// concurrent writer gives a `RevisionConflict` (409) with nothing applied.
-pub fn save_settings(
+#[cfg(test)]
+pub(crate) fn save_settings(
     store: &Store,
     config: Option<(&NotifyConfig, u64)>,
     secret: SecretChange,
@@ -1397,8 +1373,8 @@ pub fn save_settings(
     save_settings_with(store, config, secret, expected_secret, openid, |_| Ok(()))
 }
 
-/// `between` runs after the config write and before the secret and openid
-/// writes. Production passes a no-op; tests inject a crash or a racer there.
+/// `between` injects a failure after the config write in transaction tests.
+#[cfg(test)]
 pub(crate) fn save_settings_with<F>(
     store: &Store,
     config: Option<(&NotifyConfig, u64)>,
@@ -1475,11 +1451,6 @@ where
         SecretChange::Set(value) => Some(Some(value)),
         SecretChange::Clear => Some(None),
     };
-    for (list, _, node, now) in watch.iter().chain(group_watch.iter()) {
-        // Commit an upgrade seed before this transaction so a stale
-        // `base_watch_revision` cannot replace a list that was never synced.
-        super::watch_sync::seed_if_needed(*list, store, node, *now)?;
-    }
     super::bot_profile::mutate(store, move |tx| {
         let mut saved = SavedRevisions::default();
         if let Some((value, expected)) = config {
@@ -1571,101 +1542,20 @@ pub fn save_state(store: &Store, state: &PersistedState) -> io::Result<u64> {
     store.write(STATE_RECORD, value)
 }
 
-/// The operator's persona cards. Plain text on purpose: it is not a secret,
-/// and the panel has to echo it back for editing.
-pub const PERSONA_RECORD: &str = "notify-llm-persona";
-
-/// One card the operator wrote.
-///
-/// `id` is the handle the panel quotes back: it survives renames, so a save can
-/// tell "the card I edited" from "a different card that happens to be second
-/// in the list". New cards arrive without one and [`save_personas`] assigns it,
-/// because two tabs inventing ids independently would otherwise collide.
-#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(default, deny_unknown_fields)]
-pub struct PersonaCard {
-    pub id: String,
-    pub name: String,
-    pub content: String,
-    /// When this card's text last changed. Bumped only on a real edit, so a
-    /// save that only reorders or renames does not make every card look new.
-    pub updated_at: u64,
-}
-
-/// What a read returns and a save carries. `default_id: None` means the card
-/// shipped with the binary, which is why clearing never writes a copy of it.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Personas {
-    pub default_id: Option<String>,
-    pub cards: Vec<PersonaCard>,
-}
-
-/// The stored shape. Separate from [`Personas`] so the revision and the audit
-/// fields never have to be threaded through validation.
-#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(default, deny_unknown_fields)]
-pub(crate) struct PersonaDoc {
-    revision: u64,
-    #[serde(skip_serializing_if = "String::is_empty")]
-    updated_by: String,
-    updated_at: u64,
-    /// `""` (or a card that no longer exists) reads back as "use the shipped
-    /// card", so deleting the default card needs no repair pass.
-    default_id: String,
-    cards: Vec<PersonaCard>,
-}
-
-/// The signed bot profile copies the logical card set, including explicit
-/// empty/default selection. Store revisions stay local CAS tokens.
-pub(crate) fn persona_copy(doc: Option<Document>) -> io::Result<PersonaDoc> {
-    let mut value: PersonaDoc = match doc {
-        Some(doc) => serde_json::from_value(doc.value)
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "群助人人格卡无法读取"))?,
-        None => PersonaDoc::default(),
-    };
-    if !value.cards.iter().any(|card| card.id == value.default_id) {
-        value.default_id.clear();
-    }
-    validate_persona_copy(&value)?;
-    Ok(value)
-}
-
-pub(crate) fn validate_persona_copy(doc: &PersonaDoc) -> io::Result<()> {
-    let mut ids = std::collections::HashSet::new();
-    if doc
-        .cards
-        .iter()
-        .filter(|card| card.id != BUILTIN_CARD_ID)
-        .count()
-        > super::config::LLM_MAX_CARDS
-        || doc.cards.len() > super::config::LLM_MAX_CARDS + 1
-        || doc.cards.iter().any(|card| {
-            card.id.is_empty()
-                || card.id.len() > 64
-                || !card
-                    .id
-                    .bytes()
-                    .all(|ch| ch.is_ascii_alphanumeric() || ch == b'_' || ch == b'-')
-                || !ids.insert(card.id.as_str())
-                || card.name.chars().count() > super::config::LLM_CARD_NAME_MAX
-                || card.content.chars().count() > super::config::LLM_CARD_CONTENT_MAX
-        })
-        || (!doc.default_id.is_empty() && !ids.contains(doc.default_id.as_str()))
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "人格同步内容无效",
-        ));
-    }
-    Ok(())
-}
+pub use super::persona::{
+    default_card, load_personas, save_personas, PersonaCard, PersonaDepiction, Personas,
+    BUILTIN_CARD_ID, PERSONA_RECORD,
+};
+pub(crate) use super::persona::{
+    persona_copy, save_personas_checked, validate_persona_copy, PersonaDoc,
+};
 
 pub(crate) fn llm_secrets_copy(
     doc: Option<Document>,
 ) -> io::Result<super::bot_profile::LlmSecrets> {
     let state = SecretDocState::from_doc(doc)?;
     Ok(super::bot_profile::LlmSecrets {
-        providers: with_ids(state.llm),
+        providers: state.llm,
         search_keys: state
             .search_keys
             .into_iter()
@@ -1689,147 +1579,6 @@ pub(crate) fn apply_llm_secrets_tx(
     state.decide = Zeroizing::new(secrets.decide.clone());
     tx.write(SECRETS_RECORD, state.into_value()?)?;
     Ok(())
-}
-
-impl PersonaDoc {
-    fn into_personas(self) -> Personas {
-        let present = |id: &str| self.cards.iter().any(|card| card.id == id);
-        let default_id =
-            (!self.default_id.is_empty() && present(&self.default_id)).then_some(self.default_id);
-        Personas {
-            default_id,
-            cards: self.cards,
-        }
-    }
-}
-
-impl Personas {
-    /// The card under `id`, if the operator has one. The shipped card's override
-    /// lives under a reserved id, so callers use this instead of scanning.
-    pub fn card(&self, id: &str) -> Option<&PersonaCard> {
-        self.cards.iter().find(|card| card.id == id)
-    }
-}
-
-/// The reserved id of the shipped persona card. A card stored under it is the
-/// operator's override of the compiled-in text, and it is what an empty
-/// `default_id` means: "the shipped card", overridden or not.
-pub const BUILTIN_CARD_ID: &str = "builtin";
-
-/// The cards to assemble with, plus the revision a save has to quote back.
-/// `None` revision means the record has never existed.
-pub fn load_personas(store: &Store) -> io::Result<(Personas, Option<u64>)> {
-    let Some(doc) = store.read(PERSONA_RECORD)? else {
-        return Ok((Personas::default(), None));
-    };
-    let revision = doc.revision;
-    let parsed: PersonaDoc = serde_json::from_value(doc.value)
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "群助人人格卡无法读取"))?;
-    Ok((parsed.into_personas(), Some(revision)))
-}
-
-/// The text the next reply is assembled with, or `""` for "use the shipped
-/// card". Read on the reply path, so it must never fail the reply: the caller
-/// turns an error into the shipped card rather than silence.
-pub fn default_card(store: &Store) -> io::Result<String> {
-    let (personas, _) = load_personas(store)?;
-    // Empty means the shipped card, and the operator's override of that shipped
-    // card is stored under the reserved id, so both cases read the same row.
-    let id = personas
-        .default_id
-        .clone()
-        .unwrap_or_else(|| BUILTIN_CARD_ID.to_string());
-    Ok(personas
-        .cards
-        .into_iter()
-        .find(|card| card.id == id)
-        .map(|card| card.content)
-        .unwrap_or_default())
-}
-
-/// Replace the whole set. `expected` is the revision the panel loaded; a
-/// mismatch fails with `WouldBlock` so a second tab cannot silently win.
-pub fn save_personas(
-    store: &Store,
-    personas: &Personas,
-    expected: Option<u64>,
-    writer: &str,
-    at: u64,
-) -> io::Result<u64> {
-    save_personas_checked(store, personas, expected, writer, at, std::sync::Arc::new(|| true))
-}
-
-pub(crate) fn save_personas_checked(
-    store: &Store,
-    personas: &Personas,
-    expected: Option<u64>,
-    writer: &str,
-    at: u64,
-    current: super::bot_profile::MutationCheck,
-) -> io::Result<u64> {
-    let mut cards = personas.cards.clone();
-    let default_id = personas.default_id.clone().unwrap_or_default();
-    let writer = writer.to_string();
-    super::bot_profile::mutate_checked(store, current, move |tx| {
-        let previous = tx.read(PERSONA_RECORD)?;
-        let current = previous.as_ref().map(|doc| doc.revision);
-        if let (Some(expected), Some(current)) = (expected, current) {
-            if expected != current {
-                return Err(conflict("persona", current));
-            }
-        }
-        let before: Vec<PersonaCard> = previous
-            .map(|doc| serde_json::from_value::<PersonaDoc>(doc.value))
-            .transpose()
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "群助人人格卡无法读取"))?
-            .map(|doc| doc.cards)
-            .unwrap_or_default();
-        // Hand out the ids first, against a snapshot of the ones already
-        // spoken for: `c1`, `c2`, … with the lowest free number, so a delete
-        // followed by a create reuses the hole instead of running away.
-        let mut taken: Vec<String> = cards
-            .iter()
-            .map(|card| card.id.clone())
-            .filter(|id| !id.is_empty())
-            .collect();
-        for card in cards.iter_mut() {
-            if !card.id.is_empty() {
-                continue;
-            }
-            let mut n = 1usize;
-            let id = loop {
-                let candidate = format!("c{n}");
-                if !taken.contains(&candidate) {
-                    break candidate;
-                }
-                n += 1;
-            };
-            taken.push(id.clone());
-            card.id = id;
-            card.updated_at = at;
-        }
-        for card in cards.iter_mut() {
-            if card.updated_at == at {
-                continue;
-            }
-            match before.iter().find(|old| old.id == card.id) {
-                Some(old) if old.name == card.name && old.content == card.content => {
-                    card.updated_at = old.updated_at;
-                }
-                _ => card.updated_at = at,
-            }
-        }
-        let doc = PersonaDoc {
-            revision: current.unwrap_or(0).saturating_add(1),
-            updated_by: writer,
-            updated_at: at,
-            default_id,
-            cards,
-        };
-        let value =
-            serde_json::to_value(&doc).map_err(|_| io::Error::other("群助人人格卡无法保存"))?;
-        tx.write(PERSONA_RECORD, value)
-    })
 }
 
 #[cfg(test)]
@@ -1862,7 +1611,7 @@ mod tests {
     const MARKER: &str = "synthetic-notify-secret-marker";
 
     #[test]
-    fn exported_profile_schema_and_copy_share_the_committed_snapshot() {
+    fn exported_profile_uses_the_committed_snapshot_before_a_concurrent_update() {
         let temp = TempStore::new();
         let mut config = crate::test_support::config("snapshot-source", 0);
         config.cluster.enabled = false;
@@ -1872,8 +1621,10 @@ mod tests {
         save_config(&temp.1, &NotifyConfig::default(), None).unwrap();
         assert!(super::super::bot_profile::seed(&temp.1).unwrap());
         let mut meta = super::super::bot_profile::load(&temp.1).unwrap().unwrap();
+        let original = meta.clone();
         let exported = export_copy_snapshot_with(&temp.1, || {
-            meta.schema = super::super::bot_profile::SUPPORTED_SCHEMA;
+            meta.stamp.revision += 1;
+            meta.send_revision = meta.stamp.revision;
             temp.1.write(
                 super::super::bot_profile::RECORD,
                 serde_json::to_value(meta).unwrap(),
@@ -1881,19 +1632,19 @@ mod tests {
             Ok(())
         })
         .unwrap();
-        assert_eq!(exported.bot_profile_schema, super::super::bot_profile::SCHEMA);
+        assert_eq!(exported.bot_profile.as_ref().unwrap().meta, original);
         assert_eq!(
-            exported.copy.bot_profile.as_ref().unwrap().meta.schema,
-            exported.bot_profile_schema,
-        );
-        assert_eq!(
-            super::super::bot_profile::published_schema(&temp.1).unwrap(),
-            super::super::bot_profile::SUPPORTED_SCHEMA,
+            super::super::bot_profile::load(&temp.1)
+                .unwrap()
+                .unwrap()
+                .stamp
+                .revision,
+            original.stamp.revision + 1,
         );
     }
 
     fn provider(base: &str, key: &str) -> LlmProvider {
-        LlmProvider::new("", base, key)
+        LlmProvider::new("p1", base, key)
     }
 
     #[test]
@@ -1914,7 +1665,7 @@ mod tests {
         assert_eq!(providers[0].base_url, "https://api.deepseek.com");
         assert_eq!(providers[0].api_key.as_str(), MARKER);
         assert!(providers[0].is_set());
-        // A record from before ids existed gets one on the way out.
+        // The stored provider id survives without positional remapping.
         assert_eq!(providers[0].id, "p1");
 
         // Debug says only that the slot is set; neither half leaks.
@@ -2102,39 +1853,6 @@ mod tests {
     }
 
     #[test]
-    fn a_legacy_single_search_key_migrates_to_s1() {
-        let temp = TempStore::new();
-        let store = &temp.1;
-        // Write the old shape by hand.
-        store
-            .write(
-                SECRETS_RECORD,
-                serde_json::json!({
-                    "qq": {},
-                    "llm": {
-                        "providers": [],
-                        "search": "legacy-search-key",
-                        "decide": ""
-                    }
-                }),
-            )
-            .unwrap();
-        let (keys, _) = load_llm_search_keys(store).unwrap();
-        assert_eq!(
-            keys.get("s1").map(|k| k.as_str()),
-            Some("legacy-search-key")
-        );
-        // Writing back drops the legacy field.
-        let mut state_keys = BTreeMap::new();
-        state_keys.insert("s1".into(), "legacy-search-key".into());
-        let cfg = NotifyConfig::default();
-        save_llm_search(store, &cfg, None, state_keys, None).unwrap();
-        let doc = store.read(SECRETS_RECORD).unwrap().unwrap();
-        assert!(doc.value["llm"].get("search").is_none() || doc.value["llm"]["search"] == "");
-        assert_eq!(doc.value["llm"]["search_keys"]["s1"], "legacy-search-key");
-    }
-
-    #[test]
     fn the_settings_snapshot_pairs_one_secrets_revision() {
         let temp = TempStore::new();
         let store = &temp.1;
@@ -2193,6 +1911,36 @@ mod tests {
         assert!(loaded.enabled);
         assert_eq!(revision, Some(saved));
         save_config(store, &loaded, revision).unwrap();
+    }
+
+    #[test]
+    fn invalid_source_map_saves_preserve_the_committed_config_and_profile() {
+        use crate::notify::config::{KnowledgeReply, KnowledgeSource, MAX_KNOWLEDGE_SOURCES};
+        let temp = TempStore::new();
+        let store = &temp.1;
+        let off = KnowledgeSource {
+            reply: KnowledgeReply::Off,
+            caption: false,
+        };
+        let mut config = NotifyConfig::default();
+        config.llm.knowledge_sources = Some(BTreeMap::from([("document".into(), off)]));
+        save_config(store, &config, Some(0)).unwrap();
+        let before = load_config(store).unwrap();
+        let profile = super::super::bot_profile::load(store).unwrap();
+        for sources in [
+            BTreeMap::from([("document ".into(), off)]),
+            (0..=MAX_KNOWLEDGE_SOURCES)
+                .map(|index| (format!("doc-{index}"), off))
+                .collect(),
+        ] {
+            config.llm.knowledge_sources = Some(sources);
+            assert_eq!(
+                save_config(store, &config, before.1).unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+            assert_eq!(load_config(store).unwrap(), before);
+            assert_eq!(super::super::bot_profile::load(store).unwrap(), profile);
+        }
     }
 
     #[test]
@@ -2346,67 +2094,5 @@ mod tests {
         assert_eq!(saved.openid, Some(1));
         assert_eq!(load_secret(store).unwrap().0.unwrap().expose(), MARKER);
         assert!(load_openid(store).unwrap().is_set());
-    }
-
-    #[test]
-    fn persona_cards_round_trip_and_an_absent_default_means_the_shipped_card() {
-        let store = TempStore::new();
-        let store = &store.1;
-        assert_eq!(load_personas(store).unwrap(), (Personas::default(), None));
-
-        let personas = Personas {
-            default_id: None,
-            cards: vec![PersonaCard {
-                id: String::new(),
-                name: "小鲸鱼".to_string(),
-                content: "你是小鲸鱼".to_string(),
-                updated_at: 0,
-            }],
-        };
-        let revision = save_personas(store, &personas, None, "node-a", 10).unwrap();
-        // What the panel does next is adopt the read-back: the store owns the
-        // id, so the caller never has to invent one.
-        let (mut personas, read) = load_personas(store).unwrap();
-        assert_eq!(read, Some(revision));
-        assert_eq!(personas.cards[0].id, "c1");
-        assert_eq!(personas.cards[0].updated_at, 10);
-        // An unnamed default is the shipped card, not a copy of it.
-        assert_eq!(personas.default_id, None);
-        assert_eq!(default_card(store).unwrap(), "");
-
-        personas.default_id = Some("c1".to_string());
-        let revision = save_personas(store, &personas, Some(revision), "node-a", 20).unwrap();
-        assert_eq!(default_card(store).unwrap(), "你是小鲸鱼");
-
-        // A rename touches the card; re-saving it unchanged does not.
-        let mut renamed = personas.clone();
-        renamed.cards[0].name = "小鲸鱼二号".to_string();
-        let revision = save_personas(store, &renamed, Some(revision), "node-a", 30).unwrap();
-        assert_eq!(load_personas(store).unwrap().0.cards[0].updated_at, 30);
-        let revision = save_personas(store, &renamed, Some(revision), "node-a", 35).unwrap();
-        assert_eq!(load_personas(store).unwrap().0.cards[0].updated_at, 30);
-
-        // A stale revision is a conflict, not a silent overwrite.
-        let error = save_personas(store, &renamed, Some(0), "node-b", 40).unwrap_err();
-        assert_eq!(revision_conflict(&error).map(|c| c.record), Some("persona"));
-
-        // Deleting the default card falls back to the shipped one without a
-        // repair pass, and the freed id is reused by the next new card.
-        let mut pruned = renamed.clone();
-        pruned.cards.clear();
-        save_personas(store, &pruned, Some(revision), "node-a", 50).unwrap();
-        let (after, _) = load_personas(store).unwrap();
-        assert_eq!(after.default_id, None);
-        assert_eq!(default_card(store).unwrap(), "");
-
-        let mut fresh = after.clone();
-        fresh.cards.push(PersonaCard {
-            id: String::new(),
-            name: "新的".to_string(),
-            content: "你是刺猬".to_string(),
-            updated_at: 0,
-        });
-        save_personas(store, &fresh, None, "node-a", 60).unwrap();
-        assert_eq!(load_personas(store).unwrap().0.cards[0].id, "c1");
     }
 }

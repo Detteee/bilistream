@@ -1,15 +1,19 @@
 use super::*;
+use crate::notify::assistant_operations as operations;
 use crate::notify::llm::characters::Association;
 use crate::notify::stickers::plugin::DeleteDependency;
 
 // One bounded SQL snapshot serves both the preview and its guarded execution.
 // Retained references are examined before any owned record is changed.
 struct Inventory {
-    characters: BTreeMap<String, learning::Entry>,
+    characters: BTreeMap<String, profiles::StoredProfile>,
     artworks: Vec<AdoptedArtwork>,
     designs: Vec<CharacterDesign>,
     defaults: BTreeMap<String, DesignDefault>,
-    associations: Vec<(learning::Entry, Association)>,
+    associations: Vec<(
+        crate::notify::llm::characters::AssociationRecord,
+        Association,
+    )>,
     gallery: Vec<DeleteDependency>,
 }
 
@@ -29,11 +33,12 @@ impl Inventory {
         store: &Store,
         conn: &Connection,
         plugin: &InstalledPlugin,
-    ) -> Result<Self, learning::Error> {
+    ) -> Result<Self, Error> {
         let mut characters = BTreeMap::new();
         for member in plugin.characters.values().filter(|member| !member.deleted) {
-            let entry = learning::entry_in(conn, &profiles::entry_id(&member.character_id))?
-                .ok_or(learning::Error::NotFound)?;
+            let entry =
+                crate::notify::llm::characters::storage::profile_in(conn, &member.character_id)?
+                    .ok_or(Error::NotFound)?;
             characters.insert(member.character_id.clone(), entry);
         }
         let artworks = records_in(conn, "plugin_artwork", 4097)?
@@ -57,14 +62,9 @@ impl Inventory {
                 _ => None,
             })
             .collect();
-        let mut statement = conn.prepare("SELECT json_extract(body,'$.value.data') FROM learning_records WHERE kind='entry' AND json_extract(body,'$.value.data.value.kind')='character_association' AND status!='\"retracted\"' ORDER BY id LIMIT 4097")?;
-        let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
         let mut associations = Vec::new();
-        for row in rows {
-            let entry: learning::Entry = serde_json::from_str(&row?)
-                .map_err(|_| learning::Error::Invalid("character_association"))?;
-            let association: Association = serde_json::from_str(&entry.value.text)
-                .map_err(|_| learning::Error::Invalid("character_association"))?;
+        for entry in crate::notify::llm::characters::storage::associations_in(conn)? {
+            let association = entry.association.clone();
             if association
                 .character_ids()
                 .iter()
@@ -74,7 +74,7 @@ impl Inventory {
             }
         }
         let gallery = crate::notify::stickers::plugin::delete_impact(store, &plugin.id)
-            .map_err(|_| learning::Error::Invalid("plugin_gallery_impact_unavailable"))?;
+            .map_err(|_| Error::Invalid("plugin_gallery_impact_unavailable"))?;
         Ok(Self {
             characters,
             artworks,
@@ -89,7 +89,7 @@ impl Inventory {
         &self,
         plugin: &InstalledPlugin,
         conn: &Connection,
-    ) -> Result<Impact, learning::Error> {
+    ) -> Result<Impact, Error> {
         let owned_artworks = self
             .artworks
             .iter()
@@ -98,7 +98,7 @@ impl Inventory {
         let mut members = Vec::new();
         for (id, entry) in &self.characters {
             let member = &plugin.characters[id];
-            members.push(json!({"kind":"character","id":id,"revision":entry.revision,"enabled":member.enabled,"modified":learning::hash_json(&entry.value.text)!=member.imported_digest}));
+            members.push(json!({"kind":"character","id":id,"revision":entry.revision,"enabled":member.enabled,"modified":operations::hash_json(&serde_json::to_string(&entry.profile).map_err(|_|Error::Invalid("character_profile"))?)!=member.imported_digest}));
         }
         for artwork in &owned_artworks {
             members.push(json!({"kind":"artwork","id":artwork.id,"revision":artwork.revision,"enabled":artwork.enabled}));
@@ -145,14 +145,17 @@ impl Inventory {
             .filter(|artwork| artwork.reference_owned)
         {
             if let Some(handle) = &artwork.reference {
-                let current = learning::entry_in(conn, &handle.entry_id)?;
-                references.push(json!({"kind":"owned_reference","id":handle.entry_id,"artwork_id":artwork.id,"revision":current.as_ref().map(|entry| entry.revision),"status":current.as_ref().map(|entry| entry.value.status),"handle":handle}));
+                let current = crate::notify::llm::characters::storage::association_in(
+                    conn,
+                    &handle.entry_id,
+                )?;
+                references.push(json!({"kind":"owned_reference","id":handle.entry_id,"artwork_id":artwork.id,"revision":current.as_ref().map(|entry| entry.revision),"status":current.as_ref().map(|entry| entry.status),"handle":handle}));
             }
         }
         Ok(Impact {
             plugin_id: plugin.id.clone(),
             expected_revision: plugin.revision,
-            impact_hash: learning::hash_json(&(plugin, &members, &references, &self.gallery)),
+            impact_hash: operations::hash_json(&(plugin, &members, &references, &self.gallery)),
             affected_count: members.len(),
             members,
             references,
@@ -165,23 +168,23 @@ pub(in super::super) fn impact_in(
     store: &Store,
     conn: &Connection,
     id: &str,
-) -> Result<Value, learning::Error> {
-    let registry = registry_in(conn)?.ok_or(learning::Error::Invalid("plugins_not_initialized"))?;
+) -> Result<Value, Error> {
+    let registry = registry_in(conn)?.ok_or(Error::Invalid("plugins_not_initialized"))?;
     let plugin = registry
         .plugins
         .get(id)
         .filter(|plugin| plugin.installed)
-        .ok_or(learning::Error::NotFound)?;
+        .ok_or(Error::NotFound)?;
     let inventory = Inventory::load(store, conn, plugin)?;
     serde_json::to_value(inventory.impact(plugin, conn)?)
-        .map_err(|_| learning::Error::Invalid("plugin_impact"))
+        .map_err(|_| Error::Invalid("plugin_impact"))
 }
 
 fn protect_gallery(
     gallery: &[DeleteDependency],
     artworks: &[AdoptedArtwork],
     removed: &BTreeSet<String>,
-) -> Result<(), learning::Error> {
+) -> Result<(), Error> {
     for reference in gallery {
         if reference.independent_copy
             || reference.artwork_ids.iter().any(|id| !removed.contains(id))
@@ -199,7 +202,7 @@ fn protect_gallery(
                     })
             });
         if !retiring_reference {
-            return Err(learning::Error::Invalid("plugin_gallery_reference_pinned"));
+            return Err(Error::Invalid("plugin_gallery_reference_pinned"));
         }
     }
     Ok(())
@@ -210,12 +213,12 @@ pub(super) fn protect_gallery_deletions(
     conn: &Connection,
     plugin_id: &str,
     removed: &BTreeSet<String>,
-) -> Result<(), learning::Error> {
+) -> Result<(), Error> {
     if removed.is_empty() {
         return Ok(());
     }
     let gallery = crate::notify::stickers::plugin::delete_impact(store, plugin_id)
-        .map_err(|_| learning::Error::Invalid("plugin_gallery_impact_unavailable"))?;
+        .map_err(|_| Error::Invalid("plugin_gallery_impact_unavailable"))?;
     let artworks = removed
         .iter()
         .map(|id| artwork_in(conn, id))
@@ -238,7 +241,7 @@ impl Removal {
         id: &str,
         mode: Disposition,
         choices: &BTreeMap<String, Disposition>,
-    ) -> Result<Self, learning::Error> {
+    ) -> Result<Self, Error> {
         let mut allowed = BTreeSet::new();
         let mut removed = Self {
             characters: BTreeSet::new(),
@@ -281,14 +284,14 @@ impl Removal {
             }
         }
         if choices.keys().any(|key| !allowed.contains(key)) {
-            return Err(learning::Error::Invalid("plugin_disposition"));
+            return Err(Error::Invalid("plugin_disposition"));
         }
         for design in &inventory.designs {
             if removed.designs.contains(&design.id) {
                 continue;
             }
             if removed.characters.contains(&design.character_id) {
-                return Err(learning::Error::Invalid(
+                return Err(Error::Invalid(
                     "uninstall_retained_character_design",
                 ));
             }
@@ -297,7 +300,7 @@ impl Removal {
                     DesignReferenceSource::Artwork { artwork_id, .. }
                         if removed.artworks.contains(artwork_id) =>
                     {
-                        return Err(learning::Error::Invalid(
+                        return Err(Error::Invalid(
                             "uninstall_retained_design_reference",
                         ));
                     }
@@ -308,7 +311,7 @@ impl Removal {
                                 && artwork.reference.as_ref() == Some(handle)
                         }) =>
                     {
-                        return Err(learning::Error::Invalid("artwork_design_reference"))
+                        return Err(Error::Invalid("artwork_design_reference"))
                     }
                     _ => {}
                 }
@@ -326,19 +329,19 @@ pub(super) fn execute(
     hash: &str,
     mode: Disposition,
     choices: &BTreeMap<String, Disposition>,
-) -> Result<Change, learning::Error> {
+) -> Result<Change, Error> {
     let before = registry
         .plugins
         .get(id)
         .filter(|plugin| plugin.installed)
-        .ok_or(learning::Error::NotFound)?;
+        .ok_or(Error::NotFound)?;
     if before.origin == "system" {
-        return Err(learning::Error::Invalid("system_plugin_reset_only"));
+        return Err(Error::Invalid("system_plugin_reset_only"));
     }
     check_revision(before.revision, edit.expected_revision)?;
     let inventory = Inventory::load(edit.store, edit.tx, before)?;
     if inventory.impact(before, edit.tx)?.impact_hash != hash {
-        return Err(learning::Error::ImpactChanged);
+        return Err(Error::ImpactChanged);
     }
     let removed = Removal::plan(&inventory, id, mode, choices)?;
     let mut retained_revisions = BTreeMap::new();
@@ -390,7 +393,7 @@ pub(super) fn execute(
     }
     for (character, entry) in inventory.characters {
         if removed.characters.contains(&character) {
-            learning::retire_character_in(edit.tx, entry, edit.operation)?;
+            profiles::retire_profile_in(edit.tx, entry, edit.operation)?;
         } else {
             set_character_status(
                 edit.tx,
@@ -429,7 +432,7 @@ pub(super) fn execute(
     let plugin = registry
         .plugins
         .get_mut(id)
-        .ok_or(learning::Error::NotFound)?;
+        .ok_or(Error::NotFound)?;
     plugin.installed = false;
     plugin.enabled = false;
     plugin.revision = advance(plugin.revision)?;

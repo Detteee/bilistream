@@ -41,26 +41,6 @@ fn independent_artwork() -> plugins::AdoptedArtwork {
 #[test]
 fn imported_snapshot_fields_and_inflight_selected_revision_are_not_reinterpreted() {
     let fixture = TestStore::new("plugin-api-selected-cas");
-    bot_profile::activate_lifecycle(&fixture.1, &|| true).unwrap();
-    let state = learning::lifecycle_state(&fixture.1).unwrap().unwrap();
-    plugins::execute_guarded(
-        &fixture.1,
-        &plugins::WriteRequest {
-            operation: learning::OperationKey {
-                epoch: state.operation_epoch,
-                id: "initialize_api_plugins".into(),
-            },
-            expected_revision: 0,
-            command: plugins::Command::Initialize {
-                expected_config_revision: crate::notify::store::load_config(&fixture.1)
-                    .unwrap()
-                    .1
-                    .unwrap_or(0),
-            },
-        },
-        &|| true,
-    )
-    .unwrap();
     let selected = independent_artwork();
     let mut conn = knowledge::open(&fixture.1).unwrap();
     let tx = conn.transaction().unwrap();
@@ -107,13 +87,13 @@ fn imported_snapshot_fields_and_inflight_selected_revision_are_not_reinterpreted
 #[test]
 fn copied_import_receipt_reports_missing_local_bytes_instead_of_success() {
     let fixture = TestStore::new("plugin-api-import-status");
-    let receipt = learning::OperationReceipt {
+    let receipt = operations::OperationReceipt {
         epoch: 1,
         operation_id: "original_import".into(),
         request_digest: "c".repeat(64),
         operation_kind: "plugin_write".into(),
         at: 1,
-        result: learning::OperationResult::PluginChanged {
+        result: operations::OperationResult::PluginChanged {
             plugin_id: "fixture-plugin".into(),
             revision: 2,
             generation: 1,

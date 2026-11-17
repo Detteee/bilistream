@@ -9,7 +9,7 @@ import { publishNotifyScope } from './notify-scope-status.js';
 export function renderStickerCollectionStatus(doc,state,current) {
   const ui=stickerUiState(state),el=doc.getElementById(STICKER_IDS['collect-state']);if(!el)return;
   const collection=ui.collectionDraft||{enabled:current?.collectImages===true,budget:current?.imageExtraHourly??6};
-  const roles=state.modelRoleDraft||modelRoleValues(current),vision=modelRolePlan(current?.providers,roles.reply,roles.vision,roles.replyRoutes).vision;
+  const roles=state.modelRoleDraft||modelRoleValues(current),vision=modelRolePlan(current?.providers,roles.replyRoutes,roles.vision).vision;
   const usage=ui.collectionStatus;
   const counter=usage&&!ui.collectionDraft&&usage.extra_limit===Number(collection.budget)?(usage.extra_remaining===0?'额外调用额度已用完，正常接话仍继续。':`本小时额外调用已用 ${usage.extra_used} / ${usage.extra_limit} 次。`):`额外调用每小时最多 ${collection.budget} 次。`;
   const text=!collection.enabled?'图片收集已关闭。':!vision?'尚无可用的 Image View 模型，请到「模型与通道」设置；当前无法收集。':`${counter}${ui.collectionDraft?'设置尚未保存。':''}`;

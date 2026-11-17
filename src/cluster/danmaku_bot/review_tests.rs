@@ -1,6 +1,6 @@
 use super::*;
-use crate::danmaku_bot::PROTOCOL_VERSION;
 use crate::cluster::{membership, peer_auth};
+use crate::danmaku_bot::PROTOCOL_VERSION;
 use crate::notify::test_support::TestStore;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -109,8 +109,9 @@ async fn delayed_owner_change() {
         .write(
             policy::RECORD,
             serde_json::json!({
+                "schema":2,"memory_link_generation":0,
                 "stamp":{"sequence":8,"writer":"removed-predecessor"},
-                "policy":{"enabled":false,"talk":37}
+                "policy":{"enabled":false,"mode":"off","memory_link":null,"talk":37}
             }),
         )
         .unwrap();

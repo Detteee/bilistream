@@ -3,11 +3,13 @@ use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 mod download;
-pub(crate) use download::{download_file_limited, download_file_limited_cancellable, DownloadedFile};
+pub(crate) use download::{
+    download_file_limited, download_file_limited_cancellable, DownloadedFile,
+};
 #[cfg(test)]
 pub(crate) static DOWNLOAD_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 mod public_media;
-pub(crate) use public_media::public_media_client;
+pub(crate) use public_media::{public_media_client, PublicDns};
 
 /// A small pool of clients keyed by proxy. Client clones share connections;
 /// proxy changes cannot grow this cache without bound.

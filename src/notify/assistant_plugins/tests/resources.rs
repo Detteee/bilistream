@@ -1,5 +1,6 @@
-use super::super::test_support::{design_fixture, initialized_with_characters};
+use super::super::test_support::design_fixture;
 use super::*;
+use crate::notify::assistant_operations as operations;
 
 #[test]
 fn full_artwork_selection_persists_late_items_and_retained_design_dependencies() {
@@ -68,7 +69,7 @@ fn full_artwork_selection_persists_late_items_and_retained_design_dependencies()
     assert!(execute_guarded(store, &request, &|| true).is_err());
     assert_eq!(registry(store).unwrap().unwrap(), before);
     assert_eq!(saved_artwork(store, &last.id), last);
-    assert!(learning::operation_receipt(store, &request.operation).is_err());
+    assert!(operations::operation_receipt(store, &request.operation).is_err());
     execute(
         store,
         "keep_selected_works",
@@ -292,13 +293,13 @@ fn deleting_managed_designs_and_artworks_clears_defaults_without_resurrection() 
     };
     assert!(matches!(
         execute_guarded(store, &request, &|| true),
-        Err(learning::Error::Revoked)
+        Err(Error::Revoked)
     ));
 }
 
 #[test]
 fn full_user_design_preserves_utf8_whitespace_empty_edits_and_capacity_rollback() {
-    let fixture = initialized_with_characters("plugin-user-design-capacity");
+    let fixture = initialized("plugin-user-design-capacity");
     let store = &fixture.1;
     let original = include_str!("gemini-design.txt").trim_end();
     let mut value = design_fixture("user-gemini", "gemini.cat", original, None);
@@ -350,7 +351,7 @@ fn full_user_design_preserves_utf8_whitespace_empty_edits_and_capacity_rollback(
     };
     assert!(execute_guarded(store, &request, &|| true).is_err());
     assert_eq!(registry(store).unwrap(), before);
-    assert!(learning::operation_receipt(store, &request.operation).is_err());
+    assert!(operations::operation_receipt(store, &request.operation).is_err());
     value.description.clear();
     execute(
         store,
@@ -379,8 +380,8 @@ fn full_user_design_preserves_utf8_whitespace_empty_edits_and_capacity_rollback(
                 entry_id: "le_private".into(),
                 revision: 1,
                 sha256: "a".repeat(64),
-                audience: learning::Audience::Community {
-                    domain: learning::Domain::BiliRoom { room_id: 123 },
+                audience: crate::notify::scope::Audience::Community {
+                    domain: crate::notify::scope::Domain::BiliRoom { room_id: 123 },
                 },
                 characters: vec!["gemini.cat".into()],
             },
@@ -395,7 +396,7 @@ fn full_user_design_preserves_utf8_whitespace_empty_edits_and_capacity_rollback(
     };
     assert!(matches!(
         execute_guarded(store, &request, &|| true),
-        Err(learning::Error::Invalid("design_reference_character"))
+        Err(Error::Invalid("design_reference_character"))
     ));
     let design = saved_design(store, "user-gemini");
     assert_eq!(design.revision, 3);

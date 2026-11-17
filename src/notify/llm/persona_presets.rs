@@ -35,7 +35,9 @@ pub enum Error {
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Network(m) | Self::Invalid(m) | Self::DeadRaw(m) | Self::Committed(m) => f.write_str(m),
+            Self::Network(m) | Self::Invalid(m) | Self::DeadRaw(m) | Self::Committed(m) => {
+                f.write_str(m)
+            }
             Self::Full => write!(f, "人格卡最多 {LLM_MAX_CARDS} 张，请先删掉不用的再安装"),
             Self::Refused(refusal) => f.write_str(&refusal.message),
         }
@@ -116,10 +118,7 @@ fn now_rfc3339() -> String {
 
 async fn fetch_bytes(url: &str, limit: usize) -> Result<Vec<u8>, Error> {
     let parsed = reqwest::Url::parse(url).map_err(|_| Error::Invalid("预设地址无效".into()))?;
-    if parsed.scheme() != "https"
-        || !parsed.username().is_empty()
-        || parsed.password().is_some()
-    {
+    if parsed.scheme() != "https" || !parsed.username().is_empty() || parsed.password().is_some() {
         return Err(Error::Invalid("只接受公开 HTTPS 预设地址".into()));
     }
     let client = reqwest::Client::builder()
@@ -138,9 +137,7 @@ async fn fetch_bytes(url: &str, limit: usize) -> Result<Vec<u8>, Error> {
     })?;
     if !response.status().is_success() {
         let code = response.status().as_u16();
-        return Err(Error::DeadRaw(format!(
-            "资源失效（HTTP {code}），无法安装"
-        )));
+        return Err(Error::DeadRaw(format!("资源失效（HTTP {code}），无法安装")));
     }
     crate::plugins::http::response_bytes_limited(response, limit)
         .await
@@ -148,8 +145,8 @@ async fn fetch_bytes(url: &str, limit: usize) -> Result<Vec<u8>, Error> {
 }
 
 pub fn parse_index_bytes(bytes: &[u8]) -> Result<Vec<PresetEntry>, Error> {
-    let entries: Vec<PresetEntry> = serde_json::from_slice(bytes)
-        .map_err(|_| Error::Invalid("预设索引格式无效".into()))?;
+    let entries: Vec<PresetEntry> =
+        serde_json::from_slice(bytes).map_err(|_| Error::Invalid("预设索引格式无效".into()))?;
     if entries.len() > 2000 {
         return Err(Error::Invalid("预设索引条目过多".into()));
     }
@@ -308,12 +305,7 @@ pub fn convert_preset_bytes(
 
     if !doc.personality.trim().is_empty() {
         sections.push(("【人设】".into(), doc.personality.trim().to_string()));
-        push_report(
-            &mut report,
-            "personality",
-            "folded",
-            "人设全文已折入正文",
-        );
+        push_report(&mut report, "personality", "folded", "人设全文已折入正文");
     }
 
     let mut msgs = doc.prompts;
@@ -360,12 +352,7 @@ pub fn convert_preset_bytes(
     };
     if !description.is_empty() {
         sections.push(("【简介】".into(), description));
-        push_report(
-            &mut report,
-            "description",
-            "folded",
-            "简介已折入正文",
-        );
+        push_report(&mut report, "description", "folded", "简介已折入正文");
     }
 
     for (label, body) in other_parts {
@@ -439,12 +426,7 @@ pub fn convert_preset_bytes(
     } else {
         "导入预设".into()
     };
-    push_report(
-        &mut report,
-        "name",
-        "mapped",
-        format!("名称 ← {name}"),
-    );
+    push_report(&mut report, "name", "mapped", format!("名称 ← {name}"));
     let (name_trimmed, name_cut) = truncate_chars(&name, LLM_CARD_NAME_MAX);
     name = name_trimmed;
     if name_cut {
@@ -457,12 +439,7 @@ pub fn convert_preset_bytes(
     }
 
     let content = if sections.is_empty() {
-        push_report(
-            &mut report,
-            "content",
-            "dropped",
-            "预设无可写入正文的字段",
-        );
+        push_report(&mut report, "content", "dropped", "预设无可写入正文的字段");
         String::new()
     } else {
         sections
@@ -570,6 +547,8 @@ pub(crate) fn install_converted_checked(
         id: String::new(), // assigned by save_personas
         name: name.clone(),
         content: converted.content.clone(),
+        aliases: Vec::new(),
+        depiction: None,
         updated_at: 0,
     });
     // Preserve default_id unchanged (安装 ≠ 启用).
@@ -596,10 +575,12 @@ fn installed_readback(
     default_before: &Option<String>,
     revision: u64,
 ) -> Result<(PersonaCard, Personas, Option<u64>), Error> {
-    let (after, observed) =
-        store::load_personas(store).map_err(|_| Error::Committed("人格已安装，但回读失败，请重新读取核对".into()))?;
+    let (after, observed) = store::load_personas(store)
+        .map_err(|_| Error::Committed("人格已安装，但回读失败，请重新读取核对".into()))?;
     if observed != Some(revision) {
-        return Err(Error::Committed("人格已安装，之后又有更改，请重新读取核对".into()));
+        return Err(Error::Committed(
+            "人格已安装，之后又有更改，请重新读取核对".into(),
+        ));
     }
     if &after.default_id != default_before {
         return Err(Error::Committed("安装不应改动默认人格".into()));
@@ -640,10 +621,18 @@ mod tests {
             source_name: String::new(),
         };
         let (card, after, revision) = install_converted(&temp.1, &converted).unwrap();
-        store::save_personas(&temp.1, &Personas::default(), revision, "panel", 2).unwrap();
-        let result = installed_readback(&temp.1, &converted, &card.name, &after.default_id, revision.unwrap());
+        let mut removed = after.clone();
+        removed.cards.retain(|held| held.id != card.id);
+        store::save_personas(&temp.1, &removed, revision, "panel", 2).unwrap();
+        let result = installed_readback(
+            &temp.1,
+            &converted,
+            &card.name,
+            &after.default_id,
+            revision.unwrap(),
+        );
         assert!(matches!(result, Err(Error::Committed(_))));
-        assert!(store::load_personas(&temp.1).unwrap().0.cards.is_empty());
+        assert!(store::load_personas(&temp.1).unwrap().0.card(&card.id).is_none());
     }
 
     struct TempStore(PathBuf, Arc<Store>);
@@ -707,31 +696,34 @@ knowledge:
             .iter()
             .map(|r| (r.field.as_str(), r.action.as_str()))
             .collect();
-        assert!(actions.iter().any(|(f, a)| *f == "world_lores" && *a == "dropped"));
+        assert!(actions
+            .iter()
+            .any(|(f, a)| *f == "world_lores" && *a == "dropped"));
         assert!(actions
             .iter()
             .any(|(f, a)| *f == "format_user_prompt" && *a == "dropped"));
-        assert!(actions.iter().any(|(f, a)| *f == "knowledge" && *a == "dropped"));
-        assert!(actions.iter().any(|(f, a)| *f == "prompts.system" && *a == "folded"));
+        assert!(actions
+            .iter()
+            .any(|(f, a)| *f == "knowledge" && *a == "dropped"));
+        assert!(actions
+            .iter()
+            .any(|(f, a)| *f == "prompts.system" && *a == "folded"));
     }
 
     #[test]
     fn install_does_not_set_default_and_suffixes_conflict() {
         let temp = TempStore::new("install");
         let store = &temp.1;
-        let converted = convert_preset_bytes(
-            SAMPLE_YAML.as_bytes(),
-            None,
-            "https://example.com/a.yml",
-        )
-        .unwrap();
+        let converted =
+            convert_preset_bytes(SAMPLE_YAML.as_bytes(), None, "https://example.com/a.yml")
+                .unwrap();
         let (first, after, _) = install_converted(store, &converted).unwrap();
-        assert!(after.default_id.is_none());
+        assert_eq!(after.default_id.as_deref(), Some(store::BUILTIN_CARD_ID));
         assert_eq!(first.name, "文文");
 
-        // Second install with same name → suffix, still no default.
+        // A second install keeps the already selected identity.
         let (second, after2, _) = install_converted(store, &converted).unwrap();
-        assert!(after2.default_id.is_none());
+        assert_eq!(after2.default_id, after.default_id);
         assert_eq!(second.name, "文文（导入）");
         assert_eq!(
             after2

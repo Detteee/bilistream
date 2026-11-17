@@ -1318,8 +1318,16 @@ pub struct SetupRequest {
 
 pub fn execution_hold(store: &Store) -> io::Result<Option<String>> {
     let docs = store.read_many(&[LOCAL_RECORD, MANIFEST_RECORD, "config.json"])?;
-    if let Some(doc) = docs.get(LOCAL_RECORD) {
-        let local: LocalState = decode(doc.value.clone())?;
+    execution_hold_read(&|name| Ok(docs.get(name).cloned()))
+}
+
+/// The same durable fence also applies inside a Store transaction and before
+/// a transition can decode ordinary assistant settings.
+pub(crate) fn execution_hold_read(
+    read: &dyn Fn(&str) -> io::Result<Option<crate::storage::Document>>,
+) -> io::Result<Option<String>> {
+    if let Some(doc) = read(LOCAL_RECORD)? {
+        let local: LocalState = decode(doc.value)?;
         if local.version != PROTOCOL {
             return Err(invalid("本地成员状态不兼容"));
         }
@@ -1328,10 +1336,8 @@ pub fn execution_hold(store: &Store) -> io::Result<Option<String>> {
         {
             return Ok(Some("成员维护或未加入状态，暂停本节点执行".into()));
         }
-    } else if docs.contains_key(MANIFEST_RECORD)
-        || docs
-            .get("config.json")
-            .is_some_and(|d| d.value["cluster"]["enabled"] == true)
+    } else if read(MANIFEST_RECORD)?.is_some()
+        || read("config.json")?.is_some_and(|d| d.value["cluster"]["enabled"] == true)
     {
         return Ok(Some("旧集群尚未配置新成员身份，暂停本节点执行".into()));
     }

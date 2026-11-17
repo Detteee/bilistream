@@ -57,11 +57,21 @@ fn bind(store: &Store, writer: &str) {
     .unwrap();
 }
 
-/// A holder with a seeded, bound set.
+fn save_initial(store: &Store, node: &str, at: u64) -> SaveOutcome {
+    apply_save(
+        store,
+        &save_req(Some(0), Some(&appid(store)), secret(store).as_deref()),
+        node,
+        at,
+    )
+    .unwrap()
+}
+
+/// A holder with an explicitly saved, bound set.
 fn holder(id: &str) -> TestStore {
     let t = temp();
     configure(&t.1, APPID, SECRET);
-    assert!(seed_if_needed(&t.1, id, NOW, false).unwrap());
+    assert!(save_initial(&t.1, id, NOW).changed);
     bind(&t.1, id);
     t
 }
@@ -89,20 +99,20 @@ fn save_req(base: Option<u64>, appid: Option<&str>, secret: Option<&str>) -> Cre
 }
 
 #[test]
-fn seeding_never_adopts_an_appid_less_pre_f_binding() {
+fn reload_and_export_do_not_migrate_unversioned_credentials_or_infer_binding() {
     let a = temp();
-    assert!(
-        !seed_if_needed(&a.1, "a", NOW, false).unwrap(),
-        "nothing to seed"
-    );
     assert!(export(&a.1).unwrap().is_none(), "never a partial set");
     configure(&a.1, APPID, SECRET);
     // Pre-F shape: an openid bound with no credential set recording its AppID.
     bind(&a.1, "a");
     assert!(load_meta(&a.1).unwrap().openid_rebind(true, APPID));
     assert_eq!(view(&a.1).unwrap()["openid_rebind"], true);
-    assert!(seed_if_needed(&a.1, "a", NOW, false).unwrap());
-    assert!(!seed_if_needed(&a.1, "a", NOW, false).unwrap(), "once");
+    let revision = a.1.revision(CREDENTIALS_RECORD).unwrap();
+    let mut worker = crate::notify::worker::Worker::new(a.1.clone(), "a".into());
+    worker.reload_settings();
+    assert!(export(&a.1).unwrap().is_none());
+    assert_eq!(a.1.revision(CREDENTIALS_RECORD).unwrap(), revision);
+    assert!(save_initial(&a.1, "a", NOW).changed);
     let meta = load_meta(&a.1).unwrap();
     assert_eq!(meta.generation, 1);
     assert_eq!(meta.openid_appid, "", "the local AppID is never assumed");
@@ -144,7 +154,17 @@ async fn a_member_that_missed_every_push_converges_on_pull_and_ignores_lower_gen
     assert_eq!(secret(&b.1).as_deref(), Some(SECRET));
     // a new save on a: b now holds gen N; an older copy is ignored.
     let old = export_copy(&b.1).unwrap();
-    apply_save(&a.1, &save_req(None, None, Some(SECRET2)), "a", NOW + 5).unwrap();
+    apply_save(
+        &a.1,
+        &save_req(
+            Some(load_meta(&a.1).unwrap().generation),
+            None,
+            Some(SECRET2),
+        ),
+        "a",
+        NOW + 5,
+    )
+    .unwrap();
     push_all(&a.1, &cluster.link("a"), FAST).await.unwrap();
     assert_eq!(secret(&b.1).as_deref(), Some(SECRET2));
     let outcome = crate::notify::store::accept_copy(&b.1, &old).unwrap();
@@ -280,28 +300,27 @@ async fn binding_revision_order_keeps_the_winning_openids_appid_in_both_sync_ord
                 },
             )
             .unwrap();
-            seed_if_needed(&b.1, "b", NOW + 1, false).unwrap();
+            save_initial(&b.1, "b", NOW + 1);
             apply_save(&b.1, &save_req(Some(1), None, Some(SECRET2)), "b", NOW + 2).unwrap();
             for store in [&a.1, &b.1] {
                 let (mut config, revision) = load_config(store).unwrap();
                 config.enabled = true;
                 crate::notify::store::save_config(store, &config, revision).unwrap();
             }
-            let cluster = MemCluster::new(&[("a", a.1.clone()), ("b", b.1.clone())]);
-            // This fixture deliberately varies the independent historical QQ
-            // credential/binding order; model/profile activation is separately
-            // covered by the full-profile generation/atomicity regressions.
-            cluster
-                .no_profile
-                .lock()
-                .unwrap()
-                .extend(["a".into(), "b".into()]);
+            // Exercise the credential/binding merge directly. Full protocol
+            // and profile synchronization have their own atomicity tests.
+            let merge_binding = |source: &Store, target: &Store| {
+                let mut copy = export_copy(source).unwrap();
+                copy.bot_profile = None;
+                copy.bot_control = None;
+                crate::notify::store::accept_copy(target, &copy).unwrap();
+            };
             if old_binding_first {
-                push_all(&a.1, &cluster.link("a"), FAST).await.unwrap();
-                pull_all(&a.1, &cluster.link("a")).await.unwrap();
+                merge_binding(&a.1, &b.1);
+                merge_binding(&b.1, &a.1);
             } else {
-                push_all(&b.1, &cluster.link("b"), FAST).await.unwrap();
-                pull_all(&b.1, &cluster.link("b")).await.unwrap();
+                merge_binding(&b.1, &a.1);
+                merge_binding(&a.1, &b.1);
             }
             for (id, store) in [("a", &a.1), ("b", &b.1)] {
                 assert_eq!(appid(store), other_appid);
@@ -331,7 +350,7 @@ async fn binding_revision_order_keeps_the_winning_openids_appid_in_both_sync_ord
                 },
             )
             .unwrap();
-            push_all(&b.1, &cluster.link("b"), FAST).await.unwrap();
+            merge_binding(&b.1, &a.1);
             for (id, store) in [("a", &a.1), ("b", &b.1)] {
                 assert_eq!(load_meta(store).unwrap().openid_appid, other_appid);
                 assert_eq!(
@@ -396,44 +415,24 @@ fn an_export_uses_one_snapshot_when_a_combined_binding_save_commits_during_proje
 }
 
 #[test]
-fn a_legacy_pull_gets_the_original_openid_shape_without_synced_credentials() {
-    #[derive(serde::Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct LegacyCopy {
-        state: crate::notify::store::CopyState,
-        openid: String,
-        bound_at: Option<u64>,
-        via: Option<String>,
-        revision: u64,
-        writer: String,
-    }
+fn unsupported_pull_is_refused_without_returning_partial_credentials() {
     let a = holder("a");
     let members = vec!["a".into(), "b".into()];
-    let copy =
-        crate::notify::openid_sync::serve_pull(&a.1, "b", &members, false, false, false, false)
-            .unwrap();
-    let bytes = serde_json::to_vec(&copy).unwrap();
-    let legacy: LegacyCopy =
-        serde_json::from_slice(&bytes).expect("old deny_unknown_fields decoder");
-    assert_eq!(legacy.state, crate::notify::store::CopyState::Bound);
-    assert_eq!(legacy.openid, OPENID);
-    assert_eq!(legacy.bound_at, Some(NOW));
-    assert_eq!(legacy.via.as_deref(), Some("manual"));
-    assert_eq!(legacy.revision, load_openid(&a.1).unwrap().revision);
-    assert_eq!(legacy.writer, "a");
-    assert!(!String::from_utf8_lossy(&bytes).contains(SECRET));
-    assert!(!String::from_utf8_lossy(&bytes).contains("credentials"));
-    let modern =
-        crate::notify::openid_sync::serve_pull(&a.1, "b", &members, true, true, true, true)
-            .unwrap();
-    assert_eq!(modern.credentials.as_ref().unwrap().appsecret, SECRET);
+    assert!(matches!(
+        crate::notify::openid_sync::serve_pull(&a.1, "b", &members, false),
+        Err(crate::notify::openid_sync::ServeRefusal::Protocol)
+    ));
+    let current = crate::notify::openid_sync::serve_pull(&a.1, "b", &members, true).unwrap();
+    assert_eq!(current.openid, OPENID);
+    assert_eq!(current.credentials.as_ref().unwrap().appsecret, SECRET);
+    assert!(current.bot_profile.is_some());
 }
 
-/// A current-shape source: seeded set, then one bind recording its AppID.
+/// A current source: explicit credential save, then a bind recording its AppID.
 fn bound_source() -> TestStore {
     let source = temp();
     configure(&source.1, APPID, SECRET);
-    seed_if_needed(&source.1, "ny", NOW, false).unwrap();
+    save_initial(&source.1, "ny", NOW);
     bind(&source.1, "jp");
     assert_eq!(load_meta(&source.1).unwrap().openid_appid, APPID);
     source
@@ -461,7 +460,7 @@ fn a_binding_that_arrived_without_its_appid_stays_rebind_after_the_full_copy() {
     let full = export_copy(&source.1).unwrap();
     let mut bare = full.clone();
     bare.credentials = None;
-    let accepted = crate::notify::store::accept_copy_as(&receiver.1, &bare, None, NOW).unwrap();
+    let accepted = crate::notify::store::accept_copy(&receiver.1, &bare).unwrap();
     assert!(accepted.applied);
     let binding = load_openid(&receiver.1).unwrap();
     assert_eq!(binding.revision, 1);
@@ -471,7 +470,7 @@ fn a_binding_that_arrived_without_its_appid_stays_rebind_after_the_full_copy() {
 
     // The same binding again, now with the set: the set is adopted, but the
     // binding's unknown association is never filled in from a peer copy.
-    let accepted = crate::notify::store::accept_copy_as(&receiver.1, &full, None, NOW + 1).unwrap();
+    let accepted = crate::notify::store::accept_copy(&receiver.1, &full).unwrap();
     assert!(accepted.applied);
     let meta = load_meta(&receiver.1).unwrap();
     assert_eq!(meta.generation, load_meta(&source.1).unwrap().generation);
@@ -495,7 +494,7 @@ fn a_binding_that_arrived_without_its_appid_stays_rebind_after_the_full_copy() {
         .unwrap()
         .revision;
     assert!(
-        !crate::notify::store::accept_copy_as(&receiver.1, &full, None, NOW + 2)
+        !crate::notify::store::accept_copy(&receiver.1, &full)
             .unwrap()
             .applied
     );
@@ -515,7 +514,8 @@ async fn a_pull_never_repairs_an_unknown_binding_association() {
     let source = bound_source();
     let receiver = temp();
     let full = export_copy(&source.1).unwrap();
-    crate::notify::store::accept_copy_as(&receiver.1, &full, None, NOW).unwrap();
+    crate::notify::store::accept_copy(&receiver.1, &full).unwrap();
+    crate::notify::test_support::transfer_text(&source.1, &receiver.1);
     assert_eq!(view(&receiver.1).unwrap()["openid_rebind"], false);
     // Values and keys are current, but the binding's association is unknown.
     set_binding_association(&receiver.1, "");
@@ -574,7 +574,8 @@ fn same_binding_repair_never_relabels_other_bindings_or_known_associations() {
         "legacy_copy",
     ] {
         let receiver = temp();
-        crate::notify::store::accept_copy_as(&receiver.1, &full, None, NOW).unwrap();
+        crate::notify::store::accept_copy(&receiver.1, &full).unwrap();
+        crate::notify::test_support::transfer_text(&source.1, &receiver.1);
         let mut incoming = full.clone();
         if matches!(case, "stale_binding") {
             bind(&receiver.1, "jp");
@@ -614,8 +615,7 @@ fn same_binding_repair_never_relabels_other_bindings_or_known_associations() {
         }
         let binding = load_openid(&receiver.1).unwrap();
         let metadata = document_state(&receiver.1, CREDENTIALS_RECORD);
-        let accepted =
-            crate::notify::store::accept_copy_as(&receiver.1, &incoming, None, NOW + 2).unwrap();
+        let accepted = crate::notify::store::accept_copy(&receiver.1, &incoming).unwrap();
         assert!(!accepted.applied, "{case}");
         assert_eq!(load_openid(&receiver.1).unwrap(), binding, "{case}");
         assert_eq!(
@@ -1086,15 +1086,18 @@ async fn an_empty_appid_or_secret_from_a_peer_is_never_a_change() {
 }
 
 #[tokio::test]
-async fn an_older_peer_gets_the_openid_without_the_set() {
+async fn an_unsupported_peer_cannot_ack_or_receive_any_part_of_the_copy() {
     let (a, old) = (holder("a"), temp());
     let cluster = MemCluster::new(&[("a", a.1.clone()), ("old", old.1.clone())]);
-    cluster.legacy.lock().unwrap().insert("old".into());
+    cluster.unsupported.lock().unwrap().insert("old".into());
     let report = push_all(&a.1, &cluster.link("a"), FAST).await.unwrap();
-    assert!(report.failed.is_empty(), "acked without the set");
-    assert!(load_openid(&old.1).unwrap().is_set());
-    assert!(secret(&old.1).is_none(), "never pushed to an older node");
+    assert_eq!(report.failed, ["old"]);
+    assert!(report.acked.is_empty());
+    assert!(!load_openid(&old.1).unwrap().is_set());
+    assert!(secret(&old.1).is_none());
     assert_eq!(load_meta(&old.1).unwrap().generation, 0);
+    assert!(!pull_all(&old.1, &cluster.link("old")).await.unwrap());
+    assert!(!load_openid(&old.1).unwrap().is_set());
 }
 
 #[test]
@@ -1436,6 +1439,102 @@ fn a_forward_from_a_non_member_or_with_a_bad_body_is_refused() {
     assert_eq!(appid(&a.1), APPID);
 }
 
+#[test]
+fn current_member_credential_edits_require_a_base_before_any_forwarded_or_direct_write() {
+    use crate::notify::llm::knowledge;
+    use serde_json::json;
+
+    for edit in [
+        json!({"appid": APPID2}),
+        json!({"appsecret": SECRET2}),
+        json!({"clear_appsecret": true}),
+    ] {
+        let a = holder("a");
+        let members = vec!["a".to_string(), "b".to_string()];
+        let all = || serde_json::to_value(a.1.snapshot().unwrap()).unwrap();
+        let before = all();
+        let receipt = knowledge::replication::receipt(&a.1).unwrap();
+        let generation = load_meta(&a.1).unwrap().generation;
+        let mut edit = edit;
+        for name in ["watch", "group_watch"] {
+            edit[name] = json!({
+                "base_revision": 0,
+                "enabled": true,
+                "channels": [{"kind":"configured","name":"configured-stream"}]
+            });
+        }
+        for explicit_null in [false, true] {
+            let mut missing = edit.clone();
+            if explicit_null {
+                missing["base_generation"] = serde_json::Value::Null;
+            }
+            let body = serde_json::to_vec(&missing).unwrap();
+            assert_eq!(
+                serve_forward(&a.1, "b", &members, &body, true, "a", NOW),
+                Err(ForwardRefusal::Save(SaveError::Invalid))
+            );
+            assert_eq!(
+                all(),
+                before,
+                "forwarded rejection must preserve every record"
+            );
+            let request: CredentialSave = serde_json::from_value(missing).unwrap();
+            assert_eq!(
+                apply_save(&a.1, &request, "a", NOW),
+                Err(SaveError::Invalid)
+            );
+            assert_eq!(
+                all(),
+                before,
+                "the direct boundary must enforce the same CAS"
+            );
+            assert_eq!(knowledge::replication::receipt(&a.1).unwrap(), receipt);
+        }
+        let mut stale = edit.clone();
+        stale["base_generation"] = json!(generation - 1);
+        assert_eq!(
+            serve_forward(
+                &a.1,
+                "b",
+                &members,
+                &serde_json::to_vec(&stale).unwrap(),
+                true,
+                "a",
+                NOW
+            ),
+            Err(ForwardRefusal::Save(SaveError::Conflict {
+                current: generation
+            }))
+        );
+        assert_eq!(all(), before);
+        edit["base_generation"] = json!(generation);
+        let outcome = serve_forward(
+            &a.1,
+            "b",
+            &members,
+            &serde_json::to_vec(&edit).unwrap(),
+            true,
+            "a",
+            NOW,
+        )
+        .unwrap();
+        assert!(outcome.changed);
+        assert_eq!(outcome.generation, generation + 1);
+        assert_eq!(outcome.watch_revision, Some(1));
+        assert_eq!(outcome.group_watch_revision, Some(1));
+        assert!(outcome.watch_changed && outcome.group_watch_changed);
+        assert_eq!(load_meta(&a.1).unwrap().generation, generation + 1);
+        if edit.get("appid").is_some() {
+            assert_eq!(appid(&a.1), APPID2);
+            assert!(!load_openid(&a.1).unwrap().is_set());
+        } else if edit.get("appsecret").is_some() {
+            assert_eq!(secret(&a.1).as_deref(), Some(SECRET2));
+        } else {
+            assert!(secret(&a.1).is_none());
+        }
+    }
+}
+
 #[tokio::test]
 async fn the_peer_save_route_refuses_unsigned_and_plain_http_callers() {
     let response = crate::webui::api::notify::peer_credentials_save(
@@ -1671,7 +1770,17 @@ fn a_save_that_fails_partway_leaves_appid_secret_openid_and_generation_untouched
 #[test]
 fn the_store_files_never_hold_the_appsecret_in_plain_text() {
     let a = holder("a");
-    apply_save(&a.1, &save_req(None, None, Some(SECRET2)), "a", NOW).unwrap();
+    apply_save(
+        &a.1,
+        &save_req(
+            Some(load_meta(&a.1).unwrap().generation),
+            None,
+            Some(SECRET2),
+        ),
+        "a",
+        NOW,
+    )
+    .unwrap();
     // Control: it is readable through the store.
     assert_eq!(secret(&a.1).as_deref(), Some(SECRET2));
     fn walk(dir: &std::path::Path, out: &mut Vec<Vec<u8>>) {
@@ -1697,90 +1806,36 @@ fn the_store_files_never_hold_the_appsecret_in_plain_text() {
     }
 }
 
-fn seeded(id: &str, appid_: &str, secret_: &str, at: u64, holder: bool) -> TestStore {
+fn first_saved(id: &str, appid_: &str, secret_: &str, at: u64) -> TestStore {
     let t = temp();
     configure(&t.1, appid_, secret_);
-    assert!(seed_if_needed(&t.1, id, at, holder).unwrap());
+    assert!(save_initial(&t.1, id, at).changed);
     t
 }
 
-/// Rev 2 item 12: when seeds meet and a gateway holder exists, its values
-/// win, whatever the clock says; the holder re-stamps them and pushes.
-#[tokio::test]
-async fn migration_with_a_holder_keeps_the_holders_values() {
-    // a was bound before the upgrade, so its seed carries the openid.
-    let a = temp();
-    configure(&a.1, APPID, SECRET);
-    bind(&a.1, "a");
-    assert!(seed_if_needed(&a.1, "a", NOW, false).unwrap());
-    assert_eq!(load_meta(&a.1).unwrap().generation, 1);
-    // b seeded later, so b's (generation, time, node) is greater.
-    let b = seeded("b", APPID2, SECRET2, NOW + 100, false);
-    let from_b = export_copy(&b.1).unwrap();
-    let outcome =
-        crate::notify::store::accept_copy_as(&a.1, &from_b, Some("a"), NOW + 200).unwrap();
-    assert!(outcome.restamped && !outcome.applied);
-    assert_eq!(appid(&a.1), APPID, "holder keeps its values");
-    assert_eq!(load_meta(&a.1).unwrap().generation, 2);
-    let cluster = MemCluster::new(&[("a", a.1.clone()), ("b", b.1.clone())]);
-    push_all(&a.1, &cluster.link("a"), FAST).await.unwrap();
-    assert_eq!(appid(&b.1), APPID);
-    assert_eq!(secret(&b.1).as_deref(), Some(SECRET));
-    let notice = load_meta(&b.1).unwrap().migration_notice.unwrap();
-    assert_eq!(notice.differed, vec!["openid_set".to_string()]);
-    assert_eq!(notice.winner, "a");
-    let holder_notice = load_meta(&a.1).unwrap().migration_notice.unwrap();
-    assert_eq!(holder_notice.differed, vec!["openid_set".to_string()]);
-}
-
-/// A seed made while holding the gateway beats a later non-holder seed.
+/// Concurrent first saves use the same order as every later generation.
 #[test]
-fn a_holder_seed_beats_a_later_seed() {
-    let a = seeded("a", APPID, SECRET, NOW, true);
-    let b = seeded("b", APPID2, SECRET2, NOW + 100, false);
-    let from_a = export_copy(&a.1).unwrap();
-    let outcome = crate::notify::store::accept_copy_as(&b.1, &from_a, None, NOW).unwrap();
-    assert!(outcome.applied);
-    assert_eq!(appid(&b.1), APPID);
-    let from_b = export_copy(&b.1).unwrap();
-    assert!(
-        !crate::notify::store::accept_copy_as(&a.1, &from_b, None, NOW)
-            .unwrap()
-            .applied
-    );
-}
-
-/// Without a holder, ties fall back to (generation, updated_at, node_id),
-/// and the losing side records which flags differed, never the values.
-#[test]
-fn migration_without_a_holder_uses_the_tie_order_and_records_flags_only() {
-    let a = seeded("a", APPID, SECRET, NOW, false);
-    let b = temp();
-    let mut cfg = NotifyConfig::default();
-    cfg.qq.app_id = APPID2.into();
-    crate::notify::store::save_config(&b.1, &cfg, None).unwrap();
-    // b has only an AppID; a has both and is newer.
+fn first_saved_generations_use_timestamp_and_writer_without_restamping() {
+    let a = first_saved("a", APPID, SECRET, NOW);
+    let b = first_saved("b", APPID2, SECRET2, NOW - 100);
     let from_a = export_copy(&a.1).unwrap();
     assert!(
-        crate::notify::store::accept_copy_as(&b.1, &from_a, None, NOW)
+        crate::notify::store::accept_copy(&b.1, &from_a)
             .unwrap()
             .applied
     );
     let view = view(&b.1).unwrap();
-    assert_eq!(
-        view["migration_notice"]["differed"],
-        serde_json::json!(["appsecret_set"])
-    );
-    assert_eq!(view["migration_notice"]["winner"], "a");
+    assert!(view.get("migration_notice").is_none());
+    assert_eq!(load_meta(&b.1).unwrap().generation, 1);
+    assert_eq!(load_meta(&b.1).unwrap(), load_meta(&a.1).unwrap());
     let text = view.to_string();
     for value in [APPID, APPID2, SECRET] {
         assert!(!text.contains(value));
     }
-    // The newer seed wins on the other side too.
-    let older = seeded("c", APPID2, SECRET2, NOW - 100, false);
+    let older = first_saved("c", APPID2, SECRET2, NOW - 100);
     let from_c = export_copy(&older.1).unwrap();
     assert!(
-        !crate::notify::store::accept_copy_as(&a.1, &from_c, None, NOW)
+        !crate::notify::store::accept_copy(&a.1, &from_c)
             .unwrap()
             .applied
     );
@@ -2211,7 +2266,7 @@ fn clearing_the_app_secret_checks_bumps_and_syncs_the_generation() {
     assert_eq!(load_meta(&a.1).unwrap().generation, before.4 + 1);
     // Sync: a peer accepting the export takes the clear and the generation.
     let b = temp();
-    crate::notify::store::accept_copy_as(&b.1, &export_copy(&a.1).unwrap(), None, NOW).unwrap();
+    crate::notify::store::accept_copy(&b.1, &export_copy(&a.1).unwrap()).unwrap();
     assert_eq!(secret(&b.1), None);
     assert_eq!(load_meta(&b.1).unwrap().generation, before.4 + 1);
     // Rule 1 on: a clear without base_generation is refused (400).
@@ -2230,9 +2285,9 @@ fn clearing_the_app_secret_checks_bumps_and_syncs_the_generation() {
 #[test]
 fn a_cleared_then_resaved_secret_resumes_with_the_same_openid_and_no_rebind() {
     use crate::notify::readiness::{missing_synced, ClusterHas, SyncState};
-    use crate::notify::store::accept_copy_as;
+    use crate::notify::store::accept_copy;
     let (a, b) = (holder("a"), temp());
-    accept_copy_as(&b.1, &export_copy(&a.1).unwrap(), None, NOW).unwrap();
+    accept_copy(&b.1, &export_copy(&a.1).unwrap()).unwrap();
     let openid_of = |s: &Store| export_copy(s).unwrap().openid.clone();
     let openid_before = openid_of(&b.1);
     assert!(!openid_before.is_empty());
@@ -2264,7 +2319,7 @@ fn a_cleared_then_resaved_secret_resumes_with_the_same_openid_and_no_rebind() {
     let mut clear = save_req(Some(gen), None, None);
     clear.clear_appsecret = true;
     apply_save(&a.1, &clear, "a", NOW).unwrap();
-    accept_copy_as(&b.1, &export_copy(&a.1).unwrap(), None, NOW).unwrap();
+    accept_copy(&b.1, &export_copy(&a.1).unwrap()).unwrap();
     for s in [&a.1, &b.1] {
         assert_eq!(load_meta(s).unwrap().generation, gen + 1);
         assert_eq!(appid(s), APPID, "AppID kept");
@@ -2275,7 +2330,7 @@ fn a_cleared_then_resaved_secret_resumes_with_the_same_openid_and_no_rebind() {
     let mut resave = save_req(Some(gen + 1), None, Some(SECRET2));
     resave.clear_appsecret = false;
     apply_save(&a.1, &resave, "a", NOW).unwrap();
-    accept_copy_as(&b.1, &export_copy(&a.1).unwrap(), None, NOW).unwrap();
+    accept_copy(&b.1, &export_copy(&a.1).unwrap()).unwrap();
     for s in [&a.1, &b.1] {
         assert_eq!(secret(s).as_deref(), Some(SECRET2));
         assert!(codes(s).is_empty(), "notify-capable again");
@@ -2312,11 +2367,9 @@ async fn a_save_or_clear_without_base_generation_gets_400() {
     assert_eq!(snapshot(&a.1), before);
 }
 
-/// A 28a20792 member forwards a watch-only save with `base_generation: null`
-/// (rule 1 applies to browser saves only). The holder still takes it, with
-/// the body exactly as that build serializes it.
+/// Watch-only forwarding does not require a credential CAS token.
 #[test]
-fn a_28a20792_watch_only_forward_with_null_base_generation_is_accepted() {
+fn watch_only_forward_with_null_base_generation_is_accepted() {
     let a = holder("a");
     let before = snapshot(&a.1);
     let members = vec!["a".to_string(), "b".to_string()];
@@ -2335,10 +2388,8 @@ fn a_28a20792_watch_only_forward_with_null_base_generation_is_accepted() {
     assert_eq!(snapshot(&a.1), before, "credentials untouched");
 }
 
-/// `CredentialSave` and `CredentialsCopy` refuse unknown fields, so their
-/// shapes must stay exactly what 28a20792 sends, `holder_seed` included.
 #[test]
-fn bodies_shaped_by_28a20792_still_deserialize() {
+fn current_credential_wire_rejects_retired_migration_fields() {
     let save: CredentialSave = serde_json::from_value(serde_json::json!({
         "base_generation": 3,
         "appid": APPID2,
@@ -2349,21 +2400,22 @@ fn bodies_shaped_by_28a20792_still_deserialize() {
     .unwrap();
     assert_eq!(save.base_generation, Some(3));
     assert!(save.watch.is_some());
-    let copy: CredentialsCopy = serde_json::from_value(serde_json::json!({
+    let value = serde_json::json!({
         "generation": 1,
         "appid": APPID,
         "appsecret": SECRET,
         "openid_appid": APPID,
         "updated_by": "b",
         "updated_at": NOW,
-        "holder_seed": true,
         "appsecret_cleared": false
-    }))
-    .unwrap();
-    assert!(copy.holder_seed);
+    });
+    let copy: CredentialsCopy = serde_json::from_value(value.clone()).unwrap();
     assert_eq!(copy.generation, 1);
     let back = serde_json::to_value(&copy).unwrap();
-    assert_eq!(back["holder_seed"], true, "round-trips to a 28a20792 peer");
+    assert!(back.get("holder_seed").is_none());
+    let mut retired = value;
+    retired["holder_seed"] = serde_json::json!(true);
+    assert!(serde_json::from_value::<CredentialsCopy>(retired).is_err());
 }
 
 #[test]
@@ -2457,46 +2509,36 @@ async fn response_json(response: axum::response::Response) -> (u16, serde_json::
     (status, serde_json::from_slice(&bytes).unwrap())
 }
 
-/// Clerk M1: a non-holder forwards only the credential part (the holder does
-/// not advertise `watch_sync`, e.g. its heartbeat is not seen yet); the holder
-/// commits it; the local follow-list save then fails (stale base). The answer
-/// keeps the watch code but says `outcome: "unknown"`: the credentials were
-/// committed, so the panel must not say nothing was saved.
 #[tokio::test]
-async fn a_partial_forward_whose_local_watch_save_fails_answers_outcome_unknown() {
+async fn unsupported_holder_refuses_the_whole_forward_before_credentials_or_watch_change() {
     use crate::notify::config::WatchChannel;
     use crate::notify::watch_sync::WatchSave;
-    use crate::webui::api::notify::save_watch_after_forward;
     let (a, b) = (holder("a"), temp());
     let cluster = MemCluster::new(&[("a", a.1.clone()), ("b", b.1.clone())]);
     *cluster.holder.lock().unwrap() = Some("a".into());
-    cluster.no_watch.lock().unwrap().insert("a".into());
     push_all(&a.1, &cluster.link("a"), FAST).await.unwrap();
-    // b's follow list is at revision 1.
-    let first = WatchSave {
+    cluster.unsupported.lock().unwrap().insert("a".into());
+    let mut request = save_req(
+        Some(load_meta(&b.1).unwrap().generation),
+        Some(APPID2),
+        None,
+    );
+    request.watch = Some(WatchSave {
         base_revision: Some(0),
         enabled: true,
         channels: vec![WatchChannel::Configured {
             name: "SyntheticConfigured".into(),
         }],
-    };
-    assert!(matches!(
-        save_watch_after_forward(
-            b.1.clone(),
-            crate::notify::watch_sync::List::Private,
-            first.clone(),
-            "b".into()
-        )
-        .await,
-        Ok(true)
-    ));
-    // The credential part lands on the holder.
-    let request = save_req(
-        Some(load_meta(&b.1).unwrap().generation),
-        Some(APPID2),
-        None,
-    );
-    let outcome = save(
+    });
+    let before = [&a.1, &b.1].map(|store| {
+        store
+            .snapshot()
+            .unwrap()
+            .into_iter()
+            .map(|(name, document)| (name, (document.revision, document.value)))
+            .collect::<std::collections::BTreeMap<_, _>>()
+    });
+    let error = save(
         &b.1,
         &cluster.link("b"),
         &Holder::Peer("a".into()),
@@ -2505,28 +2547,18 @@ async fn a_partial_forward_whose_local_watch_save_fails_answers_outcome_unknown(
         NOW,
     )
     .await
-    .unwrap();
-    assert!(outcome.changed);
-    assert_eq!(appid(&a.1), APPID2);
-    // The local follow-list half fails: stale base 0, current 1.
-    let Err(error) = save_watch_after_forward(
-        b.1.clone(),
-        crate::notify::watch_sync::List::Private,
-        first,
-        "b".into(),
-    )
-    .await
-    else {
-        panic!("a stale base must fail");
-    };
-    let (status, body) = response_json(error.into_response()).await;
-    assert_eq!(status, 409);
-    assert_eq!(body["data"]["code"], "watch_conflict");
-    assert_eq!(body["data"]["current_revision"], 1);
-    assert_eq!(body["data"]["outcome"], "unknown");
-    assert_eq!(body["success"], false);
-    // The holder's commit stands.
-    assert_eq!(appid(&a.1), APPID2);
+    .unwrap_err();
+    assert_eq!(error, SaveError::ForwardRefused);
+    assert_eq!(error.forward_outcome(), "not_sent");
+    for (store, before) in [&a.1, &b.1].into_iter().zip(before) {
+        let after = store
+            .snapshot()
+            .unwrap()
+            .into_iter()
+            .map(|(name, document)| (name, (document.revision, document.value)))
+            .collect::<std::collections::BTreeMap<_, _>>();
+        assert_eq!(after, before);
+    }
 }
 
 /// Invalid shared state is now detected by the profile projection before

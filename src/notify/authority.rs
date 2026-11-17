@@ -115,10 +115,10 @@ pub fn latest_generation(digest: &ClusterDigest, local_generation: u64) -> u64 {
         .fold(local_generation, u64::max)
 }
 
-/// Unknown is a legacy peer; a known older generation is never eligible.
+/// A peer must report a current credential generation before it can send.
 pub fn credentials_current(node: &NodeSlot, latest: u64) -> bool {
     node.credentials_generation
-        .is_none_or(|generation| generation >= latest)
+        .is_some_and(|generation| generation >= latest)
 }
 
 /// The single openid writer (contract "Single writer" / "Writer edge
@@ -425,7 +425,7 @@ pub fn read_digest(cfg: &Config, now: u64) -> ClusterDigest {
                 openid_rebind: node.notify_openid_rebind,
                 bot_profile: node
                     .notify_bot_profile_sync_version
-                    .filter(|version| *version >= super::bot_profile::runtime_schema())
+                    .filter(|version| *version >= super::bot_profile::SUPPORTED_SCHEMA)
                     .and(node.notify_bot_profile.clone()),
                 bot_owner: node.notify_bot_owner.clone(),
             }
@@ -446,17 +446,41 @@ pub fn read_digest(cfg: &Config, now: u64) -> ClusterDigest {
         .filter(|peer| peer.node_id != cfg.cluster.node_id)
         .filter(|peer| {
             let slot = nodes.iter().find(|node| node.id == peer.node_id);
-            let named_holder = nodes.iter().filter(|node| node.fresh).any(|node|
-                node.bot_owner.as_ref().and_then(|view| view.selected.as_deref()) == Some(peer.node_id.as_str()));
-            let possible_holder = slot.is_none_or(|node|
-                node.notify_authority || node.gateway_held == Some(true)
-                || named_holder || (!holder_known && node.gateway_held.is_none()));
-            if !possible_holder { return false; }
+            let named_holder = nodes.iter().filter(|node| node.fresh).any(|node| {
+                node.bot_owner
+                    .as_ref()
+                    .and_then(|view| view.selected.as_deref())
+                    == Some(peer.node_id.as_str())
+            });
+            let possible_holder = slot.is_none_or(|node| {
+                node.notify_authority
+                    || node.gateway_held == Some(true)
+                    || named_holder
+                    || (!holder_known && node.gateway_held.is_none())
+            });
+            if !possible_holder {
+                return false;
+            }
             let direct = state.peer_qq.get(&peer.node_id);
-            if direct.is_some_and(|view| observed_now.saturating_duration_since(view.observed_at).as_secs() <= timeout
-                && (view.gateway_held == Some(false) || (view.gateway_held.is_none() && !view.authority))) { return false; }
-            !source_fenced(direct.map(|view| view.observed_at), started, observed_now, source_wait)
-        }).map(|peer| peer.node_id.clone()).min();
+            if direct.is_some_and(|view| {
+                observed_now
+                    .saturating_duration_since(view.observed_at)
+                    .as_secs()
+                    <= timeout
+                    && (view.gateway_held == Some(false)
+                        || (view.gateway_held.is_none() && !view.authority))
+            }) {
+                return false;
+            }
+            !source_fenced(
+                direct.map(|view| view.observed_at),
+                started,
+                observed_now,
+                source_wait,
+            )
+        })
+        .map(|peer| peer.node_id.clone())
+        .min();
     let live = state
         .nodes
         .values()
@@ -523,6 +547,7 @@ mod tests {
         let mut cfg = demoted_cluster("jp", now);
         cfg.cluster.notify_node = "ca".into();
         let profile = crate::notify::bot_profile::Status {
+            schema: Some(crate::notify::bot_profile::SCHEMA),
             revision: 5,
             writer: "jp".into(),
             send_revision: 5,
@@ -569,27 +594,6 @@ mod tests {
         );
         assert_eq!(result.selected.as_deref(), Some("jp"));
         assert_eq!(result.writer.as_deref(), Some("jp"));
-
-        // The retired build's exact known-field type remains bool. A new
-        // version field is ignored; reusing the old key with integer2 would
-        // make this decoder fail the whole heartbeat.
-        #[derive(serde::Deserialize)]
-        struct LegacyCapability {
-            #[serde(default)]
-            notify_bot_profile_sync: Option<bool>,
-            notify_credentials_generation: Option<u64>,
-        }
-        let wire = serde_json::to_value(
-            crate::cluster::cluster_state_read()
-                .nodes
-                .get("jp")
-                .unwrap(),
-        )
-        .unwrap();
-        assert!(wire.get("notify_bot_profile_sync").is_none());
-        let legacy: LegacyCapability = serde_json::from_value(wire).unwrap();
-        assert_eq!(legacy.notify_bot_profile_sync, None);
-        assert_eq!(legacy.notify_credentials_generation, Some(1));
     }
 
     #[test]
@@ -630,6 +634,7 @@ mod tests {
             stale: !fresh,
             fresh,
             notify_capable: true,
+            credentials_generation: Some(0),
             ..Default::default()
         }
     }
@@ -824,6 +829,7 @@ mod tests {
             snapshot.last_seen = Some(now);
             snapshot.health = ClusterHealth::healthy();
             snapshot.notify_capable = id == "jp";
+            snapshot.notify_credentials_generation = Some(0);
             snapshot.notify_gateway_held = Some(false);
             state.nodes.insert(id.into(), snapshot);
             if id != local {
@@ -1016,8 +1022,7 @@ mod tests {
     }
 
     #[test]
-    fn known_older_generations_cannot_block_the_current_delegate_but_legacy_peers_remain_eligible()
-    {
+    fn older_or_missing_generations_cannot_displace_the_current_delegate() {
         let mut senders = Vec::new();
         for local in ["a", "b", "c"] {
             let mut nodes = vec![node("a", true), node("b", true), node("c", true)];
@@ -1055,7 +1060,8 @@ mod tests {
         nodes[0].credentials_generation = Some(2);
         nodes[1].credentials_generation = None;
         let mut d = digest("c", nodes, Some("standby"));
-        assert_eq!(openid_writer(&d, false, true, 3), Some(("b".into(), false)));
+        assert_eq!(openid_writer(&d, false, true, 3), Some(("c".into(), true)));
+        assert!(!credentials_current(&d.nodes[1], 3));
         d.nodes[0].draining = true;
         assert_eq!(openid_writer(&d, false, true, 3), None);
         assert_eq!(
@@ -1071,5 +1077,4 @@ mod tests {
             Authority::None
         );
     }
-
 }

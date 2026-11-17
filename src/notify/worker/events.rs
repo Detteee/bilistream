@@ -1,8 +1,8 @@
 //! What a QQ event means for this worker: group rosters, the `@` path, the
 //! assistant's turn, and the admin's private chat.
 
-use super::*;
 use super::pipeline::{Purpose, Sampling};
+use super::*;
 use crate::notify::qq::rich_message::RichContent;
 
 /// Whether a line is a sticker for the transcript: an emoji-only message, or
@@ -411,6 +411,7 @@ impl Worker {
         )
         .with_operation(super::super::routing::is_query(&content))
         .with_name(observed_name.cloned())
+        .with_reply_to(quote.and_then(|quote| quote.ids.first().cloned()))
         .quoting(self.quoted(openid, quote))
         .with_rich(rich.map(|rich| rich.summary(200)));
         let entry = self
@@ -936,7 +937,20 @@ impl Worker {
         rich: Option<&Arc<RichContent>>,
         now: u64,
     ) {
+        let learning_binding = self
+            .roster
+            .assistant_target(group)
+            .and_then(|(local_id, _)| {
+                let binding = super::super::llm::memory_binding::snapshot(
+                    &self.store,
+                    super::super::llm::memory::Scope::Group(local_id),
+                    (0, 0, 0, 0),
+                )
+                .ok()?;
+                super::super::llm::learner::input::binding_key(&self.store, &binding)
+            });
         let mut book = self.participation.lock().unwrap_or_else(|p| p.into_inner());
+        book.bind_learning(group, learning_binding, now);
         if self.group_learning_enabled(group) {
             // A newly shared record/card/media source is not a follow-up to
             // an unrelated previous image. An unavailable quote already has
@@ -1194,7 +1208,8 @@ impl Worker {
         if self.cfg.llm.stickers && super::super::bot_profile::resources_allowed(&self.store) {
             let local_id = match scope {
                 super::super::llm::memory::Scope::Group(id) => Some(id),
-                super::super::llm::memory::Scope::Direct | super::super::llm::memory::Scope::Bilibili(_) => None,
+                super::super::llm::memory::Scope::Direct
+                | super::super::llm::memory::Scope::Bilibili(_) => None,
             };
             super::super::stickers::catalog_for(&self.store, local_id, query)
         } else {
@@ -1301,7 +1316,6 @@ impl Worker {
             pins: self.cfg.llm.pins.clone(),
             // Private chat builds no episodes; `run` also refuses to distil a
             // non-group scope, so this switch only saves the work.
-            episodic: false,
             sources: super::super::llm::knowledge::SourcePlan::of(&self.cfg.llm),
             // Private chat has no room transcript, and no judge behind it.
             transcript: super::super::llm::room::Transcript::default(),
@@ -1393,6 +1407,7 @@ impl Worker {
             )
             .with_operation(super::super::routing::is_query(&content))
             .with_name(observed_name.cloned())
+            .with_reply_to(quote.and_then(|quote| quote.ids.first().cloned()))
             .quoting(quoted)
             .with_rich(rich.map(|rich| rich.summary(200)));
             self.participation
@@ -1424,6 +1439,7 @@ impl Worker {
             )
             .with_operation(super::super::routing::is_query(&content))
             .with_name(observed_name.cloned())
+            .with_reply_to(quote.and_then(|quote| quote.ids.first().cloned()))
             .quoting(quoted)
             .with_rich(rich.map(|rich| rich.summary(200)));
             let entry = self
@@ -1460,6 +1476,7 @@ impl Worker {
             )
             .with_operation(super::super::routing::is_query(&content))
             .with_name(observed_name.cloned())
+            .with_reply_to(quote.and_then(|quote| quote.ids.first().cloned()))
             .quoting(quoted)
             .with_rich(rich.map(|rich| rich.summary(200)));
             self.participation
@@ -1533,6 +1550,7 @@ impl Worker {
         )
         .with_operation(super::super::routing::is_query(&content))
         .with_name(observed_name.cloned())
+        .with_reply_to(quote.and_then(|quote| quote.ids.first().cloned()))
         .quoting(quoted)
         .with_rich(rich.map(|rich| rich.summary(200)));
         let entry = self
@@ -1867,8 +1885,27 @@ impl Worker {
     ) {
         use super::pipeline::Reason;
         let next = match reason {
-            Reason::JudgeSoon | Reason::JudgeHourly => self.judge_calls.get(openid).and_then(|budget| budget.next_at(now, JUDGE_MIN_SECS, self.cfg.llm.decide.hourly_limit_enabled.then(|| self.cfg.llm.decide.hourly()))),
-            Reason::BudgetSoon | Reason::BudgetHourly => self.llm_tasks.lock().unwrap_or_else(|p| p.into_inner()).get(openid).and_then(|budget| budget.next_at(now, LLM_TASK_MIN_SECS, self.cfg.llm.reply_tasks_per_hour)),
+            Reason::JudgeSoon | Reason::JudgeHourly => {
+                self.judge_calls.get(openid).and_then(|budget| {
+                    budget.next_at(
+                        now,
+                        JUDGE_MIN_SECS,
+                        self.cfg
+                            .llm
+                            .decide
+                            .hourly_limit_enabled
+                            .then(|| self.cfg.llm.decide.hourly()),
+                    )
+                })
+            }
+            Reason::BudgetSoon | Reason::BudgetHourly => self
+                .llm_tasks
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(openid)
+                .and_then(|budget| {
+                    budget.next_at(now, LLM_TASK_MIN_SECS, self.cfg.llm.reply_tasks_per_hour)
+                }),
             _ => None,
         };
         self.participation
@@ -2545,7 +2582,6 @@ impl Worker {
                 extra_limit: self.cfg.llm.image_extra_hourly,
             }),
             pins: self.cfg.llm.pins.clone(),
-            episodic: self.cfg.llm.episodic,
             sources: super::super::llm::knowledge::SourcePlan::of(&self.cfg.llm),
             transcript: self.transcript_for(openid, msg_id, now),
             quote: self.quote_of(openid, msg_id),

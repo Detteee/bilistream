@@ -422,14 +422,11 @@ async fn require_storage_sync_capability(
     let store = handoff_membership_store().map_err(|_| "弹幕账号状态暂不可用".to_string())?;
     let (bot, _) = crate::danmaku_bot::account::load(&store)
         .map_err(|_| "弹幕账号状态暂不可用".to_string())?;
-    let (policy, _) = crate::danmaku_bot::policy::load(&store)
-        .map_err(|_| "弹幕助手设置暂不可用".to_string())?;
+    let (policy, _) =
+        crate::danmaku_bot::policy::load(&store).map_err(|_| "弹幕助手设置暂不可用".to_string())?;
     if (bot.login.is_some() || policy.enabled || policy.live_view)
         && body.get("danmaku_bot_version").and_then(|v| v.as_u64())
-            != Some(u64::from(
-                crate::danmaku_bot::protocol_version(&store)
-                    .map_err(|_| "弹幕助手格式暂不可用".to_string())?,
-            ))
+            != Some(u64::from(crate::danmaku_bot::PROTOCOL_VERSION))
     {
         return Err(format!("{} 需要升级后才能接管弹幕机器人账号", peer.node_id));
     }

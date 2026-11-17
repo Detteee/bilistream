@@ -43,7 +43,8 @@ fn authored_edits_rebind_utf8_blocks_and_reject_bound_text_changes() {
     assert!(original
         .rebind(body, &body.replace("昵称", "品种"), 2)
         .is_err());
-    let chunks = chunks(body, Some(&original)).unwrap();
+    let chunks =
+        super::super::retrieval::index(body, DocKind::Document, &[], Some(&original)).unwrap();
     assert_eq!(
         chunks
             .iter()
@@ -63,13 +64,16 @@ fn subject_headings_never_replace_a_bound_fact_as_the_first_indexed_chunk() {
     let body = "### 紡木こかげ\n- 小猪是昵称。\n\n### 资料\n";
     let text = "- 小猪是昵称。\n";
     let publication = publication(body, text);
-    let indexed = chunks(body, Some(&publication)).unwrap();
+    let indexed =
+        super::super::retrieval::index(body, DocKind::Document, &[], Some(&publication)).unwrap();
     assert_eq!(indexed.len(), 1);
     assert_eq!(indexed[0].text, text);
     assert_eq!(indexed[0].block_id.as_deref(), Some("block"));
     let authored = format!("{body}公开来源仍待核实。\n");
     let publication = publication.rebind(body, &authored, 2).unwrap();
-    let indexed = chunks(&authored, Some(&publication)).unwrap();
+    let indexed =
+        super::super::retrieval::index(&authored, DocKind::Document, &[], Some(&publication))
+            .unwrap();
     assert_eq!(indexed.len(), 2);
     assert!(indexed[1].text.contains("公开来源仍待核实"));
     assert!(indexed[1].block_id.is_none());

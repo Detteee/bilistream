@@ -38,9 +38,7 @@ impl Model {
                 if let Some(paused) = paused {
                     let _ = paused.await;
                 }
-                let result = state.result.lock().unwrap().clone().unwrap_or_else(|| json!({"changes":[{"kind":"episode","topic":"testgame","predicate":"discussion",
-                    "text":"观众在直播间讨论testgame赛季","context":"本次直播间讨论","evidence_ids":["e1"],
-                    "target":null,"member":null,"uncertain":false,"expires_days":7}],"public_claims":[],"search":null}));
+                let result = state.result.lock().unwrap().clone().unwrap_or_else(|| json!({"proposals":[{"kind":"fact","content":{"subject":"测试活动","statement":"周六开展","qualifiers":["观众讨论"],"retrieval_phrases":[]},"sources":[{"id":"m0","quote":"测试活动：周六开展"}],"replaces":null}],"lookup":null}));
                 Json(json!({"choices":[{"message":{"role":"assistant","content":result.to_string()},"finish_reason":"stop"}],
                     "usage":{"prompt_tokens":100,"completion_tokens":20,"total_tokens":120}}))
             }))
@@ -88,7 +86,10 @@ fn fixture(model: &Model, mode: AssistantMode) -> (TestStore, Context) {
     config.qq.app_id = "123456789".into();
     config.llm.enabled = true;
     config.llm.aliases = vec!["小助手".into()];
-    config.llm.model = "learning-test".into();
+    config.llm.reply_routes = vec![crate::notify::config::ModelRoute {
+        provider_id: "p1".into(),
+        model_id: "learning-test".into(),
+    }];
     config.llm.providers = vec![Provider {
         id: "p1".into(),
         models: vec![LlmModel {
@@ -159,15 +160,15 @@ fn set_mode(store: &Store, cfg: &crate::config::Config, mode: AssistantMode) {
 }
 
 async fn observe(room: &Arc<Mutex<Room>>, alive: &Arc<AtomicBool>) {
-    for index in 0..20 {
+    for index in 0..65 {
         let info = json!([
             [],
-            format!("小助手 testgame赛季讨论第{index}条"),
+            format!("测试活动：周六开展，消息{index}"),
             [222, "直播间观众"]
         ]);
         let mut event = crate::danmaku_bot::events::parse(42, &info, now()).unwrap();
         event.message_id = Some(format!("main-learning-{index}"));
-        if index == 19 {
+        if index == 64 {
             event.uid = Some(111);
             event.name = "主播".into();
             event.ambiguous_self = true;
@@ -202,8 +203,8 @@ async fn main_learn_observes_human_messages_and_runs_learning_http_without_chat(
         .scope(context.clone(), async {
             observe(&room, &alive).await;
             let (observed, memory) = progress(&room.lock().unwrap(), now());
-            assert_eq!(observed, json!({"messages":20,"replies":0,"judged":0}));
-            assert_eq!(memory["pending"], 20);
+            assert_eq!(observed, json!({"messages":65,"replies":0,"judged":0}));
+            assert_eq!(memory["pending"], 64);
             assert!(model.state.requests.lock().unwrap().is_empty());
             assert!(room.lock().unwrap().flight.is_none());
             assert!(room.lock().unwrap().pending.is_none());
@@ -216,18 +217,22 @@ async fn main_learn_observes_human_messages_and_runs_learning_http_without_chat(
             assert!(transcript
                 .said
                 .iter()
-                .any(|row| row.line.msg_id == "main-learning-19"
+                .any(|row| row.line.msg_id == "main-learning-64"
                     && matches!(row.line.speaker, llm::room::Speaker::Member(_))));
             let members = llm::memory::bilibili::view(&temporary.1, 42).unwrap();
             assert_eq!(members["members"][0]["display_name"], "直播间观众");
             maintenance(&room, &alive).await;
             settled(&room).await;
-            let batches = llm::learning::batches(&temporary.1, 10).unwrap();
-            assert_eq!(batches.len(), 1);
-            assert_eq!(batches[0].usage.model_attempts, 1);
-            assert_eq!(batches[0].usage.received, 20);
-            assert!(batches[0].usage.processed > 0);
-            assert_eq!(llm::learning::changes(&temporary.1, 10).unwrap().len(), 1);
+            let runs = llm::learner::storage::catalogue(&temporary.1, &Default::default()).unwrap();
+            assert_eq!(runs.items.len(), 1);
+            assert_eq!(runs.items[0].model_attempts, 1);
+            assert_eq!(runs.items[0].received, 64);
+            assert_eq!(runs.items[0].admitted, 64);
+            let items = llm::learned::catalogue(&temporary.1, &Default::default())
+                .unwrap()
+                .items;
+            assert_eq!(items.len(), 1);
+            assert_eq!(items[0].state, llm::learned::State::Pending);
             let (observed, memory) = progress(&room.lock().unwrap(), now());
             assert_eq!(observed["replies"], 0);
             assert_eq!(observed["judged"], 0);
@@ -267,8 +272,7 @@ async fn learning_publication_does_not_cancel_its_own_consolidation() {
     for empty in [true, false] {
         let model = Model::start().await;
         if empty {
-            *model.state.result.lock().unwrap() =
-                Some(json!({"changes":[],"public_claims":[],"search":null}));
+            *model.state.result.lock().unwrap() = Some(json!({"proposals":[],"lookup":null}));
         }
         let (temporary, context) = fixture(&model, AssistantMode::Learn);
         let (release, paused) = tokio::sync::oneshot::channel();
@@ -324,25 +328,25 @@ async fn learning_publication_does_not_cancel_its_own_consolidation() {
                 .await
                 .unwrap();
 
-                let batches = llm::learning::batches(&temporary.1, 10).unwrap();
-                assert_eq!(batches.len(), 1);
+                let runs =
+                    llm::learner::storage::catalogue(&temporary.1, &Default::default()).unwrap();
+                assert_eq!(runs.items.len(), 1);
                 assert!(
-                    batches[0].usage_complete,
+                    runs.items[0].finished_at.is_some(),
                     "{empty}: final accounting completed"
                 );
-                assert_eq!(batches[0].usage.model_attempts, 1);
-                let capture =
-                    llm::learning::debug::read(&temporary.1, &batches[0].draft.id).unwrap();
+                assert_eq!(runs.items[0].model_attempts, 1);
+                assert_eq!(runs.items[0].pending_ids.len(), usize::from(!empty));
                 assert_eq!(
-                    capture.outcome.as_deref(),
-                    Some(if empty { "zero" } else { "succeeded" })
-                );
-                assert_eq!(
-                    capture.counts.unwrap().accepted_proposals,
-                    Some(u32::from(!empty))
+                    runs.items[0].outcome,
+                    if empty {
+                        llm::learner::storage::Outcome::Empty
+                    } else {
+                        llm::learner::storage::Outcome::Proposed
+                    }
                 );
                 let (observed, memory) = progress(&room.lock().unwrap(), now());
-                assert_eq!(observed["messages"], 20);
+                assert_eq!(observed["messages"], 65);
                 assert_eq!(memory["pending"], 0);
                 assert_eq!(memory["outcome"], "ok");
                 assert_eq!(model.state.requests.lock().unwrap().len(), 1);
@@ -386,9 +390,9 @@ async fn completed_publication_between_resolution_and_suspend_preserves_learning
             assert!(room.lock().unwrap().consolidation.is_some());
             release_model.send(()).unwrap();
             settled(&room).await;
-            let batches = llm::learning::batches(&temporary.1, 10).unwrap();
-            assert_eq!(batches.len(), 1);
-            assert!(batches[0].usage_complete);
+            let runs = llm::learner::storage::catalogue(&temporary.1, &Default::default()).unwrap();
+            assert_eq!(runs.items.len(), 1);
+            assert!(runs.items[0].finished_at.is_some());
             assert_eq!(model.state.requests.lock().unwrap().len(), 1);
             assert_eq!(progress(&room.lock().unwrap(), now()).1["pending"], 0);
         })
@@ -462,10 +466,7 @@ async fn pending_learning_publication_does_not_hide_revocation() {
                 maintenance(&room, &alive).await;
                 assert!(room.lock().unwrap().consolidation.is_none(), "{change}");
                 assert!(
-                    room.lock()
-                        .unwrap()
-                        .consolidation_current
-                        .is_none(),
+                    room.lock().unwrap().consolidation_current.is_none(),
                     "{change}"
                 );
                 drop(transaction);
@@ -484,7 +485,10 @@ async fn pending_learning_publication_does_not_hide_revocation() {
                 .await
                 .unwrap();
                 assert!(
-                    llm::learning::changes(&temporary.1, 10).unwrap().is_empty(),
+                    llm::learned::catalogue(&temporary.1, &Default::default())
+                        .unwrap()
+                        .items
+                        .is_empty(),
                     "{change}"
                 );
                 assert_eq!(room.lock().unwrap().book.consolidating(), 0, "{change}");
@@ -556,7 +560,10 @@ async fn main_learning_mode_account_and_holder_changes_discard_late_model_result
                 release.send(()).unwrap();
                 settled(&room).await;
                 assert!(
-                    llm::learning::changes(&temporary.1, 10).unwrap().is_empty(),
+                    llm::learned::catalogue(&temporary.1, &Default::default())
+                        .unwrap()
+                        .items
+                        .is_empty(),
                     "{change}"
                 );
                 assert_eq!(room.lock().unwrap().book.consolidating(), 0);

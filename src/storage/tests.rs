@@ -304,7 +304,11 @@ fn restore_old_cluster_backup_into_running_empty_store_is_immediately_safe() {
         source_store.write("config.json", config.clone()).unwrap();
         // Model a backup produced before portable exports sanitized cluster
         // settings. Using today's export_backup would hide the import defect.
-        let bytes = serde_json::to_vec(&source_store.snapshot().unwrap()).unwrap();
+        let records = HashMap::from([(
+            "config.json".to_string(),
+            source_store.read("config.json").unwrap().unwrap(),
+        )]);
+        let bytes = serde_json::to_vec(&records).unwrap();
         let backup = crypto::export("synthetic-password", &bytes).unwrap();
         let destination = Directory::new();
         let store = destination.open().unwrap();
@@ -540,10 +544,13 @@ fn bili_domain_records_are_encrypted_and_survive_reopen() {
     }
     let db = Connection::open(store.data_dir().join("bilistream.db")).unwrap();
     for name in names {
-        let (encrypted, payload): (bool, Vec<u8>) = db.query_row(
-            "SELECT encrypted,payload FROM documents WHERE name=?1", [name],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        ).unwrap();
+        let (encrypted, payload): (bool, Vec<u8>) = db
+            .query_row(
+                "SELECT encrypted,payload FROM documents WHERE name=?1",
+                [name],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
         assert!(encrypted);
         let marker = b"synthetic-bili-private-meaning";
         assert!(!payload.windows(marker.len()).any(|bytes| bytes == marker));

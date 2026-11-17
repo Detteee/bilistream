@@ -16,7 +16,7 @@ export async function checkMediaSettings({ base, context, command, evaluate, wai
     const response = await fetch(`${base}${path}`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
     assert.ok(response.ok, `mock fixture update ${path}`);
   };
-  const roleFields = ['model_provider', 'model', 'vision_provider', 'vision_model', 'reply_routes', 'planner_routes'];
+  const roleFields = ['vision_provider', 'vision_model', 'reply_routes'];
   const original = await settings();
   const evidence = [];
   try {
@@ -32,8 +32,8 @@ export async function checkMediaSettings({ base, context, command, evaluate, wai
       ] });
     const seeded = await settings();
     await put('/api/notify', { expected_revision: seeded.revision, config: { llm: {
-      model_provider: 'p1', model: 'media-text', vision_provider: 'media-vision', vision_model: 'media-image',
-      reply_routes: null, planner_routes: [],
+      vision_provider: 'media-vision', vision_model: 'media-image',
+      reply_routes: [{ provider_id: 'p1', model_id: 'media-text' }],
     } } });
     await command('browsingContext.reload', { context, wait: 'complete' });
     await waitFor("document.documentElement.classList.contains('app-ready')");
@@ -125,7 +125,7 @@ export async function checkMediaSettings({ base, context, command, evaluate, wai
     await put('/api/notify/llm/providers', { expected_revision: current.revision, expected_secret_revision: current.secret_revision, providers: original.llm.providers });
     const restored = await settings();
     await put('/api/notify', { expected_revision: restored.revision, config: { llm: Object.fromEntries(roleFields.map(field => [field,
-      original.config.llm[field] ?? (field === 'reply_routes' ? null : field === 'planner_routes' ? [] : '')])) } });
+      original.config.llm[field] ?? (field === 'reply_routes' ? [] : '')])) } });
     await fetch(`${base}/mock/notify-mode?mode=ok`);
   }
 }

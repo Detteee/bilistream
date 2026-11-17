@@ -27,6 +27,7 @@ impl Identity {
 
     fn of(snapshot: &store::SettingsSnapshot) -> Self {
         let meta = &snapshot.bot_profile;
+        let [config, membership, local_membership] = snapshot.authority_revisions();
         Self {
             send_revision: meta.as_ref().map_or(0, |meta| meta.send_revision),
             generation: snapshot.credentials.generation,
@@ -34,9 +35,9 @@ impl Identity {
                 revision: snapshot.openid.revision,
                 writer: snapshot.openid.writer.clone(),
             },
-            config: snapshot.stamp[9],
-            membership: snapshot.stamp[10],
-            local_membership: snapshot.stamp[11],
+            config,
+            membership,
+            local_membership,
         }
     }
 }
@@ -218,7 +219,7 @@ impl Permit {
             profile.revision = meta.stamp.revision;
             profile.writer = meta.stamp.writer.clone();
             profile.schema =
-                (meta.schema > crate::notify::bot_profile::SCHEMA).then_some(meta.schema);
+                Some(meta.schema);
             profile.profile_current = crate::notify::bot_profile::supported_schema(meta.schema)
                 && meta.credentials_generation == current.generation
                 && meta.binding == current.binding

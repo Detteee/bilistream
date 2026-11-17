@@ -8,10 +8,10 @@
 
 use std::collections::{HashMap, VecDeque};
 
+use super::pipeline::{Purpose, Sampling};
 pub(crate) use crate::notify::bot_control::MUTE_SECS;
 use crate::notify::config::Talk;
 use crate::notify::llm::decide::Hints;
-use super::pipeline::{Purpose, Sampling};
 use crate::notify::llm::memory::{
     ConsolidationCounts, ConsolidationWindow, CONSOLIDATION_COOLDOWN_SECS,
 };
@@ -26,9 +26,6 @@ pub(crate) const ATTENTION_HALF_LIFE_SECS: f32 = 240.0;
 pub(crate) const FATIGUE_HALF_LIFE_SECS: f32 = 300.0;
 const HEARD_WINDOW_SECS: u64 = 600;
 const HEARD_CAP: usize = 600;
-const CONSOLIDATION_LINES: u64 = 20;
-const CONSOLIDATION_IDLE_LINES: u64 = 6;
-const CONSOLIDATION_IDLE_SECS: u64 = 600;
 /// How many recent decisions the panel can see.
 pub(crate) const DECISION_RING: usize = 20;
 /// Default TTL for post-bot force-Jev arm (seconds). Aligns peer immersive/GCP.
@@ -171,8 +168,10 @@ impl Gate {
 }
 
 pub(crate) fn draw_sample() -> f32 {
-    let mut bytes = [0u8;4];
-    if getrandom::fill(&mut bytes).is_err() { return 1.0; }
+    let mut bytes = [0u8; 4];
+    if getrandom::fill(&mut bytes).is_err() {
+        return 1.0;
+    }
     (u32::from_le_bytes(bytes) >> 8) as f32 / 16_777_216.0
 }
 
@@ -364,10 +363,7 @@ fn new_trace_id() -> String {
 }
 
 fn addressed_skip(trigger: Option<Trigger>) -> bool {
-    matches!(
-        trigger,
-        Some(Trigger::Mention) | Some(Trigger::ReplyToBot)
-    )
+    matches!(trigger, Some(Trigger::Mention) | Some(Trigger::ReplyToBot))
 }
 
 fn infer_process(
@@ -426,7 +422,10 @@ fn infer_process(
             } else {
                 PathStatus::Passed
             };
-            PathStep { stage: step, status }
+            PathStep {
+                stage: step,
+                status,
+            }
         })
         .collect();
     (stage, activity, path)
@@ -549,7 +548,6 @@ struct ConsolidationClock {
     seen: u64,
     processed: u64,
     last_member_at: u64,
-    cursor: Option<String>,
     inflight: bool,
     attempted_at: u64,
     next_at: u64,
@@ -680,6 +678,8 @@ pub(crate) struct GroupState {
     heard: VecDeque<u64>,
     identities: Identities,
     consolidation: ConsolidationClock,
+    learning_input: crate::notify::llm::learner::input::Buffer,
+    learning_binding: Option<String>,
     metrics: GroupMetrics,
     /// After a successful outbound, the next Hard-pass inbound must Jev.
     post_bot_next: bool,
@@ -706,6 +706,8 @@ impl GroupState {
             heard: VecDeque::new(),
             identities: Identities::default(),
             consolidation: ConsolidationClock::default(),
+            learning_input: Default::default(),
+            learning_binding: None,
             metrics: GroupMetrics::default(),
             post_bot_next: false,
             post_bot_armed_at: 0,
@@ -733,7 +735,9 @@ impl ParticipationBook {
     /// speaker identities and conversation arms remain local to this process.
     /// Bounded heard timestamps preserve the sampling density after takeover.
     pub(crate) fn control(&self, group: &str, now: u64) -> crate::notify::bot_control::Social {
-        let Some(state) = self.groups.get(group) else { return Default::default() };
+        let Some(state) = self.groups.get(group) else {
+            return Default::default();
+        };
         let mut attention = state.attention;
         attention.decay(now);
         crate::notify::bot_control::Social {
@@ -939,6 +943,7 @@ impl ParticipationBook {
         // mute counts normally.
         let already_muted = muted_until(state, now).is_some();
         state.identities.record(&line, author);
+        state.learning_input.push(line.clone(), now);
         let inserted = state.log.push(line);
         state
             .identities
@@ -1013,7 +1018,9 @@ impl ParticipationBook {
             .groups
             .entry(group.to_string())
             .or_insert_with(|| GroupState::new(now));
-        state.log.push(LogLine::notice(now, text, msg_id));
+        let line = LogLine::notice(now, text, msg_id);
+        state.learning_input.push(line.clone(), now);
+        state.log.push(line);
         arm_post_bot(state, now);
     }
 
@@ -1025,6 +1032,7 @@ impl ParticipationBook {
             .entry(group.to_string())
             .or_insert_with(|| GroupState::new(now));
         state.attention.decay(now);
+        state.learning_input.push(line.clone(), now);
         state.log.push(line);
     }
 
@@ -1044,9 +1052,13 @@ impl ParticipationBook {
         }
         expire_post_bot(state, now, ttl);
         expire_continuation(state, now, ttl);
-        let Some(line) = state.log.last() else { return Plan::Ignore(Ignore::Disabled) };
+        let Some(line) = state.log.last() else {
+            return Plan::Ignore(Ignore::Disabled);
+        };
         if signal.addressed() {
-            let Some(trigger) = signal.trigger() else { return Plan::Ignore(Ignore::Disabled) };
+            let Some(trigger) = signal.trigger() else {
+                return Plan::Ignore(Ignore::Disabled);
+            };
             clear_post_bot(state);
             return Plan::Answer(Answer {
                 trigger,
@@ -1135,8 +1147,15 @@ impl ParticipationBook {
             return Err(Ignore::Muted(until));
         }
         if purpose == Purpose::Interjection {
-            let Some(saved) = sampling else { return Err(Ignore::Sampled(0.0)) };
-            let current = sample(saved.informative, recent(&state.heard, now, HEARD_WINDOW_SECS) * 6, state.attention.fatigue, talk);
+            let Some(saved) = sampling else {
+                return Err(Ignore::Sampled(0.0));
+            };
+            let current = sample(
+                saved.informative,
+                recent(&state.heard, now, HEARD_WINDOW_SECS) * 6,
+                state.attention.fatigue,
+                talk,
+            );
             let p = saved.probability.min(current);
             if !saved.roll.is_finite() || saved.roll >= p {
                 return Err(Ignore::Sampled(p));
@@ -1150,8 +1169,17 @@ impl ParticipationBook {
 
     /// A semantic no/third-party answer ends only the anchored person's exchange.
     /// Failed judges never call this method, so their original TTL remains intact.
-    pub(crate) fn judged_recipient(&mut self, group: &str, msg_id: &str, judged_at: u64, speak: bool, purpose: Purpose) {
-        let Some(state) = self.groups.get_mut(group) else { return };
+    pub(crate) fn judged_recipient(
+        &mut self,
+        group: &str,
+        msg_id: &str,
+        judged_at: u64,
+        speak: bool,
+        purpose: Purpose,
+    ) {
+        let Some(state) = self.groups.get_mut(group) else {
+            return;
+        };
         if (!speak || purpose != Purpose::Conversation)
             && state
                 .continuation
@@ -1167,8 +1195,26 @@ impl ParticipationBook {
     /// judge's transcript contains the same line its own prompt produced.
     #[cfg(test)]
     pub(crate) fn note_sent(&mut self, group: &str, now: u64, trigger: Trigger, text: &str) {
-        let source = self.groups.get(group).and_then(|state| state.log.lines().filter(|line| matches!(line.speaker, Speaker::Member(_))).last()).map(|line| line.msg_id.clone()).unwrap_or_default();
-        self.record_reply(group, now, trigger, Purpose::for_trigger(trigger), &source, text);
+        let source = self
+            .groups
+            .get(group)
+            .and_then(|state| {
+                state
+                    .log
+                    .lines()
+                    .filter(|line| matches!(line.speaker, Speaker::Member(_)))
+                    .last()
+            })
+            .map(|line| line.msg_id.clone())
+            .unwrap_or_default();
+        self.record_reply(
+            group,
+            now,
+            trigger,
+            Purpose::for_trigger(trigger),
+            &source,
+            text,
+        );
     }
 
     pub(crate) fn record_reply(
@@ -1180,28 +1226,46 @@ impl ParticipationBook {
         source_msg: &str,
         text: &str,
     ) {
-        let msg_id = format!("bot:{now}:{}", self.groups.get(group).map_or(0, |state| state.log.len()));
-        self.observe_reply(group, now, trigger, purpose, source_msg, text, &msg_id, true);
+        let msg_id = format!(
+            "bot:{now}:{}",
+            self.groups.get(group).map_or(0, |state| state.log.len())
+        );
+        self.observe_reply(
+            group, now, trigger, purpose, source_msg, text, &msg_id, true,
+        );
     }
 
     /// Bili records the exact observed fragment ID. Only the first fragment
     /// applies the social cost of its logical reply.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn observe_reply(
-        &mut self, group: &str, now: u64, trigger: Trigger, purpose: Purpose,
-        source_msg: &str, text: &str, msg_id: &str, charge: bool,
+        &mut self,
+        group: &str,
+        now: u64,
+        trigger: Trigger,
+        purpose: Purpose,
+        source_msg: &str,
+        text: &str,
+        msg_id: &str,
+        charge: bool,
     ) {
         let state = self
             .groups
             .entry(group.to_string())
             .or_insert_with(|| GroupState::new(now));
         state.attention.decay(now);
-        if charge { state.attention.pay(); }
+        if charge {
+            state.attention.pay();
+        }
         // A synthetic id keeps this line from ever being merged into a member
         // line that happened to share a message id.
-        state.log.push(LogLine::bot(now, text, msg_id));
+        let line = LogLine::bot(now, text, msg_id);
+        state.learning_input.push(line.clone(), now);
+        state.log.push(line);
         state.last_reply_at = Some(now);
-        if !charge { return; }
+        if !charge {
+            return;
+        }
         if purpose == Purpose::Interjection {
             state.unasked_streak = state.unasked_streak.saturating_add(1);
         } else {
@@ -1431,8 +1495,7 @@ impl ParticipationBook {
             row.outcome = outcome;
             row.post_bot_next |= post_bot_next;
             row.inflight_followup |= inflight_followup;
-            let (stage, activity, path) =
-                infer_process(row.outcome, row.trigger, row.judged);
+            let (stage, activity, path) = infer_process(row.outcome, row.trigger, row.judged);
             match row.process.as_mut() {
                 Some(process) => {
                     let stage_changed = process.stage != stage;
@@ -1643,10 +1706,7 @@ impl ParticipationBook {
                     } else {
                         state.consolidation.status.outcome
                     },
-                    pending: state
-                        .consolidation
-                        .seen
-                        .saturating_sub(state.consolidation.processed),
+                    pending: state.learning_input.pending() as u64,
                     ..state.consolidation.status.clone()
                 },
             })
@@ -1662,6 +1722,33 @@ impl ParticipationBook {
             .count()
     }
 
+    pub(crate) fn retain_learning(&mut self, mut allowed: impl FnMut(&str) -> bool) {
+        for (group, state) in &mut self.groups {
+            if !allowed(group) {
+                state.learning_input = Default::default();
+                state.learning_binding = Some(String::new());
+                state.consolidation = Default::default();
+            }
+        }
+    }
+
+    pub(crate) fn bind_learning(&mut self, group: &str, binding: Option<String>, now: u64) {
+        let state = self
+            .groups
+            .entry(group.to_owned())
+            .or_insert_with(|| GroupState::new(now));
+        let binding = binding.unwrap_or_default();
+        if state
+            .learning_binding
+            .as_ref()
+            .is_some_and(|old| old != &binding)
+        {
+            state.learning_input = Default::default();
+            state.consolidation = Default::default();
+        }
+        state.learning_binding = Some(binding);
+    }
+
     pub(crate) fn take_consolidation(
         &mut self,
         group: &str,
@@ -1669,31 +1756,10 @@ impl ParticipationBook {
     ) -> Option<ConsolidationWindow> {
         let state = self.groups.get_mut(group)?;
         let clock = &state.consolidation;
-        let pending = clock.seen.saturating_sub(clock.processed);
-        if clock.inflight
-            || now < clock.next_at
-            || !(pending >= CONSOLIDATION_LINES
-                || (pending >= CONSOLIDATION_IDLE_LINES
-                    && now.saturating_sub(clock.last_member_at) >= CONSOLIDATION_IDLE_SECS))
-        {
+        if clock.inflight || now < clock.next_at {
             return None;
         }
-        let lines: Vec<_> = state.log.lines().cloned().collect();
-        let start = clock
-            .cursor
-            .as_ref()
-            .and_then(|id| lines.iter().position(|line| &line.msg_id == id))
-            .map_or(0, |index| index + 1);
-        let log: Vec<_> = lines.into_iter().skip(start).collect();
-        if log
-            .iter()
-            .filter(|line| matches!(line.speaker, Speaker::Member(_)))
-            .count()
-            < CONSOLIDATION_IDLE_LINES as usize
-        {
-            return None;
-        }
-        let cursor = log.last()?.msg_id.clone();
+        let log = state.learning_input.seal(now)?;
         let speakers = state.identities.eligible(&log);
         state.consolidation.inflight = true;
         state.consolidation.attempted_at = now;
@@ -1702,8 +1768,11 @@ impl ParticipationBook {
             log,
             speakers,
             captured: state.consolidation.seen,
-            received: pending,
-            cursor,
+            received: state.learning_input.pending() as u64 + state.learning_input.dropped,
+            dropped: state.learning_input.dropped,
+            input_binding: state.learning_binding.clone(),
+            consumed: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            admitted: Default::default(),
         })
     }
 
@@ -1717,9 +1786,28 @@ impl ParticipationBook {
         let Some(state) = self.groups.get_mut(group) else {
             return;
         };
+        let consume = result.is_ok() || window.consumed.load(std::sync::atomic::Ordering::Acquire);
         let clock = &mut state.consolidation;
-        if !clock.inflight || clock.attempted_at != window.now {
+        if !clock.inflight
+            || clock.attempted_at != window.now
+            || state.learning_binding != window.input_binding
+        {
             return;
+        }
+        if consume {
+            let admitted = window
+                .admitted
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            let selected: Vec<_> = window
+                .log
+                .iter()
+                .filter(|line| admitted.contains(&line.msg_id))
+                .cloned()
+                .collect();
+            state.learning_input.consume(&selected);
+            state.learning_input.dropped =
+                state.learning_input.dropped.saturating_sub(window.dropped);
         }
         clock.inflight = false;
         clock.next_at = now.saturating_add(CONSOLIDATION_COOLDOWN_SECS);
@@ -1727,7 +1815,6 @@ impl ParticipationBook {
         match result {
             Ok(counts) => {
                 clock.processed = window.captured;
-                clock.cursor = Some(window.cursor.clone());
                 clock.status.outcome = Some("ok");
                 clock.status.counts = counts;
             }
@@ -1759,19 +1846,6 @@ impl ParticipationBook {
             Some(state) => state.log.transcript(skip_msg_id, now, budget),
             None => Transcript::default(),
         }
-    }
-
-    pub(crate) fn learning_lines(&self, group: &str, ids: &[String]) -> Vec<LogLine> {
-        let Some(state) = self.groups.get(group) else {
-            return Vec::new();
-        };
-        state
-            .log
-            .lines()
-            .filter(|line| line.learnable() && ids.iter().take(8).any(|id| id == &line.msg_id))
-            .take(8)
-            .cloned()
-            .collect()
     }
 
     /// What the line `msg_id` quoted, if it is still in the transcript.
@@ -1832,9 +1906,19 @@ fn expire_post_bot(state: &mut GroupState, now: u64, ttl: u64) -> bool {
 }
 
 fn same_continuing_person(state: &GroupState, msg_id: &str) -> bool {
-    let Some(anchor) = &state.continuation else { return false };
-    let source = state.identities.0.get(&anchor.source_msg).and_then(|identity| identity.openid.as_deref());
-    let current = state.identities.0.get(msg_id).and_then(|identity| identity.openid.as_deref());
+    let Some(anchor) = &state.continuation else {
+        return false;
+    };
+    let source = state
+        .identities
+        .0
+        .get(&anchor.source_msg)
+        .and_then(|identity| identity.openid.as_deref());
+    let current = state
+        .identities
+        .0
+        .get(msg_id)
+        .and_then(|identity| identity.openid.as_deref());
     source.is_some() && source == current
 }
 
@@ -1845,9 +1929,18 @@ fn continue_ready(state: &GroupState, line: &LogLine) -> bool {
 }
 
 fn expire_continuation(state: &mut GroupState, now: u64, ttl: u64) {
-    if state.continuation.as_ref().is_some_and(|anchor| now.saturating_sub(anchor.replied_at) > ttl
-        || !state.log.lines().any(|line| line.msg_id == anchor.source_msg)
-        || state.identities.0.get(&anchor.source_msg).is_none_or(|identity| identity.openid.is_none())) {
+    if state.continuation.as_ref().is_some_and(|anchor| {
+        now.saturating_sub(anchor.replied_at) > ttl
+            || !state
+                .log
+                .lines()
+                .any(|line| line.msg_id == anchor.source_msg)
+            || state
+                .identities
+                .0
+                .get(&anchor.source_msg)
+                .is_none_or(|identity| identity.openid.is_none())
+    }) {
         state.continuation = None;
     }
 }

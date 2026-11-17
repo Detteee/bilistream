@@ -50,7 +50,7 @@ pub(crate) fn reply_context(previous: Option<&UsageContext>, scope: Scope) -> Us
 }
 
 pub(crate) fn bind(context: &mut UsageContext, binding: Option<&MemoryBinding>) {
-    context.memory_domain_ref = binding.map(|binding| super::learning::hash_json(&binding.domain));
+    context.memory_domain_ref = binding.map(|binding| crate::notify::assistant_operations::hash_json(&binding.domain));
     context.binding_generation = binding.map(|binding| binding.link_generation);
 }
 

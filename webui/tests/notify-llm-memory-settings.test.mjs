@@ -12,10 +12,6 @@ test('memory knobs defaults and clamp', () => {
   assert.equal(knobs.room_chars, 2400);
   assert.equal(knobs.window_summary, undefined);
   assert.equal(knobs.extract, undefined);
-  assert.equal(knobs.importance_default, 3);
-  assert.equal(knobs.fresh_half_days, 14);
-  assert.equal(knobs.episodes_per_group, 40);
-  assert.equal(knobs.episodes_total, 200);
   assert.deepEqual(LLM_MEMORY_DEFAULTS.short_turns, 6);
 
   const clamped = normalizeMemoryKnobs({
@@ -32,10 +28,6 @@ test('memory knobs defaults and clamp', () => {
   assert.equal(clamped.short_turns, 24);
   assert.equal(clamped.short_chars, 512);
   assert.equal(clamped.idle_secs, 60);
-  assert.equal(clamped.importance_default, 5);
-  assert.equal(clamped.fresh_half_days, 1);
-  assert.equal(clamped.episodes_per_group, 200);
-  assert.equal(clamped.episodes_total, 1);
   assert.equal(clamped.window_summary, undefined);
   assert.equal(clamped.extract, undefined);
 });
@@ -64,10 +56,6 @@ test('llmPatch includes memory only when provided; matches sanitized saved', () 
     },
   });
   assert.equal(withMem.memory.short_turns, 10);
-  assert.equal(withMem.memory.importance_default, 4);
-  assert.equal(withMem.memory.fresh_half_days, 7);
-  assert.equal(withMem.memory.episodes_per_group, 25);
-  assert.equal(withMem.memory.episodes_total, 120);
 
   assert.equal(
     llmPatchMatches(withMem, {
@@ -94,53 +82,10 @@ test('llmPatch includes memory only when provided; matches sanitized saved', () 
   );
 });
 
-test('episode importance/decay fields are sent in memory patch (not fallback-only)', () => {
-  // Simulates readMemoryKnobsForm() output: every episode field present from DOM.
-  const form = {
-    short_turns: '6',
-    short_chars: '4096',
-    idle_secs: '1800',
-    importance_default: '2',
-    fresh_half_days: '21',
-    episodes_per_group: '30',
-    episodes_total: '150',
-    window_summary: { enabled: false, summary_provider_id: '' },
-    extract: { enabled: false, every_k: '10', max_facts: '3' },
-  };
-  // Fallback has different episode values — patch must prefer form.
-  const fallback = normalizeMemoryKnobs({
-    importance_default: 5,
-    fresh_half_days: 3,
-    episodes_per_group: 40,
-    episodes_total: 200,
-  });
-  const patch = llmPatch({
-    enabled: true,
-    switches: {},
-    model: '',
-    pins: [],
-    aliases: [],
-    memory: form,
-    memoryFallback: fallback,
-  });
-  assert.equal(patch.memory.importance_default, 2);
-  assert.equal(patch.memory.fresh_half_days, 21);
-  assert.equal(patch.memory.episodes_per_group, 30);
-  assert.equal(patch.memory.episodes_total, 150);
-  assert.notEqual(patch.memory.importance_default, fallback.importance_default);
-});
-
-test('memory HTML exposes importance/decay and episode caps', async () => {
-  const { readFile } = await import('node:fs/promises');
-  const html = await readFile(new URL('../src/index.html', import.meta.url), 'utf8');
-  for (const id of [
-    'notify-llm-memory-importance',
-    'notify-llm-memory-fresh-half-days',
-    'notify-llm-memory-episodes-per-group',
-    'notify-llm-memory-episodes-total',
-  ]) {
-    assert.match(html, new RegExp(`id="${id}"`));
-  }
-  assert.match(html, /默认重要度/);
-  assert.match(html, /新鲜度减半/);
+test('automatic episode controls are absent from settings and outgoing context patch', async () => {
+  const {readFile}=await import('node:fs/promises');
+  const html=await readFile(new URL('../src/index.html',import.meta.url),'utf8');
+  assert.doesNotMatch(html,/id="notify-(?:llm-memory-(?:importance|fresh-half-days|episodes-per-group|episodes-total)|bili-episodic)"/);
+  const patch=llmPatch({memory:{short_turns:6,episodes_total:200,importance_default:5}});
+  assert.equal('episodic' in patch,false);assert.equal('episodes_total' in patch.memory,false);assert.equal('importance_default' in patch.memory,false);
 });

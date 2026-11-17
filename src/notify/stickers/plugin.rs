@@ -4,7 +4,8 @@ use serde::{Deserialize, Serialize};
 
 use super::*;
 use crate::notify::assistant_plugins::{self as plugins, PluginRecord};
-use crate::notify::llm::{knowledge, learning};
+use crate::notify::llm::knowledge;
+use crate::notify::assistant_operations as operations;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -43,7 +44,7 @@ impl ImportIdentity {
 #[serde(deny_unknown_fields)]
 pub(crate) struct Membership {
     pub identity: ImportIdentity,
-    pub operation: learning::OperationKey,
+    pub operation: operations::OperationKey,
     pub request_digest: String,
     pub artwork_generation: u64,
     pub ready: bool,
@@ -67,7 +68,7 @@ impl Membership {
 
 pub(crate) struct ImportRequest {
     pub identity: ImportIdentity,
-    pub operation: learning::OperationKey,
+    pub operation: operations::OperationKey,
     pub request_digest: String,
     pub artwork_generation: u64,
     pub expected_gallery_revision: u64,
@@ -160,14 +161,14 @@ fn hash_valid(value: &str) -> bool {
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
-fn operation_id(operation: &learning::OperationKey) -> String {
-    format!("plugin_{}", learning::hash_json(operation))
+fn operation_id(operation: &operations::OperationKey) -> String {
+    format!("plugin_{}", operations::hash_json(operation))
 }
 
-fn receipt_matches(receipt: &learning::OperationReceipt, owner: &Membership) -> bool {
+fn receipt_matches(receipt: &operations::OperationReceipt, owner: &Membership) -> bool {
     receipt.operation_kind == "plugin_write"
         && receipt.request_digest == owner.request_digest
-        && matches!(&receipt.result, learning::OperationResult::PluginChanged { plugin_id, import: Some(import), .. }
+        && matches!(&receipt.result, operations::OperationResult::PluginChanged { plugin_id, import: Some(import), .. }
             if plugin_id == &owner.identity.plugin_id && import.identity == owner.identity
                 && import.artwork_generation == owner.artwork_generation)
 }
@@ -216,7 +217,7 @@ pub(crate) fn visible(store: &Store, item: &Item) -> bool {
 
 pub(crate) fn status(
     store: &Store,
-    operation: &learning::OperationKey,
+    operation: &operations::OperationKey,
 ) -> Result<Option<Item>, Error> {
     let id = operation_id(operation);
     Ok(library(store)?.items.into_iter().find(|item| {
@@ -230,18 +231,17 @@ pub(crate) fn status(
 
 pub(crate) fn cancel_staged(
     store: &Store,
-    operation: &learning::OperationKey,
+    operation: &operations::OperationKey,
     expected_gallery_revision: u64,
     current: &dyn Fn() -> bool,
 ) -> Result<(), Error> {
     let _mutation = MUTATION.lock().unwrap_or_else(|error| error.into_inner());
     let _publication = knowledge::replication::publication(store)?;
     if !current()
-        || !learning::lifecycle_state(store)
-            .is_ok_and(|state| state.is_some_and(|state| state.operation_epoch == operation.epoch))
+        || !knowledge::open(store).is_ok_and(|conn| crate::notify::assistant_operations::epoch_in(&conn).is_ok_and(|epoch| epoch == operation.epoch))
         || !matches!(
-            learning::operation_receipt(store, operation),
-            Err(learning::Error::NotFound)
+            operations::operation_receipt(store, operation),
+            Err(crate::notify::assistant_error::Error::NotFound)
         )
     {
         return Err(Error::RevisionConflict);
@@ -352,7 +352,7 @@ pub(crate) fn stage(
 
 pub(crate) fn promote(
     store: &Store,
-    operation: &learning::OperationKey,
+    operation: &operations::OperationKey,
     current: &dyn Fn() -> bool,
 ) -> Result<Item, Error> {
     let _mutation = MUTATION.lock().unwrap_or_else(|error| error.into_inner());
@@ -376,7 +376,7 @@ pub(crate) fn promote(
         return Ok(item.clone());
     }
     let receipt =
-        learning::operation_receipt(store, operation).map_err(|_| Error::RevisionConflict)?;
+        operations::operation_receipt(store, operation).map_err(|_| Error::RevisionConflict)?;
     if !receipt_matches(&receipt, owner)
         || !plugins::plugin_current(
             store,
@@ -498,7 +498,7 @@ pub(crate) fn reacquire(
     {
         return Err(Error::RevisionConflict);
     }
-    let receipt = learning::operation_receipt(store, &request.operation)
+    let receipt = operations::operation_receipt(store, &request.operation)
         .map_err(|_| Error::RevisionConflict)?;
     if !receipt_matches(&receipt, &owner) {
         return Err(Error::RevisionConflict);

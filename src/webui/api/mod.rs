@@ -43,15 +43,15 @@ mod config;
 mod crop;
 pub(crate) mod danmaku_bot;
 pub(crate) mod danmaku_bot_peer;
-pub(crate) mod live_frame;
 pub(crate) mod history;
 pub(crate) mod holodex_auth;
+pub(crate) mod live_frame;
 mod manage;
 pub(crate) mod notify;
 pub(crate) mod notify_bili_stickers;
 pub(crate) mod notify_knowledge;
-pub(crate) mod notify_resources;
 pub(crate) mod notify_plugins;
+pub(crate) mod notify_resources;
 pub(crate) mod notify_shared;
 pub(crate) mod notify_stickers;
 pub(crate) mod notify_vision;
@@ -69,9 +69,18 @@ pub use config::*;
 pub use crop::*;
 pub use manage::*;
 pub(crate) use notify::get_notify;
-pub(crate) mod notify_learning;
-pub(crate) mod notify_learning_manage;
+pub(crate) mod notify_assistant;
+pub(crate) mod notify_transition;
+pub(crate) mod notify_character_profiles;
+pub(crate) mod notify_domain;
+mod notify_learned;
+mod notify_learning_runs;
+pub(crate) mod notify_rules;
 pub(crate) mod notify_publication;
+pub(crate) use notify::fonts_api::{
+    create_font, delete_font, get_fonts, install_font, patch_font, preview_font, select_fonts,
+    upload_font,
+};
 pub(crate) use notify::llm_api::{
     bulk_llm_meme, community_llm_packs, create_llm_meme, delete_llm_knowledge, delete_llm_member,
     delete_llm_meme, delete_llm_memory, delete_llm_sticker, get_llm_sticker, import_llm_pack,
@@ -83,13 +92,9 @@ pub(crate) use notify::llm_api::{
 };
 pub use notify::notify_status;
 pub(crate) use notify::{
-    peer_bot_text, notify_bind, notify_cancel_bind, notify_test, notify_unbind,
+    notify_bind, notify_cancel_bind, notify_test, notify_unbind, peer_bot_text,
     peer_credentials_save, peer_openid_pull, peer_openid_push, update_card_fonts, update_notify,
     update_notify_groups,
-};
-pub(crate) use notify::fonts_api::{
-    create_font, delete_font, get_fonts, install_font, patch_font, preview_font, select_fonts,
-    upload_font,
 };
 pub use setup::*;
 pub use setup_data::{get_area_catalog, preview_setup_favorites, resolve_youtube_channel};

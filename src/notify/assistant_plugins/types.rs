@@ -1,12 +1,11 @@
+use crate::notify::assistant_operations as operations;
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::notify::config::{ImageGeneration, LlmConfig, ModelRoute};
-use crate::notify::llm::{
-    characters::{assets::Handle, profiles::Profile},
-    learning,
-};
+use crate::notify::assistant_error::Error;
+use crate::notify::config::{ImageGeneration, ModelRoute};
+use crate::notify::llm::characters::{assets::Handle, profiles::Profile};
 
 pub(crate) const IMAGE_PLUGIN: &str = "image-generation";
 pub(crate) const MAX_PLUGINS: usize = 16;
@@ -19,19 +18,19 @@ pub(crate) const MAX_DESIGN_BYTES: usize = 2 * 1024 * 1024;
 pub(crate) const MAX_SOURCE_RECORDS: usize = MAX_PLUGINS * (MAX_CHARACTERS + 1);
 
 pub(crate) fn source_key(plugin: &str, character: &str) -> String {
-    format!("ps_{}", learning::hash_json(&(plugin, character)))
+    format!("ps_{}", operations::hash_json(&(plugin, character)))
 }
 pub(crate) fn artwork_key(id: &str) -> String {
-    format!("pa_{}", learning::hash_json(id))
+    format!("pa_{}", operations::hash_json(id))
 }
 pub(crate) fn design_key(id: &str) -> String {
-    format!("pd_{}", learning::hash_json(id))
+    format!("pd_{}", operations::hash_json(id))
 }
 pub(crate) fn default_key(id: &str) -> String {
-    format!("pf_{}", learning::hash_json(id))
+    format!("pf_{}", operations::hash_json(id))
 }
 pub(crate) fn artwork_id(source_id: &str, work_id: &str) -> String {
-    format!("artwork_{}", learning::hash_json(&(source_id, work_id)))
+    format!("artwork_{}", operations::hash_json(&(source_id, work_id)))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -63,9 +62,9 @@ impl Default for ImageSettings {
 }
 
 impl ImageSettings {
-    pub(crate) fn validate(&self) -> Result<(), learning::Error> {
+    pub(crate) fn validate(&self) -> Result<(), Error> {
         crate::notify::config::validate_model_routes(&self.planner_routes)
-            .map_err(|_| learning::Error::Invalid("plugin_image_routes"))?;
+            .map_err(|_| Error::Invalid("plugin_image_routes"))?;
         ImageGeneration {
             enabled: false,
             provider_id: self.provider_id.clone(),
@@ -73,7 +72,7 @@ impl ImageSettings {
             per_group_hourly: self.per_group_hourly,
         }
         .validate()
-        .map_err(|_| learning::Error::Invalid("plugin_image_settings"))
+        .map_err(|_| Error::Invalid("plugin_image_settings"))
     }
 }
 
@@ -83,21 +82,6 @@ pub(crate) struct ImageConfiguration {
     pub enabled: bool,
     pub generation: u64,
     pub settings: ImageSettings,
-}
-
-impl ImageConfiguration {
-    pub(crate) fn from_legacy(config: &LlmConfig) -> Self {
-        Self {
-            enabled: config.image_generation.enabled,
-            generation: 0,
-            settings: ImageSettings {
-                planner_routes: config.planner_routes.clone(),
-                provider_id: config.image_generation.provider_id.clone(),
-                model_id: config.image_generation.model_id.clone(),
-                per_group_hourly: config.image_generation.per_group_hourly,
-            },
-        }
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

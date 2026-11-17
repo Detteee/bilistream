@@ -38,9 +38,11 @@ pub(crate) struct InstallPackage {
 }
 
 impl InstallPackage {
-    pub(crate) fn validate(&self) -> Result<(), crate::notify::llm::learning::Error> {
-        let invalid = || crate::notify::llm::learning::Error::Invalid("plugin_package");
-        self.source.validate()?;
+    pub(crate) fn validate(&self) -> Result<(), crate::notify::assistant_error::Error> {
+        let invalid = || crate::notify::assistant_error::Error::Invalid("plugin_package");
+        self.source
+            .validate()
+            .map_err(|_| crate::notify::assistant_error::Error::Invalid("plugin_source"))?;
         if self.manifest.id == super::IMAGE_PLUGIN
             || !crate::notify::llm::characters::profiles::valid_id(&self.manifest.id)
             || !valid_text(&self.manifest.name, 128)
@@ -88,7 +90,7 @@ impl InstallPackage {
             profile.validate()?;
         }
         if serde_json::to_vec(self).map_err(|_| invalid())?.len() > 512 * 1024 {
-            return Err(crate::notify::llm::learning::Error::Capacity(
+            return Err(crate::notify::assistant_error::Error::Capacity(
                 "plugin_source",
             ));
         }

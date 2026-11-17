@@ -1,25 +1,26 @@
 use axum::{http::StatusCode, response::Response};
+use base64::Engine;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use base64::Engine;
 
+use crate::notify::{assistant_error::Error, assistant_operations as operations};
 use crate::notify::{
     bot_profile,
     llm::{
         characters::{assets, profiles},
-        knowledge, learning,
+        knowledge,
     },
     stickers,
 };
 use crate::webui::api::{
     notify::reply,
-    notify_learning_manage::error as learning_error,
+    notify_domain::error as learning_error,
     notify_resources::{ResourcePermit, ResourceReadPermit},
     notify_shared::Mutation,
 };
 
-fn error(problem: learning::Error) -> Response {
-    if let learning::Error::Knowledge(knowledge::Error::Sync(problem)) = &problem {
+fn error(problem: Error) -> Response {
+    if let Error::Knowledge(knowledge::Error::Sync(problem)) = &problem {
         if let Some(mut refusal) = bot_profile::refusal(problem)
             .filter(|refusal| refusal.code() == "text_publication_pending")
         {
@@ -34,12 +35,6 @@ fn error(problem: learning::Error) -> Response {
 #[serde(deny_unknown_fields)]
 pub(crate) struct Identifier {
     pub id: String,
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct Initialize {
-    pub operation: learning::OperationKey,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -83,22 +78,42 @@ pub(crate) async fn reference_upload(
     crate::notify::media::run_admitted(move || {
         let _permit = permit;
         if !auth.current() {
-            return error(learning::Error::Revoked);
+            return error(Error::Revoked);
         }
         let bytes = match base64::engine::general_purpose::STANDARD.decode(&body.base64) {
-            Ok(bytes) if bytes.len() <= stickers::references::MAX_UPLOAD_BYTES
-                && crate::notify::llm::characters::fingerprint(&bytes) == body.sha256 => bytes,
-            _ => return reply(StatusCode::BAD_REQUEST, Some(json!({"code":"invalid_reference_upload"})), "参考图内容摘要不匹配或文件过大"),
+            Ok(bytes)
+                if bytes.len() <= stickers::references::MAX_UPLOAD_BYTES
+                    && crate::notify::llm::characters::fingerprint(&bytes) == body.sha256 =>
+            {
+                bytes
+            }
+            _ => {
+                return reply(
+                    StatusCode::BAD_REQUEST,
+                    Some(json!({"code":"invalid_reference_upload"})),
+                    "参考图内容摘要不匹配或文件过大",
+                )
+            }
         };
         let store = auth.store();
         if let Err(problem) = bot_profile::activate_reference_assets(&store, auth.guard()) {
             return crate::webui::api::notify::store_error_reply(problem);
         }
-        match stickers::references::add(&store, &body.operation_id, &body.name, &bytes, &|| auth.current()) {
+        match stickers::references::add(&store, &body.operation_id, &body.name, &bytes, &|| {
+            auth.current()
+        }) {
             Ok(item) => uploaded(item),
             Err(problem) => crate::webui::api::notify_stickers::error_reply(problem),
         }
-    }).await.unwrap_or_else(|| reply(StatusCode::INTERNAL_SERVER_ERROR, None, "参考图上传未完成，请读取原上传结果核对"))
+    })
+    .await
+    .unwrap_or_else(|| {
+        reply(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            None,
+            "参考图上传未完成，请读取原上传结果核对",
+        )
+    })
 }
 
 pub(crate) async fn reference_upload_status(
@@ -109,7 +124,7 @@ pub(crate) async fn reference_upload_status(
     permit
         .reply(move || {
             if !auth.current() {
-                return error(learning::Error::Revoked);
+                return error(Error::Revoked);
             }
             match stickers::references::uploaded(&auth.store(), &body.operation_id) {
                 Ok(Some(item)) => uploaded(item),
@@ -130,23 +145,23 @@ pub(crate) async fn reference_read(
     body: assets::Handle,
 ) -> Response {
     permit.reply(move || {
-        if !auth.current() { return error(learning::Error::Revoked); }
+        if !auth.current() { return error(Error::Revoked); }
         let store = auth.store();
-        if !bot_profile::published_schema(&store).is_ok_and(|schema| schema >= bot_profile::ROUTE_GROUP_SCHEMA) {
-            return error(learning::Error::Invalid("reference_reader_unavailable"));
+        if !bot_profile::load(&store).is_ok_and(|profile| profile.is_some()) {
+            return error(Error::Invalid("reference_reader_unavailable"));
         }
         match assets::read_local(&store, &body) {
             Ok((bytes, content_type)) if auth.current() => reply(StatusCode::OK, Some(json!({
                 "entry_id":body.entry_id,"revision":body.revision,"sha256":body.sha256,
                 "content_type":content_type,"base64":base64::engine::general_purpose::STANDARD.encode(bytes),
             })), ""),
-            Ok(_) => error(learning::Error::Revoked),
+            Ok(_) => error(Error::Revoked),
             Err(problem) => error(problem),
         }
     }).await
 }
 
-fn publication(store: &crate::storage::Store) -> Result<&'static str, learning::Error> {
+fn publication(store: &crate::storage::Store) -> Result<&'static str, Error> {
     Ok(
         if bot_profile::load(store)
             .map_err(knowledge::Error::Sync)?
@@ -167,12 +182,12 @@ pub(crate) async fn catalogue(
     permit
         .reply(move || {
             if !auth.current() {
-                return error(learning::Error::Revoked);
+                return error(Error::Revoked);
             }
             let store = auth.store();
-            let namespace = match crate::webui::api::notify_shared::learning_namespace(&store) {
+            let namespace = match crate::webui::api::notify_shared::assistant_namespace(&store) {
                 Ok(namespace) => namespace,
-                Err(_) => return error(learning::Error::Revoked),
+                Err(_) => return error(Error::Revoked),
             };
             match profiles::catalogue(&store, &body, &namespace) {
                 Ok(data) => reply(StatusCode::OK, Some(data), ""),
@@ -190,76 +205,22 @@ pub(crate) async fn detail(
     permit
         .reply(move || {
             if !auth.current() {
-                return error(learning::Error::Revoked);
+                return error(Error::Revoked);
             }
             let store = auth.store();
             let result = (|| {
-                let record =
-                    profiles::lookup(&store, &body.id)?.ok_or(learning::Error::NotFound)?;
+                let record = profiles::lookup(&store, &body.id)?.ok_or(Error::NotFound)?;
                 let mut data = serde_json::to_value(record)
-                    .map_err(|_| learning::Error::Invalid("character_profile"))?;
+                    .map_err(|_| Error::Invalid("character_profile"))?;
                 data["initialized"] = json!(profiles::initialized(&store)?);
-                data["operation_epoch"] = json!(
-                    learning::lifecycle_state(&store)?.map_or(0, |state| state.operation_epoch)
-                );
+                data["operation_epoch"] = json!(crate::notify::assistant_operations::epoch_in(
+                    &knowledge::open(&store)?
+                )?);
                 data["publication"] = json!(publication(&store)?);
-                Ok::<_, learning::Error>(data)
+                Ok::<_, Error>(data)
             })();
             match result {
                 Ok(data) => reply(StatusCode::OK, Some(data), ""),
-                Err(problem) => error(problem),
-            }
-        })
-        .await
-}
-
-pub(crate) async fn initialize_preview(permit: ResourceReadPermit, auth: Mutation) -> Response {
-    permit
-        .reply(move || {
-            if !auth.current() {
-                return error(learning::Error::Revoked);
-            }
-            let store = auth.store();
-            let result = (|| {
-                let state = learning::lifecycle_state(&store)?;
-                let status = bot_profile::character_upgrade_status(&store)
-                    .map_err(knowledge::Error::Sync)?;
-                let mut data = serde_json::to_value(status)
-                    .map_err(|_| learning::Error::Invalid("character_upgrade"))?;
-                data["initialized"] = json!(state
-                    .as_ref()
-                    .is_some_and(|state| state.characters_initialized));
-                data["lifecycle_active"] = json!(state.is_some());
-                data["operation_epoch"] =
-                    json!(state.as_ref().map_or(0, |state| state.operation_epoch));
-                data["profiles"] = json!(profiles::seeds());
-                data["implicit_persona_id"] =
-                    json!(profiles::implicit_persona_in(&knowledge::open(&store)?)?);
-                Ok::<_, learning::Error>(data)
-            })();
-            match result {
-                Ok(data) => reply(StatusCode::OK, Some(data), ""),
-                Err(problem) => error(problem),
-            }
-        })
-        .await
-}
-
-pub(crate) async fn initialize(
-    permit: ResourcePermit,
-    auth: Mutation,
-    body: Initialize,
-) -> Response {
-    permit
-        .reply(move || {
-            match bot_profile::initialize_characters(&auth.store(), &body.operation, &|| {
-                auth.current()
-            }) {
-                Ok(receipt) => reply(
-                    StatusCode::OK,
-                    Some(json!({"receipt":receipt})),
-                    "角色资料已初始化",
-                ),
                 Err(problem) => error(problem),
             }
         })
@@ -293,7 +254,7 @@ pub(crate) async fn delete_preview(
     permit
         .reply(move || {
             if !auth.current() {
-                return error(learning::Error::Revoked);
+                return error(Error::Revoked);
             }
             match profiles::delete_preview(&auth.store(), &body) {
                 Ok(impact) => reply(StatusCode::OK, Some(json!(impact)), ""),
@@ -319,5 +280,26 @@ pub(crate) async fn delete(
                 Err(problem) => error(problem),
             },
         )
+        .await
+}
+
+pub(crate) async fn operation(
+    permit: ResourceReadPermit,
+    auth: Mutation,
+    key: operations::OperationKey,
+) -> Response {
+    permit
+        .reply(move || {
+            if !auth.current() {
+                return error(Error::Revoked);
+            }
+            match operations::operation_receipt(&auth.store(), &key) {
+                Ok(receipt) if receipt.operation_kind.starts_with("character_") => {
+                    reply(StatusCode::OK, Some(json!({"receipt":receipt})), "")
+                }
+                Ok(_) => error(Error::NotFound),
+                Err(problem) => error(problem),
+            }
+        })
         .await
 }

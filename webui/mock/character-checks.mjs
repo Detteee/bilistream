@@ -5,26 +5,6 @@ import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { openNotifyPage } from './notify-navigation-tools.mjs';
 
-export async function checkCharacterAssociations({base,evaluate,waitFor}) {
-  const element = id => `document.getElementById('notify-character-${id}')`;
-  const pick = async (id,asset=false) => {
-    await evaluate(`${element(asset?'add-person':'character')}.click()`);
-    await waitFor(`${element('list')}.children.length>0 && ${element('browser')}.getAttribute('aria-busy')==='false'`);
-    await evaluate(`document.querySelector('[data-character-id="${id}"]').click()`);
-    await waitFor(`!${element('choose')}.disabled`); await evaluate(`${element('choose')}.click()`);
-  };
-  await openNotifyPage({evaluate,waitFor},'resources/persona');
-  await evaluate(`${element('panel')}.open=true`); await waitFor(`${element('persona')}.options.length>0`);
-  await pick('vspo:kurumi_noah'); await evaluate(`${element('save')}.click()`); await waitFor(`${element('message')}.textContent.includes('已保存')`);
-  await evaluate(`${element('type')}.value='asset';${element('type')}.dispatchEvent(new Event('change'))`);
-  await pick('deepseek.whale',true); await pick('vspo:kurumi_noah',true);
-  await fetch(`${base}/mock/learning-control`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({character_conflict:true})});
-  await evaluate(`${element('save')}.click()`); await waitFor(`${element('message')}.textContent.includes('草稿保留')`);
-  assert.equal(await evaluate(`${element('depicted')}.children.length`),2);
-  const calls=(await(await fetch(`${base}/mock/learning-stats`)).json()).data.filter(call=>call.method==='PUT'&&call.path.endsWith('/characters'));
-  assert.equal(calls.length,2);assert.equal(calls[0].body.character_id,'vspo:kurumi_noah');assert.equal(calls[1].body.depicted.length,2);
-}
-
 export async function checkCharacterUploads({base,context,command,evaluate,waitFor,capture,captureDir}) {
   const element = id => `document.getElementById('notify-character-${id}')`;
   const control = body => fetch(`${base}/mock/shared-control`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
@@ -35,8 +15,7 @@ export async function checkCharacterUploads({base,context,command,evaluate,waitF
   await waitFor("document.documentElement.classList.contains('app-ready')");
   await openNotifyPage({evaluate,waitFor},'resources/persona');
   await evaluate(`window.confirm=()=>true;${element('panel')}.open=true`);
-  await waitFor(`${element('persona')}.options.length>0`);
-  await evaluate(`${element('type')}.value='asset';${element('type')}.dispatchEvent(new Event('change',{bubbles:true}))`);
+  await waitFor(`${element('asset')}.options.length>0`);
   await waitFor(`!${element('upload-file')}.disabled`);
   await evaluate("(()=>{document.querySelector('.notify-llm-persona-edit').click();const field=document.getElementById('notify-llm-persona-content');field.value='P'.repeat(65536);field.dispatchEvent(new Event('input',{bubbles:true}))})()");
   const handle = await command('script.evaluate',{expression:element('upload-file'),target:{context},awaitPromise:false});
@@ -113,7 +92,7 @@ export async function checkCharacterPublication({base,context,command,evaluate,w
   await control({reset:true,writer:'ny',characters:{count:9,publication:'pending'}});
   await command('browsingContext.reload',{context,wait:'complete'});await waitFor("document.documentElement.classList.contains('app-ready')");
   await openNotifyPage({evaluate,waitFor},'resources/persona');await evaluate(`window.confirm=()=>true;${element('panel')}.open=true`);
-  await waitFor(`${element('persona')}.options.length>0`);
+  await waitFor(`${element('asset')}.options.length>0`);
   const before=(await calls()).length;await click('browse');await waitFor(`${element('list')}.children.length===9 && !${element('publication')}.hidden`);
   assert.deepEqual((await calls()).slice(before).map(row=>row.operation),['character_catalogue']);
   assert.equal(await evaluate(`${element('new')}.disabled`),true);
@@ -163,12 +142,12 @@ export async function checkCharacters({base,context,command,evaluate,waitFor,cap
   await control({reset:true,writer:'ny',characters:{count:9}});
   await command('browsingContext.reload',{context,wait:'complete'}); await waitFor("document.documentElement.classList.contains('app-ready')");
   await openNotifyPage({evaluate,waitFor},'resources/persona'); await evaluate(`window.confirm=()=>true;${element('panel')}.open=true`);
-  await waitFor(`${element('persona')}.options.length>0 && ${element('saved')}.textContent.includes('未关联')`);
+  await waitFor(`${element('asset')}.options.length>0 && ${element('saved')}.textContent.includes('尚未标注人物')`);
   await evaluate("(()=>{document.querySelector('.notify-llm-persona-edit').click();const field=document.getElementById('notify-llm-persona-content');field.value='P'.repeat(65536);field.dispatchEvent(new Event('input',{bubbles:true}))})()");
   await openNotifyPage({evaluate,waitFor},'resources/models');
   await evaluate("(()=>{document.getElementById('notify-llm-provider-edit-p1').click();const field=document.getElementById('notify-llm-provider-key-p1');field.value='synthetic-character-unsaved-key';field.dispatchEvent(new Event('input',{bubbles:true}))})()");
   await openNotifyPage({evaluate,waitFor},'resources/knowledge');
-  await evaluate("(()=>{document.getElementById('notify-llm-knowledge-new').click();const field=document.getElementById('notify-llm-knowledge-editor-body');field.value='K'.repeat(65536);field.dispatchEvent(new Event('input',{bubbles:true}))})()");
+  await evaluate("(()=>{document.querySelector('[data-knowledge-view=documents]').click();document.getElementById('notify-llm-knowledge-new').click();const field=document.getElementById('notify-llm-knowledge-editor-body');field.value='K'.repeat(65536);field.dispatchEvent(new Event('input',{bubbles:true}))})()");
   await openNotifyPage({evaluate,waitFor},'resources/persona');
   await open(); assert.equal((await writes()).length,0); assert.equal(await evaluate(`${element('list')}.children.length`),9);
   await detail('gemini.cat');
@@ -212,8 +191,8 @@ export async function checkCharacters({base,context,command,evaluate,waitFor,cap
   await evaluate(`${element('confirmation')}.querySelector('[data-character-confirm]').click()`); await waitFor(`${element('detail-body')}.textContent.includes('已停用') && ${element('confirmation')}.hidden`);
   await click('browser-close'); assert.match(await evaluate(`${element('saved')}.textContent`),/已停用/);
   await evaluate(`${element('enabled')}.checked=false;${element('enabled')}.dispatchEvent(new Event('change'))`); await click('save'); await waitFor(`${element('message')}.textContent.includes('已保存')`);
-  const repaired=(await writes()).findLast(row=>row.operation==='character_save'); assert.equal(repaired.payload.character_id,'fixture.role.173'); assert.equal(repaired.payload.expected_revision,7);
-  await input('type','asset','change'); await waitFor(`!${element('preview')}.hidden`);
+  const repaired=(await writes()).findLast(row=>row.operation==='character_save'); assert.equal(repaired.payload.depicted[0].character_id,'fixture.role.173'); assert.equal(repaired.payload.expected_revision,7);
+  await waitFor(`!${element('preview')}.hidden`);
   const preview=await evaluate(`${element('preview')}.src`); await openNotifyPage({evaluate,waitFor},'resources/knowledge'); await openNotifyPage({evaluate,waitFor},'resources/persona');
   await waitFor(`!${element('preview')}.hidden`); assert.notEqual(await evaluate(`${element('preview')}.src`),preview);
   await control({characters:{count:9}}); await click('refresh'); await waitFor(`!${element('add-person')}.disabled`);
@@ -221,7 +200,7 @@ export async function checkCharacters({base,context,command,evaluate,waitFor,cap
     await click('add-person'); await waitFor(`${element('browser')}.open`); if (await evaluate(`${element('query')}.value!==''`)) await input('query','');
     try { await waitFor(`${element('list')}.children.length===9`); }
     catch (error) {
-      await writeFile(join(captureDir,'people-failure.json'),await evaluate(`JSON.stringify({disabled:${element('add-person')}.disabled,open:${element('browser')}.open,type:${element('type')}.value,query:${element('query')}.value,summary:${element('directory-summary')}.textContent,message:${element('browser-message')}.textContent,association:${element('message')}.textContent,access:${element('access')}.textContent})`)); throw error;
+      await writeFile(join(captureDir,'people-failure.json'),await evaluate(`JSON.stringify({disabled:${element('add-person')}.disabled,open:${element('browser')}.open,query:${element('query')}.value,summary:${element('directory-summary')}.textContent,message:${element('browser-message')}.textContent,association:${element('message')}.textContent,access:${element('access')}.textContent})`)); throw error;
     }
     await detail(id); await waitFor(`!${element('choose')}.disabled`); await click('choose'); await waitFor(`!${element('browser')}.open`);
   }
@@ -232,9 +211,11 @@ export async function checkCharacters({base,context,command,evaluate,waitFor,cap
   await capture(join(captureDir,'characters-people-375-light.png'));
   await control({characters:{count:0}}); await open();
   await waitFor(`${element('directory-summary')}.textContent.includes('0 条匹配')`); assert.match(await evaluate(`${element('empty')}.textContent`),/没有匹配/);
-  await click('browser-close'); await control({characters:{count:9,initialized:false}}); await open(); await click('initialize');
-  await waitFor(`${element('confirmation')}.textContent.includes('原有 9 条')`); const beforeInit=(await writes()).length;
-  await evaluate(`${element('confirmation')}.querySelector('[data-character-confirm]').click()`); await waitFor(`${element('initialize')}.hidden`); assert.equal((await writes()).length,beforeInit+1);
+  await click('browser-close'); await control({characters:{count:9}}); const beforeOpen=(await writes()).length; await open();
+  await waitFor(`${element('directory-summary')}.textContent.includes('9 条匹配')`);
+  assert.equal(await evaluate(`${element('initialize')}===null`),true);
+  assert.equal(await evaluate(`${element('new')}.disabled`),false);
+  assert.equal((await writes()).length,beforeOpen);
   await click('browser-close'); await control({read_only:true}); await refreshSettings(); await open(); await detail('gemini.cat');
   assert.equal(await evaluate(`${element('new')}.disabled`),true); assert.equal(await evaluate(`${element('detail-actions')}.querySelector('button').disabled`),true);
   await click('browser-close'); await control({read_only:false}); await refreshSettings();
@@ -255,21 +236,4 @@ export async function checkCharacters({base,context,command,evaluate,waitFor,cap
   assert.equal(await evaluate(`${element('browser')}.scrollWidth<=${element('browser')}.clientWidth+1 && ${element('browser')}.getBoundingClientRect().right<=innerWidth+1`),true);
   await capture(join(captureDir,'characters-200-percent.png'));
   await writeFile(join(captureDir,'characters.json'),JSON.stringify({passed:true,widths:[320,375,768,1440],themes:['dark','light'],counts:[0,9,200],selected:173,page:25,zoom,keyboard:true,touch:true,previewRestored:true,readonly:true,unknownNoReplay:true,conflictDraft:true,writerDraft:true,siblingDrafts:[65536,65536],stagedSecret:true,writes:(await writes()).map(row=>row.operation)},null,2));
-}
-
-export async function checkCharacterBaseline({evaluate,waitFor,capture,captureDir}) {
-  await openNotifyPage({evaluate,waitFor},'resources/persona');
-  await evaluate("document.getElementById('notify-character-panel').open=true");
-  await waitFor("document.getElementById('notify-character-character').options.length>0");
-  const unboundFallback=await evaluate("document.getElementById('notify-character-character').value");
-  await evaluate("document.getElementById('notify-character-type').value='asset';document.getElementById('notify-character-type').dispatchEvent(new Event('change'))");
-  await waitFor("!document.getElementById('notify-character-preview').hidden");
-  await capture(join(captureDir,'character-before-leave.png'));
-  await openNotifyPage({evaluate,waitFor},'resources/knowledge');
-  await openNotifyPage({evaluate,waitFor},'resources/persona');
-  const previewHidden=await evaluate("document.getElementById('notify-character-preview').hidden");
-  assert.equal(previewHidden,true,'existing preview disappears after leave/return');
-  assert.equal(unboundFallback,'deepseek.whale','existing unbound persona silently presents first identity');
-  await capture(join(captureDir,'character-before-return.png'));
-  await writeFile(join(captureDir,'character-baseline.json'),JSON.stringify({unboundFallback,previewHidden},null,2));
 }

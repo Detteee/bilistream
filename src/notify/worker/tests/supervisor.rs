@@ -8,30 +8,6 @@ use serde_json::json;
 const OPENID: &str = "E4F0A1B2C3D4E5F60718293A4B5C6D7E";
 
 #[tokio::test]
-async fn former_writer_reaps_local_debug_copies_without_a_publication_permit() {
-    crate::install_crypto_provider();
-    let (_temp, store) = store();
-    let mut config = crate::test_support::config("old-writer", 0);
-    config.cluster.enabled = true;
-    store.write("config.json", serde_json::to_value(&config).unwrap()).unwrap();
-    let conn = crate::notify::llm::knowledge::open(&store).unwrap();
-    conn.execute(
-        "INSERT INTO learning_debug(id,execution_node,revision,created_at,expires_at,outcome,bytes,body)
-         VALUES('lb_expired','old-writer',1,1,2,'zero',2,'{}')",
-        [],
-    ).unwrap();
-    let receipt = crate::notify::llm::knowledge::replication::receipt(&store).unwrap();
-    let mut worker = Worker::new(Arc::clone(&store), "old-writer".into());
-    worker.cluster_cfg = Some(config);
-    worker.writer = Some(NodeRef { node_id: "new-writer".into(), is_local: false });
-    assert!(worker.owner_permit.is_none());
-    worker.refresh_profile(now_secs()).await;
-    let remaining: u64 = conn.query_row("SELECT COUNT(*) FROM learning_debug", [], |row| row.get(0)).unwrap();
-    assert_eq!(remaining, 0);
-    assert_eq!(crate::notify::llm::knowledge::replication::receipt(&store).unwrap(), receipt);
-}
-
-#[tokio::test]
 async fn gateway_events_reuse_settings_until_a_committed_change() {
     crate::install_crypto_provider();
     let mock = MockQq::start().await;
@@ -822,6 +798,7 @@ fn slot(id: &str, healthy: bool, reason: &str) -> NodeSlot {
         stale: !healthy,
         fresh: healthy,
         notify_capable: true,
+        credentials_generation: Some(0),
         ..Default::default()
     }
 }
@@ -1929,8 +1906,16 @@ async fn failover_to_a_node_without_the_openid_counts_undelivered_with_a_warning
     let (_temp2, store2) = self::store();
     configure(&store2, &mock, "");
     let mut other = ready_worker(&store2, "b").await;
-    other.apply_digest(&cluster("b", "a", nodes(true, true)), false, now);
-    let delegated = cluster("b", "b", nodes(false, true));
+    let peer_profile = other.bot_profile.clone();
+    let peer_generation = other.cred_meta.generation;
+    let delegate_nodes = |a_alive| {
+        let mut current = nodes(a_alive, true);
+        current[2].bot_profile = Some(peer_profile.clone());
+        current[2].credentials_generation = Some(peer_generation);
+        current
+    };
+    other.apply_digest(&cluster("b", "a", delegate_nodes(true)), false, now);
+    let delegated = cluster("b", "b", delegate_nodes(false));
     other.apply_digest(&delegated, false, now + 20);
     other.apply_digest(&delegated, false, now + 25);
     let before = other.tracker.queued();
@@ -2412,7 +2397,8 @@ async fn the_writer_moves_back_to_the_owner_when_the_delegate_state_ends() {
     // The owner gets its openid (bound on b in 1a means typed in on a, or
     // 1b's copy); its heartbeat now says notify_capable.
     let copy = store::export_copy(&b.store).unwrap();
-    store::accept_copy_as(&store_a, &copy, None, now + 1).unwrap();
+    store::accept_copy(&store_a, &copy).unwrap();
+    crate::notify::test_support::transfer_text(&b.store, &store_a);
     a.reload_settings();
     a.refresh_profile(now + 1).await;
     let clock = std::time::Instant::now();

@@ -555,8 +555,8 @@ pub(crate) fn reassociate_tx(
     if !snapshot.same_bot(&Identity::of(previous)) {
         return Ok(());
     }
-    if previous.schema < bot_profile::ROUTE_GROUP_SCHEMA
-        && next.schema >= bot_profile::ROUTE_GROUP_SCHEMA
+    if previous.schema < bot_profile::SCHEMA
+        && next.schema >= bot_profile::SCHEMA
         && snapshot.images.is_none()
     {
         snapshot.images = Some(ImageControl::default());

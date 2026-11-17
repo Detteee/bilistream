@@ -8,7 +8,7 @@
 //!   never applies part of a set.
 //! - The set travels on 1b's openid route as `OpenidCopy.credentials`
 //!   (same push retries, push-again flag, 10-minute and join pulls), only
-//!   to peers whose heartbeat advertises `credentials_sync`.
+//!   to current supported peers.
 //! - Saves of the AppID or AppSecret go to the gateway holder (or apply
 //!   locally when there is none), which serialises them on
 //!   `base_generation`: a stale base is 409 `credentials_conflict`.
@@ -35,6 +35,7 @@ pub const CREDENTIALS_RECORD: &str = "notify-credentials";
 /// `Debug` is manual: the AppID is write-only, so only whether
 /// `openid_appid` is set.
 #[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CredentialsMeta {
     #[serde(default)]
     pub generation: u64,
@@ -46,23 +47,6 @@ pub struct CredentialsMeta {
     pub updated_by: String,
     #[serde(default)]
     pub updated_at: u64,
-    /// Rev 2 item 12: a generation-1 seed made while this node held the
-    /// gateway. It beats any other node's seed.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub holder_seed: bool,
-    /// Rule 8: which `*_set` flags differed when seeds met. Flags only.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub migration_notice: Option<MigrationNotice>,
-}
-
-/// Rule 8 / rev 2 item 12: `*_set` flag names only, never a value.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct MigrationNotice {
-    /// Subset of `appid_set`, `appsecret_set`, `openid_set`.
-    pub differed: Vec<String>,
-    /// Node whose values won.
-    pub winner: String,
-    pub at: u64,
 }
 
 impl std::fmt::Debug for CredentialsMeta {
@@ -72,22 +56,14 @@ impl std::fmt::Debug for CredentialsMeta {
             .field("openid_appid_set", &!self.openid_appid.is_empty())
             .field("updated_by", &self.updated_by)
             .field("updated_at", &self.updated_at)
-            .field("holder_seed", &self.holder_seed)
-            .field("migration_notice", &self.migration_notice)
             .finish()
     }
 }
 
 impl CredentialsMeta {
-    /// Partition / tie order (rule 2, rev 2 item 12):
-    /// `(generation, holder seed, updated_at, node_id)`.
-    pub fn key(&self) -> (u64, bool, u64, &str) {
-        (
-            self.generation,
-            self.holder_seed,
-            self.updated_at,
-            self.updated_by.as_str(),
-        )
+    /// Partition order: `(generation, updated_at, node_id)`.
+    pub fn key(&self) -> (u64, u64, &str) {
+        (self.generation, self.updated_at, self.updated_by.as_str())
     }
 
     /// Rule 3: an openid bound under another AppID is invalid. So is one
@@ -136,8 +112,6 @@ pub struct CredentialsCopy {
     pub updated_by: String,
     #[serde(default)]
     pub updated_at: u64,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub holder_seed: bool,
     /// 清除 AppSecret: this generation has no AppSecret on purpose. Only
     /// with this flag is an empty `appsecret` a change (rule 7); the AppID
     /// and the openid stay, so a later new AppSecret needs no rebind.
@@ -163,13 +137,8 @@ impl std::fmt::Debug for CredentialsCopy {
 }
 
 impl CredentialsCopy {
-    pub fn key(&self) -> (u64, bool, u64, &str) {
-        (
-            self.generation,
-            self.holder_seed,
-            self.updated_at,
-            self.updated_by.as_str(),
-        )
+    pub fn key(&self) -> (u64, u64, &str) {
+        (self.generation, self.updated_at, self.updated_by.as_str())
     }
 
     /// Rule 7: an empty or malformed AppID/AppSecret is never a change.
@@ -249,8 +218,7 @@ fn openid_set_tx(tx: &mut Transaction<'_>) -> io::Result<bool> {
         .unwrap_or(false))
 }
 
-/// This node's set as a peer copy; `None` before it was seeded (an older
-/// build's data, or nothing configured) so nothing partial is pushed.
+/// This node's committed set as a peer copy; absent before its first save.
 pub fn export(store: &Store) -> io::Result<Option<CredentialsCopy>> {
     export_snapshot(&store::settings_records(store)?)
 }
@@ -286,109 +254,22 @@ pub(crate) fn export_snapshot(
         openid_appid: meta.openid_appid,
         updated_by: meta.updated_by,
         updated_at: meta.updated_at,
-        holder_seed: meta.holder_seed,
     };
     Ok(copy.usable().then_some(copy))
 }
 
-/// What `accept_tx` did.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct AcceptOutcome {
-    pub applied: bool,
-    /// Rev 2 item 12: this node is the gateway holder and kept its own
-    /// generation-1 values against another node's seed; it re-stamped them
-    /// as generation 2 and must push.
-    pub restamped: bool,
-}
-
-fn flags_differ(local: (bool, bool, bool), incoming: (bool, bool, bool)) -> Vec<String> {
-    let mut differed = Vec::new();
-    if local.0 != incoming.0 {
-        differed.push("appid_set".to_string());
-    }
-    if local.1 != incoming.1 {
-        differed.push("appsecret_set".to_string());
-    }
-    if local.2 != incoming.2 {
-        differed.push("openid_set".to_string());
-    }
-    differed
-}
-
 /// Inside the openid copy's transaction: adopt a greater set. An unusable
 /// set is ignored, never an error, so it cannot block the openid part of
-/// the same copy. `holder` = this node's id while it holds the gateway;
-/// `incoming_openid` = the copy's openid part is bound.
-pub(crate) fn accept_tx(
-    tx: &mut Transaction<'_>,
-    copy: &CredentialsCopy,
-    holder: Option<&str>,
-    incoming_openid: bool,
-    now: u64,
-) -> io::Result<AcceptOutcome> {
+/// the same copy. Binding association is resolved with its independent revision.
+pub(crate) fn accept_tx(tx: &mut Transaction<'_>, copy: &CredentialsCopy) -> io::Result<bool> {
     if !copy.usable() {
-        return Ok(AcceptOutcome::default());
+        return Ok(false);
     }
     let meta = load_meta_tx(tx)?;
-    let config = config_value_tx(tx)?;
-    let local_appid = appid_of(&config);
-    let local_secret = secret_tx(tx)?;
-    let local_flags = (
-        !local_appid.is_empty(),
-        !local_secret.is_empty(),
-        openid_set_tx(tx)?,
-    );
-    let seeds_meet =
-        meta.generation == 1 && copy.generation == 1 && meta.updated_by != copy.updated_by;
-    if let (true, Some(local)) = (seeds_meet, holder) {
-        // Rev 2 item 12: with a holder, the holder's values win.
-        let same = local_appid == copy.appid.trim() && *local_secret == copy.appsecret;
-        if same {
-            return Ok(AcceptOutcome::default());
-        }
-        let differed = flags_differ(local_flags, (true, true, incoming_openid));
-        write_meta_tx(
-            tx,
-            &CredentialsMeta {
-                generation: 2,
-                openid_appid: meta.openid_appid.clone(),
-                updated_by: local.to_string(),
-                updated_at: now.max(meta.updated_at),
-                holder_seed: false,
-                migration_notice: (!differed.is_empty()).then(|| MigrationNotice {
-                    differed,
-                    winner: local.to_string(),
-                    at: now,
-                }),
-            },
-        )?;
-        return Ok(AcceptOutcome {
-            applied: false,
-            restamped: true,
-        });
-    }
     if copy.key() <= meta.key() {
-        return Ok(AcceptOutcome::default());
+        return Ok(false);
     }
-    // Migration (rule 8): this node's own seed (or unseeded local values)
-    // loses; record which `*_set` flags differed, never the values.
-    let migrating = meta.generation <= 1
-        && copy.generation <= 2
-        && meta.updated_by != copy.updated_by
-        && (local_flags.0 || local_flags.1);
-    let migration_notice = if migrating {
-        let differed = flags_differ(local_flags, (true, true, incoming_openid));
-        (!differed.is_empty()).then(|| MigrationNotice {
-            differed,
-            winner: copy.updated_by.clone(),
-            at: now,
-        })
-    } else {
-        meta.migration_notice.clone()
-    };
-    // Re-read immediately before the write. The snapshot taken for the
-    // flag comparison must not put back a follow list this transaction
-    // already replaced.
+    // Preserve any follow-list write earlier in the containing transaction.
     let mut fresh = config_value_tx(tx)?;
     set_appid(&mut fresh, copy.appid.trim());
     tx.write(store::CONFIG_RECORD, fresh)?;
@@ -400,51 +281,13 @@ pub(crate) fn accept_tx(
             openid_appid: copy.openid_appid.clone(),
             updated_by: copy.updated_by.clone(),
             updated_at: copy.updated_at,
-            holder_seed: copy.holder_seed,
-            migration_notice,
         },
     )?;
-    Ok(AcceptOutcome {
-        applied: true,
-        restamped: false,
-    })
-}
-
-/// Rule 8: a node with local credentials and no synced set seeds
-/// generation 1. Returns whether it seeded.
-/// `holder`: this node holds the gateway now (its seed then wins ties,
-/// rev 2 item 12).
-pub fn seed_if_needed(store: &Store, node: &str, now: u64, holder: bool) -> io::Result<bool> {
-    let node = node.to_string();
-    store.transaction(move |tx| {
-        let meta = load_meta_tx(tx)?;
-        if meta.generation > 0 {
-            return Ok(false);
-        }
-        let config = config_value_tx(tx)?;
-        let appid = appid_of(&config);
-        if appid.is_empty() || secret_tx(tx)?.is_empty() {
-            return Ok(false);
-        }
-        // An openid already bound here has no recorded AppID (pre-F): it
-        // is not adopted as this AppID's binding and reports rebind.
-        write_meta_tx(
-            tx,
-            &CredentialsMeta {
-                generation: 1,
-                openid_appid: String::new(),
-                updated_by: node,
-                updated_at: now,
-                holder_seed: holder,
-                migration_notice: None,
-            },
-        )?;
-        Ok(true)
-    })
+    Ok(true)
 }
 
 /// A bind on the holder records the AppID it was bound under and bumps the
-/// generation so the binding travels with the set. No-op before seeding.
+/// generation so the binding travels with the set. No-op before credentials save.
 pub(crate) fn note_bind_tx(tx: &mut Transaction<'_>, writer: &str, now: u64) -> io::Result<()> {
     let meta = load_meta_tx(tx)?;
     if meta.generation == 0 {
@@ -458,8 +301,6 @@ pub(crate) fn note_bind_tx(tx: &mut Transaction<'_>, writer: &str, now: u64) -> 
             openid_appid: appid,
             updated_by: writer.to_string(),
             updated_at: now.max(meta.updated_at),
-            holder_seed: false,
-            migration_notice: meta.migration_notice.clone(),
         },
     )
 }
@@ -569,7 +410,7 @@ pub enum SaveError {
     /// 409 `credentials_conflict`: stale `base_generation`, or a concurrent
     /// save committed first.
     Conflict { current: u64 },
-    /// 400: malformed AppID / AppSecret.
+    /// 400: malformed credentials or a credential edit without its base generation.
     Invalid,
     /// 503 `credentials_holder_unreachable`: a fresh gateway holder exists
     /// but did not answer. Nothing was applied anywhere.
@@ -779,6 +620,9 @@ pub(crate) fn apply_save_tx_with_binding(
     binding: bool,
 ) -> io::Result<SaveOutcome> {
     validate_save(save).map_err(fail)?;
+    if save.is_change() && base_generation_missing(save) {
+        return Err(fail(SaveError::Invalid));
+    }
     let appid = save.appid.as_deref().map(str::trim).map(str::to_string);
     let secret = save
         .appsecret
@@ -807,7 +651,8 @@ pub(crate) fn apply_save_tx_with_binding(
     };
     let appid_changed = next_appid != current_appid;
     let secret_changed = *next_secret != *current_secret;
-    if !appid_changed && !secret_changed {
+    let first_save = meta.generation == 0 && save.is_change() && valid_appid(&next_appid);
+    if !appid_changed && !secret_changed && !first_save {
         return Ok(SaveOutcome {
             generation: meta.generation,
             changed: false,
@@ -845,8 +690,6 @@ pub(crate) fn apply_save_tx_with_binding(
             openid_appid,
             updated_by: node.to_string(),
             updated_at: now.max(meta.updated_at),
-            holder_seed: false,
-            migration_notice: meta.migration_notice.clone(),
         },
     )?;
     Ok(SaveOutcome {
@@ -965,20 +808,6 @@ pub fn serve_forward(
     if request.is_change() {
         validate_save(&request).map_err(ForwardRefusal::Save)?;
     }
-    for (list, saved) in [
-        (super::watch_sync::List::Private, request.watch.is_some()),
-        (
-            super::watch_sync::List::Group,
-            request.group_watch.is_some(),
-        ),
-    ] {
-        if saved {
-            // Same reason as `watch_sync::apply_save`: a base of 0 must see the
-            // seeded revision, and a conflict must not undo that seed.
-            super::watch_sync::seed_if_needed(list, store, local, now)
-                .map_err(|_| ForwardRefusal::Save(SaveError::Store))?;
-        }
-    }
     let guard = super::openid_sync::MemberGuard::capture(store, from, None)
         .map_err(|_| ForwardRefusal::NotMember)?;
     let credentials_changed = request.is_change();
@@ -1039,8 +868,6 @@ pub(crate) fn view_settings(settings: &store::SettingsSnapshot) -> Value {
     serde_json::json!({
         "credentials_generation": meta.generation,
         "openid_rebind": rebind,
-        // Rule 8: flag names, the winning node and the time; no values.
-        "migration_notice": meta.migration_notice,
     })
 }
 

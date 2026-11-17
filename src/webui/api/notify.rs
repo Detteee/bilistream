@@ -11,8 +11,7 @@
 
 use super::ApiResponse;
 use crate::notify::{
-    self, bind::BindMode, config::validate, openid_sync::PeerLink, store, Command, NotifyConfig,
-    Refusal,
+    self, bind::BindMode, config::validate, store, Command, NotifyConfig, Refusal,
 };
 use crate::webui::listen::{AuthGeneration, AuthState};
 use axum::http::HeaderMap;
@@ -120,9 +119,7 @@ pub fn app_id_hint(appid: &str) -> Option<String> {
 fn settings_view(store: &crate::storage::Store) -> std::io::Result<Value> {
     let settings = store::load_settings(store)?;
     let credentials_view = notify::credentials::view_settings(&settings);
-    let (mut config, revision) = settings.config;
-    config.llm = notify::assistant_plugins::image_projection(store, &config.llm)
-        .map_err(|error| std::io::Error::other(error.to_string()))?;
+    let (config, revision) = settings.config;
     let (secret, secret_revision) = settings.secret;
     // `config` is replaced by its JSON view below; the provider cards need the
     // typed half, so it is taken first.
@@ -202,10 +199,8 @@ fn settings_view(store: &crate::storage::Store) -> std::io::Result<Value> {
     let (memory, members, memory_stamp) = llm_api::long_memory_view(store, &group_names);
     view["llm"] = json!({
         "providers": llm_api::providers_view(&llm_config, &settings.llm_providers),
-        "route_groups": notify::bot_profile::route_groups_upgrade_status(store)?,
         "memory": memory,
         "memory_stamp": memory_stamp,
-        "memory_cleanup_pending": notify::llm::memory::cleanup::pending(store).map_or(true, |pending| !pending.is_empty()),
         "memory_knobs": llm_config.memory.sanitized(),
         "members": members,
         "personas": llm_api::personas_view(store),
@@ -223,10 +218,6 @@ fn settings_view(store: &crate::storage::Store) -> std::io::Result<Value> {
         "knowledge_sources": llm_config.sources(),
         "packs": crate::notify::llm::packs::list_view(store),
         "decide": llm_api::decide_view(&llm_config.decide, &decide_key),
-        "knowledge_prefer_packs": llm_config.prefer_packs(),
-        "caption_prefer_packs": llm_config.caption_prefer_packs(),
-        "knowledge_prefer_docs": llm_config.prefer_docs(),
-        "caption_prefer_docs": llm_config.caption_prefer_docs(),
         "comment_live": llm_config.comment_live,
         "comment_grace_secs": llm_config.comment_grace_secs,
         "post_bot_judge_secs": llm_config.post_bot_judge_secs(),
@@ -253,7 +244,6 @@ pub(crate) fn shared_settings_view(store: &crate::storage::Store) -> std::io::Re
         "providers",
         "memory",
         "memory_stamp",
-        "memory_cleanup_pending",
         "memory_knobs",
         "members",
         "personas",
@@ -264,11 +254,6 @@ pub(crate) fn shared_settings_view(store: &crate::storage::Store) -> std::io::Re
         "knowledge_sources",
         "packs",
         "decide",
-        "knowledge_prefer_packs",
-        "caption_prefer_packs",
-        "knowledge_prefer_docs",
-        "caption_prefer_docs",
-        "route_groups",
     ] {
         if let Some(value) = full["llm"].get(key) {
             view["llm"][key] = value.clone();
@@ -296,13 +281,20 @@ pub(crate) fn save_shared_config(
         if current() {
             Ok(())
         } else {
-            Err(std::io::Error::new(std::io::ErrorKind::WouldBlock, "共用设置的保存节点已变化"))
+            Err(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "共用设置的保存节点已变化",
+            ))
         }
     });
     match result {
         Ok(_) => match shared_settings_view(&store) {
             Ok(view) => reply(StatusCode::OK, Some(view), ""),
-            Err(_) => reply(StatusCode::SERVICE_UNAVAILABLE, Some(json!({"outcome":"committed"})), "设置已保存，请重新读取核对"),
+            Err(_) => reply(
+                StatusCode::SERVICE_UNAVAILABLE,
+                Some(json!({"outcome":"committed"})),
+                "设置已保存，请重新读取核对",
+            ),
         },
         Err(error) => error.into_response(),
     }
@@ -561,13 +553,6 @@ fn store_error(error: std::io::Error) -> UpdateError {
 }
 
 pub(super) fn store_error_reply(error: std::io::Error) -> Response {
-    if notify::llm::memory::cleanup::is_pending(&error) {
-        return reply(
-            StatusCode::SERVICE_UNAVAILABLE,
-            Some(json!({"code":"memory_cleanup_pending","outcome":"committed"})),
-            "记忆已清除，关联知识清理待完成，请重新读取核对",
-        );
-    }
     if notify::bot_profile::is_too_large(&error) {
         return reply(
             StatusCode::BAD_REQUEST,
@@ -622,13 +607,18 @@ pub(crate) fn updated_config(
         llm.remove("providers");
         llm.remove("catalogs");
         for (key, field) in [
-            ("reply_routes", "llm.reply_routes"),
             ("planner_routes", "llm.planner_routes"),
+            ("image_generation", "llm.image_generation"),
         ] {
+            if llm.get(key).is_some() {
+                return Err(UpdateError::InvalidField(
+                    field,
+                    "请在图片生成插件中保存此设置".into(),
+                ));
+            }
+        }
+        for (key, field) in [("reply_routes", "llm.reply_routes")] {
             if let Some(value) = llm.get(key) {
-                if key == "reply_routes" && value.is_null() && current.llm.reply_routes.is_none() {
-                    continue;
-                }
                 let routes: Vec<notify::config::ModelRoute> = serde_json::from_value(value.clone())
                     .map_err(|_| {
                         UpdateError::InvalidField(
@@ -678,15 +668,8 @@ pub(crate) fn updated_config(
             _ => UpdateError::Status(StatusCode::BAD_REQUEST, "通知设置格式无效".into()),
         })?;
     parsed.qq.app_id = parsed.qq.app_id.trim().to_string();
-    parsed.llm.model = parsed.llm.model.trim().to_string();
-    parsed.llm.model_provider = parsed.llm.model_provider.trim().to_string();
     parsed.llm.vision_model = parsed.llm.vision_model.trim().to_string();
     parsed.llm.vision_provider = parsed.llm.vision_provider.trim().to_string();
-    parsed
-        .llm
-        .image_generation
-        .validate()
-        .map_err(|message| UpdateError::InvalidField("llm.image_generation", message))?;
     if !(1..=30).contains(&parsed.llm.image_extra_hourly) {
         return Err(UpdateError::InvalidField(
             "llm.image_extra_hourly",
@@ -698,37 +681,6 @@ pub(crate) fn updated_config(
             "llm.vision_model",
             "Image View 模型需要同时选择提供商和型号".into(),
         ));
-    }
-    // Prefer packs/docs: store the sanitized lists so panel round-trips stay clean.
-    parsed.llm.knowledge_prefer_packs = parsed.llm.prefer_packs();
-    parsed.llm.caption_prefer_packs = parsed.llm.caption_prefer_packs();
-    parsed.llm.knowledge_prefer_docs = parsed.llm.prefer_docs();
-    parsed.llm.caption_prefer_docs = parsed.llm.caption_prefer_docs();
-    let llm_patch = patch.get("llm");
-    let legacy_preferences_changed = parsed.llm.knowledge_prefer_packs
-        != current.llm.prefer_packs()
-        || parsed.llm.knowledge_prefer_docs != current.llm.prefer_docs()
-        || parsed.llm.caption_prefer_packs != current.llm.caption_prefer_packs()
-        || parsed.llm.caption_prefer_docs != current.llm.caption_prefer_docs();
-    if llm_patch.is_some_and(|llm| {
-        llm.get("knowledge_sources").is_none()
-            && legacy_preferences_changed
-            && [
-                "knowledge_prefer_packs",
-                "knowledge_prefer_docs",
-                "caption_prefer_packs",
-                "caption_prefer_docs",
-            ]
-            .iter()
-            .any(|key| llm.get(key).is_some())
-    }) {
-        parsed.llm.knowledge_sources = None;
-    } else if parsed.llm.knowledge_sources.is_some() {
-        parsed.llm.knowledge_sources = parsed.llm.sources();
-        parsed.llm.knowledge_prefer_packs.clear();
-        parsed.llm.knowledge_prefer_docs.clear();
-        parsed.llm.caption_prefer_packs.clear();
-        parsed.llm.caption_prefer_docs.clear();
     }
     for channel in &mut parsed.watch.channels {
         channel.normalize();
@@ -1146,29 +1098,6 @@ async fn current_holder(local: &str) -> notify::credentials::Holder {
     notify::credentials::pick_holder(local, notify::local_gateway_held(), &digest.nodes)
 }
 
-/// Partial forward: the holder (no `watch_sync`) already committed the
-/// credential part of this save; commit the follow list here. `Ok(changed)`.
-/// Every failure answers with `outcome: "unknown"`: the credentials may be
-/// committed even though this step failed.
-pub(crate) async fn save_watch_after_forward(
-    store: Arc<crate::storage::Store>,
-    list: notify::watch_sync::List,
-    watch: notify::watch_sync::WatchSave,
-    node: String,
-) -> Result<bool, UpdateError> {
-    let saved = tokio::task::spawn_blocking(move || {
-        notify::watch_sync::apply_save(list, &store, &watch, &node, crate::storage::now())
-    })
-    .await
-    .unwrap_or(Err(notify::credentials::SaveError::Store));
-    match saved {
-        Ok(saved) => Ok(saved.changed),
-        Err(error) => Err(UpdateError::AfterCommit(Box::new(
-            UpdateError::Credentials(error),
-        ))),
-    }
-}
-
 /// 400 for a group list save without `base_group_watch_revision`.
 fn group_watch_base_required() -> Response {
     reply(
@@ -1258,13 +1187,11 @@ pub(crate) async fn update_notify(
     let holder = current_holder(&node_id).await;
     let link = notify::openid_sync::SignedLink::new(Arc::clone(&store), node_id.clone());
     let forward_watch = match &holder {
-        notify::credentials::Holder::Peer(peer) if link.watch_sync(peer) => watch.clone(),
+        notify::credentials::Holder::Peer(_) => watch.clone(),
         _ => None,
     };
     let forward_group = match &holder {
-        notify::credentials::Holder::Peer(peer) if link.group_watch_sync(peer) => {
-            group_watch.clone()
-        }
+        notify::credentials::Holder::Peer(_) => group_watch.clone(),
         _ => None,
     };
     let watch_locally = if forward_watch.is_some() { None } else { watch };
@@ -1373,24 +1300,6 @@ pub(crate) async fn update_notify(
                 } else {
                     tracing::warn!("QQ 通知已由节点 {} 保存，本节点同步待重试", peer);
                     notify::openid_sync::spawn_pull(Arc::clone(&store), node_id.clone());
-                }
-                // Holder has no watch_sync: commit here and push to members
-                // that do. The credential commit on the holder already stands.
-                let mut pushed = false;
-                for (list, watch) in [
-                    (notify::watch_sync::List::Private, watch_locally),
-                    (notify::watch_sync::List::Group, group_locally),
-                ] {
-                    let Some(watch) = watch else { continue };
-                    match save_watch_after_forward(Arc::clone(&store), list, watch, node_id.clone())
-                        .await
-                    {
-                        Ok(changed) => pushed |= changed,
-                        Err(error) => return error.into_response(),
-                    }
-                }
-                if pushed {
-                    notify::openid_sync::spawn_push(push_store, push_node);
                 }
                 return completed.into_response(cleared);
             }
@@ -1569,6 +1478,10 @@ fn peer_refusal(refusal: notify::openid_sync::ServeRefusal) -> Response {
     let (status, message) = match refusal {
         ServeRefusal::NotMember => (StatusCode::FORBIDDEN, "节点不在当前成员清单"),
         ServeRefusal::Invalid => (StatusCode::BAD_REQUEST, "管理员 openid 副本无效"),
+        ServeRefusal::Protocol => (
+            StatusCode::CONFLICT,
+            "节点机器人同步协议不兼容，请使用当前版本",
+        ),
         ServeRefusal::Store => (StatusCode::INTERNAL_SERVER_ERROR, "管理员 openid 无法保存"),
     };
     reply(status, None, message)
@@ -1619,6 +1532,9 @@ pub(crate) async fn peer_openid_push(
         Ok(context) => context,
         Err(response) => return *response,
     };
+    if !peer_current_protocol(&from, &headers) {
+        return peer_refusal(notify::openid_sync::ServeRefusal::Protocol);
+    }
     let pull_store = Arc::clone(&store);
     let member_guard = match notify::openid_sync::MemberGuard::capture(&store, &from, None) {
         Ok(guard) => guard,
@@ -1685,53 +1601,11 @@ pub(crate) async fn peer_openid_pull(
         Ok(context) => context,
         Err(response) => return *response,
     };
-    let credentials_sync = notify::openid_sync::peer_supports_credentials(&from);
-    let watch_flag = headers
-        .get(crate::cluster::peer_auth::NOTIFY_WATCH_SYNC_HEADER)
-        .and_then(|value| value.to_str().ok());
-    let watch_sync = notify::openid_sync::pull_sends_watch(
-        notify::openid_sync::peer_supports_watch(&from),
-        watch_flag,
-    );
-    let group_flag = headers
-        .get(crate::cluster::peer_auth::NOTIFY_GROUP_WATCH_SYNC_HEADER)
-        .and_then(|value| value.to_str().ok());
-    let group_watch_sync = notify::openid_sync::pull_sends_group_watch(
-        notify::openid_sync::peer_supports_group_watch(&from),
-        group_flag,
-    );
-    let profile_version = headers
-        .get(crate::cluster::peer_auth::NOTIFY_BOT_PROFILE_SYNC_HEADER)
-        .and_then(|value| value.to_str().ok())
-        .map(str::to_owned);
-    let local = local_node_id().await;
+    if !peer_current_protocol(&from, &headers) {
+        return peer_refusal(notify::openid_sync::ServeRefusal::Protocol);
+    }
     let result = tokio::task::spawn_blocking(move || {
-        // A list saved before this build has revision 0. Seed it before the
-        // copy is built so a joining node receives it without another save.
-        if !local.is_empty() {
-            for list in [
-                notify::watch_sync::List::Private,
-                notify::watch_sync::List::Group,
-            ] {
-                notify::watch_sync::seed_if_needed(list, &store, &local, crate::storage::now())
-                    .map_err(|_| notify::openid_sync::ServeRefusal::Store)?;
-            }
-        }
-        notify::openid_sync::serve_pull_with_profile(
-            &store,
-            &from,
-            &members,
-            credentials_sync,
-            watch_sync,
-            group_watch_sync,
-            |required_schema| {
-                notify::openid_sync::pull_sends_bot_profile(
-                    notify::openid_sync::peer_supports_bot_profile(&from, required_schema),
-                    profile_version.as_deref(),
-                    required_schema,
-                )
-            },
-        )
+        notify::openid_sync::serve_pull(&store, &from, &members, true)
     })
     .await
     .unwrap_or(Err(notify::openid_sync::ServeRefusal::Store));
@@ -1742,6 +1616,17 @@ pub(crate) async fn peer_openid_pull(
         }
         Err(refusal) => peer_refusal(refusal),
     }
+}
+
+fn peer_current_protocol(from: &str, headers: &HeaderMap) -> bool {
+    let required = notify::bot_profile::SUPPORTED_SCHEMA;
+    notify::openid_sync::pull_sends_bot_profile(
+        notify::openid_sync::peer_supports_bot_profile(from, required),
+        headers
+            .get(crate::cluster::peer_auth::NOTIFY_BOT_PROFILE_SYNC_HEADER)
+            .and_then(|value| value.to_str().ok()),
+        required,
+    )
 }
 
 /// `POST /api/cluster/v1/notify/credentials` (peer-only, signed, Addendum F): a
@@ -1757,6 +1642,9 @@ pub(crate) async fn peer_credentials_save(
         Ok(context) => context,
         Err(response) => return *response,
     };
+    if !peer_current_protocol(&from, &headers) {
+        return peer_refusal(notify::openid_sync::ServeRefusal::Protocol);
+    }
     let local = local_node_id().await;
     let holds = matches!(
         current_holder(&local).await,
@@ -2159,7 +2047,7 @@ pub(crate) async fn update_card_fonts(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Some(json!({"code": "card_font_http"})),
                 format!("无法创建下载客户端：{error}"),
-            )
+            );
         }
     };
     // Browser/tunnel disconnect must not abort the write: a retry then finds
@@ -2937,14 +2825,13 @@ mod tests {
         assert_eq!(rows[1]["base_url"], "");
         assert_eq!(rows[1]["api_key_set"], false);
         assert!(view["llm"]["memory"].as_array().unwrap().is_empty());
-        // The persona block is always present, even with no cards: the panel
-        // needs the shipped card it may copy and the revision it must quote.
-        assert_eq!(view["llm"]["personas"]["revision"], 0);
-        assert_eq!(view["llm"]["personas"]["cards"], json!([]));
-        assert!(view["llm"]["personas"]["builtin"]["content"]
-            .as_str()
-            .unwrap()
-            .contains("大肥鱼"));
+        // Fresh stores persist an explicitly selected editable built-in card.
+        assert_eq!(view["llm"]["personas"]["revision"], 1);
+        let cards = view["llm"]["personas"]["cards"].as_array().unwrap();
+        assert_eq!(cards.len(), 1);
+        assert_eq!(cards[0]["id"], store::BUILTIN_CARD_ID);
+        assert_eq!(view["llm"]["personas"]["default_id"], cards[0]["id"]);
+        assert!(cards[0]["content"].as_str().unwrap().contains("大肥鱼"));
     }
 
     #[tokio::test]
@@ -3008,7 +2895,7 @@ mod tests {
     async fn model_pairs_round_trip_without_rebinding_or_losing_omitted_fields() {
         let (_root, store) = temp_store();
         let initial = settings_view_for_tests(&store).unwrap();
-        for field in ["model_provider", "vision_provider", "vision_model"] {
+        for field in ["vision_provider", "vision_model"] {
             assert_eq!(initial["config"]["llm"][field], "");
         }
         // A stale catalog choice is still a saved identity, not an instruction
@@ -3017,7 +2904,7 @@ mod tests {
             &store,
             UpdateNotify {
                 config: Some(json!({"llm": {
-                    "model_provider": " writer ", "model": " shared ",
+                    "reply_routes": [{"provider_id":"writer","model_id":"shared"}],
                     "vision_provider": " eyes ", "vision_model": " shared "
                 }})),
                 expected_revision: initial["revision"].as_u64(),
@@ -3027,7 +2914,10 @@ mod tests {
         .unwrap();
         let view = settings_view_for_tests(&store).unwrap();
         assert_eq!(saved["config"]["llm"], view["config"]["llm"]);
-        assert_eq!(view["config"]["llm"]["model_provider"], "writer");
+        assert_eq!(
+            view["config"]["llm"]["reply_routes"],
+            json!([{"provider_id":"writer","model_id":"shared"}])
+        );
         assert_eq!(view["config"]["llm"]["vision_provider"], "eyes");
         assert_eq!(view["config"]["llm"]["vision_model"], "shared");
         let unrelated = update(
@@ -3042,8 +2932,8 @@ mod tests {
         let (stored, _) = store::load_config(&store).unwrap();
         assert_eq!(
             (
-                stored.llm.model_provider.as_str(),
-                stored.llm.model.as_str()
+                stored.llm.reply_routes[0].provider_id.as_str(),
+                stored.llm.reply_routes[0].model_id.as_str()
             ),
             ("writer", "shared")
         );
@@ -3073,7 +2963,9 @@ mod tests {
         let stale = update(
             &store,
             UpdateNotify {
-                config: Some(json!({"llm": {"model_provider": "other"}})),
+                config: Some(
+                    json!({"llm": {"reply_routes": [{"provider_id":"other","model_id":"shared"}]}}),
+                ),
                 expected_revision: view["revision"].as_u64(),
                 ..Default::default()
             },
@@ -3090,28 +2982,22 @@ mod tests {
     async fn model_route_groups_round_trip_order_empty_and_unavailable_pairs_with_cas() {
         let (_root, store) = temp_store();
         let initial = settings_view(&store).unwrap();
-        assert!(initial["config"]["llm"].get("reply_routes").is_none());
-        assert_eq!(initial["config"]["llm"]["planner_routes"], json!([]));
-        assert_eq!(initial["llm"]["route_groups"]["active"], false);
+        assert_eq!(initial["config"]["llm"]["reply_routes"], json!([]));
         let reply = json!([
             {"provider_id":"missing","model_id":"second"},
             {"provider_id":"missing","model_id":"first"}
         ]);
-        let planner = json!([{"provider_id":"planner","model_id":"reasoner"}]);
         let saved = update(
             &store,
             UpdateNotify {
                 expected_revision: initial["revision"].as_u64(),
-                config: Some(json!({"llm":{"reply_routes":reply,"planner_routes":planner}})),
+                config: Some(json!({"llm":{"reply_routes":reply}})),
                 ..Default::default()
             },
         )
         .unwrap();
         let read = shared_settings_view(&store).unwrap();
         assert_eq!(read["config"]["llm"]["reply_routes"], reply);
-        assert_eq!(read["config"]["llm"]["planner_routes"], planner);
-        assert_eq!(read["llm"]["route_groups"]["active"], true);
-        assert_eq!(read["llm"]["route_groups"]["supported_profile"], notify::bot_profile::SUPPORTED_SCHEMA);
         let unrelated = update(
             &store,
             UpdateNotify {
@@ -3122,7 +3008,6 @@ mod tests {
         )
         .unwrap();
         assert_eq!(unrelated["config"]["llm"]["reply_routes"], reply);
-        assert_eq!(unrelated["config"]["llm"]["planner_routes"], planner);
         let before = serde_json::to_value(store.read(store::CONFIG_RECORD).unwrap()).unwrap();
         for (field, bad) in [
             ("reply_routes", Value::Null),
@@ -3171,26 +3056,22 @@ mod tests {
             &store,
             UpdateNotify {
                 expected_revision: unrelated["revision"].as_u64(),
-                config: Some(json!({"llm":{"reply_routes":[],"planner_routes":[]}})),
+                config: Some(json!({"llm":{"reply_routes":[]}})),
                 ..Default::default()
             },
         )
         .unwrap();
         assert_eq!(empty["config"]["llm"]["reply_routes"], json!([]));
-        assert_eq!(empty["config"]["llm"]["planner_routes"], json!([]));
-        assert_eq!(empty["llm"]["route_groups"]["active_profile"], 6);
     }
 
     #[tokio::test]
-    async fn image_generation_round_trip_requires_explicit_pair_and_bounded_rate() {
+    async fn image_generation_settings_require_the_plugin_authority() {
         let (_root, store) = temp_store();
         let initial = settings_view(&store).unwrap();
-        assert_eq!(
-            initial["config"]["llm"]["image_generation"]["enabled"],
-            false
-        );
+        assert!(initial["config"]["llm"].get("image_generation").is_none());
+        assert!(initial["config"]["llm"].get("planner_routes").is_none());
         let image = json!({"enabled":true,"provider_id":"relay","model_id":"example-image-model","per_group_hourly":4});
-        let saved = update(
+        let error = update(
             &store,
             UpdateNotify {
                 expected_revision: initial["revision"].as_u64(),
@@ -3198,13 +3079,10 @@ mod tests {
                 ..Default::default()
             },
         )
-        .unwrap();
-        assert_eq!(saved["config"]["llm"]["image_generation"], image);
-        assert_eq!(saved["llm"]["route_groups"]["active_profile"], 6);
-        assert_eq!(
-            shared_settings_view(&store).unwrap()["config"]["llm"]["image_generation"],
-            image
-        );
+        .unwrap_err();
+        let (status, error) = body(error.into_response()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(error["data"]["field"], "llm.image_generation");
         for patch in [
             json!({"per_group_hourly":0}),
             json!({"per_group_hourly":31}),
@@ -3214,7 +3092,7 @@ mod tests {
             let error = update(
                 &store,
                 UpdateNotify {
-                    expected_revision: saved["revision"].as_u64(),
+                    expected_revision: initial["revision"].as_u64(),
                     config: Some(json!({"llm":{"image_generation":patch}})),
                     ..Default::default()
                 },
@@ -3225,29 +3103,32 @@ mod tests {
             assert_eq!(error["data"]["field"], "llm.image_generation");
         }
         assert_eq!(
-            settings_view(&store).unwrap()["config"]["llm"]["image_generation"],
-            image
+            settings_view(&store).unwrap()["config"]["llm"],
+            initial["config"]["llm"]
         );
     }
 
     #[test]
-    fn the_settings_view_labels_each_episode_with_its_group() {
+    fn the_settings_view_labels_each_member_with_its_group() {
         let (_root, store) = temp_store();
         notify::groups::discovered(&store, "SAMPLE0GROUP0OPENID0VALUE0", 100, "node-a").unwrap();
         let roster = notify::groups::load(&store).unwrap();
         let local_id = roster.groups[0].local_id;
-        notify::llm::memory::save_episodes(
+        notify::llm::memory::observe_member(
             &store,
-            &[notify::llm::memory::Episode {
-                local_id,
-                text: "某群\n聊过这个".to_string(),
-                at: 1_700_000_000,
-                ..notify::llm::memory::Episode::default()
-            }],
+            local_id,
+            "synthetic-member-identity",
+            notify::llm::memory::ObservedName::new(
+                "测试成员",
+                notify::llm::memory::names::NameSource::QqNickname,
+                1_700_000_000,
+            )
+            .unwrap(),
+            Arc::new(|| true),
         )
         .unwrap();
         let view = settings_view_for_tests(&store).unwrap();
-        let rows = view["llm"]["memory"].as_array().unwrap();
+        let rows = view["llm"]["members"].as_array().unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0]["local_id"], local_id);
         assert_eq!(rows[0]["group"], format!("群 {local_id}"));
@@ -3347,8 +3228,8 @@ mod tests {
         .unwrap();
         assert_eq!(parsed.llm.memory.room_lines, 22);
         assert_eq!(parsed.llm.memory.short_turns, 8);
-        assert_eq!(parsed.llm.memory.fresh_half_days, 7);
         let saved = serde_json::to_value(parsed.llm.memory).unwrap();
+        assert!(saved.get("fresh_half_days").is_none());
         assert!(saved.get("window_summary").is_none());
         assert!(saved.get("extract").is_none());
     }
@@ -3392,7 +3273,10 @@ mod tests {
             base_url: String::new(),
             enabled: true,
         }];
-        cfg.llm.model = "keep-me".into();
+        cfg.llm.reply_routes = vec![notify::config::ModelRoute {
+            provider_id: "relay".into(),
+            model_id: "keep-me".into(),
+        }];
         cfg.llm.tools.kb_search_enabled = true;
         store::save_config(&store, &cfg, None).unwrap();
         let (current, _) = store::load_config(&store).unwrap();
@@ -3417,24 +3301,19 @@ mod tests {
         );
         assert!(parsed.llm.search.enabled, "search must survive meme save");
         assert_eq!(parsed.llm.search.active_id, "s1");
-        assert_eq!(parsed.llm.model, "keep-me");
+        assert_eq!(parsed.llm.reply_routes, current.llm.reply_routes);
     }
 
     #[test]
-    fn knowledge_prefer_packs_default_empty_in_settings_view() {
+    fn knowledge_sources_default_to_on_demand_without_caption_grants() {
         let (_root, store) = temp_store();
         let view = settings_view_for_tests(&store).unwrap();
-        let packs = view["llm"]["knowledge_prefer_packs"].as_array().unwrap();
-        assert!(packs.is_empty(), "{packs:?}");
-        // Also on the serialized config half (serde default).
-        let cfg_packs = view["config"]["llm"]["knowledge_prefer_packs"]
-            .as_array()
-            .unwrap();
-        assert!(cfg_packs.is_empty());
+        assert!(view["llm"]["knowledge_sources"].is_null());
+        assert!(view["config"]["llm"].get("knowledge_sources").is_none());
     }
 
     #[test]
-    fn source_maps_replace_the_prior_map_and_legacy_echoes_preserve_off_rules() {
+    fn source_maps_replace_the_prior_map_and_unrelated_edits_preserve_off_rules() {
         use notify::config::{KnowledgeReply, KnowledgeSource, LlmConfig};
         let (_root, store) = temp_store();
         let cfg = NotifyConfig {
@@ -3443,7 +3322,7 @@ mod tests {
                     (
                         "pack:shared".into(),
                         KnowledgeSource {
-                            reply: KnowledgeReply::Always,
+                            reply: KnowledgeReply::PriorityExcerpt,
                             caption: false,
                         },
                     ),
@@ -3459,7 +3338,7 @@ mod tests {
             },
             ..Default::default()
         };
-        let echoed = updated_config(&store, &cfg, &json!({"llm":{"auto":true,"knowledge_prefer_packs":[],"knowledge_prefer_docs":[],"caption_prefer_packs":[],"caption_prefer_docs":[]}})).unwrap();
+        let echoed = updated_config(&store, &cfg, &json!({"llm":{"auto":true}})).unwrap();
         assert_eq!(
             echoed.llm.sources().unwrap()["doc-one"].reply,
             KnowledgeReply::Off
@@ -3467,16 +3346,97 @@ mod tests {
         let replaced = updated_config(
             &store,
             &cfg,
-            &json!({"llm":{"knowledge_sources":{"pack:shared":{"reply":"always","caption":true}}}}),
+            &json!({"llm":{"knowledge_sources":{"pack:shared":{"reply":"priority_excerpt","caption":true}}}}),
         )
         .unwrap();
         assert!(!replaced.llm.sources().unwrap().contains_key("doc-one"));
         assert!(replaced.llm.sources().unwrap()["pack:shared"].caption);
-        assert!(replaced.llm.prefer_packs().is_empty());
+        let cleared =
+            updated_config(&store, &replaced, &json!({"llm":{"knowledge_sources":{}}})).unwrap();
+        assert_eq!(cleared.llm.sources(), Some(Default::default()));
     }
 
     #[test]
-    fn saving_knowledge_prefer_packs_does_not_clear_search_or_llm_keys() {
+    fn source_map_above_256_preserves_off_policy_through_api_save_and_retrieval() {
+        use notify::config::{KnowledgeReply, KnowledgeSource};
+        use notify::llm::knowledge;
+        let (_root, store) = temp_store();
+        let document = knowledge::upload(
+            &store,
+            "schedule.md",
+            "Schedule",
+            b"schedule private reference",
+            knowledge::Scope::all(),
+        )
+        .unwrap();
+        let off = KnowledgeSource {
+            reply: KnowledgeReply::Off,
+            caption: false,
+        };
+        let mut sources: std::collections::BTreeMap<_, _> = (0..300)
+            .map(|index| (format!("a{index:04}"), off))
+            .collect();
+        sources.insert(document.id, off);
+        let before = store::load_config(&store).unwrap();
+        update(
+            &store,
+            UpdateNotify {
+                config: Some(json!({"llm":{"knowledge_sources":sources}})),
+                expected_revision: Some(before.1.unwrap_or(0)),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let saved = store::load_config(&store).unwrap().0;
+        assert_eq!(saved.llm.sources().as_ref(), Some(&sources));
+        assert!(knowledge::SourcePlan::of(&saved.llm)
+            .reply(&store, "schedule", Some(1), Vec::new())
+            .is_empty());
+        let echoed = updated_config(&store, &saved, &json!({"llm":{"auto":true}})).unwrap();
+        assert_eq!(echoed.llm.sources().as_ref(), Some(&sources));
+    }
+
+    #[test]
+    fn malformed_and_oversized_source_map_requests_leave_the_saved_policy_unchanged() {
+        use notify::config::MAX_KNOWLEDGE_SOURCES;
+        let (_root, store) = temp_store();
+        update(&store, UpdateNotify {
+            config: Some(json!({"llm":{"knowledge_sources":{"document":{"reply":"off","caption":false}}}})),
+            expected_revision: Some(0),
+            ..Default::default()
+        }).unwrap();
+        let before = store::load_config(&store).unwrap();
+        let oversized: serde_json::Map<String, Value> = (0..=MAX_KNOWLEDGE_SOURCES)
+            .map(|index| {
+                (
+                    format!("doc-{index}"),
+                    json!({"reply":"off","caption":false}),
+                )
+            })
+            .collect();
+        for sources in [
+            json!({"document ":{"reply":"off"}}),
+            json!({"document":{"reply":"off"}," document":{"reply":"on_demand"}}),
+            json!({"document":{"replies":"off"}}),
+            json!({"pack:":{"reply":"off"}}),
+            Value::Object(oversized),
+        ] {
+            let error = update(
+                &store,
+                UpdateNotify {
+                    config: Some(json!({"llm":{"knowledge_sources":sources}})),
+                    expected_revision: before.1,
+                    ..Default::default()
+                },
+            )
+            .unwrap_err();
+            assert_eq!(error.parts().0, StatusCode::BAD_REQUEST);
+            assert_eq!(store::load_config(&store).unwrap(), before);
+        }
+    }
+
+    #[test]
+    fn saving_knowledge_sources_preserves_search_and_other_llm_settings() {
         let (_root, store) = temp_store();
         let mut cfg = notify::config::NotifyConfig::default();
         cfg.llm.search.enabled = true;
@@ -3489,7 +3449,10 @@ mod tests {
             base_url: String::new(),
             enabled: true,
         }];
-        cfg.llm.model = "keep-me".into();
+        cfg.llm.reply_routes = vec![notify::config::ModelRoute {
+            provider_id: "relay".into(),
+            model_id: "keep-me".into(),
+        }];
         cfg.llm.tools.kb_search_enabled = true;
         store::save_config(&store, &cfg, None).unwrap();
         let (current, _) = store::load_config(&store).unwrap();
@@ -3498,194 +3461,28 @@ mod tests {
             &current,
             &json!({
                 "llm": {
-                    "knowledge_prefer_packs": ["vspo-custom-knowledge", "  ", "vspo-custom-knowledge", "other"]
+                    "knowledge_sources": {
+                        "pack:shared": {"reply":"priority_excerpt","caption":false},
+                        "doc-caption": {"reply":"off","caption":true}
+                    }
                 }
             }),
         )
         .unwrap();
         assert_eq!(
-            parsed.llm.prefer_packs(),
-            vec!["vspo-custom-knowledge".to_string(), "other".to_string()],
-            "sanitize trim/dedupe/order"
+            serde_json::to_value(parsed.llm.sources()).unwrap(),
+            json!({
+                "pack:shared": {"reply":"priority_excerpt","caption":false},
+                "doc-caption": {"reply":"off","caption":true}
+            })
         );
         assert!(
             parsed.llm.tools.kb_search_enabled,
-            "kb must survive prefer save"
+            "kb must survive source save"
         );
-        assert!(parsed.llm.search.enabled, "search must survive prefer save");
+        assert!(parsed.llm.search.enabled, "search must survive source save");
         assert_eq!(parsed.llm.search.active_id, "s1");
-        assert_eq!(parsed.llm.model, "keep-me");
-    }
-
-    #[test]
-    fn caption_prefer_packs_default_empty_in_settings_view() {
-        let (_root, store) = temp_store();
-        let view = settings_view_for_tests(&store).unwrap();
-        let packs = view["llm"]["caption_prefer_packs"].as_array().unwrap();
-        assert!(packs.is_empty(), "{packs:?}");
-        let cfg_packs = view["config"]["llm"]["caption_prefer_packs"]
-            .as_array()
-            .unwrap();
-        assert!(cfg_packs.is_empty());
-    }
-
-    #[test]
-    fn saving_caption_prefer_packs_does_not_clear_other_keys() {
-        let (_root, store) = temp_store();
-        let mut cfg = notify::config::NotifyConfig::default();
-        cfg.llm.search.enabled = true;
-        cfg.llm.search.max_uses = 2;
-        cfg.llm.search.active_id = "s1".into();
-        cfg.llm.search.providers = vec![notify::config::SearchProvider {
-            id: "s1".into(),
-            name: "Bing".into(),
-            kind: notify::config::SearchKind::Bing,
-            base_url: String::new(),
-            enabled: true,
-        }];
-        cfg.llm.model = "keep-me".into();
-        cfg.llm.tools.kb_search_enabled = true;
-        cfg.llm.tools.meme_glossary_enabled = true;
-        cfg.llm.knowledge_prefer_packs = vec!["keep-jiehua".into()];
-        store::save_config(&store, &cfg, None).unwrap();
-        let (current, _) = store::load_config(&store).unwrap();
-        let parsed = updated_config(
-            &store,
-            &current,
-            &json!({
-                "llm": {
-                    "caption_prefer_packs": ["vspo-custom-knowledge", "  ", "vspo-custom-knowledge", "other"]
-                }
-            }),
-        )
-        .unwrap();
-        assert_eq!(
-            parsed.llm.caption_prefer_packs(),
-            vec!["vspo-custom-knowledge".to_string(), "other".to_string()],
-            "sanitize trim/dedupe/order"
-        );
-        assert_eq!(
-            parsed.llm.prefer_packs(),
-            vec!["keep-jiehua".to_string()],
-            "接话 prefer must survive caption prefer save"
-        );
-        assert!(parsed.llm.tools.kb_search_enabled, "kb must survive");
-        assert!(parsed.llm.tools.meme_glossary_enabled, "meme must survive");
-        assert!(parsed.llm.search.enabled, "search must survive");
-        assert_eq!(parsed.llm.search.active_id, "s1");
-        assert_eq!(parsed.llm.model, "keep-me");
-    }
-
-    #[test]
-    fn knowledge_prefer_docs_default_empty_in_settings_view() {
-        let (_root, store) = temp_store();
-        let view = settings_view_for_tests(&store).unwrap();
-        let docs = view["llm"]["knowledge_prefer_docs"].as_array().unwrap();
-        assert!(docs.is_empty(), "{docs:?}");
-        let caption = view["llm"]["caption_prefer_docs"].as_array().unwrap();
-        assert!(caption.is_empty(), "{caption:?}");
-        let cfg_docs = view["config"]["llm"]["knowledge_prefer_docs"]
-            .as_array()
-            .unwrap();
-        assert!(cfg_docs.is_empty());
-    }
-
-    #[test]
-    fn saving_knowledge_prefer_docs_preserves_packs_search_kb_meme() {
-        let (_root, store) = temp_store();
-        let mut cfg = notify::config::NotifyConfig::default();
-        cfg.llm.search.enabled = true;
-        cfg.llm.search.max_uses = 2;
-        cfg.llm.search.active_id = "s1".into();
-        cfg.llm.search.providers = vec![notify::config::SearchProvider {
-            id: "s1".into(),
-            name: "Bing".into(),
-            kind: notify::config::SearchKind::Bing,
-            base_url: String::new(),
-            enabled: true,
-        }];
-        cfg.llm.model = "keep-me".into();
-        cfg.llm.tools.kb_search_enabled = true;
-        cfg.llm.tools.meme_glossary_enabled = true;
-        cfg.llm.knowledge_prefer_packs = vec!["keep-pack".into()];
-        cfg.llm.caption_prefer_packs = vec!["keep-caption-pack".into()];
-        cfg.llm.caption_prefer_docs = vec!["keep-caption-doc".into()];
-        store::save_config(&store, &cfg, None).unwrap();
-        let (current, _) = store::load_config(&store).unwrap();
-        let parsed = updated_config(
-            &store,
-            &current,
-            &json!({
-                "llm": {
-                    "knowledge_prefer_docs": ["doc-aaa", "  ", "doc-aaa", "doc-bbb"]
-                }
-            }),
-        )
-        .unwrap();
-        assert_eq!(
-            parsed.llm.prefer_docs(),
-            vec!["doc-aaa".to_string(), "doc-bbb".to_string()],
-            "sanitize trim/dedupe/order"
-        );
-        assert_eq!(
-            parsed.llm.prefer_packs(),
-            vec!["keep-pack".to_string()],
-            "packs must survive docs prefer save"
-        );
-        assert_eq!(
-            parsed.llm.caption_prefer_packs(),
-            vec!["keep-caption-pack".to_string()],
-            "caption packs must survive"
-        );
-        assert_eq!(
-            parsed.llm.caption_prefer_docs(),
-            vec!["keep-caption-doc".to_string()],
-            "caption docs must survive (omit-preserves)"
-        );
-        assert!(parsed.llm.tools.kb_search_enabled, "kb must survive");
-        assert!(parsed.llm.tools.meme_glossary_enabled, "meme must survive");
-        assert!(parsed.llm.search.enabled, "search must survive");
-        assert_eq!(parsed.llm.search.active_id, "s1");
-        assert_eq!(parsed.llm.model, "keep-me");
-    }
-
-    #[test]
-    fn saving_caption_prefer_docs_preserves_other_prefer_lists() {
-        let (_root, store) = temp_store();
-        let mut cfg = notify::config::NotifyConfig::default();
-        cfg.llm.knowledge_prefer_packs = vec!["keep-jiehua-pack".into()];
-        cfg.llm.knowledge_prefer_docs = vec!["keep-jiehua-doc".into()];
-        cfg.llm.caption_prefer_packs = vec!["keep-caption-pack".into()];
-        cfg.llm.tools.kb_search_enabled = true;
-        store::save_config(&store, &cfg, None).unwrap();
-        let (current, _) = store::load_config(&store).unwrap();
-        let parsed = updated_config(
-            &store,
-            &current,
-            &json!({
-                "llm": {
-                    "caption_prefer_docs": ["cap-doc-1", "cap-doc-1", " cap-doc-2 "]
-                }
-            }),
-        )
-        .unwrap();
-        assert_eq!(
-            parsed.llm.caption_prefer_docs(),
-            vec!["cap-doc-1".to_string(), "cap-doc-2".to_string()]
-        );
-        assert_eq!(
-            parsed.llm.prefer_packs(),
-            vec!["keep-jiehua-pack".to_string()]
-        );
-        assert_eq!(
-            parsed.llm.prefer_docs(),
-            vec!["keep-jiehua-doc".to_string()]
-        );
-        assert_eq!(
-            parsed.llm.caption_prefer_packs(),
-            vec!["keep-caption-pack".to_string()]
-        );
-        assert!(parsed.llm.tools.kb_search_enabled);
+        assert_eq!(parsed.llm.reply_routes, current.llm.reply_routes);
     }
 
     #[test]
@@ -3702,7 +3499,10 @@ mod tests {
             base_url: String::new(),
             enabled: true,
         }];
-        cfg.llm.model = "keep-me".into();
+        cfg.llm.reply_routes = vec![notify::config::ModelRoute {
+            provider_id: "relay".into(),
+            model_id: "keep-me".into(),
+        }];
         store::save_config(&store, &cfg, None).unwrap();
         let (current, _) = store::load_config(&store).unwrap();
         let parsed = updated_config(
@@ -3723,6 +3523,6 @@ mod tests {
         assert!(parsed.llm.search.enabled, "search must survive tools save");
         assert_eq!(parsed.llm.search.active_id, "s1");
         assert_eq!(parsed.llm.search.providers.len(), 1);
-        assert_eq!(parsed.llm.model, "keep-me");
+        assert_eq!(parsed.llm.reply_routes, current.llm.reply_routes);
     }
 }

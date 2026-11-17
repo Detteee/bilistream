@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use super::{learning, plugins};
+use super::{operations, plugins};
 
 // These are the actions emitted by the deployed plugin editor. Domain commands
 // (including trusted import receipts and package contents) are never wire inputs.
@@ -10,7 +10,6 @@ use super::{learning, plugins};
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum Read {
     Overview {},
-    InitializePreview {},
     Market {
         #[serde(default)]
         url: String,
@@ -58,7 +57,7 @@ pub(crate) enum Read {
         catalogue_stamp: String,
     },
     Operation {
-        operation: learning::OperationKey,
+        operation: operations::OperationKey,
     },
     GalleryTargets {},
     DesignPreview {
@@ -94,7 +93,7 @@ pub(crate) struct Catalogue {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct Write {
-    pub operation: learning::OperationKey,
+    pub operation: operations::OperationKey,
     pub expected_revision: u64,
     #[serde(flatten)]
     pub action: Action,
@@ -103,9 +102,6 @@ pub(crate) struct Write {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum Action {
-    Activate {
-        expected_config_revision: u64,
-    },
     Install(Install),
     Toggle {
         plugin_id: String,

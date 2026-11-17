@@ -147,7 +147,7 @@ impl QqNotifyConfig {
 }
 
 /// Memory knobs: the group transcript the reply reads, the direct-chat ring,
-/// and the distilled episodes.
+/// and the visible group transcript.
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
 #[serde(default)]
 pub struct LlmMemory {
@@ -163,14 +163,6 @@ pub struct LlmMemory {
     /// Group transcript characters one reply may read, labels included
     /// (default 2400).
     pub room_chars: u32,
-    /// Soft per-group episode ceiling (default 40).
-    pub episodes_per_group: u32,
-    /// Soft total episode ceiling (default 200).
-    pub episodes_total: u32,
-    /// Default importance for unranked consolidated episodes (1..=5, default 3).
-    pub importance_default: u8,
-    /// Freshness half-life in days (default 14).
-    pub fresh_half_days: u64,
 }
 
 impl Default for LlmMemory {
@@ -181,16 +173,12 @@ impl Default for LlmMemory {
             idle_secs: 1800,
             room_lines: 16,
             room_chars: 2400,
-            episodes_per_group: 40,
-            episodes_total: 200,
-            importance_default: 3,
-            fresh_half_days: 14,
         }
     }
 }
 
 impl LlmMemory {
-    /// Clamp panel values into the safe ranges the ring and scorer honour.
+    /// Clamp panel values into the short-history and transcript budgets.
     pub fn sanitized(&self) -> Self {
         Self {
             short_turns: self.short_turns.clamp(1, 24),
@@ -198,10 +186,6 @@ impl LlmMemory {
             idle_secs: self.idle_secs.clamp(60, 24 * 3600),
             room_lines: self.room_lines.clamp(6, 40),
             room_chars: self.room_chars.clamp(800, 4000),
-            episodes_per_group: self.episodes_per_group.clamp(1, 200),
-            episodes_total: self.episodes_total.clamp(1, 1000),
-            importance_default: self.importance_default.clamp(1, 5),
-            fresh_half_days: self.fresh_half_days.clamp(1, 365),
         }
     }
 }
@@ -252,28 +236,6 @@ impl LlmTools {
             meme_lookup_enabled: self.meme_lookup_enabled,
         }
     }
-}
-
-/// Trim, drop empty, dedupe while preserving first-seen order.
-/// Shared by prefer_packs and prefer_docs (pack ids / docs.id); cap 32×64.
-pub fn sanitize_prefer_packs(raw: &[String]) -> Vec<String> {
-    let mut out = Vec::with_capacity(raw.len());
-    for id in raw {
-        let trimmed = id.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        if out.iter().any(|seen: &String| seen == trimmed) {
-            continue;
-        }
-        // Cap one id length so a paste cannot bloat the config record.
-        let clipped: String = trimmed.chars().take(64).collect();
-        out.push(clipped);
-        if out.len() >= 32 {
-            break;
-        }
-    }
-    out
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -404,8 +366,6 @@ pub struct LlmConfig {
     pub administrators: Vec<AssistantAdministrator>,
     pub group_modes: BTreeMap<u32, AssistantMode>,
     pub learning: LlmLearning,
-    /// Distil finished turns into episodic memory in the background.
-    pub episodic: bool,
     /// Keep a salted per-member key (never an openid) for recall.
     pub members: bool,
     /// Answer group chatter that does not @ the bot. Needs the group admin to
@@ -415,29 +375,13 @@ pub struct LlmConfig {
     pub direct: bool,
     /// Inject the `knowledge.md` channel lines that matched.
     pub knowledge: bool,
-    /// Document ids or `pack:<id>` -> usage. Absent means derive legacy preferences.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Document ids or `pack:<id>` -> usage. Absent uses on-demand reply defaults.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_knowledge_sources"
+    )]
     pub knowledge_sources: Option<BTreeMap<String, KnowledgeSource>>,
-    /// OperatorDocs pack ids preferred for 接话【频道知识】 inject.
-    /// Empty = tip bit-identical FTS over all visible docs. Sanitize on read:
-    /// trim, drop empty, dedupe preserving order.
-    #[serde(default)]
-    pub knowledge_prefer_packs: Vec<String>,
-    /// OperatorDocs pack ids preferred for 开播附句【企划参考】 inject.
-    /// Empty = tip bit-identical caption (NO retrieve / NO fence) — asymmetric
-    /// vs knowledge_prefer_packs empty=full FTS. Never inherits 接话 prefer.
-    #[serde(default)]
-    pub caption_prefer_packs: Vec<String>,
-    /// OperatorDocs doc ids preferred for 接话【频道知识】 inject (panel uploads).
-    /// Independent of knowledge_prefer_packs; hit = pack OR doc. Empty with
-    /// empty packs = tip full visible FTS. Sanitize same as prefer packs.
-    #[serde(default)]
-    pub knowledge_prefer_docs: Vec<String>,
-    /// OperatorDocs doc ids preferred for 开播附句【企划参考】 inject.
-    /// Empty with empty caption_prefer_packs = tip no inject. Never inherits
-    /// 接话 prefer docs/packs. Sanitize same as prefer packs.
-    #[serde(default)]
-    pub caption_prefer_docs: Vec<String>,
     /// Let the model pick a sticker by name.
     pub stickers: bool,
     /// Queue admitted group images for review. Off never persists inputs.
@@ -452,15 +396,12 @@ pub struct LlmConfig {
     /// alone. The panel owns this number: a group that would rather have the
     /// notice on time than the line attached can set it to 0.
     pub comment_grace_secs: u64,
-    /// Selected reply model. A provider id pins it to that card; old bare ids
-    /// still resolve to the first matching model in the catalog.
-    pub model: String,
-    pub model_provider: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reply_routes: Option<Vec<ModelRoute>>,
+    /// Ordered exact provider/model pairs. Empty explicitly disables replies.
     #[serde(default)]
+    pub reply_routes: Vec<ModelRoute>,
+    #[serde(skip)]
     pub planner_routes: Vec<ModelRoute>,
-    #[serde(default)]
+    #[serde(skip)]
     pub image_generation: ImageGeneration,
     /// Optional Image View selection. Both ids must be present; no implicit
     /// cross-provider choice is made when this pair becomes unavailable.
@@ -468,17 +409,14 @@ pub struct LlmConfig {
     pub vision_model: String,
     /// Admin-written pins, injected into every turn.
     pub pins: Vec<String>,
-    /// Names that count as addressing the bot when nobody typed `@`.
-    ///
-    /// A setting, not a constant: the persona card is editable, so the bot may
-    /// not be called 大肥鱼 at all. Empty means no name counts, which is the
-    /// honest reading of "the admin removed every name".
-    #[serde(default = "default_aliases")]
+    /// Derived from the selected saved persona in the atomic settings snapshot.
+    /// The persona document is the sole write authority for call names.
+    #[serde(skip)]
     pub aliases: Vec<String>,
     /// Every provider the operator added, in panel order: official endpoint or
     /// relay alike. The sealed record holds the address and key per `id`; a
     /// provider without a key simply does not answer.
-    #[serde(default, alias = "catalogs")]
+    #[serde(default)]
     pub providers: Vec<Provider>,
     /// Whether the model may look something up mid-reply. Off by default: a
     /// group's chatter leaving the machine is the operator's call, not ours.
@@ -525,30 +463,23 @@ impl Default for LlmConfig {
             group_modes: BTreeMap::new(),
             administrators: Vec::new(),
             learning: LlmLearning::default(),
-            episodic: true,
             members: true,
             auto: false,
             direct: true,
             knowledge: true,
             knowledge_sources: None,
-            knowledge_prefer_packs: Vec::new(),
-            caption_prefer_packs: Vec::new(),
-            knowledge_prefer_docs: Vec::new(),
-            caption_prefer_docs: Vec::new(),
             stickers: true,
             collect_images: false,
             image_extra_hourly: 6,
             comment_live: false,
             comment_grace_secs: 30,
-            model: String::new(),
-            model_provider: String::new(),
-            reply_routes: None,
+            reply_routes: Vec::new(),
             planner_routes: Vec::new(),
             image_generation: ImageGeneration::default(),
             vision_provider: String::new(),
             vision_model: String::new(),
             pins: Vec::new(),
-            aliases: default_aliases(),
+            aliases: Vec::new(),
             providers: Vec::new(),
             search: LlmSearch::default(),
             tools: LlmTools::default(),
@@ -562,12 +493,6 @@ impl Default for LlmConfig {
 }
 
 impl LlmConfig {
-    pub(crate) fn requires_route_groups(&self) -> bool {
-        self.reply_routes.is_some()
-            || !self.planner_routes.is_empty()
-            || self.image_generation.configured()
-    }
-
     pub fn group_mode(&self, local_id: u32) -> AssistantMode {
         if !self.enabled {
             AssistantMode::Off
@@ -588,38 +513,8 @@ impl LlmConfig {
     }
 
     pub fn sources(&self) -> Option<BTreeMap<String, KnowledgeSource>> {
-        self.knowledge_sources.as_ref().map(|sources| {
-            sources
-                .iter()
-                .filter_map(|(id, usage)| {
-                    let id = id.trim();
-                    (!id.is_empty() && id.len() <= 128 && !id.chars().any(char::is_control))
-                        .then(|| (id.to_string(), *usage))
-                })
-                .take(256)
-                .collect()
-        })
+        self.knowledge_sources.clone()
     }
-    /// Sanitized prefer-pack ids (trim / drop empty / dedupe, order preserved).
-    pub fn prefer_packs(&self) -> Vec<String> {
-        sanitize_prefer_packs(&self.knowledge_prefer_packs)
-    }
-
-    /// Sanitized caption prefer-pack ids (same sanitize; independent list).
-    pub fn caption_prefer_packs(&self) -> Vec<String> {
-        sanitize_prefer_packs(&self.caption_prefer_packs)
-    }
-
-    /// Sanitized 接话 prefer-doc ids (docs.id; same sanitize as packs).
-    pub fn prefer_docs(&self) -> Vec<String> {
-        sanitize_prefer_packs(&self.knowledge_prefer_docs)
-    }
-
-    /// Sanitized caption prefer-doc ids (same sanitize; independent list).
-    pub fn caption_prefer_docs(&self) -> Vec<String> {
-        sanitize_prefer_packs(&self.caption_prefer_docs)
-    }
-
     /// The grace the worker honours. Anything past two minutes is a typo and
     /// a notice that old is not news any more, so the panel's number is only
     /// trusted up to that.
@@ -630,25 +525,6 @@ impl LlmConfig {
     /// Post-bot force-Jev TTL, clamped to the design window (60–300).
     pub fn post_bot_judge_secs(&self) -> u64 {
         self.post_bot_judge_secs.clamp(60, 300)
-    }
-
-    /// Resolve the catalog selection without consulting secrets. Explicit
-    /// pairs never rebind when a model or card disappears. Bare legacy ids
-    /// keep their first-match/first-model compatibility.
-    pub fn selected(&self) -> Option<(&Provider, &LlmModel)> {
-        if !self.model_provider.trim().is_empty() {
-            return self.model_pair(&self.model_provider, &self.model);
-        }
-        let mut first = None;
-        for provider in &self.providers {
-            for model in &provider.models {
-                if model.id == self.model {
-                    return Some((provider, model));
-                }
-                first.get_or_insert((provider, model));
-            }
-        }
-        first
     }
 
     pub fn vision_selected(&self) -> Option<(&Provider, &LlmModel)> {
@@ -674,15 +550,93 @@ impl LlmConfig {
 pub enum KnowledgeReply {
     Off,
     #[default]
-    Search,
-    Always,
+    OnDemand,
+    PriorityExcerpt,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct KnowledgeSource {
     pub reply: KnowledgeReply,
     pub caption: bool,
+}
+
+/// Accommodates an explicit policy for every document in a full corpus.
+pub(crate) const MAX_KNOWLEDGE_SOURCES: usize = 16_384;
+
+fn valid_knowledge_source_key(key: &str) -> bool {
+    let (id, pack) = key
+        .strip_prefix("pack:")
+        .map_or((key, false), |id| (id, true));
+    !id.is_empty()
+        && id.len() <= 128
+        && (!pack || !matches!(id, "." | ".."))
+        && id.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric() || b"_-".contains(&byte) || (pack && byte == b'.')
+        })
+}
+
+pub(crate) fn validate_knowledge_sources(
+    sources: &Option<BTreeMap<String, KnowledgeSource>>,
+) -> Result<(), String> {
+    if let Some(sources) = sources {
+        if sources.len() > MAX_KNOWLEDGE_SOURCES {
+            return Err(format!("资料来源设置最多 {MAX_KNOWLEDGE_SOURCES} 项"));
+        }
+        if sources.keys().any(|key| !valid_knowledge_source_key(key)) {
+            return Err("资料来源需要有效文档编号或 pack:资料包编号，不能含空格或控制字符".into());
+        }
+    }
+    Ok(())
+}
+
+fn deserialize_knowledge_sources<'de, D>(
+    deserializer: D,
+) -> Result<Option<BTreeMap<String, KnowledgeSource>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct Sources;
+    impl<'de> serde::de::Visitor<'de> for Sources {
+        type Value = Option<BTreeMap<String, KnowledgeSource>>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("a bounded map of canonical source identifiers and usage settings")
+        }
+
+        fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_some<D: serde::Deserializer<'de>>(
+            self,
+            deserializer: D,
+        ) -> Result<Self::Value, D::Error> {
+            deserializer.deserialize_map(self)
+        }
+
+        fn visit_map<M: serde::de::MapAccess<'de>>(
+            self,
+            mut input: M,
+        ) -> Result<Self::Value, M::Error> {
+            use serde::de::Error;
+            let mut sources = BTreeMap::new();
+            while let Some(key) = input.next_key::<String>()? {
+                if sources.len() == MAX_KNOWLEDGE_SOURCES {
+                    return Err(M::Error::custom("资料来源设置超过容量上限"));
+                }
+                if !valid_knowledge_source_key(&key) {
+                    return Err(M::Error::custom("资料来源编号无效"));
+                }
+                if sources.contains_key(&key) {
+                    return Err(M::Error::custom("资料来源编号重复"));
+                }
+                sources.insert(key, input.next_value()?);
+            }
+            Ok(Some(sources))
+        }
+    }
+    deserializer.deserialize_option(Sources)
 }
 
 /// Whether the assistant may search, and through which providers.
@@ -690,7 +644,8 @@ pub struct KnowledgeSource {
 /// Nothing secret lives here: each provider's key sits in the sealed
 /// `search_keys` map next to the LLM provider keys. The switch exists because
 /// searching sends the group's question to a third party.
-#[derive(Debug, Serialize, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq, Default)]
+#[serde(default)]
 pub struct LlmSearch {
     pub enabled: bool,
     pub mode: SearchMode,
@@ -732,106 +687,6 @@ pub struct SearchProvider {
     /// Empty means the kind's own address.
     pub base_url: String,
     pub enabled: bool,
-}
-
-/// Custom deserialize so a pre-multi-provider `{backend,endpoint}` record lands
-/// as one `providers` row (`s1`) without a separate migration pass.
-impl<'de> Deserialize<'de> for LlmSearch {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        #[derive(Deserialize)]
-        struct Raw {
-            #[serde(default)]
-            enabled: bool,
-            #[serde(default)]
-            mode: SearchMode,
-            #[serde(default)]
-            active_id: String,
-            #[serde(default)]
-            max_uses: u8,
-            /// Present (even empty) means the new shape; absent means migrate.
-            #[serde(default)]
-            providers: Option<Vec<SearchProvider>>,
-            #[serde(default)]
-            backend: Option<LegacySearchBackend>,
-            #[serde(default)]
-            endpoint: String,
-        }
-        let raw = Raw::deserialize(deserializer)?;
-        if let Some(providers) = raw.providers {
-            return Ok(Self {
-                enabled: raw.enabled,
-                mode: raw.mode,
-                active_id: raw.active_id,
-                max_uses: raw.max_uses,
-                providers,
-            });
-        }
-        // Legacy single-backend shape.
-        let Some(backend) = raw.backend else {
-            return Ok(Self {
-                enabled: raw.enabled,
-                mode: raw.mode,
-                active_id: raw.active_id,
-                max_uses: raw.max_uses,
-                providers: Vec::new(),
-            });
-        };
-        match backend {
-            LegacySearchBackend::Off => Ok(Self {
-                enabled: false,
-                mode: raw.mode,
-                active_id: String::new(),
-                max_uses: raw.max_uses,
-                providers: Vec::new(),
-            }),
-            other => {
-                let kind = other.into_kind();
-                Ok(Self {
-                    enabled: raw.enabled,
-                    mode: raw.mode,
-                    active_id: "s1".to_string(),
-                    max_uses: raw.max_uses,
-                    providers: vec![SearchProvider {
-                        id: "s1".to_string(),
-                        name: kind.label().to_string(),
-                        kind,
-                        base_url: raw.endpoint,
-                        enabled: true,
-                    }],
-                })
-            }
-        }
-    }
-}
-
-/// Wire spelling of the old single-backend enum, including `off`.
-#[derive(Debug, Clone, Copy, Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum LegacySearchBackend {
-    Off,
-    Bing,
-    #[serde(rename = "duckduckgo", alias = "duck_duck_go", alias = "ddg")]
-    DuckDuckGo,
-    Tavily,
-    Brave,
-    Bocha,
-    Exa,
-    Serper,
-}
-
-impl LegacySearchBackend {
-    fn into_kind(self) -> SearchKind {
-        match self {
-            Self::Off => SearchKind::Bing, // unreachable: Off handled above
-            Self::Bing => SearchKind::Bing,
-            Self::DuckDuckGo => SearchKind::DuckDuckGo,
-            Self::Tavily => SearchKind::Tavily,
-            Self::Brave => SearchKind::Brave,
-            Self::Bocha => SearchKind::Bocha,
-            Self::Exa => SearchKind::Exa,
-            Self::Serper => SearchKind::Serper,
-        }
-    }
 }
 
 /// The decision model (TypeSafe Jev and anything shaped like it): one POST, a
@@ -974,8 +829,7 @@ impl Wake {
     }
 }
 
-/// Willingness scale, not a percentage promise or a message quota. Legacy
-/// presets are read only; every new stored/wire value is numeric.
+/// Numeric willingness scale, not a percentage promise or a message quota.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(transparent)]
 pub struct Talk(u8);
@@ -998,21 +852,8 @@ impl Talk {
 
 impl<'de> Deserialize<'de> for Talk {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let raw = serde_json::Value::deserialize(deserializer)?;
-        match raw {
-            serde_json::Value::Null => Ok(Self::default()),
-            serde_json::Value::String(value) => Ok(Self(match value.trim() {
-                "quiet" => 25,
-                "chatty" => 100,
-                _ => 50,
-            })),
-            serde_json::Value::Number(value) => value
-                .as_u64()
-                .and_then(|value| u8::try_from(value).ok())
-                .and_then(Self::new)
-                .ok_or_else(|| serde::de::Error::custom("插话意愿应为 0–100 的整数")),
-            _ => Err(serde::de::Error::custom("插话意愿应为 0–100 的整数")),
-        }
+        Self::new(u8::deserialize(deserializer)?)
+            .ok_or_else(|| serde::de::Error::custom("插话意愿应为 0–100 的整数"))
     }
 }
 
@@ -1218,19 +1059,9 @@ fn default_post_bot_judge_secs() -> u64 {
     120
 }
 
-fn default_aliases() -> Vec<String> {
-    DEFAULT_ALIASES
-        .iter()
-        .map(|alias| alias.to_string())
-        .collect()
-}
-
 fn validate_llm(llm: &LlmConfig) -> Result<(), String> {
-    if let Some(routes) = &llm.reply_routes {
-        validate_model_routes(routes)?;
-    }
-    validate_model_routes(&llm.planner_routes)?;
-    llm.image_generation.validate()?;
+    validate_knowledge_sources(&llm.knowledge_sources)?;
+    validate_model_routes(&llm.reply_routes)?;
     let mut administrators = std::collections::HashSet::new();
     if llm.administrators.len() > 32
         || llm.administrators.iter().any(|administrator| {
@@ -1279,12 +1110,12 @@ fn validate_llm(llm: &LlmConfig) -> Result<(), String> {
     if !(1..=30).contains(&llm.image_extra_hourly) {
         return Err("图片收集的额外 Image View 额度应为每小时 1–30 次".into());
     }
-    for id in [&llm.model_provider, &llm.vision_provider] {
+    for id in [&llm.vision_provider] {
         if id.chars().count() > 16 || id.chars().any(char::is_control) {
             return Err("模型提供商 id 应为 1–16 字".into());
         }
     }
-    for id in [&llm.model, &llm.vision_model] {
+    for id in [&llm.vision_model] {
         if id.chars().count() > 120 || id.chars().any(char::is_control) {
             return Err("模型 id 最多 120 字，不能含控制字符".into());
         }
@@ -1367,18 +1198,6 @@ fn validate_llm(llm: &LlmConfig) -> Result<(), String> {
     if !(800..=4000).contains(&mem.room_chars) {
         return Err("群聊记录字数应在 800–4000".to_string());
     }
-    if !(1..=200).contains(&mem.episodes_per_group) {
-        return Err("每群记忆条数上限应在 1–200".to_string());
-    }
-    if !(1..=1000).contains(&mem.episodes_total) {
-        return Err("记忆总条数上限应在 1–1000".to_string());
-    }
-    if !(1..=5).contains(&mem.importance_default) {
-        return Err("记忆默认重要度应在 1–5".to_string());
-    }
-    if !(1..=365).contains(&mem.fresh_half_days) {
-        return Err("记忆半衰期天数应在 1–365".to_string());
-    }
     if llm.search.providers.len() > LLM_MAX_SEARCH_PROVIDERS {
         return Err(format!("最多 {LLM_MAX_SEARCH_PROVIDERS} 个搜索源"));
     }
@@ -1413,38 +1232,6 @@ fn validate_llm(llm: &LlmConfig) -> Result<(), String> {
     // beyond the bool+u8 shape. Reject absurd raw values that survive serde.
     if llm.tools.kb_max_uses > 8 {
         return Err("知识库工具次数过多".to_string());
-    }
-    if llm.knowledge_prefer_packs.len() > 64 {
-        return Err("接话优选知识包过多".to_string());
-    }
-    for id in &llm.knowledge_prefer_packs {
-        if id.chars().count() > 128 {
-            return Err("接话优选知识包 id 过长".to_string());
-        }
-    }
-    if llm.caption_prefer_packs.len() > 64 {
-        return Err("开播附句优选知识包过多".to_string());
-    }
-    for id in &llm.caption_prefer_packs {
-        if id.chars().count() > 128 {
-            return Err("开播附句优选知识包 id 过长".to_string());
-        }
-    }
-    if llm.knowledge_prefer_docs.len() > 64 {
-        return Err("接话优选文档过多".to_string());
-    }
-    for id in &llm.knowledge_prefer_docs {
-        if id.chars().count() > 128 {
-            return Err("接话优选文档 id 过长".to_string());
-        }
-    }
-    if llm.caption_prefer_docs.len() > 64 {
-        return Err("开播附句优选文档过多".to_string());
-    }
-    for id in &llm.caption_prefer_docs {
-        if id.chars().count() > 128 {
-            return Err("开播附句优选文档 id 过长".to_string());
-        }
     }
     if llm.pins.len() > LLM_MAX_PINS {
         return Err(format!("置顶最多 {LLM_MAX_PINS} 条"));
@@ -1636,26 +1423,95 @@ mod tests {
     use super::*;
 
     #[test]
-    fn route_groups_distinguish_legacy_empty_and_exact_bounded_pairs() {
-        let legacy: LlmConfig = serde_json::from_value(serde_json::json!({"model":"old"})).unwrap();
-        assert!(legacy.reply_routes.is_none());
-        assert!(legacy.planner_routes.is_empty());
-        assert!(!legacy.requires_route_groups());
+    fn knowledge_source_maps_preserve_empty_meaning_and_reject_ambiguous_keys_and_fields() {
+        for value in [
+            serde_json::json!({}),
+            serde_json::json!({"knowledge_sources":null}),
+        ] {
+            let config: LlmConfig = serde_json::from_value(value).unwrap();
+            assert_eq!(config.sources(), None);
+        }
+        let empty: LlmConfig =
+            serde_json::from_value(serde_json::json!({"knowledge_sources":{}})).unwrap();
+        assert_eq!(empty.sources(), Some(BTreeMap::new()));
+        for raw in [
+            r#"{"knowledge_sources":{"":{"reply":"off"}}}"#,
+            r#"{"knowledge_sources":{"pack:":{"reply":"off"}}}"#,
+            r#"{"knowledge_sources":{"pack:../other":{"reply":"off"}}}"#,
+            r#"{"knowledge_sources":{"doc":{"reply":"off"}," doc":{"reply":"on_demand"}}}"#,
+            r#"{"knowledge_sources":{"doc":{"reply":"off"},"doc ":{"reply":"on_demand"}}}"#,
+            r#"{"knowledge_sources":{"doc":{"reply":"off"},"doc":{"reply":"on_demand"}}}"#,
+            r#"{"knowledge_sources":{"doc":{"replies":"off"}}}"#,
+            r#"{"knowledge_sources":{"doc":{"reply":"always"}}}"#,
+        ] {
+            assert!(serde_json::from_str::<LlmConfig>(raw).is_err(), "{raw}");
+        }
+        let pack = format!("pack:{}", "p".repeat(128));
+        let sources = BTreeMap::from([
+            (pack, KnowledgeSource::default()),
+            ("pack:events.v2".into(), KnowledgeSource::default()),
+            (
+                "removed-document".into(),
+                KnowledgeSource {
+                    reply: KnowledgeReply::Off,
+                    caption: false,
+                },
+            ),
+        ]);
+        let config: LlmConfig =
+            serde_json::from_value(serde_json::json!({"knowledge_sources":sources})).unwrap();
+        assert_eq!(config.sources().as_ref(), Some(&sources));
+    }
+
+    #[test]
+    fn knowledge_source_map_accepts_the_full_document_budget_without_truncation() {
         let mut config = NotifyConfig::default();
-        config.llm.reply_routes = Some(Vec::new());
-        assert!(config.llm.requires_route_groups());
+        config.llm.knowledge_sources = Some(
+            (0..MAX_KNOWLEDGE_SOURCES)
+                .map(|index| {
+                    (
+                        format!("doc-{index:05}"),
+                        KnowledgeSource {
+                            reply: KnowledgeReply::Off,
+                            caption: false,
+                        },
+                    )
+                })
+                .collect(),
+        );
+        assert!(validate(&config).is_ok());
+        let value = serde_json::to_value(&config).unwrap();
+        let read: NotifyConfig = serde_json::from_value(value).unwrap();
+        assert_eq!(read.llm.sources(), config.llm.knowledge_sources);
+        config
+            .llm
+            .knowledge_sources
+            .as_mut()
+            .unwrap()
+            .insert("one-more".into(), KnowledgeSource::default());
+        assert!(validate(&config).is_err());
+        assert!(
+            serde_json::from_value::<NotifyConfig>(serde_json::to_value(config).unwrap()).is_err()
+        );
+    }
+
+    #[test]
+    fn route_groups_preserve_empty_and_exact_bounded_pairs() {
+        let empty: LlmConfig = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert!(empty.reply_routes.is_empty());
+        assert!(empty.planner_routes.is_empty());
+        let mut config = NotifyConfig::default();
         assert!(validate(&config).is_ok());
         let route = ModelRoute {
             provider_id: "relay".into(),
             model_id: "missing-model".into(),
         };
-        config.llm.reply_routes = Some(vec![route.clone()]);
-        config.llm.planner_routes = vec![route.clone()];
+        config.llm.reply_routes = vec![route.clone()];
         assert!(validate(&config).is_ok());
         let saved = serde_json::to_value(&config).unwrap();
         let read: NotifyConfig = serde_json::from_value(saved).unwrap();
         assert_eq!(read.llm, config.llm);
-        config.llm.planner_routes.push(route.clone());
+        config.llm.reply_routes.push(route.clone());
         assert!(validate(&config).is_err());
         for (provider, model) in [
             ("", "text"),
@@ -1663,27 +1519,27 @@ mod tests {
             (" relay", "text"),
             ("relay", "text\n"),
         ] {
-            config.llm.planner_routes = vec![ModelRoute {
+            config.llm.reply_routes = vec![ModelRoute {
                 provider_id: provider.into(),
                 model_id: model.into(),
             }];
             assert!(validate(&config).is_err());
         }
-        config.llm.planner_routes = (0..MAX_MODEL_ROUTES)
+        config.llm.reply_routes = (0..MAX_MODEL_ROUTES)
             .map(|index| ModelRoute {
                 provider_id: "relay".into(),
                 model_id: format!("model-{index}"),
             })
             .collect();
         assert!(validate(&config).is_ok());
-        config.llm.planner_routes.push(route);
+        config.llm.reply_routes.push(route);
         assert!(validate(&config).is_err());
-        config.llm.planner_routes = vec![ModelRoute {
+        config.llm.reply_routes = vec![ModelRoute {
             provider_id: "p".repeat(17),
             model_id: "text".into(),
         }];
         assert!(validate(&config).is_err());
-        config.llm.planner_routes = vec![ModelRoute {
+        config.llm.reply_routes = vec![ModelRoute {
             provider_id: "relay".into(),
             model_id: "m".repeat(121),
         }];
@@ -1692,26 +1548,24 @@ mod tests {
 
     #[test]
     fn image_generation_selection_is_independent_and_has_a_finite_budget() {
-        let mut config = NotifyConfig::default();
-        assert_eq!(config.llm.image_generation.per_group_hourly, 3);
-        assert!(!config.llm.image_generation.enabled);
-        config.llm.image_generation.enabled = true;
-        assert!(validate(&config).is_err());
-        config.llm.image_generation.provider_id = "relay".into();
-        assert!(validate(&config).is_err());
-        config.llm.image_generation.model_id = "example-image-model".into();
-        assert!(config.llm.providers.is_empty());
-        assert!(validate(&config).is_ok());
-        assert!(config.llm.requires_route_groups());
+        let mut image = ImageGeneration::default();
+        assert_eq!(image.per_group_hourly, 3);
+        assert!(!image.enabled);
+        image.enabled = true;
+        assert!(image.validate().is_err());
+        image.provider_id = "relay".into();
+        assert!(image.validate().is_err());
+        image.model_id = "example-image-model".into();
+        assert!(image.validate().is_ok());
         for limit in [0, 31] {
-            config.llm.image_generation.per_group_hourly = limit;
-            assert!(validate(&config).is_err());
+            image.per_group_hourly = limit;
+            assert!(image.validate().is_err());
         }
-        config.llm.image_generation = ImageGeneration {
+        image = ImageGeneration {
             provider_id: "relay".into(),
             ..Default::default()
         };
-        assert!(validate(&config).is_err());
+        assert!(image.validate().is_err());
     }
 
     #[test]
@@ -1798,10 +1652,8 @@ mod tests {
     }
 
     #[test]
-    fn old_model_selection_defaults_and_exact_pairs_survive_serialization() {
-        let mut cfg: LlmConfig =
-            serde_json::from_value(serde_json::json!({"model":"same"})).unwrap();
-        assert!(cfg.model_provider.is_empty());
+    fn exact_model_pairs_survive_serialization_without_rebinding() {
+        let mut cfg = LlmConfig::default();
         assert!(cfg.vision_provider.is_empty());
         assert!(cfg.vision_model.is_empty());
         cfg.providers = ["first", "second"]
@@ -1816,17 +1668,19 @@ mod tests {
                 ..Default::default()
             })
             .collect();
-        assert_eq!(cfg.selected().unwrap().0.id, "first");
-        cfg.model_provider = "second".into();
+        cfg.reply_routes = vec![ModelRoute {
+            provider_id: "second".into(),
+            model_id: "same".into(),
+        }];
         cfg.vision_provider = "first".into();
         cfg.vision_model = "same".into();
         let restored: LlmConfig =
             serde_json::from_value(serde_json::to_value(&cfg).unwrap()).unwrap();
         assert_eq!(restored, cfg);
-        assert_eq!(restored.selected().unwrap().0.id, "second");
+        assert_eq!(restored.reply_routes[0].provider_id, "second");
         assert_eq!(restored.vision_selected().unwrap().0.id, "first");
         cfg.providers.remove(1);
-        assert!(cfg.selected().is_none());
+        assert_eq!(cfg.reply_routes[0].provider_id, "second");
         cfg.providers[0].models[0].vision = false;
         assert!(cfg.vision_selected().is_none());
     }
@@ -1869,46 +1723,8 @@ mod tests {
     }
 
     #[test]
-    fn an_old_single_backend_search_migrates_to_one_provider_row() {
-        let legacy: LlmSearch = serde_json::from_str(
-            r#"{"enabled":true,"backend":"tavily","endpoint":"https://api.tavily.com/search","max_uses":2}"#,
-        )
-        .unwrap();
-        assert!(legacy.enabled);
-        assert_eq!(legacy.mode, SearchMode::Priority);
-        assert_eq!(legacy.active_id, "s1");
-        assert_eq!(legacy.providers.len(), 1);
-        assert_eq!(legacy.providers[0].id, "s1");
-        assert_eq!(legacy.providers[0].kind, SearchKind::Tavily);
-        assert_eq!(
-            legacy.providers[0].base_url,
-            "https://api.tavily.com/search"
-        );
-        assert!(legacy.providers[0].enabled);
-        let off: LlmSearch =
-            serde_json::from_str(r#"{"enabled":true,"backend":"off","endpoint":"","max_uses":1}"#)
-                .unwrap();
-        assert!(!off.enabled);
-        assert_eq!(off.mode, SearchMode::Priority);
-        assert!(off.providers.is_empty());
-        assert_eq!(off.active_id, "");
-        // New shape with an empty providers list is not re-migrated.
-        let empty: LlmSearch =
-            serde_json::from_str(r#"{"enabled":false,"active_id":"","max_uses":0,"providers":[]}"#)
-                .unwrap();
-        assert!(empty.providers.is_empty());
-        assert!(!empty.enabled);
-        assert_eq!(empty.mode, SearchMode::Priority);
-    }
-
-    #[test]
-    fn search_mode_defaults_in_old_shapes_and_round_trips_in_every_shape() {
-        for shape in [
-            serde_json::json!({}),
-            serde_json::json!({"providers": []}),
-            serde_json::json!({"backend": "bing"}),
-            serde_json::json!({"backend": "off"}),
-        ] {
+    fn search_mode_defaults_and_round_trips_for_current_source_lists() {
+        for shape in [serde_json::json!({}), serde_json::json!({"providers": []})] {
             let old: LlmSearch = serde_json::from_value(shape.clone()).unwrap();
             assert_eq!(old.mode, SearchMode::Priority);
             assert_eq!(old.uses(), 2);
@@ -2003,26 +1819,22 @@ mod tests {
     }
 
     #[test]
-    fn legacy_talk_reads_preserve_preference_and_serialize_only_numbers() {
+    fn willingness_accepts_only_bounded_integers() {
         use serde_json::json;
         let old: LlmConfig = serde_json::from_value(json!({"enabled": true})).unwrap();
         assert_eq!(old.talk.value(), 50);
         assert_eq!(old.reply_tasks_per_hour, None);
-        for (raw, expected) in [
-            (json!("quiet"), 25),
-            (json!("normal"), 50),
-            (json!("chatty"), 100),
-            (json!("loud"), 50),
-            (json!(null), 50),
-            (json!(0), 0),
-            (json!(37), 37),
-            (json!(100), 100),
-        ] {
+        for (raw, expected) in [(json!(0), 0), (json!(37), 37), (json!(100), 100)] {
             let config: LlmConfig = serde_json::from_value(json!({"talk":raw})).unwrap();
             assert_eq!(config.talk.value(), expected);
             assert_eq!(serde_json::to_value(config).unwrap()["talk"], expected);
         }
         for raw in [
+            json!(null),
+            json!("quiet"),
+            json!("normal"),
+            json!("chatty"),
+            json!("50"),
             json!(-1),
             json!(101),
             json!(0.5),
@@ -2064,42 +1876,6 @@ mod tests {
     }
 
     #[test]
-    fn sanitize_prefer_packs_trims_dedupes_preserves_order() {
-        let raw = vec![
-            "  vspo ".into(),
-            "".into(),
-            "other".into(),
-            "vspo".into(),
-            "  ".into(),
-            "third".into(),
-        ];
-        assert_eq!(
-            sanitize_prefer_packs(&raw),
-            vec!["vspo".to_string(), "other".to_string(), "third".to_string()]
-        );
-        assert!(sanitize_prefer_packs(&[]).is_empty());
-        let mut cfg = LlmConfig::default();
-        assert!(cfg.prefer_packs().is_empty());
-        assert!(cfg.caption_prefer_packs().is_empty());
-        assert!(cfg.prefer_docs().is_empty());
-        assert!(cfg.caption_prefer_docs().is_empty());
-        cfg.knowledge_prefer_packs = raw.clone();
-        assert_eq!(cfg.prefer_packs(), vec!["vspo", "other", "third"]);
-        cfg.caption_prefer_packs = raw.clone();
-        assert_eq!(cfg.caption_prefer_packs(), vec!["vspo", "other", "third"]);
-        cfg.knowledge_prefer_docs = raw.clone();
-        assert_eq!(cfg.prefer_docs(), vec!["vspo", "other", "third"]);
-        cfg.caption_prefer_docs = raw;
-        assert_eq!(cfg.caption_prefer_docs(), vec!["vspo", "other", "third"]);
-        // Lists stay independent: clearing 接话 packs does not clear caption/docs.
-        cfg.knowledge_prefer_packs.clear();
-        assert!(cfg.prefer_packs().is_empty());
-        assert_eq!(cfg.caption_prefer_packs(), vec!["vspo", "other", "third"]);
-        assert_eq!(cfg.prefer_docs(), vec!["vspo", "other", "third"]);
-        assert_eq!(cfg.caption_prefer_docs(), vec!["vspo", "other", "third"]);
-    }
-
-    #[test]
     fn tools_kb_search_default_off_and_uses_sanitize() {
         let llm = LlmConfig::default();
         assert!(!llm.tools.kb_search_enabled);
@@ -2130,9 +1906,9 @@ mod tests {
     }
 
     #[test]
-    fn llm_config_defaults_to_off_and_a_stale_selection_falls_back() {
+    fn llm_config_defaults_to_off_without_implicit_model_selection() {
         assert!(!LlmConfig::default().enabled, "助手默认关");
-        assert!(LlmConfig::default().selected().is_none());
+        assert!(LlmConfig::default().reply_routes.is_empty());
         assert_eq!(
             LlmConfig::default().comment_grace_secs,
             30,
@@ -2144,18 +1920,14 @@ mod tests {
         };
         assert_eq!(slow.caption_grace(), 120, "面板的秒数只信到两分钟");
 
-        let mut llm = LlmConfig {
-            model: "gone".into(),
+        let llm = LlmConfig {
+            reply_routes: vec![ModelRoute {
+                provider_id: "p1".into(),
+                model_id: "gone".into(),
+            }],
             providers: vec![numbered(0, 4096), numbered(1, 8192)],
             ..Default::default()
         };
-        let (_, model) = llm.selected().expect("第一条被当成回落");
-        assert_eq!(model.id, "m0");
-
-        llm.model = "m1".into();
-        let (_, model) = llm.selected().unwrap();
-        assert_eq!(model.id, "m1");
-
         let cfg = NotifyConfig {
             llm,
             ..Default::default()
@@ -2366,22 +2138,5 @@ mod tests {
             },
         };
         assert!(validate(&bad).is_err());
-    }
-
-    #[test]
-    fn an_old_catalog_list_is_still_read_as_providers() {
-        // Before provider cards there was a `catalogs` array whose entries had
-        // `display_name` and no id. An upgraded install must keep its models.
-        let old = serde_json::json!({
-            "catalogs": [{
-                "display_name": "中转",
-                "models": [{ "id": "m-1", "max_tokens": 512 }]
-            }]
-        });
-        let llm: LlmConfig = serde_json::from_value(old).expect("旧设置要能读进来");
-        assert_eq!(llm.providers.len(), 1);
-        assert_eq!(llm.providers[0].name, "中转");
-        assert_eq!(llm.providers[0].id, "", "旧条目没有 id，等第一次保存再发号");
-        assert_eq!(llm.providers[0].models[0].id, "m-1");
     }
 }

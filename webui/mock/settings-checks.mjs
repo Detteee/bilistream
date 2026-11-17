@@ -44,8 +44,8 @@ export async function checkSettingsEditors({ base, context, command, evaluate, w
     assert.equal((await writes()).length, beforeFailedRead);
     console.log('Compiled initial knowledge Open: one-shot GET 503 displayed outside the hidden editor; retry cleared the error and loaded the document; no write requests.');
 
-    const retainedSources={'k-guide':{reply:'always',caption:true},'k-glossary':{reply:'off',caption:false},'pack:demo-pack':{reply:'search',caption:false}};
-    const missingSources={'removed-document-one':{reply:'off',caption:false},'removed-document-two':{reply:'always',caption:true},'pack:missing-pack':{reply:'search',caption:false}};
+    const retainedSources={'k-guide':{reply:'priority_excerpt',caption:true},'k-glossary':{reply:'off',caption:false},'pack:demo-pack':{reply:'on_demand',caption:false}};
+    const missingSources={'removed-document-one':{reply:'off',caption:false},'removed-document-two':{reply:'priority_excerpt',caption:true},'pack:missing-pack':{reply:'on_demand',caption:false}};
     const sourceRow=key=>`[...document.querySelectorAll('#notify-llm-knowledge-list .notify-llm-source-row')].find(row=>row.dataset.sourceKey===${JSON.stringify(key)})`;
     const initialSettings=(await (await fetch(`${base}/api/notify`)).json()).data;
     const seeded=await fetch(`${base}/api/notify`,{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({

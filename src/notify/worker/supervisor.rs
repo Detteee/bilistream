@@ -31,24 +31,10 @@ impl Worker {
                 .cluster_cfg
                 .as_ref()
                 .is_none_or(|cfg| !cfg.cluster.enabled);
-        let cleanup_permit = self.owner_permit.clone();
-        let cleanup_settings = Arc::clone(&self.settings);
-        let cleanup_identity = authority::PermitIdentity::read(&cleanup_settings);
-        let cleanup_writer = self.node_id.clone();
         let result = tokio::task::spawn_blocking(move || {
-            let _ = super::super::llm::learning::debug::cleanup(&store);
             if seed {
                 let _ = super::super::bot_profile::seed(&store);
                 let _ = super::super::bot_profile::repair_publication(&store);
-                let current: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || {
-                    cleanup_identity.is_some()
-                        && authority::PermitIdentity::read(&cleanup_settings) == cleanup_identity
-                        && cleanup_permit
-                            .as_ref()
-                            .is_some_and(|permit| permit.publication_current())
-                });
-                let _ =
-                    super::super::llm::memory::cleanup::compact(&store, &cleanup_writer, current);
             }
             super::super::bot_profile::status(&store)
         })
@@ -183,28 +169,6 @@ impl Worker {
     /// Load `notify-config` / `notify-secrets` / `notify-openid` when their
     /// revisions moved.
     pub fn reload_settings(&mut self) {
-        // Addendum F rule 8: seed generation 1 from local credentials.
-        if let Err(error) = super::super::credentials::seed_if_needed(
-            &self.store,
-            &self.node_id,
-            now_secs(),
-            self.gateway.is_some(),
-        ) {
-            tracing::warn!("QQ 通知凭据同步初始化失败 ({:?})", error.kind());
-        }
-        for list in [
-            super::super::watch_sync::List::Private,
-            super::super::watch_sync::List::Group,
-        ] {
-            if let Err(error) = super::super::watch_sync::seed_if_needed(
-                list,
-                &self.store,
-                &self.node_id,
-                now_secs(),
-            ) {
-                tracing::warn!("QQ 通知关注列表同步初始化失败 ({:?})", error.kind());
-            }
-        }
         if let Err(error) = self.refresh_settings() {
             tracing::warn!("QQ 通知设置读取失败 ({:?})", error.kind());
         }
@@ -260,12 +224,27 @@ impl Worker {
         }
         let (cfg, revision) = snapshot.config;
         let (secret, secret_revision) = snapshot.secret;
-        let remapped = self.roster.groups.iter().any(|old| snapshot.groups.groups.iter()
-            .all(|new| new.local_id != old.local_id || new.openid != old.openid));
+        let remapped = self.roster.groups.iter().any(|old| {
+            snapshot
+                .groups
+                .groups
+                .iter()
+                .all(|new| new.local_id != old.local_id || new.openid != old.openid)
+        });
         if remapped {
-            let unchanged = self.roster.groups.iter().filter(|old| snapshot.groups.groups.iter()
-                .any(|new| new.local_id == old.local_id && new.openid == old.openid))
-                .map(|group| group.local_id).collect();
+            let unchanged = self
+                .roster
+                .groups
+                .iter()
+                .filter(|old| {
+                    snapshot
+                        .groups
+                        .groups
+                        .iter()
+                        .any(|new| new.local_id == old.local_id && new.openid == old.openid)
+                })
+                .map(|group| group.local_id)
+                .collect();
             super::super::llm::memory::lock(&self.llm_memory).retain_group_scopes(&unchanged);
             self.control_initialized = false;
             self.control_baseline = false;
@@ -368,6 +347,18 @@ impl Worker {
                     && self.cfg.enabled
                     && self.cfg.llm.enabled
                     && self.roster.assistant_target(group).is_some()
+            });
+        self.participation
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .retain_learning(|group| {
+                !credentials_changed
+                    && self.cfg.enabled
+                    && self.cfg.llm.enabled
+                    && self
+                        .roster
+                        .assistant_target(group)
+                        .is_some_and(|(local_id, _)| self.cfg.llm.learning_enabled(local_id))
             });
         if !self.cfg.llm.auto {
             self.participation

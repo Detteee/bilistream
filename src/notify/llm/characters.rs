@@ -1,12 +1,14 @@
-mod image;
 pub(crate) mod assets;
-pub(crate) mod profiles;
-mod runtime;
 pub(crate) mod generation_refs;
-#[cfg(test)]
-mod tests;
+mod image;
 #[cfg(test)]
 mod live_tests;
+pub(crate) mod profiles;
+mod runtime;
+pub(crate) mod storage;
+#[cfg(test)]
+mod tests;
+pub(crate) mod transition;
 
 use std::sync::{Arc, LazyLock};
 
@@ -14,13 +16,16 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
-use super::{learning, memory, Image, Picture};
+use super::{memory, Image, Picture};
+use crate::notify::assistant_error::Error;
+use crate::notify::assistant_operations as operations;
+use crate::notify::scope::{Audience, Domain};
 use crate::notify::{stickers, store};
 use crate::storage::Store;
 
-pub(crate) use runtime::{Plan, Snapshot};
 #[cfg(test)]
 use runtime::{context, plan, self_context};
+pub(crate) use runtime::{Plan, Snapshot};
 
 const CATALOG: &str = include_str!("characters/catalog.json");
 const MAX_CANDIDATES: usize = 3;
@@ -62,7 +67,7 @@ pub(crate) struct Depiction {
     pub role: String,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum Association {
     Asset {
@@ -125,15 +130,70 @@ impl Association {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Status {
+    UserConfirmed,
+    Disabled,
+    Retracted,
+}
+impl Status {
+    pub(crate) fn usable(self) -> bool {
+        self == Self::UserConfirmed
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Authorship {
+    pub principal: String,
+    pub operation_id: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct AssociationRecord {
+    pub id: String,
+    pub revision: u64,
+    pub audience: Audience,
+    pub status: Status,
+    pub association: Association,
+    pub created_at: u64,
+    pub updated_at: u64,
+    pub author: Authorship,
+}
+
+pub(crate) fn association_id(
+    association: &Association,
+    audience: &Audience,
+) -> Result<String, Error> {
+    let Association::Asset { sha256, .. } = association else {
+        return Err(Error::Invalid("persona_editor_required"));
+    };
+    Ok(asset_association_id(sha256, audience))
+}
+
+fn asset_association_id(sha256: &str, audience: &Audience) -> String {
+    format!(
+        "le_{}",
+        operations::hash_json(&(
+            "character_association",
+            sha256,
+            "asset_characters",
+            audience
+        ))
+    )
+}
+
 #[cfg(test)]
 pub(crate) fn save(
     store: &Store,
     association: Association,
-    audience: learning::Audience,
+    audience: Audience,
     expected_revision: u64,
     operation_id: &str,
     enabled: bool,
-) -> Result<learning::Entry, learning::Error> {
+) -> Result<AssociationRecord, Error> {
     save_guarded(
         store,
         association,
@@ -145,164 +205,206 @@ pub(crate) fn save(
     )
 }
 
+#[cfg(test)]
 pub(crate) fn save_guarded(
     store: &Store,
     association: Association,
-    audience: learning::Audience,
+    audience: Audience,
     expected_revision: u64,
     operation_id: &str,
     enabled: bool,
     current: &dyn Fn() -> bool,
-) -> Result<learning::Entry, learning::Error> {
-    let available = association.clone();
-    let scope = audience.clone();
-    let (value, evidence) =
-        prepare_association(store, association, audience, operation_id, enabled)?;
-    let identity = value.identity();
-    if !crate::notify::assistant_plugins::association_edit_allowed(store, &identity) {
-        return Err(learning::Error::Invalid("use_plugin_reference_editor"));
-    }
-    learning::update_guarded(
+) -> Result<AssociationRecord, Error> {
+    let operation = operations::OperationKey {
+        epoch: operations::epoch_in(&super::knowledge::open(store)?)?,
+        id: operation_id.into(),
+    };
+    save_managed_guarded(
         store,
-        &identity,
+        association.clone(),
+        audience.clone(),
         expected_revision,
-        value,
-        evidence,
-        (learning::Author::Operator, operation_id),
-        &|| current() && crate::notify::assistant_plugins::association_edit_allowed(store, &identity)
-            && (!enabled || assets::association_available(store, &available, &scope)),
-    )
+        &operation,
+        enabled,
+        current,
+    )?;
+    storage::association_in(
+        &super::knowledge::open(store)?,
+        &association_id(&association, &audience)?,
+    )?
+    .ok_or(Error::NotFound)
+}
+
+pub(crate) fn save_association_in(
+    tx: &rusqlite::Transaction<'_>,
+    association: Association,
+    audience: Audience,
+    expected: u64,
+    operation: &operations::OperationKey,
+    enabled: bool,
+) -> Result<AssociationRecord, Error> {
+    let id = association_id(&association, &audience)?;
+    if storage::denied_in(tx, &id)? {
+        return Err(Error::Revoked);
+    }
+    let before = storage::association_in(tx, &id)?;
+    let revision = before.as_ref().map_or(0, |record| record.revision);
+    if revision != expected {
+        return Err(Error::Conflict(revision));
+    }
+    if before
+        .as_ref()
+        .is_some_and(|record| record.status == Status::Retracted)
+    {
+        return Err(Error::Revoked);
+    }
+    let at = crate::storage::now();
+    let record = AssociationRecord {
+        id,
+        revision: storage::advance(revision)?,
+        audience,
+        status: if enabled {
+            Status::UserConfirmed
+        } else {
+            Status::Disabled
+        },
+        association,
+        created_at: before.as_ref().map_or(at, |record| record.created_at),
+        updated_at: at,
+        author: Authorship {
+            principal: "webui_operator".into(),
+            operation_id: operation.id.clone(),
+        },
+    };
+    storage::write_association_in(tx, &record)?;
+    storage::validate_inventory_in(tx)?;
+    Ok(record)
 }
 
 pub(crate) fn save_managed_guarded(
     store: &Store,
     association: Association,
-    audience: learning::Audience,
+    audience: Audience,
     expected_revision: u64,
-    operation: &learning::OperationKey,
+    operation: &operations::OperationKey,
     enabled: bool,
     current: &dyn Fn() -> bool,
-) -> Result<learning::OperationReceipt, learning::Error> {
-    let available = association.clone();
-    let scope = audience.clone();
-    let (value, evidence) =
-        prepare_association(store, association, audience, &operation.id, enabled)?;
-    let identity = value.identity();
-    if !crate::notify::assistant_plugins::association_edit_allowed(store, &identity) {
-        return Err(learning::Error::Invalid("use_plugin_reference_editor"));
+) -> Result<operations::OperationReceipt, Error> {
+    prepare_association(store, &association, &audience, enabled)?;
+    let id = association_id(&association, &audience)?;
+    if !crate::notify::assistant_plugins::association_edit_allowed(store, &id) {
+        return Err(Error::Invalid("use_plugin_reference_editor"));
     }
-    learning::update_managed_guarded(
+    let payload = (&association, &audience, expected_revision, enabled);
+    operations::ensure_operation_capacity(store, operation, current)?;
+    profiles::edit_guarded(
         store,
-        &identity,
-        expected_revision,
-        value,
-        evidence,
-        (learning::Author::Operator, operation),
-        &|| current() && crate::notify::assistant_plugins::association_edit_allowed(store, &identity)
-            && (!enabled || assets::association_available(store, &available, &scope)),
+        &|| {
+            current()
+                && crate::notify::assistant_plugins::association_edit_allowed(store, &id)
+                && (!enabled || assets::association_available(store, &association, &audience))
+        },
+        |tx| {
+            if let Some(receipt) = operations::operation_begin_in(
+                tx,
+                operation,
+                "character_association_save",
+                &payload,
+            )? {
+                return Ok(receipt);
+            }
+            prepare_association(store, &association, &audience, enabled)?;
+            let record = save_association_in(
+                tx,
+                association.clone(),
+                audience.clone(),
+                expected_revision,
+                operation,
+                enabled,
+            )?;
+            operations::operation_finish_in(
+                tx,
+                operation,
+                "character_association_save",
+                &payload,
+                operations::OperationResult::Entries {
+                    entries: vec![operations::EntryVersion {
+                        id: record.id,
+                        revision: record.revision,
+                    }],
+                },
+            )
+        },
     )
 }
 
 pub(crate) fn prepare_association(
     store: &Store,
-    association: Association,
-    audience: learning::Audience,
-    operation_id: &str,
+    association: &Association,
+    audience: &Audience,
     enabled: bool,
-) -> Result<(learning::Value, Vec<learning::Evidence>), learning::Error> {
+) -> Result<(), Error> {
     if !association.valid()
-        || !matches!(
-            audience,
-            learning::Audience::Global | learning::Audience::Community { .. }
-        )
+        || !audience.valid()
+        || !matches!(audience, Audience::Global | Audience::Community { .. })
     {
-        return Err(learning::Error::Invalid("character_association"));
+        return Err(Error::Invalid("character_association"));
     }
+    let Association::Asset {
+        sha256, reference, ..
+    } = association
+    else {
+        return Err(Error::Invalid("persona_editor_required"));
+    };
     if enabled {
+        if !crate::notify::scope::audience_current(store, audience) {
+            return Err(Error::Revoked);
+        }
         for id in association.character_ids() {
             if !profiles::lookup(store, id)?.is_some_and(|record| record.usable) {
-                return Err(learning::Error::Invalid("character_profile_unavailable"));
+                return Err(Error::Invalid("character_profile_unavailable"));
             }
+        }
+        let scope = match audience {
+            Audience::Global => memory::Scope::Direct,
+            Audience::Community {
+                domain: Domain::QqGroup { local_id, .. },
+            } => memory::Scope::Group(*local_id),
+            Audience::Community {
+                domain: Domain::BiliRoom { room_id },
+            } => memory::Scope::Bilibili(*room_id),
+            _ => return Err(Error::Invalid("character_scope")),
+        };
+        let eligible = if *reference {
+            assets::eligible_item(store, sha256, audience).is_some()
+        } else {
+            selected_items(store, scope)
+                .iter()
+                .any(|item| item.sha256 == *sha256)
+        };
+        let referenced = profiles::names_snapshot(store)?
+            .items
+            .iter()
+            .any(|name| name.reference_hashes.contains(sha256));
+        if !eligible && !referenced {
+            return Err(Error::Invalid("character_asset_unavailable"));
         }
     }
-    let (topic, predicate) = match &association {
-        Association::Asset {
-            sha256, reference, ..
-        } => {
-            let scope = match &audience {
-                learning::Audience::Global => memory::Scope::Direct,
-                learning::Audience::Community {
-                    domain: learning::Domain::QqGroup { local_id, .. },
-                } => memory::Scope::Group(*local_id),
-                learning::Audience::Community {
-                    domain: learning::Domain::BiliRoom { room_id },
-                } => memory::Scope::Bilibili(*room_id),
-                _ => return Err(learning::Error::Invalid("character_scope")),
-            };
-            if enabled {
-                let eligible = if *reference {
-                    assets::eligible_item(store, sha256, &audience).is_some()
-                } else {
-                    selected_items(store, scope)
-                        .iter()
-                        .any(|item| item.sha256 == *sha256)
-                };
-                let referenced = profiles::names_snapshot(store)?.items.iter().any(|name| {
-                    name.reference_hashes.contains(sha256)
-                });
-                if !eligible && !referenced {
-                    return Err(learning::Error::Invalid("character_asset_unavailable"));
-                }
-            }
-            (sha256.clone(), "asset_characters")
-        }
-        Association::Persona { persona_id, .. } if audience == learning::Audience::Global => {
-            (persona_id.clone(), "persona_identity")
-        }
-        _ => return Err(learning::Error::Invalid("persona_scope")),
-    };
-    let at = crate::storage::now();
-    let value = learning::Value {
-        kind: learning::Kind::CharacterAssociation,
-        topic,
-        predicate: predicate.into(),
-        text: serde_json::to_string(&association)
-            .map_err(|_| learning::Error::Invalid("character_association"))?,
-        context: "管理员审核的具体角色关联；图片台词不改变身份和权限。".into(),
-        audience: audience.clone(),
-        status: if enabled {
-            learning::Status::UserConfirmed
-        } else {
-            learning::Status::Disabled
-        },
-        evidence_ids: vec!["operator".into()],
-        valid_from: None,
-        expires_at: None,
-    };
-    Ok((
-        value,
-        vec![learning::Evidence {
-            id: "operator".into(),
-            source: learning::Source::Administrator {
-                principal: "webui_operator".into(),
-                operation_id: operation_id.into(),
-            },
-            audience,
-            public_topic: true,
-            observed_at: at,
-            occurred_at: Some(at),
-            excerpt: "管理员保存角色关联".into(),
-        }],
-    ))
+    Ok(())
 }
 
-pub(crate) fn view(store: &Store) -> Result<serde_json::Value, learning::Error> {
+pub(crate) fn view(store: &Store) -> Result<serde_json::Value, Error> {
     let associations = associations(store)?;
     let names = profiles::names_snapshot(store)?;
-    let identity = runtime::persona_identity(store, &associations, names.initialized)?;
-    let ids = associations.iter().flat_map(|(_, association)| association.character_ids())
-        .chain(identity.as_deref()).map(str::to_owned)
-        .collect::<std::collections::BTreeSet<_>>().into_iter().collect::<Vec<_>>();
+    let identity = runtime::persona_identity(store)?;
+    let ids = associations
+        .iter()
+        .flat_map(|(_, association)| association.character_ids())
+        .chain(identity.as_deref())
+        .map(str::to_owned)
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect::<Vec<_>>();
     let references = profiles::reference_summaries(store, &ids)?;
     Ok(json!({
         "cards": [],
@@ -313,27 +415,23 @@ pub(crate) fn view(store: &Store) -> Result<serde_json::Value, learning::Error> 
     }))
 }
 
-fn associations(store: &Store) -> Result<Vec<(learning::Entry, Association)>, learning::Error> {
-    Ok(learning::kind_entries(store, learning::Kind::CharacterAssociation, None, 4096)?
+fn associations(store: &Store) -> Result<Vec<(AssociationRecord, Association)>, Error> {
+    Ok(storage::associations_in(&super::knowledge::open(store)?)?
         .into_iter()
-        .filter_map(|entry| {
-            let association: Association = serde_json::from_str(&entry.value.text).ok()?;
-            association.valid().then_some((entry, association))
+        .filter(|record| record.status != Status::Retracted)
+        .map(|record| {
+            let association = record.association.clone();
+            (record, association)
         })
         .collect())
 }
 
-fn audience(store: &Store, scope: memory::Scope) -> Option<learning::Audience> {
+fn audience(store: &Store, scope: memory::Scope) -> Option<Audience> {
     super::memory_binding::snapshot(store, scope, (0, 0, 0, 0))
         .ok()
-        .map(|binding| learning::Audience::Community {
+        .map(|binding| Audience::Community {
             domain: binding.domain,
         })
-}
-
-fn allowed(entry: &learning::Entry, requested: Option<&learning::Audience>) -> bool {
-    entry.value.audience == learning::Audience::Global
-        || requested.is_some_and(|requested| entry.value.audience.permits(requested))
 }
 
 #[derive(Clone, Serialize)]
@@ -432,10 +530,7 @@ impl Observations {
                 format!(
                     "区域{}：{}；依据{}；{}",
                     observation.region,
-                    observation
-                        .character_id
-                        .as_deref()
-                        .unwrap_or("无法确认"),
+                    observation.character_id.as_deref().unwrap_or("无法确认"),
                     match observation.basis {
                         Basis::Unknown => "未知",
                         Basis::ModelPriorCandidate => "模型内建候选，未经审核",

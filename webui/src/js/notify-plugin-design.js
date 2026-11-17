@@ -1,3 +1,4 @@
+import { operationKey, receiptMatches } from './notify-assistant-common.js';
 import { sharedBinding, sameSharedBinding, sharedOutcomeUnknown } from './notify-shared.js';
 import { publishNotifyScope } from './notify-scope-status.js';
 import { characterReferenceFileProblem } from './notify-character-upload.js';
@@ -165,7 +166,7 @@ export function createPluginDesignEditor({doc,getView,canWrite,read,write,commit
       }
       if(!handle)throw new Error('此参考尚未绑定实际图片。');
       const data=await responseData(read('characters',{},state.binding));
-      const association=data.associations?.find(item=>item.entry?.id===handle.entry_id&&item.entry.revision===handle.revision&&item.association?.sha256===handle.sha256);
+      const association=data.associations?.find(item=>item.id===handle.entry_id&&item.revision===handle.revision&&item.association?.sha256===handle.sha256);
       if(!association?.file)throw new Error('保存节点上此参考图片不可用。');
       const asset=await responseData(read('character_asset',{file:association.file},state.binding));
       if(version!==state.previewVersion||state.draft?.id!==id)return;
@@ -186,9 +187,9 @@ export function createPluginDesignEditor({doc,getView,canWrite,read,write,commit
     if(!sameSharedBinding(data,pending.binding)||data.publication!=='current')return false;
     const row=data.associations?.find(item=>item.file===pending.file&&item.association?.type==='asset');
     const association=row?.association;
-    if(!row||row.entry?.revision!==pending.expected_revision+1||association.reference!==true||association.sha256!==pending.sha256||row.entry.value?.status!=='user_confirmed'||association.depicted?.length!==1||association.depicted[0].character_id!==pending.character_id)return false;
+    if(!row||row.revision!==pending.expected_revision+1||association.reference!==true||association.sha256!==pending.sha256||row.status!=='user_confirmed'||association.depicted?.length!==1||association.depicted[0].character_id!==pending.character_id)return false;
     if(state.draft?.id!==pending.design_id||!sameSharedBinding(pending.binding,state.binding))return false;
-    const handle={entry_id:row.entry.id,revision:row.entry.revision,sha256:association.sha256,audience:row.entry.value.audience,characters:[pending.character_id]};
+    const handle={entry_id:row.id,revision:row.revision,sha256:association.sha256,audience:row.audience,characters:[pending.character_id]};
     state.draft.reference_bindings.push({id:globalThis.crypto?.randomUUID?.()||`ref_${Date.now()}`,source:{kind:'association',handle},purpose:'identity',enabled:true});
     state.referenceData=data;state.referencePending=null;changed();paintReferences();message('参考素材关联已保存；请保存此外观版本以采用绑定。');return true;
   }
@@ -198,8 +199,9 @@ export function createPluginDesignEditor({doc,getView,canWrite,read,write,commit
     const source=String(element('reference-source')?.value||'').trim();if(!asset||!source){message('请选择图库素材并填写来源说明。');return;}
     const old=state.referenceData.associations?.find(item=>item.file===file);
     if(old&&!globalThis.confirm?.('此素材已有角色关联，继续将替换为当前角色的形象参考？'))return;
+    let operation;try{operation=operationKey(state.referenceData.operation_epoch);}catch(error){message(error.message);return;}
     const body={type:'asset',file,depicted:[{character_id:state.character_id,region:'同一角色',role:'外观参考'}],variant:state.draft.name,source,reference:true,enabled:true,
-      expected_revision:old?.entry?.revision||0,operation_epoch:state.referenceData.operation_epoch,operation_id:globalThis.crypto.randomUUID()};
+      expected_revision:old?.revision||0,operation_epoch:operation.epoch,operation_id:operation.id};
     const pending={...body,sha256:asset.sha256,character_id:state.character_id,design_id:state.draft.id,binding:state.binding};
     state.loading=true;availabilityChanged();let sent=false;
     try{
@@ -228,7 +230,7 @@ export function createPluginDesignEditor({doc,getView,canWrite,read,write,commit
     const pending=state.referencePending||state.uploadPending;if(!pending||state.loading)return;
     state.loading=true;availabilityChanged();
     try{
-      if(state.referencePending){const data=await responseData(read('characters',{},pending.binding));if(!acceptAssociation(data,pending))throw new Error('原参考绑定结果仍未确认。');}
+      if(state.referencePending){const key={epoch:pending.operation_epoch,id:pending.operation_id};const {receipt}=await responseData(read('character_operation',key,pending.binding));if(!receiptMatches(receipt,key)||!receipt.operation_kind?.startsWith('character_'))throw new Error('原参考操作回执尚未确认。');const data=await responseData(read('characters',{},pending.binding));if(!acceptAssociation(data,pending))throw new Error('原参考绑定结果仍未确认。');}
       else{const data=await responseData(read('character_reference_upload_status',{operation_id:pending.operation_id},pending.binding));if(data.operation_id!==pending.operation_id||data.asset?.sha256!==pending.sha256)throw new Error('上传结果仍未确认。');state.uploadPending=null;state.loading=false;await gallery();element('gallery').value=data.asset.file;message('原上传已确认，可继续绑定素材；尚未保存外观版本。');}
     }catch(error){message(error.message);}
     finally{state.loading=false;availabilityChanged();}

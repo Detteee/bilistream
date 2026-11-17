@@ -3,9 +3,9 @@
 //! Only `watch.enabled`, `watch.channels` and this
 //! record travel. Other notify preferences stay on the node that saved them.
 //! The value rides the existing signed openid copy as an optional field, and
-//! only toward members that advertise `watch_sync`. Revision 0 with an empty
+//! only toward current supported members. Revision 0 with an empty
 //! disabled list is “never saved”: it is not exported and cannot overwrite a
-//! peer. A non-empty or enabled revision-0 list seeds revision 1.
+//! peer. Explicit saves create revisions atomically; reads never migrate lists.
 //!
 //! The same machinery carries the group follow list (`group_watch` and
 //! `notify-group-watch`). The two lists are deliberately independent: a
@@ -14,7 +14,7 @@
 //! channel rules differ, so [`List`] selects them instead of a second copy.
 
 use super::config::{validate_watch_fields, WatchChannel, WatchConfig};
-use super::credentials::{AcceptOutcome, SaveError, SaveFailed};
+use super::credentials::{SaveError, SaveFailed};
 use super::store;
 use crate::storage::{Store, Transaction};
 use serde::{Deserialize, Serialize};
@@ -70,6 +70,7 @@ impl List {
 
 /// Ordering metadata. The list itself stays in `notify-config.<list>`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct WatchMeta {
     #[serde(default)]
     pub revision: u64,
@@ -87,7 +88,7 @@ impl WatchMeta {
 }
 
 /// The follow list as it travels on the signed member copy. Absent when this
-/// node has never saved one, or the peer does not advertise `watch_sync`.
+/// node has never saved one.
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WatchCopy {
@@ -215,8 +216,7 @@ fn config_value_tx(tx: &mut Transaction<'_>) -> io::Result<Value> {
 
 /// Read one list member of a config document.
 ///
-/// `Ok(None)` means the member is absent (a legacy document: callers keep the
-/// historical default). A member that cannot be parsed is an **error**, never a
+/// `Ok(None)` means the member is absent. A member that cannot be parsed is an error, never a
 /// default: defaulting it produced an empty, disabled list that passed
 /// [`List::structural`] and was then exported at the stored revision as a real
 /// "clear", which peers accepted — one unreadable local record could wipe the
@@ -240,7 +240,7 @@ fn list_of(list: List, config: &Value) -> io::Result<Option<WatchConfig>> {
 }
 
 fn watch_tx(list: List, tx: &mut Transaction<'_>) -> io::Result<WatchConfig> {
-    Ok(list_of(list, &config_value_tx(tx)?)?.unwrap_or_default())
+    list_of(list, &config_value_tx(tx)?)?.ok_or_else(|| bad_meta(list))
 }
 
 /// Replace only one list member on a freshly read config so an AppID written
@@ -264,33 +264,6 @@ fn identity_ok(updated_by: &str) -> bool {
     updated_by.len() <= 128 && !updated_by.chars().any(char::is_control)
 }
 
-/// Revision 0 and a non-empty or enabled list becomes revision 1. An empty
-/// disabled list stays revision 0 and is not a seed. Channel names are not
-/// written into a migration notice.
-pub fn seed_if_needed(list: List, store: &Store, node: &str, now: u64) -> io::Result<bool> {
-    let node = node.to_string();
-    store.transaction(move |tx| {
-        let meta = load_meta_tx(list, tx)?;
-        if meta.revision > 0 {
-            return Ok(false);
-        }
-        let watch = watch_tx(list, tx)?;
-        if !watch.enabled && watch.channels.is_empty() {
-            return Ok(false);
-        }
-        write_meta_tx(
-            list,
-            tx,
-            &WatchMeta {
-                revision: 1,
-                updated_by: node,
-                updated_at: now,
-            },
-        )?;
-        Ok(true)
-    })
-}
-
 pub(crate) fn export_snapshot(
     list: List,
     snapshot: &std::collections::HashMap<String, crate::storage::Document>,
@@ -302,18 +275,10 @@ pub(crate) fn export_snapshot(
     if meta.revision == 0 {
         return Ok(None);
     }
-    let watch = match snapshot.get(store::CONFIG_RECORD) {
-        // An absent member keeps the historical default for the private list;
-        // a group list is only ever written with its member, so an absent one
-        // must not travel as a clear.
-        Some(doc) => match list_of(list, &doc.value)? {
-            Some(watch) => watch,
-            None if list == List::Private => WatchConfig::default(),
-            None => return Ok(None),
-        },
-        None if list == List::Private => WatchConfig::default(),
-        None => return Ok(None),
-    };
+    let document = snapshot
+        .get(store::CONFIG_RECORD)
+        .ok_or_else(|| bad_meta(list))?;
+    let watch = list_of(list, &document.value)?.ok_or_else(|| bad_meta(list))?;
     if !list.structural(&watch) || !identity_ok(&meta.updated_by) {
         return Ok(None);
     }
@@ -330,42 +295,18 @@ pub(crate) fn export_snapshot(
 /// A revision-0 copy and a structurally unusable list are ignored, so they
 /// cannot block the openid or the credential set. Configured names are
 /// stored as sent; this node may not have their `channels.json` row yet.
-/// When two revision-1 seeds meet, the gateway holder keeps its list and
-/// restamps revision 2 so the rest of the cluster follows it. With no
-/// holder, `(updated_at, updated_by)` already breaks the tie.
+/// Equal revisions use `(updated_at, updated_by)` to break partition ties.
 pub(crate) fn accept_tx(
     list: List,
     tx: &mut Transaction<'_>,
     copy: &WatchCopy,
-    holder: Option<&str>,
-    now: u64,
-) -> io::Result<AcceptOutcome> {
+) -> io::Result<bool> {
     if copy.revision == 0 || !identity_ok(&copy.updated_by) || !list.structural(&copy.config()) {
-        return Ok(AcceptOutcome::default());
+        return Ok(false);
     }
     let meta = load_meta_tx(list, tx)?;
-    let local = watch_tx(list, tx)?;
-    let seeds_meet = meta.revision == 1 && copy.revision == 1 && meta.updated_by != copy.updated_by;
-    if let (true, Some(local_id)) = (seeds_meet, holder) {
-        if local == copy.config() {
-            return Ok(AcceptOutcome::default());
-        }
-        write_meta_tx(
-            list,
-            tx,
-            &WatchMeta {
-                revision: 2,
-                updated_by: local_id.to_string(),
-                updated_at: now.max(meta.updated_at),
-            },
-        )?;
-        return Ok(AcceptOutcome {
-            applied: false,
-            restamped: true,
-        });
-    }
     if copy.key() <= meta.key() {
-        return Ok(AcceptOutcome::default());
+        return Ok(false);
     }
     write_watch_tx(list, tx, &copy.config())?;
     write_meta_tx(
@@ -377,10 +318,7 @@ pub(crate) fn accept_tx(
             updated_at: copy.updated_at,
         },
     )?;
-    Ok(AcceptOutcome {
-        applied: true,
-        restamped: false,
-    })
+    Ok(true)
 }
 
 /// Commit a panel save. The revision bumps only when the list changes.
@@ -407,7 +345,8 @@ pub(crate) fn apply_save_tx(
         }));
     }
     let current = watch_tx(list, tx)?;
-    if current == next {
+    let first_save = meta.revision == 0 && (next.enabled || !next.channels.is_empty());
+    if current == next && !first_save {
         return Ok(WatchOutcome {
             revision: meta.revision,
             changed: false,
@@ -430,20 +369,25 @@ pub(crate) fn apply_save_tx(
     })
 }
 
-pub fn apply_save(
+#[cfg(test)]
+pub(crate) fn apply_save(
     list: List,
     store: &Store,
     save: &WatchSave,
     node: &str,
     now: u64,
 ) -> Result<WatchOutcome, SaveError> {
-    // The seed has to commit on its own. Folding it into the save transaction
-    // would roll it back on a stale base and then let that base replace the list.
-    seed_if_needed(list, store, node, now).map_err(|_| SaveError::Store)?;
     let save = save.clone();
     let node = node.to_string();
     store
-        .transaction(move |tx| apply_save_tx(list, tx, &save, &node, now))
+        .transaction(move |tx| {
+            if super::assistant_transition::pending_document(
+                tx.read(super::assistant_transition::RECORD)?,
+            )? {
+                return Err(fail(SaveError::HolderMoved));
+            }
+            apply_save_tx(list, tx, &save, &node, now)
+        })
         .map_err(|error| super::credentials::save_failed(&error).unwrap_or(SaveError::Store))
 }
 

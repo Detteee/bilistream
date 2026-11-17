@@ -1,15 +1,16 @@
 use super::*;
+use crate::notify::assistant_operations as operations;
 
 pub(super) fn save(
     edit: &Edit<'_, '_>,
     registry: &mut PluginRegistry,
     artwork: &AdoptedArtwork,
-) -> Result<Change, learning::Error> {
+) -> Result<Change, Error> {
     let store = edit.store;
     let tx = edit.tx;
     let at = edit.at;
     if artwork.id != artwork_id(&artwork.source_id, &artwork.work_id) {
-        return Err(learning::Error::Invalid("artwork_identity"));
+        return Err(Error::Invalid("artwork_identity"));
     }
     let before = artwork_in(tx, &artwork.id)?;
     check_revision(
@@ -17,7 +18,7 @@ pub(super) fn save(
         edit.expected_revision,
     )?;
     if before.as_ref().is_some_and(|value| value.deleted) {
-        return Err(learning::Error::Revoked);
+        return Err(Error::Revoked);
     }
     let mut value = artwork.clone();
     let unlink_owned = before.as_ref().is_some_and(|before| before.reference_owned)
@@ -32,15 +33,15 @@ pub(super) fn save(
                     || before.reference_owned
                         && (before.reference != value.reference || before.roles != value.roles))
     }) {
-        return Err(learning::Error::Invalid("artwork_identity"));
+        return Err(Error::Invalid("artwork_identity"));
     }
     if before.is_none() && value.reference_owned {
-        return Err(learning::Error::Invalid("artwork_owned_reference"));
+        return Err(Error::Invalid("artwork_owned_reference"));
     }
     if unlink_owned {
         references::retire_owned_in(
             tx,
-            &[before.as_ref().ok_or(learning::Error::NotFound)?],
+            &[before.as_ref().ok_or(Error::NotFound)?],
             edit.operation,
         )?;
     }
@@ -51,21 +52,21 @@ pub(super) fn save(
     value.updated_at = at;
     value.deleted = false;
     if let Some(handle) = &value.reference {
-        if handle.audience != learning::Audience::Global
+        if handle.audience != crate::notify::scope::Audience::Global
             || value.roles.is_empty()
             || value
                 .roles
                 .iter()
                 .any(|role| !handle.characters.contains(&role.character_id))
         {
-            return Err(learning::Error::Invalid("artwork_reference_character"));
+            return Err(Error::Invalid("artwork_reference_character"));
         }
         if !before
             .as_ref()
             .is_some_and(|before| before.reference.as_ref() == Some(handle))
         {
             if !reference_stamp(store, handle)?.is_empty() {
-                return Err(learning::Error::Invalid(
+                return Err(Error::Invalid(
                     "artwork_reference_owned_elsewhere",
                 ));
             }
@@ -87,11 +88,11 @@ pub(super) fn bind(
     artwork_id: &str,
     character_id: &str,
     sha256: &str,
-) -> Result<Change, learning::Error> {
+) -> Result<Change, Error> {
     let store = edit.store;
     let tx = edit.tx;
     let at = edit.at;
-    let mut artwork = artwork_in(tx, artwork_id)?.ok_or(learning::Error::NotFound)?;
+    let mut artwork = artwork_in(tx, artwork_id)?.ok_or(Error::NotFound)?;
     check_revision(artwork.revision, edit.expected_revision)?;
     if artwork.deleted
         || !artwork.enabled
@@ -103,24 +104,23 @@ pub(super) fn bind(
             .any(|role| role.character_id == *character_id)
         || !knowledge::replication::valid_receipt(sha256)
     {
-        return Err(learning::Error::Invalid("artwork_reference_character"));
+        return Err(Error::Invalid("artwork_reference_character"));
     }
     verify_owner(registry, artwork.plugin_id.as_deref())?;
     let uploaded = crate::notify::stickers::references::uploaded(store, &format!("r{sha256}"))
-        .map_err(|_| learning::Error::Invalid("character_asset_unavailable"))?
-        .ok_or(learning::Error::NotFound)?;
+        .map_err(|_| Error::Invalid("character_asset_unavailable"))?
+        .ok_or(Error::NotFound)?;
     if crate::notify::stickers::read(store, &uploaded.file).is_none() {
-        return Err(learning::Error::Invalid("character_asset_unavailable"));
+        return Err(Error::Invalid("character_asset_unavailable"));
     }
     let mut depicted = Vec::new();
     for role in &artwork.roles {
-        let entry = learning::entry_in(tx, &profiles::entry_id(&role.character_id))?
-            .ok_or(learning::Error::NotFound)?;
-        if entry.value.kind != learning::Kind::CharacterProfile
-            || entry.value.status == learning::Status::Retracted
+        let entry = crate::notify::llm::characters::storage::profile_in(tx, &role.character_id)?
+            .ok_or(Error::NotFound)?;
+        if entry.status == crate::notify::llm::characters::Status::Retracted
             || retired(tx, &role.character_id)?
         {
-            return Err(learning::Error::Revoked);
+            return Err(Error::Revoked);
         }
         depicted.push(crate::notify::llm::characters::Depiction {
             character_id: role.character_id.to_owned(),
@@ -135,15 +135,15 @@ pub(super) fn bind(
         source: format!("插件作品 {}", artwork.id),
         reference: true,
     };
-    let (mut value, evidence) = crate::notify::llm::characters::prepare_association(
+    crate::notify::llm::characters::prepare_association(
         store,
-        association,
-        learning::Audience::Global,
-        &edit.operation.id,
+        &association,
+        &crate::notify::scope::Audience::Global,
         false,
     )?;
-    value.status = learning::Status::UserConfirmed;
-    let existing = learning::entry_in(tx, &value.identity())?;
+    let association_id =
+        crate::notify::llm::characters::association_id(&association, &crate::notify::scope::Audience::Global)?;
+    let existing = crate::notify::llm::characters::storage::association_in(tx, &association_id)?;
     let (entry, owned) = if let Some(entry) = existing {
         for record in records_in(tx, "plugin_artwork", 4097)? {
             if let PluginRecord::Artwork(other) = record {
@@ -154,26 +154,23 @@ pub(super) fn bind(
                         .as_ref()
                         .is_some_and(|handle| handle.entry_id == entry.id)
                 {
-                    return Err(learning::Error::Invalid(
+                    return Err(Error::Invalid(
                         "artwork_reference_owned_elsewhere",
                     ));
                 }
             }
         }
-        let saved: crate::notify::llm::characters::Association =
-            serde_json::from_str(&entry.value.text)
-                .map_err(|_| learning::Error::Invalid("character_association"))?;
+        let saved = &entry.association;
         let desired_ids = artwork
             .roles
             .iter()
             .map(|role| role.character_id.as_str())
             .collect::<Vec<_>>();
-        if entry.value.kind != learning::Kind::CharacterAssociation
-            || entry.value.status != learning::Status::UserConfirmed
+        if entry.status != crate::notify::llm::characters::Status::UserConfirmed
             || !matches!(&saved, crate::notify::llm::characters::Association::Asset { sha256: hash, reference: true, .. } if hash == sha256)
             || saved.character_ids() != desired_ids
         {
-            return Err(learning::Error::Invalid("artwork_reference_conflict"));
+            return Err(Error::Invalid("artwork_reference_conflict"));
         }
         let owned = artwork.reference_owned
             && artwork
@@ -183,7 +180,14 @@ pub(super) fn bind(
         (entry, owned)
     } else {
         (
-            learning::update_typed_in(tx, 0, value, evidence, edit.operation)?,
+            crate::notify::llm::characters::save_association_in(
+                tx,
+                association,
+                crate::notify::scope::Audience::Global,
+                0,
+                edit.operation,
+                true,
+            )?,
             true,
         )
     };
@@ -191,7 +195,7 @@ pub(super) fn bind(
         entry_id: entry.id,
         revision: entry.revision,
         sha256: sha256.to_owned(),
-        audience: entry.value.audience,
+        audience: entry.audience,
         characters: artwork
             .roles
             .iter()
@@ -225,7 +229,7 @@ pub(super) fn import(
     registry: &mut PluginRegistry,
     artwork: &AdoptedArtwork,
     import: &crate::notify::stickers::plugin::ImportIdentity,
-) -> Result<Change, learning::Error> {
+) -> Result<Change, Error> {
     let store = edit.store;
     let tx = edit.tx;
     let plugin = registry
@@ -234,7 +238,7 @@ pub(super) fn import(
         .filter(|plugin| {
             plugin.installed && plugin.enabled && plugin.generation == import.plugin_generation
         })
-        .ok_or(learning::Error::Revoked)?;
+        .ok_or(Error::Revoked)?;
     if !import.valid()
         || artwork.plugin_id.as_deref() != Some(plugin.id.as_str())
         || artwork.id != import.artwork_id
@@ -244,7 +248,7 @@ pub(super) fn import(
         || artwork.deleted
         || !artwork.enabled
     {
-        return Err(learning::Error::Invalid("plugin_sticker_identity"));
+        return Err(Error::Invalid("plugin_sticker_identity"));
     }
     let before = artwork_in(tx, &artwork.id)?;
     check_revision(
@@ -259,18 +263,18 @@ pub(super) fn import(
             || artwork_provenance(&before) != artwork_provenance(artwork)
             || before.roles != artwork.roles
         {
-            return Err(learning::Error::Invalid("plugin_sticker_artwork_changed"));
+            return Err(Error::Invalid("plugin_sticker_artwork_changed"));
         }
         return Ok((plugin.id.clone(), before.generation, 0));
     }
     save(edit, registry, artwork)
 }
 
-pub(super) fn delete(edit: &Edit<'_, '_>, id: &str) -> Result<Change, learning::Error> {
+pub(super) fn delete(edit: &Edit<'_, '_>, id: &str) -> Result<Change, Error> {
     let store = edit.store;
     let tx = edit.tx;
     let at = edit.at;
-    let mut value = artwork_in(tx, id)?.ok_or(learning::Error::NotFound)?;
+    let mut value = artwork_in(tx, id)?.ok_or(Error::NotFound)?;
     check_revision(value.revision, edit.expected_revision)?;
     if let Some(plugin_id) = &value.plugin_id {
         protect_gallery_deletions(store, tx, plugin_id, &BTreeSet::from([id.to_owned()]))?;
@@ -282,7 +286,7 @@ pub(super) fn delete(edit: &Edit<'_, '_>, id: &str) -> Result<Change, learning::
                     matches!(&binding.source, DesignReferenceSource::Artwork { artwork_id, .. } if artwork_id == id)
                 })
             {
-                return Err(learning::Error::Invalid("artwork_design_reference"));
+                return Err(Error::Invalid("artwork_design_reference"));
             }
         }
     }
@@ -302,7 +306,7 @@ pub(super) fn delete(edit: &Edit<'_, '_>, id: &str) -> Result<Change, learning::
 }
 
 fn artwork_provenance(value: &AdoptedArtwork) -> String {
-    learning::hash_json(
+    operations::hash_json(
         &json!({"source":value.source_id,"work":value.work_id,"slug":value.slug,"catalogue":value.catalogue_stamp,"content":value.content_digest,"name":value.name,"description":value.description,"types":value.types,"tags":value.tags,"author":value.author,"credit":value.submission_credit,"rights":value.rights,"work_url":value.work_url,"source_url":value.original_source_url,"preview":value.preview_url,"original":value.original_url,"license":value.license,"note":value.license_note}),
     )
 }
@@ -312,7 +316,7 @@ fn validate_artwork_source(
     conn: &Connection,
     value: &AdoptedArtwork,
     before: Option<&AdoptedArtwork>,
-) -> Result<(), learning::Error> {
+) -> Result<(), Error> {
     if before.is_some_and(|before| {
         artwork_provenance(before) == artwork_provenance(value)
             && value.roles.iter().all(|role| {
@@ -327,10 +331,10 @@ fn validate_artwork_source(
     let plugin = value
         .plugin_id
         .as_deref()
-        .ok_or(learning::Error::Invalid("artwork_source_required"))?;
-    let source = source_in(conn, plugin, "")?.ok_or(learning::Error::NotFound)?;
+        .ok_or(Error::Invalid("artwork_source_required"))?;
+    let source = source_in(conn, plugin, "")?.ok_or(Error::NotFound)?;
     if source.descriptor.id != value.source_id {
-        return Err(learning::Error::Invalid("artwork_source_identity"));
+        return Err(Error::Invalid("artwork_source_identity"));
     }
     let work = source::cached_work(
         store,
@@ -339,7 +343,7 @@ fn validate_artwork_source(
         &value.catalogue_stamp,
         &value.content_digest,
     )
-    .map_err(|_| learning::Error::CatalogueChanged)?;
+    .map_err(|_| Error::CatalogueChanged)?;
     if value.slug != work.slug
         || value.name != work.title
         || value.description != work.description
@@ -359,7 +363,7 @@ fn validate_artwork_source(
             .iter()
             .any(|role| !work.character_ids.contains(&role.character_id))
     {
-        return Err(learning::Error::Invalid("artwork_source_changed"));
+        return Err(Error::Invalid("artwork_source_changed"));
     }
     Ok(())
 }

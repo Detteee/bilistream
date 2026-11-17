@@ -1,3 +1,4 @@
+import { bindPersonaEditor } from './notify-persona-controller.js';
 // 群助手面板的交互层：读表单、写接口、把结果放回界面。
 //
 // 状态全部活在 `createLlmPanel()` 的闭包里——模块级没有任何变量，面板只有一份
@@ -9,16 +10,17 @@ import { showNotification } from './dom.js';
 import { botProfileWriteError } from './notify-state.js';
 import { settingsWriterView } from './notify-management.js';
 import { sharedRead, sharedWrite, sharedBinding, sharedEdit, sameSharedBinding, sharedOutcomeUnknown, sharedBindingError, mergeSharedSettings, sharedQuery } from './notify-shared.js';
-import { parseModelTokens, normalizeLearning, normalizeDecide, learningIssue, llmPatchIssues, llmIssueTarget, memoryDeletePrecondition } from './notify-llm-view.js';
-import { createLearningReview } from './notify-llm-learning.js';
-import { createContentManager } from './notify-content.js';
+import { parseModelTokens, normalizeLearning, normalizeDecide, learningIssue, llmPatchIssues, llmIssueTarget, memoryDeletePrecondition, memoryClearPrecondition } from './notify-llm-view.js';
+import { createLearningActivity } from './notify-learning-runs.js';
+import { createKnowledgeHub, createLearnedBrowser } from './notify-learned.js';
+import { createRulesEditor } from './notify-rules.js';
 import { createKnowledgePublication } from './notify-knowledge-publish.js';
 import { createCharacterEditor } from './notify-llm-characters.js';
 import { createPluginManager } from './notify-plugin-manager.js';
 
-import { IDS, LLM_DECIDE_TEST_PATH, LLM_UNMUTE_PATH, LLM_EFFORT_BUDGET, LLM_EFFORT_CUSTOM, LLM_MAX_MODELS, LLM_MAX_PERSONAS, LLM_PICKER_PATH, LLM_KNOWLEDGE_DELETE_CONFIRM, LLM_MAX_SEARCH_PROVIDERS, LLM_SEARCH_KIND_LABELS, LLM_SEARCH_TEST_PATH, LLM_SWITCHES, NEW_PROVIDER_ID, NEW_SEARCH_PROVIDER_ID, PERSONA_PATH, STICKER_MAX_TAG_CHARS, STICKER_MAX_TAGS, addModelEffort, cloneProvider, cloneSearchProvider, decideDirty, decideErrorMessage, decideFromResponse, decidePatch, effort, ensureReasoningEffort, filterModelCatalog, knowledgeClientReject, knowledgeErrorMessage, knowledgeScopeQuery, memeBulkBody, memeBulkProblem, memeBulkResultText, LLM_MEME_DELETE_CONFIRM, memeClientReject, memeErrorMessage, memeSaveBody, normalizeMeme, normalizeTalk, llmElements, llmPatch, llmPatchMatches, llmView, memberDeletePath, memoryDeletePath, memoryClearPath, mergeSelectedModels, modelCatalogErrorMessage, normalizeKnowledgeDoc, normalizeModel, normalizePersonas, normalizeProvider, normalizeSearch, normalizeSearchProvider, off, parseAliases, parseModelCatalog, parsePins, parseStickerTags, personaCopyDraft, personaDefaultSubmit, personaDraftDirty, personaEditorHeading, personaSaveBody, personaSaveLabel, personaTableAfterDelete, providerErrorMessage, providerFromResponse, providerKey, providerLabel, providerPreset, providerProbeBody, providerTableAfterDelete, providersPayload, removeModelEffort, searchDirty, searchErrorMessage, searchFromResponse, searchPatch, searchProviderKey, searchProviderLabel, moveSearchProviderInList, stickerDeletePath, stickerErrorMessage, stickerNameFromFile, stickerTagsPath, stickerTagsProblem, stickerUploadPath, validatePersonaBuiltin, validatePersonaCards, validateProviders, validateWake, wakePatch, parseWakeKeywords } from './notify-llm-view.js';
+import { IDS, LLM_DECIDE_TEST_PATH, LLM_UNMUTE_PATH, LLM_EFFORT_BUDGET, LLM_EFFORT_CUSTOM, LLM_MAX_MODELS, LLM_PICKER_PATH, LLM_KNOWLEDGE_DELETE_CONFIRM, LLM_MAX_SEARCH_PROVIDERS, LLM_SEARCH_KIND_LABELS, LLM_SEARCH_TEST_PATH, LLM_SWITCHES, NEW_PROVIDER_ID, NEW_SEARCH_PROVIDER_ID, PERSONA_PATH, STICKER_MAX_TAG_CHARS, STICKER_MAX_TAGS, addModelEffort, cloneProvider, cloneSearchProvider, decideDirty, decideErrorMessage, decideFromResponse, decidePatch, effort, ensureReasoningEffort, filterModelCatalog, knowledgeClientReject, knowledgeErrorMessage, knowledgeScopeQuery, memeBulkBody, memeBulkProblem, memeBulkResultText, LLM_MEME_DELETE_CONFIRM, memeClientReject, memeErrorMessage, memeSaveBody, normalizeMeme, normalizeTalk, llmElements, llmPatch, llmPatchMatches, llmView, memberDeletePath, memoryClearPath, mergeSelectedModels, modelCatalogErrorMessage, normalizeKnowledgeDoc, normalizeModel, normalizePersonas, normalizeProvider, normalizeSearch, normalizeSearchProvider, off, parseModelCatalog, parsePins, parseStickerTags, personaSaveBody, providerErrorMessage, providerFromResponse, providerKey, providerLabel, providerPreset, providerProbeBody, providerTableAfterDelete, providersPayload, removeModelEffort, searchDirty, searchErrorMessage, searchFromResponse, searchPatch, searchProviderKey, searchProviderLabel, moveSearchProviderInList, stickerDeletePath, stickerErrorMessage, stickerNameFromFile, stickerTagsPath, stickerTagsProblem, stickerUploadPath, validateProviders, validateWake, wakePatch, parseWakeKeywords } from './notify-llm-view.js';
 
-import { modelPair, modelPairValue, modelRoleValues, modelRolePlan, modelGroupRoutes, editModelRoutes, LLM_MAX_MODEL_ROUTES, LLM_PRESETS, LLM_VISION_TEST_PATH, visionFileProblem, visionErrorMessage } from './notify-llm-view.js';
+import { modelPair, modelPairValue, modelRoleValues, modelRolePlan, editModelRoutes, LLM_MAX_MODEL_ROUTES, LLM_PRESETS, LLM_VISION_TEST_PATH, visionFileProblem, visionErrorMessage } from './notify-llm-view.js';
 
 import { bindCards, createCardsState, setHidden, setText } from './notify-llm-cards.js';
 import { activateNotifyPage, revealNotifyTarget } from './notify-navigation.js';
@@ -138,10 +140,13 @@ export function createLlmPanel({ onReload } = {}) {
   state.reload = typeof onReload === 'function' ? onReload : null;
   const lockedControls = new Map();
   const groupModeControls = new Map();
+  let searchProbeVersion=0;
   let groupModes = {};
   const learningElement = id => document.getElementById(`notify-llm-learning-${id}`);
-  const learningReview = createLearningReview({getView:()=>state.view,canWrite:()=>state.writer.writable,writeHint:()=>state.writer.text});
-  const contentManager = createContentManager({getView:()=>state.view,canWrite:()=>state.writer.writable});
+  const learningActivity = createLearningActivity({getView:()=>state.view});
+  const contentManager = createKnowledgeHub({getView:()=>state.view,canWrite:()=>state.writer.writable,expressionBrowser:()=>expressionManager});
+  const expressionManager = createLearnedBrowser({prefix:'notify-expression',kind:'expression',getView:()=>state.view,canWrite:()=>state.writer.writable});
+  const rulesManager = createRulesEditor({getView:()=>state.view,canWrite:()=>state.writer.writable});
   const publicationManager = createKnowledgePublication({getView:()=>state.view,canWrite:()=>state.writer.writable});
   const characterEditor = createCharacterEditor({getView:()=>state.view,canWrite:()=>state.writer.writable,writeHint:()=>state.writer.text});
   const pluginManager = createPluginManager({getView:()=>state.view,canWrite:()=>state.writer.writable});
@@ -365,14 +370,13 @@ function applyWriterControls() {
     control[property] = true;
   };
   for (const key of [
-    'enabled','commentLive','commentGrace','pins','aliases','talkRange','talkValue','postBotSeconds','replyLimitEnabled','replyLimit',
-    'wakeName','wakeTopic','wakeChance','wakeKeywords','model','visionModel','modelChoose','plannerChoose','visionChoose','providerAdd','saveConfig',
-    'imageEnabled','imageProvider','imageModel','imageHourly',
-    'memoryRoomLines','memoryRoomChars','memoryIdleSecs','memoryShortTurns','memoryShortChars','memoryImportance',
-    'memoryFreshHalfDays','memoryEpisodesPerGroup','memoryEpisodesTotal','memoryClear',
+    'enabled','commentLive','commentGrace','pins','talkRange','talkValue','postBotSeconds','replyLimitEnabled','replyLimit',
+    'wakeName','wakeTopic','wakeChance','wakeKeywords','model','visionModel','modelChoose','visionChoose','providerAdd','saveConfig',
+    'memoryRoomLines','memoryRoomChars','memoryIdleSecs','memoryShortTurns','memoryShortChars',
+    'memoryClear',
     'searchEnabled','searchMode','searchUses','searchProviderAdd','searchSave',
     'decideEnabled','decideStyle','decideEndpoint','decideModel','decideThreshold','decidePerHour','decideHourlyEnabled','decideKey','decideSave',
-    'personaDefault','personaName','personaContent','personaSave','personaNew','personaCopy','personaSaveDefault',
+    'personaDefault','personaName','personaContent','personaAliases','personaCharacter','personaCharacterEnabled','personaCharacterQuery','personaCharacterLoad','personaSave','personaNew','personaCopy','personaSaveDefault',
     'kbSearchEnabled','memeGlossaryEnabled','memeLookupEnabled','knowledgeUpload','knowledgeTitle','knowledgeFile',
     'knowledgeScopeAll','knowledgeScopeGroups','memeSave','memeBulkImport',
   ]) lock(els[key]);
@@ -411,8 +415,10 @@ function updateWriterStatus(data) {
   syncSaveConfigEnabled();
   stickerManager.status(data?.image_collection ?? null);
   paintLearningSettings();
-  learningReview.availabilityChanged();
+  learningActivity.availabilityChanged();
   contentManager.availabilityChanged();
+  expressionManager.availabilityChanged();
+  rulesManager.availabilityChanged();
   publicationManager.availabilityChanged();
   characterEditor.availabilityChanged();
   pluginManager.availabilityChanged();
@@ -429,7 +435,7 @@ function elements() {
 
 function setPersonaControls(disabled) {
   const els = elements();
-  for (const key of ['personaDefault', 'personaName', 'personaContent', 'personaSave',
+  for (const key of ['personaDefault', 'personaName', 'personaContent', 'personaAliases', 'personaCharacter', 'personaCharacterEnabled', 'personaCharacterQuery', 'personaCharacterLoad', 'personaSave',
     'personaCancel', 'personaNew', 'personaCopy', 'personaSaveDefault', 'personaReload']) {
     if (els[key]) els[key].disabled = disabled;
   }
@@ -535,7 +541,7 @@ function refreshIndependentRecovery() {
     screen.renderDecideInto(document,els,state.view,{busy:false,dirty:false});refreshDecideDirty();
   });
   showRecovery('personaPending', els.personaError, () => {
-    state.personaDraftDefault=null;clearPersonaEditor();screen.renderPersonaInto(document,els,state.view.personas,{busy:false,ready:true});refreshPersonaDirty();
+    state.personaDraftDefault=null;personaEditor.clear();screen.renderPersonaInto(document,els,state.view.personas,{busy:false,ready:true});personaEditor.refresh();
   });
   if (state.memoryPending && typeof state.memoryPending === 'object') showRecovery('memoryPending', els.memoryError, () => {
     screen.renderMemoryInto(document,els,state.view,!state.writer.writable);
@@ -595,9 +601,8 @@ function syncSaveConfigEnabled() {
       const title=document.createElement('summary');title.textContent=`比较服务器当前设置（版本 ${state.view.revision}）`;
       const text=document.createElement('pre');
       text.textContent=JSON.stringify({'保存节点':sharedBinding(state.view)?.writer,'助手开关':state.view.enabled,'开播附句':state.view.commentLive,
-        '置顶内容':state.view.pins,'名字线索':state.view.aliases,'插话意愿':state.view.talk,
-        '回话提供商':state.view.modelProvider,'回话模型':state.view.model,
-        '回话路由组':state.view.replyRoutes??'沿用当前回话模型与备用顺序',
+        '置顶内容':state.view.pins,'插话意愿':state.view.talk,
+        '回话路由组':state.view.replyRoutes,
         'Image View 提供商':state.view.visionProvider,'Image View 模型':state.view.visionModel,
         '群模式':state.view.groupModes,'关注主题':state.view.learning?.public_topics,'后续关注秒数':state.view.postBotJudgeSecs},null,2);
       comparison.replaceChildren(title,text);
@@ -642,8 +647,8 @@ function errorMessage(error) {
     addProviderEffort, removeProviderEffort, changeProviderReasoning, clearProviderKey,
     openModelPicker, closeModelPicker, togglePickerModel, toggleAllPickerModels,
     addPickedModels, deleteMemory, deleteMember, editMemberName, deleteSticker, unmuteGroup, editStickerTags,
-    editPersona, editBuiltinPersona, copyBuiltinPersona, restoreBuiltinPersona,
-    setDefaultPersona, deletePersona,
+    editPersona: id => personaEditor.edit(id),
+    setDefaultPersona: id => personaEditor.select(id), deletePersona: id => personaEditor.remove(id),
     beginSearchProviderEdit, deleteSearchProvider, cancelSearchProviderEdit,
     applySearchProviderEditor, setSearchActive, moveSearchProvider, refreshSearchProviders, deleteKnowledge,
     editMeme, deleteMeme,
@@ -651,6 +656,12 @@ function errorMessage(error) {
     switchChanged: () => { refreshTalkControls(); markDirty(); },
   };
   const screen = bindCards(state, handlers, { before: releaseWriterControls, after: applyWriterControls });
+  const personaEditor = bindPersonaEditor({
+    doc: document, state, elements, render: () => screen.renderPersonaInto(document, elements(), state.view.personas, {busy:state.busy,ready:state.view.ready}),
+    setBusy, writerAllows, write: writeShared, submit: submitPersonaTable, update, reload: reloadPanel,
+    showError: showPersonaError, notify: showNotification, recovery: refreshIndependentRecovery,
+  });
+
   const knowledgeManager = bindKnowledgeManager({
     doc: document, state, getView: () => state.view,
     render: () => screen.renderKnowledgeInto(document, elements(), state.view, { disabled: state.busy || !state.view?.ready }),
@@ -666,7 +677,7 @@ function errorMessage(error) {
   Object.assign(handlers, stickerManager.handlers);
   const presetManager = bindPersonaPresets({
     doc: document, state, getView: () => state.view, setBusy, reload: reloadPanel,
-    notify: showNotification, openCard: id => editPersona(id),
+    notify: showNotification, openCard: id => personaEditor.edit(id),
     canWrite: () => state.writer.writable,
   });
 
@@ -1123,7 +1134,7 @@ function routeEditable() {
 
 function openRoute(role, trigger, replace = null) {
   if (!routeEditable() || role !== 'reply') return;
-  const routes = modelGroupRoutes(state.view.providers, currentModelRoles(), role);
+  const routes = currentModelRoles().replyRoutes;
   if (!replace && routes.length >= LLM_MAX_MODEL_ROUTES) return;
   providerBrowser.openRoute(role, trigger, replace);
 }
@@ -1131,36 +1142,35 @@ function openRoute(role, trigger, replace = null) {
 function chooseRoute(role, value, intent) {
   if (!routeEditable() || role !== 'reply') return;
   const roles = currentModelRoles();
-  const routes = modelGroupRoutes(state.view.providers, roles, role);
+  const routes = roles.replyRoutes;
   if (JSON.stringify(routes) !== intent?.routes || !sameSharedBinding(intent.binding, sharedBinding(state.view))) return;
   const rows = rolePickerRows(state.view.providers, value);
   if (!rows.some(row => row.value === value && !row.stale)) return;
   const next = editModelRoutes(routes, intent.replace ? 'replace' : 'add', intent.replace || value, value);
   if (next) {
     const index = intent.replace ? routes.findIndex(route => modelPairValue(route.provider_id, route.model_id) === intent.replace) : routes.length;
-    applyRouteDraft(role, next);
+    applyRouteDraft(next);
     document.getElementById(`notify-llm-${role}-route-${index}-choose`)?.focus?.();
   }
 }
 
 function editRoute(role, action, value) {
   if (!routeEditable() || role !== 'reply') return;
-  const routes = modelGroupRoutes(state.view.providers, currentModelRoles(), role);
+  const routes = currentModelRoles().replyRoutes;
   const next = editModelRoutes(routes, action, value);
   if (!next) return;
   const oldIndex = routes.findIndex(route => modelPairValue(route.provider_id, route.model_id) === value);
-  applyRouteDraft(role, next);
+  applyRouteDraft(next);
   const nextIndex = action === 'up' ? oldIndex - 1 : action === 'down' ? oldIndex + 1 : Math.min(oldIndex, next.length - 1);
   const target = nextIndex >= 0 ? document.getElementById(`notify-llm-${role}-route-${nextIndex}-${action === 'remove' ? 'choose' : action}`)
-    : role === 'reply' ? elements().modelChoose : elements().plannerChoose;
+    : elements().modelChoose;
   if (target?.disabled) document.getElementById(`notify-llm-${role}-route-${nextIndex}-choose`)?.focus?.();
   else target?.focus?.();
 }
 
-function applyRouteDraft(role, routes) {
+function applyRouteDraft(routes) {
   const roles = structuredClone(currentModelRoles());
-  if (roles.replyRoutes === null) roles.replyRoutes = modelGroupRoutes(state.view.providers, roles, 'reply');
-  roles[role === 'reply' ? 'replyRoutes' : 'plannerRoutes'] = routes;
+  roles.replyRoutes = routes;
   roles.reply = modelPairValue(roles.replyRoutes[0]?.provider_id, roles.replyRoutes[0]?.model_id);
   state.modelRoleDraft = roles;
   clearVisionResult();
@@ -1212,19 +1222,15 @@ function refreshVisionControls() {
   releaseWriterControls();
   const els = elements();
   const roles = currentModelRoles();
-  const configured = modelRolePlan(state.view?.providers, roles.reply, roles.vision, roles.replyRoutes).vision;
+  const configured = modelRolePlan(state.view?.providers, roles.replyRoutes, roles.vision).vision;
   const unavailable = state.busy || !state.view?.ready || state.editingProvider !== null;
   for (const select of [els.model, els.visionModel, els.visionChoose]) if (select) select.disabled = unavailable;
-  for (const role of ['reply']) {
-    const routes = modelGroupRoutes(state.view?.providers, roles, role);
-    const add = role === 'reply' ? els.modelChoose : els.plannerChoose;
-    if (add) add.disabled = unavailable || routes.length >= LLM_MAX_MODEL_ROUTES;
-    const list = role === 'reply' ? els.replyRoutes : els.plannerRoutes;
-    for (const [index, row] of [...(list?.children || [])].entries()) {
-      for (const button of row.querySelectorAll?.('button') || []) {
-        button.disabled = unavailable || button.dataset.routeAction === 'up' && index === 0
-          || button.dataset.routeAction === 'down' && index === routes.length - 1;
-      }
+  const routes = roles.replyRoutes;
+  if (els.modelChoose) els.modelChoose.disabled = unavailable || routes.length >= LLM_MAX_MODEL_ROUTES;
+  for (const [index, row] of [...(els.replyRoutes?.children || [])].entries()) {
+    for (const button of row.querySelectorAll?.('button') || []) {
+      button.disabled = unavailable || button.dataset.routeAction === 'up' && index === 0
+        || button.dataset.routeAction === 'down' && index === routes.length - 1;
     }
   }
   if (els.visionFile) els.visionFile.disabled = unavailable || state.visionProbe.busy;
@@ -1249,7 +1255,7 @@ async function testVision() {
   if (issue) { showError(els.visionError, issue); return; }
   const roles = currentModelRoles();
   const pair = modelPair(roles.vision);
-  if (!modelRolePlan(state.view.providers, roles.reply, roles.vision, roles.replyRoutes).vision) {
+  if (!modelRolePlan(state.view.providers, roles.replyRoutes, roles.vision).vision) {
     showError(els.visionError, '请选择已保存且可用的 Image View 模型。');
     return;
   }
@@ -1308,10 +1314,10 @@ function commonDraft() {
   if (!state.dirty || !state.view?.ready) return null;
   return {
     controls: controlDraft([
-      ...['enabled', 'commentLive', 'commentGrace', 'pins', 'aliases', 'talkRange', 'talkValue', 'postBotSeconds',
+      ...['enabled', 'commentLive', 'commentGrace', 'pins', 'talkRange', 'talkValue', 'postBotSeconds',
         'replyLimitEnabled', 'replyLimit', 'wakeName', 'wakeTopic', 'wakeChance', 'wakeKeywords',
         'memoryRoomLines', 'memoryRoomChars', 'memoryIdleSecs', 'memoryShortTurns', 'memoryShortChars',
-        'memoryImportance', 'memoryFreshHalfDays', 'memoryEpisodesPerGroup', 'memoryEpisodesTotal',
+
         'kbSearchEnabled', 'memeGlossaryEnabled', 'memeLookupEnabled'].map(key => IDS[key]),
       ...LLM_SWITCHES.map(item => `notify-llm-switch-${item.key}`),
       ...['topics', 'search', 'batches', 'models', 'searches'].map(key => `notify-llm-learning-${key}`),
@@ -1338,7 +1344,6 @@ function restoreCommonDraft(draft) {
   paintLearningSettings();
   refreshTalkControls();
   screen.updatePinsCount(elements());
-  screen.updateAliasesCount(elements());
 }
 
 function acceptIndependentRevision(before, saved, binding) {
@@ -1577,6 +1582,10 @@ async function testSearch() {
   state.searchBusy = true;
   screen.renderSearchControls(els, state.view, { busy: true });
   const form = readSearchForm();
+  const version=++searchProbeVersion;
+  const signature=()=>JSON.stringify([readSearchForm(),[...state.searchProviderKeys],state.view?.revision,state.view?.secretRevision,state.view?.localProbe,sharedBinding(state.view)]);
+  const captured=signature();
+  const current=()=>version===searchProbeVersion&&captured===signature();
   const active = form.providers.find(p => searchProviderKey(p) === form.activeId) || form.providers[0];
   if (!localProbeAllows('search',active,active&&state.searchProviderKeys.get(searchProviderKey(active)),els.searchError)) {
     state.searchBusy=false;screen.renderSearchControls(els,state.view,{busy:false});return;
@@ -1591,6 +1600,7 @@ async function testSearch() {
       if (typeof staged === 'string' && staged.trim()) body.api_key = staged.trim();
     }
     const result = await postJsonApi(LLM_SEARCH_TEST_PATH, body);
+    if(!current())return;
     const data = result?.data || {};
     const titles = Array.isArray(data.titles) ? data.titles.filter(Boolean) : [];
     const label = data.backend || data.provider_id || active?.kind || 'search';
@@ -1601,14 +1611,14 @@ async function testSearch() {
     setText(els.searchTestResult, line);
     setHidden(els.searchTestResult, false);
   } catch (error) {
+    if(!current())return;
     const message = searchErrorMessage(error);
     setText(els.searchTestResult, message);
     setHidden(els.searchTestResult, false);
     setText(els.searchError, message);
     setHidden(els.searchError, false);
   } finally {
-    state.searchBusy = false;
-    screen.renderSearchControls(elements(), state.view, { busy: false });
+    if(version===searchProbeVersion){state.searchBusy = false;screen.renderSearchControls(elements(), state.view, { busy: false });}
   }
 }
 
@@ -1709,7 +1719,8 @@ async function uploadKnowledge() {
     return;
   }
   const title = String(els.knowledgeTitle?.value ?? '').trim();
-  const scope = readKnowledgeScope();
+  let scope;
+  try { scope = readKnowledgeScope(); } catch (error) { showError(els.knowledgeError,error.message); els.knowledgeScopeGroups?.focus?.(); return; }
   let binding = state.knowledgeUploadBinding ?? sharedBinding(state.view);
   let text = '';
   let sent = false;
@@ -1845,11 +1856,13 @@ async function saveMeme() {
   if (!writerAllows(elements().memeError)) return;
   const els = elements();
   hideError(els.memeError);
+  let scope;
+  try { scope = readMemeScope(); } catch (error) { showError(els.memeError,error.message); return; }
   const form = {
     term: els.memeTerm?.value,
     meaning: els.memeMeaning?.value,
     how_to_reply: els.memeHowToReply?.value,
-    scope: readMemeScope(),
+    scope,
     enabled: els.memeEnabled?.checked !== false,
   };
   const reject = memeClientReject(form);
@@ -1896,7 +1909,9 @@ async function importMemeBulk() {
   if (!writerAllows(elements().memeBulkError)) return;
   const els = elements();
   hideError(els.memeBulkError);
-  const body = memeBulkBody({ text: els.memeBulkText?.value, scope: readMemeScope() });
+  let scope;
+  try { scope = readMemeScope(); } catch (error) { showError(els.memeBulkError,error.message); return; }
+  const body = memeBulkBody({ text: els.memeBulkText?.value, scope });
   const reject = memeBulkProblem(body);
   if (reject) { showError(els.memeBulkError, reject); return; }
   const binding = state.memeBulkBinding ?? sharedBinding(state.view);
@@ -1966,10 +1981,6 @@ function readMemoryKnobsForm() {
     idle_secs: els.memoryIdleSecs?.value,
     short_turns: els.memoryShortTurns?.value,
     short_chars: els.memoryShortChars?.value,
-    importance_default: els.memoryImportance?.value,
-    fresh_half_days: els.memoryFreshHalfDays?.value,
-    episodes_per_group: els.memoryEpisodesPerGroup?.value,
-    episodes_total: els.memoryEpisodesTotal?.value,
   };
 }
 
@@ -2125,7 +2136,6 @@ async function saveConfig() {
   hideError(els.wakeError);
   const wake = wakePatch(readWakeForm(), state.view.wake);
   const roles = currentModelRoles();
-  const reply = modelPair(roles.reply);
   const vision = modelPair(roles.vision);
   const collection = stickerManager.settings();
   const learning = readLearning();
@@ -2139,23 +2149,17 @@ async function saveConfig() {
     commentLive: document.getElementById(IDS.commentLive)?.checked === true,
     commentGrace: document.getElementById(IDS.commentGrace)?.value ?? '',
     switches: {
-      episodic: checkedSwitch('episodic'),
       members: checkedSwitch('members'),
       auto: checkedSwitch('auto'),
       direct: checkedSwitch('direct'),
       knowledge: checkedSwitch('knowledge'),
       stickers: checkedSwitch('stickers'),
     },
-    model: reply.modelId,
-    modelProvider: reply.providerId,
     visionProvider: vision.providerId,
     visionModel: vision.modelId,
-    ...(roles.replyRoutes !== null ? {
-      replyRoutes: modelGroupRoutes(state.view.providers, roles, 'reply'),
-    } : {}),
+    replyRoutes: roles.replyRoutes,
     ...(collection ? { collectImages: collection.enabled, imageExtraHourly: collection.budget } : {}),
     pins: parsePins(els.pins?.value),
-    aliases: parseAliases(els.aliases?.value),
     wake,
     talk: readTalkForm(),
     postBotJudgeSecs: els.postBotSeconds?.value ?? state.view.postBotJudgeSecs,
@@ -2221,9 +2225,6 @@ async function saveConfig() {
     } else if (botProfileWriteError(error)) {
       setText(els.configResult, '');
       showError(els.configError, botProfileWriteError(error));
-    } else if (error?.body?.data?.code === 'route_group_members_not_ready') {
-      setText(els.configResult, '');
-      showError(els.configError, error.body?.message || '部分节点尚未支持路由组，当前草稿已保留；请待节点更新就绪后保存。');
     } else if (isConflict(error)) {
       setText(els.configResult, '设置已在其他节点更新，正在重新读取…');
       state.commonConflict = true;
@@ -2381,24 +2382,24 @@ async function unmuteGroup(localId) {
   }
 }
 
-async function deleteMemory(localId, id, row, sourceBinding) {
+async function deleteMemory(localId) {
   if (state.busy || state.memoryPending || !state.view?.ready) return;
   if (!writerAllows(elements().memoryError)) return;
   const els = elements();
   hideError(els.memoryError);
-  if (!id && typeof window !== 'undefined' && typeof window.confirm === 'function'
-    && !window.confirm(localId == null ? '清空所有群的长期记忆？事件和成员备注都会删除，也会影响关联这些群的 Bili 直播间。独立房间历史保留。' : '清空这个群的长期记忆？事件和成员备注都会删除，也会影响关联此群的 Bili 直播间。独立房间历史保留。')) return;
+  if (typeof window !== 'undefined' && typeof window.confirm === 'function'
+    && !window.confirm(localId == null ? '清空所有群的称呼与人工备注？也会影响关联这些群的 Bili 直播间。' : '清空这个群的称呼与人工备注？也会影响关联此群的 Bili 直播间。')) return;
   state.busy = true;
   setBusy(true);
-  const binding = sourceBinding ?? sharedBinding(state.view);
+  const binding = sharedBinding(state.view);
   try {
-    const path = id ? memoryDeletePrecondition(memoryDeletePath(localId, id),row) : memoryDeletePrecondition(memoryClearPath(localId),state.view.memoryStamp);
+    const path = memoryClearPrecondition(memoryClearPath(localId), state.view.memoryStamp);
     await writeShared('memory_delete', sharedQuery(path), binding);
-    showNotification(id ? '已删除这条记忆' : '已清空长期记忆', 'success');
+    showNotification('已清空称呼与人工备注', 'success');
     setBusy(false);
     await reloadPanel();
   } catch (error) {
-    if(sharedOutcomeUnknown(error))state.memoryPending={binding,committed:error?.body?.data?.outcome==='committed'};
+    if(sharedOutcomeUnknown(error))state.memoryPending={binding,checked:false};
     setBusy(false);
     showError(els.memoryError, errorMessage(error));
     refreshIndependentRecovery();
@@ -2424,12 +2425,13 @@ async function deleteMember(localId, key, label, row, sourceBinding) {
   setBusy(true);
   const binding = sourceBinding ?? sharedBinding(state.view);
   try {
+    if(!row?.selection||!Object.hasOwn(row.selection,'domain')||!Object.hasOwn(row.selection,'origin'))throw new Error('原成员范围未读取完整，请重新读取。');
     await writeShared('member_delete', sharedQuery(memoryDeletePrecondition(memberDeletePath(localId, key),row)), binding);
     showNotification(`已删除「${label || '群友'}」的群友备注`, 'success');
     setBusy(false);
     await reloadPanel();
   } catch (error) {
-    if(sharedOutcomeUnknown(error))state.memoryPending={binding,committed:error?.body?.data?.outcome==='committed'};
+    if(sharedOutcomeUnknown(error))state.memoryPending={binding,checked:false};
     setBusy(false);
     showError(els.memoryError, memberDeleteErrorMessage(error));
     refreshIndependentRecovery();
@@ -2565,267 +2567,12 @@ async function editStickerTags(file, name, currentTags = []) {
   }
 }
 
-// ---------- 人格卡：交互 ----------
-
-function builtinPersona() {
-  return state.view?.personas?.builtin || null;
-}
-
-function personaDirtyNow({ includeDefault = true } = {}) {
-  const els = elements();
-  return personaDraftDirty(state.view?.personas, state.personaEditor,
-    includeDefault ? state.personaDraftDefault : null,
-    els.personaName?.value ?? '', els.personaContent?.value ?? '');
-}
-
-function refreshPersonaDirty() {
-  const els = elements();
-  if (!els) return;
-  setHidden(els.personaDirty, !personaDirtyNow());
-  setText(els.personaEditorTitle, personaEditorHeading(state.personaEditor, state.view?.personas));
-  setText(els.personaSave, personaSaveLabel(state.personaEditor));
-  const conflict = state.personaBaseline && (!sameSharedBinding(state.personaBaseline,state.view) || state.personaBaseline.revision !== state.view?.personas?.revision);
-  publishNotifyScope({id:'persona',label:'人格卡',target:IDS.personaName,state:state.personaPending?'pending':conflict?'conflict':personaDirtyNow()?'dirty':'clean',detail:conflict?'原人格草稿和保存节点保留，请重新读取核对。':''});
-}
-
-function personaLocalError(message) {
-  return { body: { data: { message } } };
-}
-
-// 丢草稿前的确认：下拉选择只是本地草稿，换张卡编辑、保存默认卡都不该丢它，
-// 所以默认只拦编辑器里的输入；只有「重新读取」会把下拉选择一起清掉。
-function confirmPersonaDiscard({ includeDefault = false } = {}) {
-  if (!personaDirtyNow({ includeDefault })) return true;
-  if (typeof window !== 'undefined' && typeof window.confirm === 'function') {
-    return window.confirm('人格卡还有未保存的改动，继续会丢失它们。');
-  }
-  return true;
-}
-
-function confirmPersona(message) {
-  if (typeof window !== 'undefined' && typeof window.confirm === 'function') return window.confirm(message);
-  return true;
-}
-
-function clearPersonaEditor() {
-  state.personaEditor = { open: false, mode: 'card', id: '' };
-  state.personaBaseline = null;
-  const els = elements();
-  if (els.personaName) els.personaName.value = '';
-  if (els.personaContent) els.personaContent.value = '';
-  setText(els.personaEditorTitle, personaEditorHeading(state.personaEditor));
-  setText(els.personaSave, personaSaveLabel(state.personaEditor));
-  setHidden(els.personaDirty, true);
-}
-
-// 自己的卡、改内置卡、把内置卡另存出去，都走同一个编辑器；mode 决定提交到哪。
-function beginPersonaEdit({ mode = 'card', id = '', name = '', content = '' } = {}) {
-  state.personaEditor = { open: true, mode, id };
-  state.personaBaseline = structuredClone(state.view.personas);
-  const els = elements();
-  if (els.personaName) els.personaName.value = name;
-  if (els.personaContent) els.personaContent.value = content;
-  hideError(els.personaError);
-  setText(els.personaResult, '');
-  refreshPersonaDirty();
-  els.personaName?.focus?.();
-}
-
-function editPersona(id) {
-  if (state.busy || !state.view?.ready) return;
-  const card = (state.view.personas?.cards || []).find(item => item.id === id);
-  if (!card) return;
-  if (!confirmPersonaDiscard()) return;
-  beginPersonaEdit({ id: card.id, name: card.name, content: card.content });
-}
-
-function editBuiltinPersona() {
-  if (state.busy || !state.view?.ready) return;
-  const builtin = builtinPersona();
-  if (!builtin) return;
-  if (!confirmPersonaDiscard()) return;
-  beginPersonaEdit({ mode: 'builtin', name: builtin.name, content: builtin.content });
-}
-
-function copyBuiltinPersona() {
-  if (state.busy || !state.view?.ready) return;
-  const builtin = builtinPersona();
-  if (!builtin) return;
-  if (!confirmPersonaDiscard()) return;
-  beginPersonaEdit({ mode: 'copy', name: builtin.name, content: builtin.content });
-}
-
-function openNewPersona() {
-  if (state.busy || !state.view?.ready) return;
-  if (!confirmPersonaDiscard()) return;
-  beginPersonaEdit();
-}
-
-function openCopyPersona() {
-  if (state.busy || !state.view?.ready) return;
-  if (!confirmPersonaDiscard()) return;
-  const draft = personaCopyDraft(state.view.personas);
-  beginPersonaEdit({ name: draft.name, content: draft.content });
-}
-
-function cancelPersonaEdit() {
-  if (state.busy) return;
-  if (!confirmPersonaDiscard()) return;
-  clearPersonaEditor();
-  const els = elements();
-  hideError(els.personaError);
-  setText(els.personaResult, '已取消编辑。');
-}
-
-function personaRoomForNewCard(els, cards) {
-  if (cards.length < LLM_MAX_PERSONAS) return true;
-  showPersonaError(els, personaLocalError(`人格卡最多 ${LLM_MAX_PERSONAS} 张。`));
-  return false;
-}
-
-async function runPersonaSave({ cards, defaultId, builtin = null, clearBuiltin = false }, successText) {
-  if (state.busy || !state.view?.ready) return false;
-  if (state.personaPending) return false;
-  if (!writerAllows(elements().personaError)) return false;
-  const els = elements();
-  hideError(els.personaError);
-  const problems = [
-    ...validatePersonaCards(cards, defaultId),
-    ...(builtin ? validatePersonaBuiltin(builtin) : []),
-  ];
-  if (problems.length) {
-    showPersonaError(els, personaLocalError(problems[0]));
-    return false;
-  }
-  state.busy = true;
-  setBusy(true);
-  setText(els.personaResult, '正在保存人格卡…');
-  const baseline = state.personaBaseline || state.view.personas;
-  const binding = sharedBinding(baseline);
-  try {
-    const saved = await submitPersonaTable(baseline, cards, defaultId, { builtin, clearBuiltin }, (_path,body) => writeShared('personas',body,binding));
-    // 直接采用服务端回读的真值：新卡的 id 由这里变成 c2 之类。
-    state.view.personas = saved;
-    state.personaDraftDefault = null;
-    clearPersonaEditor();
-    state.busy = false;
-    setBusy(false);
-    // 只重画人格卡，别顺手把旁边未保存的中转 / 置顶输入框冲掉。
-    screen.renderPersonaInto(document, elements(), state.view.personas, { busy: false, ready: true });
-    setText(els.personaResult, successText);
-    showNotification(successText, 'success');
-    return true;
-  } catch (error) {
-    state.busy = false;
-    setBusy(false);
-    // 失败路径不改 state.view / revision：409 时 submitPersonaTable 原样抛出。
-    showPersonaError(els, error);
-    if (sharedOutcomeUnknown(error)) state.personaPending = { binding, checked: false };
-    if (state.personaPending) {
-      setText(els.personaResult,'人格操作结果待核对，请重新读取；不会重复提交。');
-    } else if (isConflict(error)) {
-      // 服务端已有更新版本，按约定重新读取；编辑器里的草稿留在输入框里，不回填。
-      await reloadPanel();
-      setText(els.personaResult, '已重新读取人格卡，请确认后重试。');
-      showPersonaError(els, error);
-    }
-    refreshIndependentRecovery();refreshPersonaDirty();
-    return false;
-  }
-}
-
-async function savePersonaEditor() {
-  if (state.busy || !state.view?.ready) return;
-  const els = elements();
-  const name = els.personaName?.value.trim() || '';
-  const content = els.personaContent?.value ?? '';
-  const current = state.personaBaseline || state.view.personas;
-  const cards = (current?.cards || []).map(card => ({ ...card }));
-  const defaultId = personaDefaultSubmit(current, state.personaDraftDefault);
-  const editor = state.personaEditor;
-
-  if (editor.mode === 'builtin') {
-    await runPersonaSave({ cards, defaultId, builtin: { name, content } }, '内置卡已保存');
-    return;
-  }
-  if (editor.mode === 'copy') {
-    if (!personaRoomForNewCard(els, cards)) return;
-    cards.push({ id: '', name, content, updated_at: 0 });
-    await runPersonaSave({ cards, defaultId }, `已另存为「${name}」`);
-    return;
-  }
-  if (editor.id) {
-    const index = cards.findIndex(card => card.id === editor.id);
-    if (index === -1) {
-      showPersonaError(els, personaLocalError('这张人格卡已被删除，请重新读取。'));
-      return;
-    }
-    cards[index] = { ...cards[index], name, content };
-    await runPersonaSave({ cards, defaultId }, '人格卡已保存');
-    return;
-  }
-  if (!personaRoomForNewCard(els, cards)) return;
-  cards.push({ id: '', name, content, updated_at: 0 });
-  await runPersonaSave({ cards, defaultId }, '人格卡已新建');
-}
-
-async function restoreBuiltinPersona() {
-  if (state.busy || !state.view?.ready) return;
-  const builtin = builtinPersona();
-  if (!builtin?.overridden) return;
-  if (!confirmPersona('恢复内置卡的出厂文本？当前覆盖会删掉。')) return;
-  const cards = (state.view.personas?.cards || []).map(card => ({ ...card }));
-  const defaultId = personaDefaultSubmit(state.view.personas, state.personaDraftDefault);
-  await runPersonaSave({ cards, defaultId, clearBuiltin: true }, '已恢复出厂');
-}
-
-async function saveDefaultPersona() {
-  if (state.busy || !state.view?.ready) return;
-  if (!confirmPersonaDiscard()) return;
-  const current = state.personaBaseline || state.view.personas;
-  const cards = (current?.cards || []).map(card => ({ ...card }));
-  const defaultId = personaDefaultSubmit(current, state.personaDraftDefault);
-  await runPersonaSave({ cards, defaultId }, '默认人格卡已保存');
-}
-
-async function setDefaultPersona(id) {
-  if (state.busy || !state.view?.ready) return;
-  if (!confirmPersonaDiscard()) return;
-  const cards = (state.view.personas?.cards || []).map(card => ({ ...card }));
-  await runPersonaSave({ cards, defaultId: id }, '默认人格卡已切换');
-}
-
-async function deletePersona(id) {
-  if (state.busy || !state.view?.ready) return;
-  const card = (state.view.personas?.cards || []).find(item => item.id === id);
-  if (!card) return;
-  if (!confirmPersonaDiscard()) return;
-  if (!confirmPersona(`删除人格卡「${card.name || '未命名'}」？`)) return;
-  const selected = personaDefaultSubmit(state.view.personas, state.personaDraftDefault);
-  const next = personaTableAfterDelete(state.view.personas, id, selected);
-  await runPersonaSave({ cards: next.cards, defaultId: next.default_id }, '人格卡已删除');
-}
-
-async function reloadPersonas() {
-  if (state.busy) return;
-  if (!confirmPersonaDiscard({ includeDefault: true })) return;
-  const moved = state.personaPending && !sameSharedBinding(state.personaPending.binding,state.view);
-  if (moved && !window.confirm('保存节点已变化，读取当前权威人格目录并结束原操作核对？不会重新提交。')) return;
-  const els = elements();
-  setText(els.personaResult, '正在重新读取人格卡…');
-  setBusy(true);
-  try {
-    const result = await sharedRead('settings', {}, moved ? null : state.personaPending?.binding ?? null);
-    clearPersonaEditor();state.personaDraftDefault=null;state.personaPending=null;
-    update(mergeSharedSettings(state.localSettings,result));
-    setText(els.personaResult, '已重新读取人格卡，未重复提交。');
-  } catch (error) { showPersonaError(els,error); }
-  finally { setBusy(false);refreshIndependentRecovery(); }
-}
-
 function wire() {
-  learningReview.wire();
+  learningActivity.wire();
   contentManager.wire();
+  expressionManager.wire();
+  rulesManager.wire();
+  document.addEventListener('bilistream:notify-page-change',event=>{if(event.detail?.page==='resources/persona'&&!expressionManager.state.loaded&&!expressionManager.state.loading)expressionManager.refresh();});
   publicationManager.wire();
   characterEditor.wire();
   pluginManager.wire();
@@ -2884,10 +2631,6 @@ function wire() {
     screen.updatePinsCount(els);
     markDirty();
   });
-  els.aliases?.addEventListener('input', () => {
-    screen.updateAliasesCount(els);
-    markDirty();
-  });
   els.model?.addEventListener('change', modelRoleChanged);
   els.visionModel?.addEventListener('change', modelRoleChanged);
   els.modelChoose?.addEventListener('click', () => openRoute('reply', els.modelChoose));
@@ -2936,10 +2679,6 @@ function wire() {
   els.memoryShortTurns?.addEventListener('input', memoryKnobChanged);
   els.memoryShortChars?.addEventListener('input', memoryKnobChanged);
   els.memoryIdleSecs?.addEventListener('input', memoryKnobChanged);
-  els.memoryImportance?.addEventListener('input', memoryKnobChanged);
-  els.memoryFreshHalfDays?.addEventListener('input', memoryKnobChanged);
-  els.memoryEpisodesPerGroup?.addEventListener('input', memoryKnobChanged);
-  els.memoryEpisodesTotal?.addEventListener('input', memoryKnobChanged);
   els.knowledgeFile?.addEventListener('change', () => {
     hideError(els.knowledgeError);
     const file = els.knowledgeFile?.files?.[0];
@@ -3022,27 +2761,7 @@ function wire() {
     if (els.stickerName) els.stickerName.value = stickerNameFromFile(file.name);
   });
   els.stickerAdd?.addEventListener('click', uploadSticker);
-  els.personaDefault?.addEventListener('change', () => {
-    state.personaBaseline ??= structuredClone(state.view.personas);
-    state.personaDraftDefault = els.personaDefault.value || '';
-    refreshPersonaDirty();
-  });
-  els.personaName?.addEventListener('input', () => {
-    state.personaBaseline ??= structuredClone(state.view.personas);
-    state.personaEditor.open = true;
-    refreshPersonaDirty();
-  });
-  els.personaContent?.addEventListener('input', () => {
-    state.personaBaseline ??= structuredClone(state.view.personas);
-    state.personaEditor.open = true;
-    refreshPersonaDirty();
-  });
-  els.personaSave?.addEventListener('click', savePersonaEditor);
-  els.personaCancel?.addEventListener('click', cancelPersonaEdit);
-  els.personaNew?.addEventListener('click', openNewPersona);
-  els.personaCopy?.addEventListener('click', openCopyPersona);
-  els.personaSaveDefault?.addEventListener('click', saveDefaultPersona);
-  els.personaReload?.addEventListener('click', reloadPersonas);
+  personaEditor.wire();
   if (els.picker) {
     if (typeof MutationObserver === 'function') bindDialog(els.picker, closeModelPicker);
     els.picker.addEventListener('click', event => {
@@ -3098,10 +2817,8 @@ function wire() {
       renderPicker();
     }
     const previousRoles = currentModelRoles();
-    const previousVision = modelRolePlan(state.view?.providers, previousRoles.reply, previousRoles.vision, previousRoles.replyRoutes).vision;
+    const previousVision = modelRolePlan(state.view?.providers, previousRoles.replyRoutes, previousRoles.vision).vision;
     const previousSecretRevision = state.view?.secretRevision;
-    if (state.memoryPending?.committed && sameSharedBinding(state.memoryPending.binding,data)
-      && state.view?.memoryCleanupPending && data?.llm?.memory_cleanup_pending === false) state.memoryPending=false;
     state.localSettings = data;
     state.view = llmView(data);
     state.sharedAvailable = Boolean(state.view.sharedEdit);
@@ -3127,14 +2844,14 @@ function wire() {
     knowledgeManager.updated();
     refreshModelRoles();
     const roles = currentModelRoles();
-    const vision = modelRolePlan(state.view.providers, roles.reply, roles.vision, roles.replyRoutes).vision;
+    const vision = modelRolePlan(state.view.providers, roles.replyRoutes, roles.vision).vision;
     if (roles.vision !== previousRoles.vision || JSON.stringify(vision) !== JSON.stringify(previousVision)
       || state.view.secretRevision !== previousSecretRevision) clearVisionResult();
     if (state.modelRoleDraft || stickerManager.settingsDirty()) state.dirty = true;
     syncSaveConfigEnabled();
     applyWriterControls();
     publishProvider();
-    refreshPersonaDirty();
+    personaEditor.refresh();
     refreshIndependentRecovery();
     pluginManager.availabilityChanged();
     if (data?.shared_error) unavailable(new Error(data.shared_error));

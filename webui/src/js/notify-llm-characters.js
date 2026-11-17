@@ -3,17 +3,15 @@ import { publishNotifyScope } from './notify-scope-status.js';
 import { createCharacterBrowser, characterIntentCurrent } from './notify-character-browser.js';
 import { characterStatus } from './notify-character-profile.js';
 import { createCharacterUpload } from './notify-character-upload.js';
+import { operationKey, receiptMatches } from './notify-assistant-common.js';
 
 export function characterSaveMatches(data, pending) {
   if (!pending || !sameSharedBinding(data, pending.binding) || data.publication !== 'current') return false;
   const body = pending.body;
-  const row = data.associations?.find(item => body.type === 'persona'
-    ? item.association.type === 'persona' && item.association.persona_id === body.persona_id
-    : item.association.type === 'asset' && item.file === body.file);
-  if (!row || row.entry.revision !== body.expected_revision + 1
-    || row.entry.value.status !== (body.enabled ? 'user_confirmed' : 'disabled')) return false;
-  return body.type === 'persona' ? row.association.character_id === body.character_id
-    : ['depicted', 'variant', 'source', 'reference'].every(key => JSON.stringify(row.association[key]) === JSON.stringify(body[key]));
+  const row = data.associations?.find(item => item.association.type === 'asset' && item.file === body.file);
+  if (!row || row.revision !== body.expected_revision + 1
+    || row.status !== (body.enabled ? 'user_confirmed' : 'disabled')) return false;
+  return ['depicted', 'variant', 'source', 'reference'].every(key => JSON.stringify(row.association[key]) === JSON.stringify(body[key]));
 }
 
 export function createCharacterEditor({ doc = document, getView, canWrite, writeHint, read = sharedRead, write = sharedWrite }) {
@@ -28,11 +26,10 @@ export function createCharacterEditor({ doc = document, getView, canWrite, write
   let readSequence = 0;
   let draftVersion = 0;
   let rowSequence = 0;
-  let characterId = '';
   let depicted = [];
   let visible = true;
   const references = new Map();
-  const selection = { type: 'persona', persona: '', asset: '' };
+  const selection = { asset: '' };
   const message = text => { if (element('message')) element('message').textContent = text; };
   const choices = (select, rows) => {
     if (!select) return;
@@ -43,10 +40,8 @@ export function createCharacterEditor({ doc = document, getView, canWrite, write
     }));
     select.value = rows.some(([value]) => value === held) ? held : rows[0]?.[0] || '';
   };
-  const selected = () => data?.associations?.find(row => element('type').value === 'persona'
-    ? row.association.type === 'persona' && row.association.persona_id === element('persona').value
-    : row.association.type === 'asset' && row.file === element('asset').value);
-  const targetKey = () => `${element('type').value}:${element(element('type').value === 'persona' ? 'persona' : 'asset').value}`;
+  const selected = () => data?.associations?.find(row => row.association.type === 'asset' && row.file === element('asset').value);
+  const targetKey = () => `asset:${element('asset').value}`;
   const currentTarget = rowKey => rowKey && !depicted.some(row => row.key === rowKey) ? null
     : {targetKey:targetKey(),binding:sharedBinding(data),draftVersion,rowKey};
   const reference = id => references.get(id) || data?.references?.find(row => row.id === id);
@@ -57,8 +52,7 @@ export function createCharacterEditor({ doc = document, getView, canWrite, write
     choose(detail,intent) {
       if (!mutable() || !characterIntentCurrent(intent,currentTarget(intent.rowKey))) return false;
       references.set(detail.profile.id,{...detail,id:detail.profile.id,name:detail.profile.name});
-      if (intent.type === 'persona') characterId = detail.profile.id;
-      else if (intent.rowKey) depicted.find(row => row.key === intent.rowKey).character_id = detail.profile.id;
+      if (intent.rowKey) depicted.find(row => row.key === intent.rowKey).character_id = detail.profile.id;
       else if (depicted.length < 4) depicted.push({key:`person-${++rowSequence}`,character_id:detail.profile.id,region:'',role:''});
       else return false;
       changed(); paintRows(); return true;
@@ -70,7 +64,7 @@ export function createCharacterEditor({ doc = document, getView, canWrite, write
   });
 
   const upload = createCharacterUpload({ doc, read, write, getBinding: () => data, getAuthority: getView, getTarget: () => currentTarget(),
-    canStart: () => mutable() && element('type').value === 'asset',
+    canStart: mutable,
     async onSaved(asset, intent, binding) {
       if (!sameSharedBinding(data,binding) || !sameSharedBinding(getView(),binding)) return false;
       const chooseUploaded = mutable() && !dirty && characterIntentCurrent(intent,currentTarget());
@@ -86,27 +80,22 @@ export function createCharacterEditor({ doc = document, getView, canWrite, write
     },
   });
 
-  function openPicker(rowKey=null,opener=element('character')) {
+  function openPicker(rowKey=null,opener=element('add-person')) {
     if (!mutable()) return;
-    const type = element('type').value;
-    const select = element(type === 'persona' ? 'persona' : 'asset');
-    browser.open({...currentTarget(rowKey),type,label:select.selectedOptions?.[0]?.textContent || select.value,rowKey},opener);
+    const select = element('asset');
+    browser.open({...currentTarget(rowKey),type:'asset',label:select.selectedOptions?.[0]?.textContent || select.value,rowKey},opener);
   }
 
   function paintSummary() {
     const row = selected();
     const association = row?.association;
     if (element('saved')) {
-      const status = row ? row.entry.value.status === 'disabled' ? ' · 关联已停用' : ' · 已保存' : '';
-      const value = element('type').value === 'persona' ? roleLabel(association?.character_id)
-        : association?.depicted?.length ? association.depicted.map(item => roleLabel(item.character_id)).join('、') : '尚未标注人物';
-      const implicit = !row && data?.initialized === false && element('type').value === 'persona' && element('persona').value === 'builtin' && data.identity
-        ? `；内置人格当前默认身份：${roleLabel(data.identity)}` : '';
-      element('saved').textContent = `当前保存：${value}${status}${implicit}`;
+      const status = row ? row.status === 'disabled' ? ' · 关联已停用' : ' · 已保存' : '';
+      const value = association?.depicted?.length ? association.depicted.map(item => roleLabel(item.character_id)).join('、') : '尚未标注人物';
+      element('saved').textContent = `当前保存：${value}${status}`;
     }
-    if (element('character')) element('character').textContent = characterId ? `${dirty ? '待保存角色' : '角色'}：${roleLabel(characterId)}` : '选择人格角色';
     if (element('draft-state')) element('draft-state').textContent = dirty ? '待保存的关联草稿' : '选择角色只修改草稿，点击下方保存后生效。';
-    if (element('save')) element('save').textContent = element('type').value === 'persona' ? '保存人格关联' : '保存素材人物';
+    if (element('save')) element('save').textContent = '保存素材人物';
   }
 
   function paintRows() {
@@ -130,13 +119,13 @@ export function createCharacterEditor({ doc = document, getView, canWrite, write
 
   function availabilityChanged() {
     const waiting = Boolean(pending) || data?.publication === 'pending';
-    for (const id of ['type', 'persona', 'asset']) if (element(id)) element(id).disabled = busy || waiting;
-    for (const id of ['character', 'add-person', 'variant', 'source', 'reference', 'enabled', 'save']) {
+    for (const id of ['asset']) if (element(id)) element(id).disabled = busy || waiting;
+    for (const id of ['add-person', 'variant', 'source', 'reference', 'enabled', 'save']) {
       if (element(id)) element(id).disabled = !mutable() || id === 'add-person' && depicted.length >= 4;
     }
     for (const node of element('depicted')?.querySelectorAll?.('input,button') || []) node.disabled = !mutable();
     if (element('access')) element('access').textContent = canWrite()
-      ? data && !sameSharedBinding(data,getView()) ? '保存节点已变化，关联草稿保留，请重新读取后核对。' : '人格卡决定说话方式，角色资料提供身份参考；图中动作和台词不成为机器人经历。' : writeHint();
+      ? data && !sameSharedBinding(data,getView()) ? '保存节点已变化，关联草稿保留，请重新读取后核对。' : '角色资料用于标注图中人物；图中动作和台词不成为机器人经历。' : writeHint();
     if(element('end-wait')){element('end-wait').hidden=!pending?.observed;element('end-wait').disabled=busy;}
     publishNotifyScope({ id: 'characters', label: '角色关联', target: 'notify-character-panel',
       state: waiting ? 'pending' : conflict ? 'conflict' : dirty ? 'dirty' : data ? 'clean' : 'unloaded',
@@ -177,30 +166,17 @@ export function createCharacterEditor({ doc = document, getView, canWrite, write
     for (const id of Object.keys(selection)) selection[id] = element(id).value;
     const row = selected();
     const association = row?.association;
-    if (element('type').value === 'persona') {
-      clearPreview();
-      characterId = association?.character_id || '';
-    } else {
-      depicted = (association?.depicted || []).map(item => ({...item,key:`person-${++rowSequence}`}));
-      element('variant').value = association?.variant || '';
-      element('source').value = association?.source || '';
-      element('reference').checked = association?.reference === true;
-    }
-    element('enabled').checked = row ? row.entry.value.status === 'user_confirmed' : true;
-    if (element('persona-fields')) element('persona-fields').hidden = element('type').value !== 'persona';
-    if (element('asset-fields')) element('asset-fields').hidden = element('type').value !== 'asset';
+    depicted = (association?.depicted || []).map(item => ({...item,key:`person-${++rowSequence}`}));
+    element('variant').value = association?.variant || '';
+    element('source').value = association?.source || '';
+    element('reference').checked = association?.reference === true;
+    element('enabled').checked = row ? row.status === 'user_confirmed' : true;
     paintSummary(); paintRows();
-    if (element('type').value === 'asset') await loadPreview(element('asset').value, sharedBinding(data));
+    await loadPreview(element('asset').value, sharedBinding(data));
   }
 
   async function adopt(fresh) {
-    let personas = getView()?.personas;
-    if (!sameSharedBinding(getView(), fresh)) {
-      const response = await read('settings', {}, sharedBinding(fresh));
-      personas = response.data?.llm?.personas;
-    }
     data = fresh; dirty = false; conflict = false; references.clear();
-    choices(element('persona'), [['builtin', personas?.builtin?.name || '内置人格'], ...(personas?.cards || []).map(card => [card.id, card.name])]);
     choices(element('asset'), (data.assets || []).map(asset => [asset.file, `${asset.name}${asset.reference_only ? ' · 仅作参考' : ''}`]));
     await loadSelection();
   }
@@ -214,11 +190,18 @@ export function createCharacterEditor({ doc = document, getView, canWrite, write
     const request = ++readSequence;
     const authority = sharedBinding(getView());
     try {
+      let confirmed=false;
+      if(pending&&!moved){
+        const response=await read('character_operation',{epoch:pending.body.operation_epoch,id:pending.body.operation_id},pending.binding);
+        const receipt=response?.data?.receipt;
+        confirmed=receiptMatches(receipt,{epoch:pending.body.operation_epoch,id:pending.body.operation_id})&&receipt.operation_kind?.startsWith('character_');
+        if(!confirmed)throw new Error('原操作回执尚未确认。');
+      }
       const response = await read('characters', {}, moved?null:pending?.binding || null);
       const fresh = response.data;
       if (request !== readSequence || authority && !sameSharedBinding(authority,getView())) { message('保存节点已变化，原关联草稿保留，请重新读取。'); return; }
       if(pending)pending.observed=fresh;
-      if (pending && !characterSaveMatches(fresh, pending)) {
+      if (pending && !(confirmed&&fresh.publication==='current')) {
         message('原操作结果尚未确认，关联草稿保留。请核对保存节点上的修订后再次读取；不会重复提交。');
         return;
       }
@@ -233,17 +216,13 @@ export function createCharacterEditor({ doc = document, getView, canWrite, write
     if (!mutable()) return;
     const binding = sharedBinding(data);
     const row = selected();
-    const body = { type: element('type').value, expected_revision: row?.entry.revision || 0,
-      operation_id: crypto.randomUUID(), operation_epoch:data.operation_epoch, enabled: element('enabled').checked };
-    if (body.type === 'persona') {
-      if (!characterId) { message('请先选择人格角色。'); element('character')?.focus?.(); return; }
-      Object.assign(body, { persona_id: element('persona').value, character_id: characterId });
-    }
-    else {
-      if (!element('asset').value) { message('请先选择图库素材。'); return; }
-      Object.assign(body, { file: element('asset').value, depicted:depicted.map(({character_id,region,role}) => ({character_id,region:region.trim(),role:role.trim()})), variant: element('variant').value.trim(),
-        source: element('source').value.trim(), reference: element('reference').checked });
-    }
+    let operation;
+    try{operation=operationKey(data.operation_epoch);}catch(error){message(error.message);return;}
+    const body = { type: 'asset', expected_revision: row?.revision || 0,
+      operation_id: operation.id, operation_epoch:operation.epoch, enabled: element('enabled').checked };
+    if (!element('asset').value) { message('请先选择图库素材。'); return; }
+    Object.assign(body, { file: element('asset').value, depicted:depicted.map(({character_id,region,role}) => ({character_id,region:region.trim(),role:role.trim()})), variant: element('variant').value.trim(),
+      source: element('source').value.trim(), reference: element('reference').checked });
     busy = true; availabilityChanged();
     let committed = false;
     try {
@@ -279,11 +258,10 @@ export function createCharacterEditor({ doc = document, getView, canWrite, write
       });element('panel').append?.(end);
     }
     element('panel')?.addEventListener('toggle', () => { if (element('panel').open && !data) refresh(); });
-    for (const id of ['type', 'persona', 'asset']) element(id)?.addEventListener('change', async () => {
+    for (const id of ['asset']) element(id)?.addEventListener('change', async () => {
       if (pending || busy || dirty && !window.confirm('切换对象会放弃当前角色关联草稿，继续？')) { element(id).value = selection[id]; return; }
       dirty = false; conflict = false; await loadSelection(); availabilityChanged();
     });
-    element('character')?.addEventListener('click',() => openPicker());
     element('add-person')?.addEventListener('click',() => { if (depicted.length < 4) openPicker(null,element('add-person')); });
     for (const id of ['variant', 'source', 'reference', 'enabled']) {
       element(id)?.addEventListener(['reference', 'enabled'].includes(id) ? 'change' : 'input',changed);
@@ -291,7 +269,7 @@ export function createCharacterEditor({ doc = document, getView, canWrite, write
     doc.addEventListener?.('bilistream:notify-page-change', event => {
       visible = event.detail?.page === 'resources/persona';
       if (!visible) { clearPreview(); browser.close(); }
-      else if (data && element('type').value === 'asset') loadPreview(element('asset').value,sharedBinding(data));
+      else if (data) loadPreview(element('asset').value,sharedBinding(data));
     });
     doc.addEventListener?.('bilistream:open-character',async event => {
       await browser.open();

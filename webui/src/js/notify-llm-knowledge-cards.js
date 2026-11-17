@@ -1,6 +1,7 @@
 // Render the unified source list and full-text editor from panel-owned state.
 import { knowledgeSourceRows, knowledgeSourceRules, knowledgeDraftDirty } from './notify-llm-knowledge-view.js';
 import { publishNotifyScope } from './notify-scope-status.js';
+import { renderReferencePreview } from './notify-reference-preview.js';
 
 function el(doc,tag,className,text) {
   const node=doc.createElement(tag); if(className) node.className=className;
@@ -45,7 +46,7 @@ export function renderKnowledgeManager(doc,els,view,state,handlers,disabled=fals
     const modeLabel=el(doc,'label','notify-llm-source-mode');modeLabel.append(el(doc,'span','','回话'));
     const select=el(doc,'select','notify-llm-source-reply');select.dataset.sourceKey=row.key;select.disabled=writeDisabled;select.dataset.knowledgeWrite='';
     if(row.doc?.source_pack) {const opt=el(doc,'option','','跟随知识包');opt.value='inherit';select.append(opt);}
-    for(const [value,label] of [['off','关'],['search','按需'],['always','常驻']]) {const opt=el(doc,'option','',label);opt.value=value;select.append(opt);}
+    for(const [value,label] of [['off','关闭'],['on_demand','按需查找'],['priority_excerpt','优先摘录']]) {const opt=el(doc,'option','',label);opt.value=value;select.append(opt);}
     select.value=row.inherited ? 'inherit' : row.usage.reply;
     select.setAttribute('aria-label',`回话用法 · ${row.title}`);
     select.addEventListener('change',()=>handlers.changeKnowledgeSource?.(row.key,select.value,row.usage));modeLabel.append(select);
@@ -159,7 +160,9 @@ function renderPreview(doc,els,view,state,disabled) {
   if(els.knowledgePreviewGroup) {
     const value=els.knowledgePreviewGroup.value || '';
     const all=el(doc,'option','','未指定群（私聊上下文）');all.value='';
-    els.knowledgePreviewGroup.replaceChildren(all,...(view.assistantGroups || []).map(group=>{const option=el(doc,'option','',group.label);option.value=String(group.local_id);return option;}));
+    const choices=(view.assistantGroups || []).map(group=>{const option=el(doc,'option','',group.label);option.value=String(group.local_id);return option;});
+    if(value&&!choices.some(option=>option.value===value)){const missing=el(doc,'option','',`原群 ${value} 当前不可用`);missing.value=value;missing.disabled=true;choices.push(missing);}
+    els.knowledgePreviewGroup.replaceChildren(all,...choices);
     els.knowledgePreviewGroup.value=value;els.knowledgePreviewGroup.disabled=disabled;
   }
   if(els.knowledgePreviewRun) els.knowledgePreviewRun.disabled=disabled;
@@ -173,17 +176,11 @@ export function renderKnowledgePreview(doc,els,state) {
     const request=state.knowledgePreviewRequest;
     const changed=String(els.knowledgePreviewText?.value || '').trim()!==request.text
       || (Number(els.knowledgePreviewGroup?.value)||null)!==request.localId;
-    rows.push(el(doc,'p','settings-help-text',`预览请求：本机 · ${request.label} · ${request.text}。按本机已同步的规则读取。`));
-    rows.push(el(doc,'p','settings-help-text',request.modelCalled===false?'服务器未调用模型；以下是参考文本，不包含逐条来源回显。':'以下是参考文本；模型调用状态未回传。'));
+    rows.push(el(doc,'p','settings-help-text',`预览请求：${request.label} · ${request.text}。按已保存的来源设置读取。`));
+    rows.push(el(doc,'p','settings-help-text','预览不调用模型，不计入实际采用量。'));
     if(state.knowledgePreviewFailed)rows.push(el(doc,'p','settings-help-text','重新读取失败，以下保留上次成功预览。'));
     if(changed)rows.push(el(doc,'p','settings-help-text','输入已修改，以下仍是上次请求的结果。'));
   }
-  rows.push(...(state.knowledgePreview || []).map(section=>{
-    const node=el(doc,'div','notify-llm-reference-preview');
-    node.append(el(doc,'strong','',`${section.label} · ${section.items} 条${Number.isSafeInteger(section.chars)?` · ${section.chars} 字符`:''}`));
-    for(const line of section.lines || []) node.append(el(doc,'p','',line));
-    if(!section.items) node.append(el(doc,'p','settings-help-text','这次没有命中。'));
-    return node;
-  }));
+  if(state.knowledgePreview){const body=el(doc,'div','');renderReferencePreview(doc,body,state.knowledgePreview,state.view?.knowledge||[]);rows.push(body);}
   els.knowledgePreviewResult.replaceChildren(...rows);
 }

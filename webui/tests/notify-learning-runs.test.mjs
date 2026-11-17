@@ -1,0 +1,45 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {controllerDocument,deferred} from './helpers/controller-dom.mjs';
+globalThis.document??={addEventListener(){}};
+const {learningRunGroups,createLearningActivity}=await import('../src/js/notify-learning-runs.js');
+const {changeDiff}=await import('../src/js/notify-text-diff.js');
+const binding={writer:'ny',namespace:'a'.repeat(64)};
+const shared_edit={version:1,writable:true,writer:'ny',binding};
+const ok=data=>({success:true,data,shared_edit});
+const origin={kind:'qq_group',local_id:1,binding:'a'.repeat(64)};
+const base={id:'run1',origin,domain:origin,audience:{kind:'community',domain:origin},started_at:100,finished_at:120,outcome:'empty',pending_ids:[],accepted_ids:[],received:20,admitted:12,dropped:8,model_attempts:1,search_requests:0,page_requests:0};
+function harness(read=async()=>ok({available:true,items:[base],next_cursor:null})){
+  const doc=controllerDocument();for(const id of ['panel','list','message','summary','empty','refresh','prev','next','candidates'])doc.node(`notify-learning-${id}`);
+  let view={shared_edit};const calls=[];const controller=createLearningActivity({doc,getView:()=>view,read:async(...args)=>{calls.push(args);return read(...args);}});controller.wire();
+  return {controller,doc,calls,move:()=>{view={shared_edit:{...shared_edit,binding:{writer:'jp',namespace:'b'.repeat(64)},writer:'jp'}};controller.availabilityChanged();}};
+}
+test('consecutive empty runs group only when exact origin/domain/audience all match',()=>{
+  const rows=[base,{...base,id:'run2'},{...base,id:'run3',origin:{...origin,binding:'b'.repeat(64)}},{...base,id:'run4',origin:null},{...base,id:'run5',origin:null}];
+  assert.deepEqual(learningRunGroups(rows).map(group=>group.items.length),[2,1,1,1]);
+});
+test('activity is read-only, keeps actual counters and exact-ID links and preserves disclosures',async()=>{
+  const env=harness(async()=>ok({available:true,items:[{...base,outcome:'proposed',pending_ids:['fact-other-page']}],next_cursor:'more'}));await env.controller.refresh();
+  assert.deepEqual(env.calls[0],['learning_runs',{limit:25},null]);const row=env.doc.getElementById('notify-learning-list').children[0];assert.match(row.textContent,/QQ 群 1/);assert.match(row.textContent,/模型调用1/);
+  const detail=row.children.at(-1);assert.equal(detail.tagName,'DETAILS');detail.open=true;await env.controller.refresh();assert.equal(env.doc.getElementById('notify-learning-list').children[0].children.at(-1),detail);assert.equal(detail.open,true);
+  await env.controller.refresh(1);assert.deepEqual(env.calls.at(-1),['learning_runs',{limit:25,cursor:'more'},binding]);
+});
+test('late run list and writer movement cannot replace newer activity',async()=>{
+  const held=deferred();let slow=true;const env=harness(()=>slow?held.promise:ok({available:true,items:[base],next_cursor:null}));const old=env.controller.refresh();slow=false;await env.controller.refresh();held.resolve(ok({available:true,items:[],next_cursor:null}));await old;assert.equal(env.controller.state.items.length,1);env.move();assert.equal(env.controller.state.stale,true);
+});
+test('unavailable activity is different from a successful empty list and malformed data preserves prior result',async()=>{
+  let data={available:false,items:[],next_cursor:null};const env=harness(async()=>ok(data));await env.controller.refresh();assert.match(env.doc.getElementById('notify-learning-empty').textContent,/不可读取/);data={available:true,items:[],next_cursor:null};await env.controller.refresh();assert.match(env.doc.getElementById('notify-learning-empty').textContent,/没有学习活动/);data={available:true,items:[base],next_cursor:null};await env.controller.refresh();data={available:true,items:[{...base,model_attempts:'1'}]};await env.controller.refresh();assert.equal(env.controller.state.items.length,1);assert.equal(env.controller.state.stale,true);
+});
+test('publication diff preserves exact added/removed text and bounds comparisons',()=>{
+  assert.deepEqual(changeDiff('旧行\n相同','新行\n相同'),[{kind:'removed',text:'旧行'},{kind:'added',text:'新行'},{kind:'same',text:'相同'}]);assert.match(changeDiff('a\n'.repeat(300),'b').at(-1).text,/256/);
+});
+
+test('unchanged readiness and activity reads preserve the exact focused content link',async()=>{
+  const env=harness(async()=>ok({available:true,items:[{...base,outcome:'proposed',pending_ids:['li_candidate']}],next_cursor:null}));
+  await env.controller.refresh();
+  const list=env.doc.getElementById('notify-learning-list');
+  const link=list.children[0].children.find(node=>node.className==='notify-content-actions').children[0];
+  link.focus();env.controller.availabilityChanged();
+  assert.equal(env.doc.activeElement,link);assert.equal(list.contains(link),true);
+  await env.controller.refresh();assert.equal(env.doc.activeElement,link);assert.equal(list.contains(link),true);
+});

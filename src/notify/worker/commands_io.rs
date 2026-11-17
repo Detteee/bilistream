@@ -4,67 +4,6 @@
 use super::*;
 
 impl Worker {
-    fn register_learning_line(&self, group: &str, message_id: &str, text: &str, at: u64) {
-        use super::super::llm::{learner::related, memory, memory_binding};
-        let Some((local_id, _)) = self.roster.assistant_target(group) else {
-            return;
-        };
-        if !self.cfg.llm.learning_enabled(local_id) {
-            return;
-        }
-        let scope = memory::Scope::Group(local_id);
-        let Ok(binding) = memory_binding::snapshot(&self.store, scope, (0, 0, 0, 0)) else {
-            return;
-        };
-        let Ok(origin) = memory_binding::origin_for_scope(&self.store, scope) else {
-            return;
-        };
-        if self
-            .participation
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .learning_lines(group, &[message_id.into()])
-            .is_empty()
-        {
-            return;
-        }
-        let source = Arc::downgrade(&self.participation);
-        let group = group.to_owned();
-        let settings = Arc::clone(&self.settings);
-        let reader: related::Reader = Arc::new(move |ids| {
-            if !settings.load().is_ok_and(|settings| {
-                settings.config.0.enabled
-                    && settings.config.0.llm.learning_enabled(local_id)
-                    && settings
-                        .groups
-                        .assistant_target(&group)
-                        .is_some_and(|(held, _)| held == local_id)
-            }) {
-                return Vec::new();
-            }
-            source
-                .upgrade()
-                .map(|source| {
-                    source
-                        .lock()
-                        .unwrap_or_else(|error| error.into_inner())
-                        .learning_lines(&group, ids)
-                })
-                .unwrap_or_default()
-        });
-        related::register(
-            &self.llm_memory,
-            related::Registration {
-                binding,
-                origin,
-                message_id: message_id.into(),
-                at,
-                topics: related::topics(text),
-            },
-            reader,
-        );
-    }
-
     async fn assistant_correction(
         &mut self,
         scope: super::super::llm::memory::Scope,
@@ -553,7 +492,6 @@ impl Worker {
                     observed_name.as_ref(),
                     at,
                 );
-                self.register_learning_line(&openid, &msg_id, &heard, at);
             }
             GatewayEvent::GroupMessage {
                 openid,
@@ -623,7 +561,6 @@ impl Worker {
                     at,
                 );
                 if !author_bot {
-                    self.register_learning_line(&openid, &msg_id, &content, at);
                 }
             }
             GatewayEvent::Judged {

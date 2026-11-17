@@ -398,17 +398,17 @@ test('a photo-less row still yields Holodex\'s channel image for a YouTube id', 
   const url = `https://holodex.net/statics/channelImg/${yt}/100.png`;
   // The live list only carries live/upcoming broadcasts, and even those rows
   // may have no photo — the ranking still needs an avatar for the channel.
-  const bare = photoIndex([{ channel_id: yt, channel_name: '結木こかげ' }]);
+  const bare = photoIndex([{ channel_id: yt, channel_name: 'テスト配信者甲' }]);
   assert.equal(bare.get(yt), url);
-  assert.equal(bare.get('結木こかげ'), url);
+  assert.equal(bare.get('テスト配信者甲'), url);
 
   // A real photo from any row wins over the generated one.
   const mixed = photoIndex([
-    { channel_id: yt, channel_name: '結木こかげ' },
-    { channel_id: yt, channel_name: '結木こかげ', channel_photo: '/x.png' },
+    { channel_id: yt, channel_name: 'テスト配信者甲' },
+    { channel_id: yt, channel_name: 'テスト配信者甲', channel_photo: '/x.png' },
   ]);
   assert.equal(mixed.get(yt), '/x.png');
-  assert.equal(mixed.get('結木こかげ'), '/x.png');
+  assert.equal(mixed.get('テスト配信者甲'), '/x.png');
 
   // Twitch logins and niconico ids have no Holodex channel image.
   const others = photoIndex([
@@ -433,14 +433,14 @@ test('a photo-less row still yields Holodex\'s channel image for a YouTube id', 
 test('youtubeChannelIds reads the configured channel list, aliases included', () => {
   const yt = 'UCX4WL24YEOUYd7qDsFSLDOw';
   const index = youtubeChannelIds([
-    { name: '結木こかげ', platforms: { youtube: yt, twitch: 'kamito' } },
+    { name: 'テスト配信者甲', platforms: { youtube: yt, twitch: 'kamito' } },
     { name: '示例频道 002', platforms: { twitch: 'demo_games' } },
     { name: '示例频道 003', platforms: { youtube: 'UC1' } },
     { name: '别名频道', niconico_name: 'ニコ別名', aliases: ['別名', '  '], platforms: { yt: 'UCX4WL24YEOUYd7qDsFSLDOw' } },
     null,
     'nope',
   ]);
-  assert.equal(index.get('結木こかげ'), yt, 'the YouTube id is the one Holodex can render');
+  assert.equal(index.get('テスト配信者甲'), yt, 'the YouTube id is the one Holodex can render');
   assert.equal(index.get('示例频道 002'), undefined, 'without a YouTube id there is nothing to render');
   assert.equal(index.get('示例频道 003'), undefined, 'a too-short id is not a channel id');
   assert.equal(index.get('别名频道'), yt, 'the yt key is accepted too');
@@ -453,13 +453,13 @@ test('youtubeChannelIds reads the configured channel list, aliases included', ()
 test('channelIdIndex maps the merged channel key back to its platform id', () => {
   const yt = 'UCX4WL24YEOUYd7qDsFSLDOw';
   const ids = channelIdIndex([
-    { platform: 'YT', channel_id: yt, channel_name: '結木こかげ' },
-    { platform: 'TW', channel_id: 'kamito', channel_name: '結木こかげ' },
+    { platform: 'YT', channel_id: yt, channel_name: 'テスト配信者甲' },
+    { platform: 'TW', channel_id: 'kamito', channel_name: 'テスト配信者甲' },
     { channel_id: '', channel_name: '空' },
     { channel_id: 'UC2', channel_name: '   ' },
     null,
   ]);
-  assert.equal(ids.get('結木こかげ'), yt, 'the first id for a name wins');
+  assert.equal(ids.get('テスト配信者甲'), yt, 'the first id for a name wins');
   assert.equal(ids.size, 1, 'blank names and blank ids add nothing');
   assert.equal(channelIdIndex(null).size, 0);
   assert.equal(channelIdIndex(undefined).size, 0);
@@ -468,16 +468,16 @@ test('channelIdIndex maps the merged channel key back to its platform id', () =>
   // a Twitch broadcast still knows its channel's UC id, and a channel that
   // never ran in this range is covered as well.
   const config = youtubeChannelIds([
-    { name: '結木こかげ', platforms: { youtube: yt } },
+    { name: 'テスト配信者甲', platforms: { youtube: yt } },
     { name: '示例频道 002', platforms: { youtube: 'UCX4WL24YEOUYd7qDsFSLDOw', twitch: 'demo_games' } },
     { name: '从未开播', platforms: { youtube: 'UCaaaaaaaaaaaaaaaaaaaaaa' } },
   ]);
   const merged = channelIdIndex([
-    { platform: 'TW', channel_id: 'kamito', channel_name: '結木こかげ' },
+    { platform: 'TW', channel_id: 'kamito', channel_name: 'テスト配信者甲' },
     { platform: 'TW', channel_id: 'demo_games', channel_name: '示例频道 002' },
     { platform: 'YT', channel_id: 'UCbbbbbbbbbbbbbbbbbbbbbb', channel_name: '另有频道' },
   ], config);
-  assert.equal(merged.get('結木こかげ'), yt, 'the configuration covers a Twitch-only 场次');
+  assert.equal(merged.get('テスト配信者甲'), yt, 'the configuration covers a Twitch-only 场次');
   assert.equal(merged.get('示例频道 002'), 'UCX4WL24YEOUYd7qDsFSLDOw', 'a YouTube id beats the Twitch login');
   assert.equal(merged.get('从未开播'), 'UCaaaaaaaaaaaaaaaaaaaaaa');
   assert.equal(merged.get('另有频道'), 'UCbbbbbbbbbbbbbbbbbbbbbb', 'a history row still fills its own key');
@@ -491,15 +491,15 @@ test('channelAvatar prefers the live photo, then Holodex, then a monogram', () =
     { channel_id: 'demo_games', channel_name: '示例频道 002', channel_photo: '/b.png' },
   ]);
   const ids = channelIdIndex([
-    { platform: 'YT', channel_id: yt, channel_name: '結木こかげ' },
+    { platform: 'YT', channel_id: yt, channel_name: 'テスト配信者甲' },
     { platform: 'TW', channel_id: 'demo_games', channel_name: '示例频道 002' },
   ]);
   assert.equal(channelAvatar('TW:demo_games', photos, ids), '/b.png', 'the platform key resolves');
   assert.equal(channelAvatar('示例频道 002', photos, ids), '/b.png', 'so does the merged name key');
-  assert.equal(channelAvatar('結木こかげ', photos, ids), url, 'offline channels use the Holodex image');
-  assert.equal(channelAvatar('YT:結木こかげ', photos, ids), url);
-  assert.equal(channelAvatar('結木こかげ', null, ids), url, 'a missing photo index still falls back');
-  assert.equal(channelAvatar('結木こかげ', photos, null), '', 'without ids there is no fallback');
+  assert.equal(channelAvatar('テスト配信者甲', photos, ids), url, 'offline channels use the Holodex image');
+  assert.equal(channelAvatar('YT:テスト配信者甲', photos, ids), url);
+  assert.equal(channelAvatar('テスト配信者甲', null, ids), url, 'a missing photo index still falls back');
+  assert.equal(channelAvatar('テスト配信者甲', photos, null), '', 'without ids there is no fallback');
   assert.equal(channelAvatar('demo_games', new Map(), ids), '', 'a Twitch id has no generated image');
   assert.equal(channelAvatar('没有这个频道', photos, ids), '');
   assert.equal(channelAvatar('', photos, ids), '');

@@ -1,13 +1,14 @@
 // Knowledge actions use the parent panel's state, busy flag and reload path.
 import { getJson, postJson } from './api.js';
 import { sharedRead, sharedWrite, sharedBinding, sameSharedBinding, sharedBindingError, sharedOutcomeUnknown } from './notify-shared.js';
-import { KNOWLEDGE_IDS, KNOWLEDGE_PREVIEW_PATH,
+import { KNOWLEDGE_IDS,
   knowledgeDraft, knowledgeDraftBody, knowledgeDraftDirty, knowledgeDraftFromResponse, knowledgeDraftProblem,
   knowledgeSourceRules, knowledgeSourceRows, normalizeSourceMap } from './notify-llm-knowledge-view.js';
 import { indexHealthLine } from './notify-llm-resource.js';
 import { botProfileWriteError } from './notify-state.js';
 import { updateKnowledgeAvailability, renderKnowledgePreview } from './notify-llm-knowledge-cards.js';
 import { normalizeKnowledgeDoc, packImportSummary } from './notify-llm-view.js';
+import { validReferencePreview } from './notify-reference-preview.js';
 
 export function bindKnowledgeManager({ doc, state, getView, render, setBusy, onDirty, reload, notify, canWrite = () => true, writeHint = () => '请在当前可写节点保存。', read = sharedRead, write = sharedWrite }) {
   state.knowledgeDraft ??= null;
@@ -18,6 +19,7 @@ export function bindKnowledgeManager({ doc, state, getView, render, setBusy, onD
   state.knowledgePreview ??= null;
   state.knowledgePublicationPending ??= null;
   state.knowledgeImportBinding ??= sharedBinding(getView());
+  let previewVersion=0;
   const elements=()=>Object.fromEntries(Object.entries(KNOWLEDGE_IDS).map(([key,id])=>[key,doc.getElementById(id)]));
   const ready=()=>!state.busy && getView()?.ready;
   const writable=key=>{
@@ -368,17 +370,20 @@ export function bindKnowledgeManager({ doc, state, getView, render, setBusy, onD
     if(!text){showError('knowledgePreviewError',new Error('输入想试的问题。'));return;}
     const localId=Number(els.knowledgePreviewGroup?.value);
     const group=(getView()?.assistantGroups || []).find(row=>row.local_id===localId);
-    const captured={text,localId:localId>0?localId:null,label:localId>0?group?.label || `群 ${localId}`:'未指定群（私聊上下文）'};
+    if(localId>0&&!group){showError('knowledgePreviewError',new Error('原群范围已不可用，请重新选择。'));return;}
+    const captured={text,localId:localId>0?localId:null,label:localId>0?group?.label || `群 ${localId}`:'未指定群（私聊上下文）',binding:sharedBinding(getView())};
+    const version=++previewVersion;
     setBusy(true);render();
     try {
-      const response=await postJson(KNOWLEDGE_PREVIEW_PATH,{text,...(localId>0?{local_id:localId}:{})});
-      const data=response?.data || response;
-      if(!Array.isArray(data?.sections))throw new Error('预览结果未读取完整。');
-      state.knowledgePreview=data.sections;
-      state.knowledgePreviewRequest={...captured,modelCalled:data.model_called};
+      const response=await read('knowledge_preview',{text,...(localId>0?{local_id:localId}:{}),caption:false},captured.binding);
+      if(version!==previewVersion||!sameSharedBinding(captured.binding,getView()))return;
+      const data=response?.data;
+      if(!response?.success||!validReferencePreview(data))throw new Error('预览结果未读取完整。');
+      state.knowledgePreview=data;
+      state.knowledgePreviewRequest=captured;
       state.knowledgePreviewFailed=false;
-      setBusy(false);render();
-    } catch(error){state.knowledgePreviewFailed=true;setBusy(false);render();showError('knowledgePreviewError',error);}
+    } catch(error){if(version===previewVersion){state.knowledgePreviewFailed=true;showError('knowledgePreviewError',error);}}
+    finally{setBusy(false);render();}
   }
 
   function wire() {
@@ -401,8 +406,8 @@ export function bindKnowledgeManager({ doc, state, getView, render, setBusy, onD
     for(const key of ['knowledgeImportScopeAll','knowledgeImportScopeGroups'])els[key]?.addEventListener('change',syncKnowledgeImportScope);
     els.knowledgeImportSubmit?.addEventListener('click',importKnowledgePack);
     els.knowledgePreviewRun?.addEventListener('click',previewKnowledge);
-    els.knowledgePreviewText?.addEventListener('input',()=>renderKnowledgePreview(doc,elements(),state));
-    els.knowledgePreviewGroup?.addEventListener('change',()=>renderKnowledgePreview(doc,elements(),state));
+    els.knowledgePreviewText?.addEventListener('input',()=>{previewVersion++;renderKnowledgePreview(doc,elements(),state);});
+    els.knowledgePreviewGroup?.addEventListener('change',()=>{previewVersion++;renderKnowledgePreview(doc,elements(),state);});
     els.packsInstallPanel?.addEventListener('toggle', () => {
       if (els.packsInstallPanel.open && !state.packIndex) loadPackIndex();
     });

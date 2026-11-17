@@ -2,10 +2,13 @@
 use super::*;
 
 pub(super) fn with_live_guard(original: Guard, live: Option<Guard>) -> Guard {
-    live.map_or_else(|| Arc::clone(&original), |live| {
-        let original = Arc::clone(&original);
-        Arc::new(move || original() && live()) as Guard
-    })
+    live.map_or_else(
+        || Arc::clone(&original),
+        |live| {
+            let original = Arc::clone(&original);
+            Arc::new(move || original() && live()) as Guard
+        },
+    )
 }
 
 pub(super) async fn admit(room: &Arc<Mutex<Room>>, candidate: Candidate, alive: &Arc<AtomicBool>) {
@@ -142,6 +145,9 @@ async fn answer(
     judge: Option<llm::decide::Judge>,
     lease: llm::memory::Lease,
 ) {
+    let Ok(_activity) = crate::notify::assistant_transition::activity::enter(&ctx.store) else {
+        return;
+    };
     if !(guard)() {
         return;
     }
@@ -275,7 +281,10 @@ async fn answer(
         store: &ctx.store,
         memory: &ctx.memory,
         lease: &lease,
-        live: policy.live_view.then(|| view::handle(&room, &ctx, &guard)).flatten(),
+        live: policy
+            .live_view
+            .then(|| view::handle(&room, &ctx, &guard))
+            .flatten(),
         user_text: &event.text,
         trigger,
         purpose,
@@ -285,7 +294,6 @@ async fn answer(
         image_url: None,
         group_image: None,
         pins: &cfg.pins,
-        episodic: policy.episodic,
         sources: &sources,
         transcript: &transcript,
         quote: quote.as_ref(),
@@ -321,8 +329,12 @@ async fn answer(
     }
     let guard = with_live_guard(guard, generated.live_guard);
     let guard = with_live_guard(guard, Some(generated.context_guard));
-    if !guard() { return; }
-    let native = stickers.get(selected.as_deref()).filter(|native| native.is_current(&ctx.store, &account));
+    if !guard() {
+        return;
+    }
+    let native = stickers
+        .get(selected.as_deref())
+        .filter(|native| native.is_current(&ctx.store, &account));
     if text.trim().is_empty() && native.is_none() {
         return;
     }
@@ -344,17 +356,41 @@ async fn answer(
     let book = Arc::clone(&room);
     let source = id.to_owned();
     let current = Arc::clone(&guard);
+    let accepted_references = generated.references.clone();
     let accepted = Arc::new(move |sent: &str| {
-        if !current() { return; }
+        accepted_references.delivered("bilibili");
+        if !current() {
+            return;
+        }
         let mut held = book.lock().unwrap_or_else(|p| p.into_inner());
-        if !current() { return; }
-        if let Some(origin) = held.replies.iter_mut().rev().find(|origin| origin.inflight && origin.source == source) {
-            if origin.ids.len() < 3 && !origin.ids.iter().any(|id| id == sent) { origin.ids.push(sent.to_owned()); }
+        if !current() {
+            return;
+        }
+        if let Some(origin) = held
+            .replies
+            .iter_mut()
+            .rev()
+            .find(|origin| origin.inflight && origin.source == source)
+        {
+            if origin.ids.len() < 3 && !origin.ids.iter().any(|id| id == sent) {
+                origin.ids.push(sent.to_owned());
+            }
         }
     });
-    let report = transport::send_ai(account, &text, deadline, Arc::clone(&guard), transport::AiOptions {
-        native: native.map(|native| (native, Arc::clone(&ctx.store))), accepted: Some(accepted),
-    }).await;
+    let report = transport::send_ai(
+        account,
+        &text,
+        deadline,
+        Arc::clone(&guard),
+        transport::AiOptions {
+            native: native.map(|native| (native, Arc::clone(&ctx.store))),
+            accepted: Some(accepted),
+        },
+    )
+    .await;
+    if !report.accepted.is_empty() {
+        generated.references.delivered("bilibili");
+    }
     if guard() {
         let mut held = room.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(origin) = held

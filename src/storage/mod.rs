@@ -389,7 +389,7 @@ impl Store {
                 }
                 let _ = connection.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)");
             })?;
-        Ok(Arc::new(Self {
+        let store = Arc::new(Self {
             data_dir,
             runtime_dir,
             cache,
@@ -397,7 +397,14 @@ impl Store {
             worker: Mutex::new(Some(worker)),
             _instance: instance,
             restart_paused: AtomicBool::new(false),
-        }))
+        });
+        if !existing {
+            // Materialize the initial identity once, before the new database
+            // becomes visible. Ordinary reads never create or repair it.
+            store.transaction(|tx| crate::notify::persona::initialize_tx(tx, now()))?;
+            crate::notify::assistant_transition::initialize_fresh(&store)?;
+        }
+        Ok(store)
     }
 
     pub fn data_dir(&self) -> &Path {

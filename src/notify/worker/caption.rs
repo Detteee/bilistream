@@ -37,7 +37,7 @@ const RECENT_STREAMS: usize = 50;
 pub(super) struct Caption {
     http: reqwest::Client,
     /// The persona card, read once when the caption is prepared.
-    card: String,
+    card: Option<String>,
     plan: llm::ReplyPlan,
     /// The cover to send the model, `None` when the route cannot see images.
     cover: Option<String>,
@@ -57,6 +57,7 @@ pub(super) struct Caption {
     /// OperatorDocs store for optional caption prefer retrieve (All-only).
     store: Arc<Store>,
     sources: llm::knowledge::SourcePlan,
+    references: llm::knowledge::reference_usage::Capture,
 }
 
 impl Caption {
@@ -66,6 +67,9 @@ impl Caption {
 
     /// The one line itself. Bounded by the caller's deadline, never here.
     async fn render(&self, now: u64, deadline: tokio::time::Instant) -> Result<String, Miss> {
+        let _activity = crate::notify::assistant_transition::activity::enter(&self.store)
+            .map_err(|_| Miss::Unusable)?;
+        let card = self.card.as_deref().ok_or(Miss::Unusable)?;
         // What this streamer has been doing lately and who with. Both are
         // context, not a dependency: an empty answer means the caption is
         // written from the notice alone.
@@ -99,15 +103,18 @@ impl Caption {
         } else {
             self.sources.caption_measured(&self.store, &q)
         };
-        comment::live_guarded(
-            &self.http,
-            &self.card,
-            &self.plan,
-            self.search.as_deref(),
-            &brief,
-            &knowledge,
-            deadline,
-            &|| self.sources.tracker().current(&self.store),
+        llm::knowledge::reference_usage::scope(
+            self.references.clone(),
+            comment::live_guarded(
+                &self.http,
+                card,
+                &self.plan,
+                self.search.as_deref(),
+                &brief,
+                &knowledge,
+                deadline,
+                &|| self.sources.tracker().current(&self.store),
+            ),
         )
         .await
     }
@@ -130,16 +137,13 @@ impl Caption {
                     MATERIAL_DEADLINE,
                     crate::plugins::holodex::recent_streams(channel, RECENT_STREAMS),
                 ),
-                tokio::time::timeout(
-                    MATERIAL_DEADLINE,
-                    async {
-                        if self.live.is_premiere {
-                            Ok(Vec::new())
-                        } else {
-                            crate::plugins::holodex::live_collabs(channel).await
-                        }
-                    },
-                ),
+                tokio::time::timeout(MATERIAL_DEADLINE, async {
+                    if self.live.is_premiere {
+                        Ok(Vec::new())
+                    } else {
+                        crate::plugins::holodex::live_collabs(channel).await
+                    }
+                },),
             );
             let streams = streams.ok().and_then(Result::ok).unwrap_or_default();
             collabs = live
@@ -175,7 +179,16 @@ impl Caption {
 
 /// One line's shared state: `None` while the model is thinking, the answer or
 /// the reason once it is done.
-type Value = Option<Result<(String, llm::live::Guard), Miss>>;
+type Value = Option<
+    Result<
+        (
+            String,
+            llm::live::Guard,
+            llm::knowledge::reference_usage::Capture,
+        ),
+        Miss,
+    >,
+>;
 
 /// The shared captions of one worker, keyed by episode.
 ///
@@ -232,7 +245,9 @@ impl Captions {
             let store = Arc::clone(&caption.store);
             let tracker = caption.sources.tracker();
             let guard: llm::live::Guard = Arc::new(move || tracker.current(&store));
-            let _ = tx.send(Some(result.map(|line| (line, guard))));
+            let _ = tx.send(Some(
+                result.map(|line| (line, guard, caption.references.clone())),
+            ));
         });
         Pending { episode, name, rx }
     }
@@ -257,10 +272,18 @@ impl Pending {
     /// The answer if the model is done, `None` while it is still thinking.
     pub(super) fn settled(&self) -> Option<Result<String, Miss>> {
         self.rx.borrow().as_ref().map(|result| match result {
-            Ok((line, current)) if current() => Ok(line.clone()),
+            Ok((line, current, _)) if current() => Ok(line.clone()),
             Ok(_) => Err(Miss::Unusable),
             Err(miss) => Err(*miss),
         })
+    }
+
+    pub(super) fn references(&self) -> Option<llm::knowledge::reference_usage::Capture> {
+        self.rx
+            .borrow()
+            .as_ref()
+            .and_then(|result| result.as_ref().ok())
+            .map(|(_, _, references)| references.clone())
     }
 
     pub(super) fn current_guard(&self) -> llm::live::Guard {
@@ -269,7 +292,7 @@ impl Pending {
             receiver
                 .borrow()
                 .as_ref()
-                .is_some_and(|result| result.as_ref().is_ok_and(|(_, current)| current()))
+                .is_some_and(|result| result.as_ref().is_ok_and(|(_, current, _)| current()))
         })
     }
 
@@ -361,9 +384,14 @@ impl super::Worker {
                 // A watch entry may already be the id itself.
                 (live.name.starts_with("UC") && live.name.len() >= 20).then(|| live.name.clone())
             });
+        let sources = llm::knowledge::SourcePlan::of(&self.cfg.llm);
+        let references = llm::knowledge::reference_usage::Capture::new(
+            Arc::clone(&self.store),
+            sources.tracker(),
+        );
         Caption {
             http: self.llm_http.clone(),
-            card: llm::persona(&self.store),
+            card: llm::persona(&self.store).ok(),
             plan,
             cover,
             search: super::super::llm::search_of(&self.cfg.llm, &self.llm_search_keys),
@@ -372,7 +400,8 @@ impl super::Worker {
             live,
             episode,
             store: Arc::clone(&self.store),
-            sources: llm::knowledge::SourcePlan::of(&self.cfg.llm),
+            sources,
+            references,
         }
     }
 }

@@ -93,13 +93,12 @@ impl Worker {
         let group = incoming.group.to_owned();
         let group_check = group.clone();
         let image_configuration =
-            match crate::notify::assistant_plugins::image_configuration(&self.store, &self.cfg.llm)
-            {
+            match crate::notify::assistant_plugins::image_configuration(&self.store) {
                 Ok(configuration) => configuration,
                 Err(_) => return true,
             };
         let plugin_generation = image_configuration.generation;
-        if plugin_generation > 0 && !image_configuration.enabled {
+        if !image_configuration.enabled {
             return true;
         }
         let mut cfg = self.cfg.llm.clone();
@@ -112,16 +111,11 @@ impl Worker {
         };
         let plugin_store = Arc::clone(&self.store);
         let plugin_guard: Guard = Arc::new(move || {
-            if plugin_generation == 0 {
-                crate::notify::assistant_plugins::registry(&plugin_store)
-                    .is_ok_and(|registry| registry.is_none())
-            } else {
-                crate::notify::assistant_plugins::plugin_current(
-                    &plugin_store,
-                    crate::notify::assistant_plugins::IMAGE_PLUGIN,
-                    plugin_generation,
-                )
-            }
+            crate::notify::assistant_plugins::plugin_current(
+                &plugin_store,
+                crate::notify::assistant_plugins::IMAGE_PLUGIN,
+                plugin_generation,
+            )
         });
         let expected_config = snapshot.config.1;
         let expected_secret = snapshot.secret.1;
@@ -376,7 +370,6 @@ impl Worker {
                 image_url: image_url.as_deref(),
                 group_image: None,
                 pins: &cfg.pins,
-                episodic: cfg.episodic,
                 sources: &sources,
                 transcript: &transcript,
                 quote: quote.as_ref(),

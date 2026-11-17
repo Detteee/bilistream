@@ -255,19 +255,24 @@ impl QqSink {
         if !self.is_current() {
             return Some(ApiResult::not_sent());
         }
-        let caption = crate::notify::format::with_cta(&message.body(false), cta, false);
-        Some(
-            api::send_c2c_image(
-                &self.http,
-                &self.target.api_base,
-                token,
-                &file_info,
-                &self.envelope(&caption, false, mode, msg_id, msg_seq),
-                &message.attempt,
-                ctx.now,
-            )
-            .await,
+        let (body, references, _activity) = message.body_capture(false);
+        let caption = crate::notify::format::with_cta(&body, cta, false);
+        let result = api::send_c2c_image(
+            &self.http,
+            &self.target.api_base,
+            token,
+            &file_info,
+            &self.envelope(&caption, false, mode, msg_id, msg_seq),
+            &message.attempt,
+            ctx.now,
         )
+        .await;
+        if result.ok {
+            if let Some(references) = references {
+                references.delivered("qq:private");
+            }
+        }
+        Some(result)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -284,16 +289,26 @@ impl QqSink {
         if !self.is_current() {
             return ApiResult::not_sent();
         }
-        let content = if style.minimal {
-            message.minimal.clone()
+        let _standalone_activity = match message
+            .references
+            .as_ref()
+            .map(|references| references.activity())
+            .transpose()
+        {
+            Ok(activity) => activity,
+            Err(_) => return ApiResult::not_sent(),
+        };
+        let (content, references, _activity) = if style.minimal {
+            (message.minimal.clone(), message.references.clone(), None)
         } else {
-            crate::notify::format::with_cta(
-                &message.body(style.markdown),
-                style.cta,
-                style.markdown,
+            let (body, references, activity) = message.body_capture(style.markdown);
+            (
+                crate::notify::format::with_cta(&body, style.cta, style.markdown),
+                references,
+                activity,
             )
         };
-        api::send_c2c(
+        let result = api::send_c2c(
             &self.http,
             &self.target.api_base,
             token,
@@ -301,7 +316,13 @@ impl QqSink {
             &message.attempt,
             ctx.now,
         )
-        .await
+        .await;
+        if result.ok {
+            if let Some(references) = references {
+                references.delivered("qq:private");
+            }
+        }
+        result
     }
 }
 

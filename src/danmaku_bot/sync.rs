@@ -127,14 +127,17 @@ pub(crate) fn export(store: &Store) -> io::Result<Copy> {
         policy::RECORD,
         notices::RECORD,
         crate::notify::bot_profile::RECORD,
+        crate::notify::assistant_transition::RECORD,
     ])?;
-    let profile = crate::notify::bot_profile::parse_meta(
-        docs.get(crate::notify::bot_profile::RECORD).cloned(),
-    )?;
+    if crate::notify::assistant_transition::pending_document(
+        docs.get(crate::notify::assistant_transition::RECORD)
+            .cloned(),
+    )? {
+        return Err(account::conflict());
+    }
+    crate::notify::bot_profile::parse_meta(docs.get(crate::notify::bot_profile::RECORD).cloned())?;
     Ok(Copy {
-        version: super::protocol_for_profile(
-            profile.map_or(crate::notify::bot_profile::SCHEMA, |profile| profile.schema),
-        ),
+        version: super::PROTOCOL_VERSION,
         account: docs
             .get(account::RECORD)
             .filter(|doc| !doc.value.is_null())
@@ -157,7 +160,7 @@ pub(crate) fn accept(
     from: &str,
     membership_revision: Option<u64>,
 ) -> io::Result<bool> {
-    if incoming.version != super::protocol_version(store)?
+    if incoming.version != super::PROTOCOL_VERSION
         || serde_json::to_vec(&incoming).map_err(|_| invalid())?.len() > MAX_BYTES
     {
         return Err(invalid());
@@ -219,14 +222,14 @@ pub(crate) fn accept(
     // Signed sender membership and current-role admission are rechecked in COMMIT.
     // Absence never clears a local copy; clears travel as stamped tombstones.
     store.transaction(move |tx| {
+        if crate::notify::assistant_transition::pending_document(
+            tx.read(crate::notify::assistant_transition::RECORD)?,
+        )? {
+            return Err(account::conflict());
+        }
         membership.check(tx)?;
-        let profile =
-            crate::notify::bot_profile::parse_meta(tx.read(crate::notify::bot_profile::RECORD)?)?;
-        let protocol = super::protocol_for_profile(
-            profile.map_or(crate::notify::bot_profile::SCHEMA, |profile| profile.schema),
-        );
+        crate::notify::bot_profile::parse_meta(tx.read(crate::notify::bot_profile::RECORD)?)?;
         if tx.revision("config.json")? != config_revision
-            || incoming.version != protocol
             || config.as_ref().is_some_and(|cfg| {
                 cfg.cluster.enabled
                     && (crate::cluster::current_active_owner() != owner

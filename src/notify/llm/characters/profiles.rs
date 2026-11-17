@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -6,18 +6,20 @@ use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use super::super::{identities, knowledge, learning};
+use super::super::{identities, knowledge};
+use super::{storage, Authorship, Error, Status};
+use crate::notify::assistant_operations as receipts;
 use crate::storage::Store;
 
-mod operations;
 mod catalogue;
+mod operations;
 #[cfg(test)]
 mod tests;
+pub(crate) use catalogue::{catalogue, CatalogueQuery};
 pub(crate) use operations::{
-    delete_guarded, delete_preview, edit_guarded, initialize_in, implicit_persona_in, save_guarded,
+    delete_guarded, delete_preview, edit_guarded, retire_profile_in, save_guarded, save_profile_in,
     DeleteRequest, SaveRequest, Target,
 };
-pub(crate) use catalogue::{catalogue, CatalogueQuery};
 
 pub(crate) const MAX_PROFILES: usize = 256;
 const MAX_NAMES_BYTES: usize = 1024 * 1024;
@@ -90,7 +92,7 @@ fn url(value: &str) -> bool {
 }
 
 impl Profile {
-    pub(crate) fn validate(&self) -> Result<(), learning::Error> {
+    pub(crate) fn validate(&self) -> Result<(), Error> {
         let sources = self
             .sources
             .iter()
@@ -144,11 +146,11 @@ impl Profile {
                     })
             })
             || serde_json::to_vec(self)
-                .map_err(|_| learning::Error::Invalid("character_profile"))?
+                .map_err(|_| Error::Invalid("character_profile"))?
                 .len()
                 > MAX_PROFILE_BYTES
         {
-            return Err(learning::Error::Invalid("character_profile"));
+            return Err(Error::Invalid("character_profile"));
         }
         Ok(())
     }
@@ -187,83 +189,56 @@ pub(crate) fn seeds() -> Vec<Profile> {
         .collect()
 }
 
-pub(crate) fn validate_value(value: &learning::Value) -> Result<(), learning::Error> {
-    let profile: Profile = serde_json::from_str(&value.text)
-        .map_err(|_| learning::Error::Invalid("character_profile"))?;
-    validate_parsed_value(value, &profile)
-}
-
-fn validate_parsed_value(
-    value: &learning::Value,
-    profile: &Profile,
-) -> Result<(), learning::Error> {
-    profile.validate()?;
-    if value.audience != learning::Audience::Global
-        || value.topic != profile.id
-        || value.predicate != "character_profile"
-        || value.valid_from.is_some()
-        || value.expires_at.is_some()
-        || !matches!(
-            value.status,
-            learning::Status::UserConfirmed
-                | learning::Status::Disabled
-                | learning::Status::Retracted
-        )
-    {
-        return Err(learning::Error::Invalid("character_profile_identity"));
-    }
-    Ok(())
-}
-
-pub(crate) fn search_text(value: &learning::Value) -> Result<String, learning::Error> {
-    let profile: Profile = serde_json::from_str(&value.text)
-        .map_err(|_| learning::Error::Invalid("character_profile"))?;
-    Ok(format!(
-        "{} {} {} {}",
-        profile.name,
-        profile.aliases.join(" "),
-        profile.context_aliases.join(" "),
-        profile.description
-    ))
-}
-
+/// Stable IDs are retained through the one-time conversion, including handles
+/// held by Gallery and plugins. The tuple is a fixed character-domain identity.
 pub(crate) fn entry_id(id: &str) -> String {
     format!(
         "le_{}",
-        learning::hash_json(&(
-            learning::Kind::CharacterProfile,
+        receipts::hash_json(&(
+            "character_profile",
             id,
             "character_profile",
-            learning::Audience::Global
+            crate::notify::scope::Audience::Global
         ))
     )
 }
 
-pub(crate) fn initialized(store: &Store) -> Result<bool, learning::Error> {
-    Ok(learning::lifecycle_state(store)?.is_some_and(|state| state.characters_initialized))
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct StoredProfile {
+    pub profile: Profile,
+    pub entry_id: String,
+    pub revision: u64,
+    pub status: Status,
+    pub created_at: u64,
+    pub updated_at: u64,
+    pub author: Authorship,
 }
 
-pub(crate) fn inventory_in(conn: &Connection) -> Result<Vec<(String, String)>, learning::Error> {
-    let mut statement = conn.prepare("SELECT id,digest FROM learning_records WHERE kind='entry' AND json_extract(body,'$.value.data.value.kind')='character_profile' AND status!='\"retracted\"' ORDER BY id LIMIT 257")?;
-    let rows = statement
+pub(crate) fn initialized(store: &Store) -> Result<bool, Error> {
+    Ok(storage::state_in(&knowledge::open(store)?)?.is_some())
+}
+
+pub(crate) fn inventory_in(conn: &Connection) -> Result<Vec<(String, String)>, Error> {
+    let mut statement = conn.prepare("SELECT id,digest FROM character_profiles ORDER BY id")?;
+    let records = statement
         .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
         .collect::<Result<Vec<_>, _>>()?;
-    if rows.len() > MAX_PROFILES {
-        return Err(learning::Error::Capacity("character_profiles"));
-    }
-    Ok(rows)
+    Ok(records)
 }
 
-pub(crate) fn stamp(store: &Store) -> Result<String, learning::Error> {
+#[cfg(test)]
+pub(crate) fn stamp(store: &Store) -> Result<String, Error> {
     let conn = knowledge::open(store)?;
     let tx = conn.unchecked_transaction()?;
     stamp_in(&tx)
 }
 
-fn stamp_in(conn: &Connection) -> Result<String, learning::Error> {
-    let initialized =
-        learning::lifecycle_state_in(conn)?.is_some_and(|state| state.characters_initialized);
-    Ok(learning::hash_json(&(initialized, inventory_in(conn)?)))
+fn stamp_in(conn: &Connection) -> Result<String, Error> {
+    Ok(receipts::hash_json(&(
+        storage::state_in(conn)?,
+        inventory_in(conn)?,
+    )))
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -274,7 +249,7 @@ pub(crate) struct Name {
     pub context_aliases: Vec<String>,
     pub entry_id: String,
     pub revision: u64,
-    pub status: learning::Status,
+    pub status: Status,
     pub digest: String,
     pub reference_hashes: Vec<String>,
     pub summary: String,
@@ -282,15 +257,16 @@ pub(crate) struct Name {
     pub variant_count: usize,
 }
 
-fn name(profile: &Profile, revision: u64, status: learning::Status, digest: String) -> Name {
+fn name(record: &StoredProfile, digest: String) -> Name {
+    let profile = &record.profile;
     Name {
         id: profile.id.clone(),
         name: profile.name.clone(),
         aliases: profile.aliases.clone(),
         context_aliases: profile.context_aliases.clone(),
-        entry_id: entry_id(&profile.id),
-        revision,
-        status,
+        entry_id: record.entry_id.clone(),
+        revision: record.revision,
+        status: record.status,
         digest,
         reference_hashes: profile
             .variants
@@ -317,7 +293,6 @@ pub(crate) struct Names {
 
 type CachedNames = Option<(PathBuf, Arc<Names>)>;
 static NAMES: Mutex<CachedNames> = Mutex::new(None);
-
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct ReadMetrics {
@@ -362,65 +337,62 @@ fn measured_read(cold: bool, payload: usize, body: usize) {
     let _ = (cold, payload, body);
 }
 
-fn names_in(conn: &Connection) -> Result<Vec<Name>, learning::Error> {
-    let mut statement = conn.prepare("SELECT json_extract(body,'$.value.data.value.text'),json_extract(body,'$.value.data.revision'),json_extract(body,'$.value.data.value.status'),digest,topic,target,bytes FROM learning_records WHERE kind='entry' AND json_extract(body,'$.value.data.value.kind')='character_profile' AND status!='\"retracted\"' ORDER BY id LIMIT 257")?;
+fn names_in(conn: &Connection, retired: bool) -> Result<Vec<Name>, Error> {
+    let mut statement=conn.prepare("SELECT body,digest,bytes FROM character_profiles WHERE (status='\"retracted\"')=?1 ORDER BY id LIMIT ?2")?;
+    let maximum = if retired { 4096 } else { MAX_PROFILES };
     let mut items = Vec::new();
     let mut payload_bytes = 0;
-    let rows = statement.query_map([], |row| {
+    for row in statement.query_map(rusqlite::params![retired, maximum + 1], |row| {
         Ok((
             row.get::<_, String>(0)?,
-            row.get::<_, u64>(1)?,
-            row.get::<_, String>(2)?,
-            row.get::<_, String>(3)?,
-            row.get::<_, String>(4)?,
-            row.get::<_, String>(5)?,
-            row.get::<_, usize>(6)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, usize>(2)?,
         ))
-    })?;
-    for row in rows {
-        let (payload, revision, status, digest, topic, target, body_bytes) = row?;
-        payload_bytes += payload.len();
-        if items.len() == MAX_PROFILES || payload_bytes > MAX_PROFILES * MAX_PROFILE_BYTES {
-            return Err(learning::Error::Capacity("character_profiles"));
+    })? {
+        let (body, digest, bytes) = row?;
+        payload_bytes += body.len();
+        if items.len() == maximum || payload_bytes > 8 * 1024 * 1024 {
+            return Err(Error::Capacity("character_profiles"));
         }
-        measured_read(true, payload.len(), body_bytes);
-        let profile: Profile = serde_json::from_str(&payload)
-            .map_err(|_| learning::Error::Invalid("character_profile"))?;
-        profile.validate()?;
-        if profile.id != topic || entry_id(&profile.id) != target {
-            return Err(learning::Error::Invalid("character_profile_identity"));
-        }
-        let status = serde_json::from_value(serde_json::Value::String(status))
-            .map_err(|_| learning::Error::Invalid("character_profile_status"))?;
-        items.push(name(&profile, revision, status, digest));
+        let record: StoredProfile =
+            serde_json::from_str(&body).map_err(|_| Error::Invalid("character_profile"))?;
+        storage::validate_profile(&record)?;
+        measured_read(true, storage::encode(&record.profile)?.len(), bytes);
+        items.push(name(&record, digest));
     }
-    if serde_json::to_vec(&items)
-        .map_err(|_| learning::Error::Invalid("character_names"))?
-        .len()
-        > MAX_NAMES_BYTES
+    if !retired
+        && serde_json::to_vec(&items)
+            .map_err(|_| Error::Invalid("character_names"))?
+            .len()
+            > MAX_NAMES_BYTES
     {
-        return Err(learning::Error::Capacity("character_names"));
+        return Err(Error::Capacity("character_names"));
     }
     Ok(items)
 }
 
-pub(crate) fn validate_inventory_in(conn: &Connection) -> Result<(), learning::Error> {
-    names_in(conn)?;
-    let exists: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM learning_records WHERE kind='entry' AND json_extract(body,'$.value.data.value.kind')='character_profile')",[],|row| row.get(0))?;
-    if exists
-        && !learning::lifecycle_state_in(conn)?.is_some_and(|state| state.characters_initialized)
-    {
-        return Err(learning::Error::Invalid("characters_not_initialized"));
-    }
+pub(crate) fn validate_inventory_in(conn: &Connection) -> Result<(), Error> {
+    storage::validate_inventory_in(conn)?;
+    names_in(conn, false)?;
     Ok(())
 }
 
-pub(crate) fn names_snapshot(store: &Store) -> Result<Arc<Names>, learning::Error> {
+pub(crate) fn names_snapshot(store: &Store) -> Result<Arc<Names>, Error> {
+    names_snapshot_with(store, None)
+}
+
+pub(crate) fn names_snapshot_with(
+    store: &Store,
+    previous: Option<&Arc<Names>>,
+) -> Result<Arc<Names>, Error> {
     #[cfg(test)]
     tests::names_read_checkpoint(tests::NameReadStage::BeforeOpen);
     let conn = knowledge::open(store)?;
     let tx = conn.unchecked_transaction()?;
     let stamp = stamp_in(&tx)?;
+    if let Some(previous) = previous.filter(|previous| previous.stamp == stamp) {
+        return Ok(Arc::clone(previous));
+    }
     let cached = NAMES
         .lock()
         .unwrap_or_else(|error| error.into_inner())
@@ -430,22 +402,11 @@ pub(crate) fn names_snapshot(store: &Store) -> Result<Arc<Names>, learning::Erro
     if let Some(names) = cached {
         return Ok(names);
     }
-    let initialized =
-        learning::lifecycle_state_in(&tx)?.is_some_and(|state| state.characters_initialized);
+    let initialized = storage::state_in(&tx)?.is_some();
     let items = if initialized {
-        names_in(&tx)?
+        names_in(&tx, false)?
     } else {
-        seeds()
-            .iter()
-            .map(|profile| {
-                name(
-                    profile,
-                    0,
-                    learning::Status::UserConfirmed,
-                    learning::hash_json(profile),
-                )
-            })
-            .collect()
+        Vec::new()
     };
     let names = Arc::new(Names {
         initialized,
@@ -455,11 +416,11 @@ pub(crate) fn names_snapshot(store: &Store) -> Result<Arc<Names>, learning::Erro
     drop(tx);
     #[cfg(test)]
     tests::names_read_checkpoint(tests::NameReadStage::BeforePublish);
-    let previous = NAMES
+    let old = NAMES
         .lock()
         .unwrap_or_else(|error| error.into_inner())
         .replace((store.data_dir().to_path_buf(), Arc::clone(&names)));
-    drop(previous);
+    drop(old);
     Ok(names)
 }
 
@@ -468,87 +429,107 @@ pub(crate) struct Record {
     pub profile: Profile,
     pub entry_id: String,
     pub revision: u64,
-    pub status: learning::Status,
+    pub status: Status,
     pub usable: bool,
     pub digest: String,
-    #[serde(skip)]
-    qualification: Option<learning::Entry>,
 }
 
-pub(crate) fn lookup(store: &Store, id: &str) -> Result<Option<Record>, learning::Error> {
+#[derive(Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct Qualification {
+    digest: String,
+    revision: u64,
+    status: Status,
+    usable: bool,
+}
+
+impl Record {
+    pub(crate) fn qualification(&self) -> Qualification {
+        Qualification {
+            digest: self.digest.clone(),
+            revision: self.revision,
+            status: self.status,
+            usable: self.usable,
+        }
+    }
+}
+
+pub(crate) fn lookup(store: &Store, id: &str) -> Result<Option<Record>, Error> {
     if !valid_id(id) {
-        return Err(learning::Error::Invalid("character_id"));
+        return Err(Error::Invalid("character_id"));
     }
     let conn = knowledge::open(store)?;
     let tx = conn.unchecked_transaction()?;
-    if !learning::lifecycle_state_in(&tx)?.is_some_and(|state| state.characters_initialized) {
-        return Ok(seeds()
-            .into_iter()
-            .find(|profile| profile.id == id)
-            .map(|profile| Record {
-                entry_id: entry_id(id),
-                revision: 0,
-                status: learning::Status::UserConfirmed,
-                usable: true,
-                digest: learning::hash_json(&profile),
-                profile,
-                qualification: None,
-            }));
-    }
-    let Some(entry) = learning::entry_in(&tx, &entry_id(id))? else {
+    let Some(stored) = storage::profile_in(&tx, id)? else {
         return Ok(None);
     };
-    let profile = serde_json::from_str(&entry.value.text)
-        .map_err(|_| learning::Error::Invalid("character_profile"))?;
-    validate_parsed_value(&entry.value, &profile)?;
-    let (digest, body_bytes) = tx.query_row(
-        "SELECT digest,bytes FROM learning_records WHERE id=?1",
-        [format!("learning_{}", entry.id)],
-        |row| Ok((row.get(0)?, row.get::<_, usize>(1)?)),
+    let (digest, bytes): (String, usize) = tx.query_row(
+        "SELECT digest,bytes FROM character_profiles WHERE character_id=?1",
+        [id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
-    measured_read(false, entry.value.text.len(), body_bytes);
-    let usable = learning::entry_eligible_in(store, &tx, &entry, crate::storage::now())?;
+    measured_read(false, storage::encode(&stored.profile)?.len(), bytes);
     Ok(Some(Record {
-        profile,
-        entry_id: entry.id.clone(),
-        revision: entry.revision,
-        status: entry.value.status,
-        usable,
+        profile: stored.profile,
+        entry_id: stored.entry_id,
+        revision: stored.revision,
+        status: stored.status,
+        usable: stored.status.usable() && storage::state_in(&tx)?.is_some(),
         digest,
-        qualification: Some(entry),
     }))
+}
+
+/// Authorization needs the canonical presence/status, not the profile body.
+pub(crate) fn usable_in(conn: &Connection, id: &str) -> Result<bool, Error> {
+    if !valid_id(id) {
+        return Err(Error::Invalid("character_id"));
+    }
+    let status: Option<String> = conn
+        .query_row(
+            "SELECT status FROM character_profiles WHERE character_id=?1",
+            [id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let status = status
+        .map(|status| serde_json::from_str::<Status>(&status))
+        .transpose()
+        .map_err(|_| Error::Invalid("character_status"))?;
+    Ok(status.is_some_and(Status::usable) && storage::state_in(conn)?.is_some())
 }
 
 pub(crate) fn qualifications_current(
     store: &Store,
-    records: &[Record],
-) -> Result<bool, learning::Error> {
+    records: &BTreeMap<String, Option<Qualification>>,
+) -> Result<bool, Error> {
     if records.len() > 8 {
-        return Err(learning::Error::Capacity("character_selection"));
+        return Err(Error::Capacity("character_selection"));
     }
     let conn = knowledge::open(store)?;
     let tx = conn.unchecked_transaction()?;
-    let initialized =
-        learning::lifecycle_state_in(&tx)?.is_some_and(|state| state.characters_initialized);
-    for record in records {
-        if !record.usable {
-            return Ok(false);
-        }
-        if let Some(entry) = &record.qualification {
-            let digest: Option<String> = tx
-                .query_row(
-                    "SELECT digest FROM learning_records WHERE id=?1",
-                    [format!("learning_{}", entry.id)],
-                    |row| row.get(0),
-                )
-                .optional()?;
-            if !initialized
-                || digest.as_ref() != Some(&record.digest)
-                || !learning::entry_eligible_in(store, &tx, entry, crate::storage::now())?
-            {
-                return Ok(false);
-            }
-        } else if initialized {
+    let initialized = storage::state_in(&tx)?.is_some();
+    for (id, record) in records {
+        let current: Option<(String, u64, String)> = tx
+            .query_row(
+                "SELECT digest,revision,status FROM character_profiles WHERE character_id=?1",
+                [id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?;
+        let expected = record
+            .as_ref()
+            .map(|record| {
+                Ok::<_, Error>((
+                    record.digest.clone(),
+                    record.revision,
+                    storage::encode(&record.status)?,
+                ))
+            })
+            .transpose()?;
+        if current != expected
+            || record
+                .as_ref()
+                .is_some_and(|record| record.usable != (record.status.usable() && initialized))
+        {
             return Ok(false);
         }
     }
@@ -556,71 +537,27 @@ pub(crate) fn qualifications_current(
 }
 
 pub(crate) fn eligible_in(
-    store: &Store,
+    _store: &Store,
     conn: &Connection,
     id: &str,
-    at: u64,
-) -> Result<bool, learning::Error> {
-    if !learning::lifecycle_state_in(conn)?.is_some_and(|state| state.characters_initialized) {
-        return Ok(super::catalog().iter().any(|profile| profile.id == id));
-    }
-    let Some(entry) = learning::entry_in(conn, &entry_id(id))? else {
-        return Ok(false);
-    };
-    learning::entry_eligible_in(store, conn, &entry, at)
-}
-
-pub(crate) fn validate_association_in(
-    store: &Store,
-    conn: &Connection,
-    value: &learning::Value,
-) -> Result<(), learning::Error> {
-    if value.kind != learning::Kind::CharacterAssociation || !value.status.usable() {
-        return Ok(());
-    }
-    let association: super::Association = serde_json::from_str(&value.text)
-        .map_err(|_| learning::Error::Invalid("character_association"))?;
-    if !association.valid() {
-        return Err(learning::Error::Invalid("character_association"));
-    }
-    for id in association.character_ids() {
-        if !eligible_in(store, conn, id, crate::storage::now())? {
-            return Err(learning::Error::Invalid("character_unavailable"));
-        }
-    }
-    Ok(())
+    _at: u64,
+) -> Result<bool, Error> {
+    Ok(storage::profile_in(conn, id)?.is_some_and(|record| record.status.usable()))
 }
 
 pub(crate) fn reference_summaries(
     store: &Store,
     ids: &[String],
-) -> Result<Vec<serde_json::Value>, learning::Error> {
-    if ids.len() > learning::MAX_ENTRIES * 4 {
-        return Err(learning::Error::Capacity("character_references"));
+) -> Result<Vec<serde_json::Value>, Error> {
+    if ids.len() > 4096 * 4 {
+        return Err(Error::Capacity("character_references"));
     }
-    let names = names_snapshot(store)?;
     let conn = knowledge::open(store)?;
     let tx = conn.unchecked_transaction()?;
-    if stamp_in(&tx)? != names.stamp {
-        return Err(learning::Error::Revoked);
-    }
-    let retired = if names.initialized {
-        catalogue::retired_names(&tx)?
-    } else {
-        Vec::new()
-    };
-    let mut summaries = Vec::new();
-    for id in ids.iter().collect::<BTreeSet<_>>() {
-        let Some(name) = names
-            .items
-            .iter()
-            .chain(&retired)
-            .find(|name| &name.id == id)
-        else {
-            summaries.push(json!({"id":id,"name":id,"status":"missing","usable":false,"revision":0,"entry_id":null}));
-            continue;
-        };
-        summaries.push(json!({"id":name.id,"name":name.name,"status":name.status,"usable":name.status.usable() && eligible_in(store,&tx,id,crate::storage::now())?,"revision":name.revision,"entry_id":name.entry_id}));
-    }
-    Ok(summaries)
+    ids.iter().collect::<BTreeSet<_>>().into_iter().map(|id|{
+        Ok(match storage::profile_in(&tx,id)? {
+            Some(record)=>json!({"id":record.profile.id,"name":record.profile.name,"status":record.status,"usable":record.status.usable(),"revision":record.revision,"entry_id":record.entry_id}),
+            None=>json!({"id":id,"name":id,"status":"missing","usable":false,"revision":0,"entry_id":null})
+        })
+    }).collect()
 }

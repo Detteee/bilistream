@@ -231,7 +231,7 @@ async function withPanel(search, run, options = {}) {
   }
 }
 
-test('normalizeSearch：多源形状与旧单后端兼容', () => {
+test('normalizeSearch：仅使用当前多源格式，旧单后端不恢复为可用源', () => {
   const multi = normalizeSearch(EXA);
   assert.equal(multi.enabled, true);
   assert.equal(multi.mode, 'priority');
@@ -241,9 +241,8 @@ test('normalizeSearch：多源形状与旧单后端兼容', () => {
   assert.equal(multi.providers[0].key_set, true);
 
   const legacy = normalizeSearch({ enabled: true, backend: 'tavily', endpoint: 'https://x', max_uses: 3, key_set: true });
-  assert.equal(legacy.providers[0].kind, 'tavily');
-  assert.equal(legacy.providers[0].base_url, 'https://x');
-  assert.equal(legacy.active_id, 's1');
+  assert.deepEqual(legacy.providers, []);
+  assert.equal(legacy.active_id, '');
   assert.equal(legacy.max_uses, 3);
   assert.equal(legacy.mode, 'priority');
 
@@ -503,6 +502,9 @@ test('知识库：normalize / reject / scope 查询', () => {
   assert.equal(knowledgeClientReject({ name: 'x.md', size: 100 }), '');
   assert.equal(knowledgeScopeQuery(true, [1, 2]), 'all');
   assert.equal(knowledgeScopeQuery(false, [1, 2]), '1,2');
+  assert.throws(() => knowledgeScopeQuery(false, []), /至少选择/);
+  assert.throws(() => knowledgeScopeQuery(false, [0]), /无效/);
+  assert.throws(() => knowledgeScopeQuery(false, ['oops', 1]), /无效/);
 });
 
 test('知识库范围：只列 assistant && enabled && present && active 的群', () => {
@@ -556,7 +558,7 @@ test('知识库：空列表文案与 HTML 骨架', async () => {
   }
   assert.match(html, /密钥只写不读，与中转提供商相同/);
   assert.ok(html.includes('上传已有文档'));
-  assert.ok(html.includes('每个来源选择回话时按需查'));
+  assert.ok(html.includes('回话可按需查找、优先摘录或关闭'));
   assert.match(html, /全部助手群/);
   assert.match(html, /还没有(?:上传的)?文档/);
   const page = html.indexOf('id="notify-llm-panel-knowledge"');
@@ -831,4 +833,18 @@ test('开播通知：等评论的秒数缺省 30，越界夹回 0–120', async 
   assert.equal(llmPatch({ commentGrace: '15' }).comment_grace_secs, 15);
   const patch = llmPatch({ commentGrace: 20 });
   assert.equal(llmPatchMatches(patch, { ...patch }), true);
+});
+
+test('late search probe cannot label changed credentials, selection or writer snapshot as tested',async()=>{
+  for(const change of ['credentials','selection','writer']){
+    let release;
+    await withPanel(MULTI,async({panel,els,calls})=>{
+      const pending=els.searchTest.click();await new Promise(resolve=>setImmediate(resolve));assert.equal(calls.length,1);
+      if(change==='credentials')panel.state.searchProviderKeys.set('s2','replacement-fixture-key');
+      if(change==='selection')panel.state._searchActiveId='s1';
+      if(change==='writer')panel.state.view.sharedEdit={...panel.state.view.sharedEdit,binding:{writer:'other',namespace:'b'.repeat(64)},writer:'other'};
+      release(jsonResponse(200,{success:true,data:{backend:'stale-result',query:'fixture',hits:1,titles:['stale title']}}));await pending;
+      assert.equal(els.searchTestResult.hidden,true);assert.doesNotMatch(els.searchTestResult.textContent,/stale/);
+    },{respond:()=>new Promise(resolve=>{release=resolve;})});
+  }
 });

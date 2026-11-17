@@ -1,20 +1,3 @@
-#[test]
-fn persona_successor_readback_is_committed_and_never_an_empty_success() {
-    let temp = TestStore::new("llm-api-persona-readback");
-    let first = store::Personas {
-        default_id: None,
-        cards: vec![store::PersonaCard {
-            id: "c1".into(), name: "first".into(), content: "first content".into(), updated_at: 0,
-        }],
-    };
-    let saved = store::save_personas(&temp.1, &first, None, "panel", 1).unwrap();
-    assert_eq!(saved_personas(&temp.1, saved).unwrap()["cards"][0]["name"], "first");
-    store::save_personas(&temp.1, &store::Personas::default(), Some(saved), "panel", 2).unwrap();
-    let (status, data, _) = saved_personas(&temp.1, saved).unwrap_err().parts();
-    assert_eq!(status, StatusCode::CONFLICT);
-    assert_eq!(data.unwrap()["outcome"], "committed");
-}
-
 #[tokio::test]
 async fn content_readback_failures_keep_original_status_and_committed_outcome() {
     for (response, expected) in [

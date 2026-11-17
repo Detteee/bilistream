@@ -34,6 +34,7 @@ fn message(critical: bool) -> Rendered {
         minimal: "节点故障 b".into(),
         markdown: None,
         caption: None,
+        references: None,
         cover: None,
         critical,
         undelivered_included: false,
@@ -71,6 +72,10 @@ async fn active_send_succeeds_and_charges_the_budget() {
 async fn caption_revoked_during_cover_upload_keeps_the_base_notice() {
     use std::sync::atomic::{AtomicBool, Ordering};
 
+    let fixture = crate::notify::test_support::TestStore::new("caption-revoked-references");
+    let references =
+        crate::notify::llm::knowledge::reference_usage::successful_fixture(Arc::clone(&fixture.1))
+            .await;
     let mock = MockQq::start().await;
     mock.script([(200, json!({"file_info":"synthetic-cover"}))]);
     let gate = mock.hold_next_message();
@@ -83,6 +88,7 @@ async fn caption_revoked_during_cover_upload_keeps_the_base_notice() {
         .unwrap();
     rendered.cover = Some(cover.into_inner());
     rendered.caption = Some(crate::notify::sink::GuardedCaption {
+        references: Some(references),
         text: "已撤回资料生成的附句".into(),
         current: Arc::new(move || capture.load(Ordering::Acquire)),
     });
@@ -110,6 +116,9 @@ async fn caption_revoked_during_cover_upload_keeps_the_base_notice() {
     assert_eq!(sent.len(), 2);
     assert_eq!(sent[1].1["content"], "🔴 节点故障 · b");
     assert_eq!(sent[1].1["msg_type"], 7);
+    crate::notify::llm::knowledge::reference_usage::flush().await;
+    let counts = crate::notify::llm::knowledge::reference_usage::snapshot(&fixture.1).unwrap();
+    assert_eq!(counts.values().next().unwrap().delivered_replies, 0);
 }
 
 #[tokio::test]
@@ -383,4 +392,46 @@ fn bodies_match_the_documented_shapes() {
         markdown,
         json!({"msg_type": 2, "markdown": {"content": "**x**"}, "is_wakeup": true})
     );
+}
+
+#[tokio::test]
+async fn accepted_caption_and_minimal_fallback_have_distinct_reference_delivery() {
+    use crate::notify::llm::knowledge::reference_usage;
+    for minimal in [false, true] {
+        let fixture = crate::notify::test_support::TestStore::new("caption-reference-delivery");
+        let references = reference_usage::successful_fixture(Arc::clone(&fixture.1)).await;
+        let mock = MockQq::start().await;
+        if minimal {
+            mock.script([(400, json!({"code":40034006}))]);
+        }
+        let mut rendered = message(false);
+        rendered.caption = Some(crate::notify::sink::GuardedCaption {
+            text: "生成的附句".into(),
+            current: Arc::new(|| true),
+            references: Some(references),
+        });
+        let result = sink(&mock)
+            .send(
+                &rendered,
+                &mut DeliveryContext {
+                    ledger: &mut NotifyLedger::default(),
+                    passive: None,
+                    now: 1000,
+                },
+            )
+            .await;
+        assert!(matches!(result, SendOutcome::Delivered { .. }));
+        reference_usage::flush().await;
+        let rows = reference_usage::snapshot(&fixture.1).unwrap();
+        let counts = rows.values().next().unwrap();
+        assert_eq!(counts.model_requests, 1);
+        assert_eq!(counts.delivered_replies, u64::from(!minimal));
+        assert_eq!(
+            mock.messages().last().unwrap().1["content"]
+                .as_str()
+                .unwrap()
+                .contains("生成的附句"),
+            !minimal
+        );
+    }
 }

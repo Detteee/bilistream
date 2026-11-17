@@ -19,8 +19,8 @@
 //! The value travels only on the signed peer routes below (HTTPS or the
 //! authenticated loopback tunnel); logs say `openid=<set>`.
 
-use super::store::{self, CopyOutcome, OpenidCopy};
 use super::llm::knowledge::replication as text;
+use super::store::{self, CopyOutcome, OpenidCopy};
 use crate::storage::Store;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -38,15 +38,21 @@ pub(crate) struct MemberGuard {
 
 impl MemberGuard {
     pub(crate) fn capture(store: &Store, from: &str, revision: Option<u64>) -> io::Result<Self> {
-        use crate::cluster::membership::{MANIFEST_RECORD, LOCAL_RECORD, Manifest};
+        use crate::cluster::membership::{Manifest, LOCAL_RECORD, MANIFEST_RECORD};
         let records = store.read_many(&[MANIFEST_RECORD, LOCAL_RECORD])?;
         if let Some(doc) = records.get(MANIFEST_RECORD) {
             let manifest: Manifest = serde_json::from_value(doc.value.clone())
                 .map_err(|_| io::Error::new(io::ErrorKind::PermissionDenied, "成员清单不可用"))?;
             if !manifest.members.iter().any(|member| member.node_id == from)
                 || revision.is_some_and(|revision| revision != manifest.revision)
-                || crate::cluster::membership::trust_snapshot(store)?.revisions != [manifest.revision]
-            { return Err(io::Error::new(io::ErrorKind::PermissionDenied, "同步来源已不在当前成员清单")) }
+                || crate::cluster::membership::trust_snapshot(store)?.revisions
+                    != [manifest.revision]
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "同步来源已不在当前成员清单",
+                ));
+            }
         }
         Ok(Self {
             manifest: records.get(MANIFEST_RECORD).map(|doc| doc.revision),
@@ -55,9 +61,25 @@ impl MemberGuard {
     }
 
     pub(crate) fn check(&self, tx: &crate::storage::Transaction<'_>) -> io::Result<()> {
-        if tx.read(crate::cluster::membership::MANIFEST_RECORD)?.map(|doc| doc.revision) != self.manifest
-            || tx.read(crate::cluster::membership::LOCAL_RECORD)?.map(|doc| doc.revision) != self.local
-        { return Err(io::Error::new(io::ErrorKind::WouldBlock, "成员版本已变化")) }
+        if super::assistant_transition::pending_document(
+            tx.read(super::assistant_transition::RECORD)?,
+        )? {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "assistant_transition_pending",
+            ));
+        }
+        if tx
+            .read(crate::cluster::membership::MANIFEST_RECORD)?
+            .map(|doc| doc.revision)
+            != self.manifest
+            || tx
+                .read(crate::cluster::membership::LOCAL_RECORD)?
+                .map(|doc| doc.revision)
+                != self.local
+        {
+            return Err(io::Error::new(io::ErrorKind::WouldBlock, "成员版本已变化"));
+        }
         Ok(())
     }
 }
@@ -134,25 +156,9 @@ pub trait PeerLink: Send + Sync {
     fn clustered(&self) -> bool {
         true
     }
-    /// Addendum F rule 7: the peer's heartbeat advertises
-    /// `credentials_sync`. Others get the copy without the set.
-    fn credentials_sync(&self, _node: &str) -> bool {
-        true
-    }
-    /// Watch-list cluster sync: the peer's heartbeat advertises `watch_sync`.
-    /// Others get the copy without the follow list.
-    fn watch_sync(&self, _node: &str) -> bool {
-        true
-    }
-    /// Group roster + group follow list sync: the peer advertises
-    /// `group_watch_sync`. Defaults off so older peers are never sent fields
-    /// their `OpenidCopy` decoder rejects.
-    fn group_watch_sync(&self, _node: &str) -> bool {
-        false
-    }
-    fn bot_profile_sync(&self, _node: &str) -> bool {
-        false
-    }
+    /// The current protocol carries one complete logical copy. Unsupported
+    /// peers are refused before sending or applying any partial projection.
+    fn current_protocol(&self, node: &str) -> bool;
     /// Addendum F rule 2: forward a credential save to the gateway holder.
     async fn forward(
         &self,
@@ -246,22 +252,11 @@ pub async fn push_all(
         let copy = blocking(store, store::export_copy).await?;
         let mut still = Vec::new();
         for node in targets {
-            let mut plain = copy.clone();
-            if plain.credentials.is_some() && !link.credentials_sync(&node) {
-                plain.credentials = None;
+            if !link.current_protocol(&node) {
+                still.push(node);
+                continue;
             }
-            if plain.watch.is_some() && !link.watch_sync(&node) {
-                plain.watch = None;
-            }
-            if !link.group_watch_sync(&node) {
-                plain.group_watch = None;
-                plain.groups = None;
-            }
-            if !link.bot_profile_sync(&node) {
-                plain.bot_profile = None;
-                plain.bot_control = None;
-            }
-            match link.push(revision, &node, &plain).await {
+            match link.push(revision, &node, &copy).await {
                 Ok(_) => acked.push(node),
                 // Includes `MembershipChanged`: the next attempt re-reads.
                 Err(_) => still.push(node),
@@ -284,6 +279,10 @@ pub async fn pull_all(store: &Arc<Store>, link: &dyn PeerLink) -> io::Result<boo
     let (revision, members) = link.members()?;
     let mut changed = false;
     for node in members {
+        if !link.current_protocol(&node) {
+            tracing::debug!(node, "机器人同步协议不兼容，本轮未读取副本");
+            continue;
+        }
         // One unreachable member must not stop the others, but it must also
         // not vanish: the next pass is ten minutes away.
         let copy = match link.pull(revision, &node).await {
@@ -305,11 +304,16 @@ pub async fn pull_all(store: &Arc<Store>, link: &dyn PeerLink) -> io::Result<boo
             }
         }
         let guard = MemberGuard::capture(store, &node, Some(revision))?;
-        match blocking(store, move |store| store::accept_copy_guarded(store, &incoming, guard)).await {
+        match blocking(store, move |store| {
+            store::accept_copy_guarded(store, &incoming, guard)
+        })
+        .await
+        {
             Ok(outcome) => changed |= outcome.applied,
             // An invalid copy from one member does not stop the others.
             Err(error) => {
-                tracing::warn!("QQ 通知管理员 openid 副本被拒：{node}；{:?}", error.kind())
+                tracing::warn!("QQ 通知管理员 openid 副本被拒：{node}；{:?}", error.kind());
+                continue;
             }
         }
         if let Some(profile) = &copy.bot_profile {
@@ -380,12 +384,22 @@ enum TextReply {
 
 pub(crate) fn serve_text(store: &Store, request: &TextRequest) -> io::Result<serde_json::Value> {
     let _publication = text::publication(store)?;
+    if super::assistant_transition::pending(store)? {
+        return Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "assistant_transition_pending",
+        ));
+    }
     let (stamp, receipt) = match request {
-        TextRequest::Manifest { stamp, receipt, .. } | TextRequest::Body { stamp, receipt, .. } => (stamp, receipt),
+        TextRequest::Manifest { stamp, receipt, .. } | TextRequest::Body { stamp, receipt, .. } => {
+            (stamp, receipt)
+        }
     };
     let meta = super::bot_profile::load(store)?;
-    if meta.is_none_or(|meta| meta.stamp != *stamp || meta.knowledge_receipt != *receipt || meta.text_pending)
-        || !super::bot_profile::valid_receipt(receipt) || text::receipt(store)? != *receipt
+    if meta.is_none_or(|meta| {
+        meta.stamp != *stamp || meta.knowledge_receipt != *receipt || meta.text_pending
+    }) || !super::bot_profile::valid_receipt(receipt)
+        || text::receipt(store)? != *receipt
     {
         return Err(io::Error::new(
             io::ErrorKind::WouldBlock,
@@ -393,13 +407,15 @@ pub(crate) fn serve_text(store: &Store, request: &TextRequest) -> io::Result<ser
         ));
     }
     let reply = match request {
-        TextRequest::Manifest { after, .. } => TextReply::Manifest(text::manifest(store, receipt, after.as_deref())?),
+        TextRequest::Manifest { after, .. } => {
+            TextReply::Manifest(text::manifest(store, receipt, after.as_deref())?)
+        }
         TextRequest::Body { id, .. } => TextReply::Body(text::body(store, receipt, id)?),
     };
     serde_json::to_value(reply).map_err(|_| io::Error::other("机器人文字副本无法读取"))
 }
 
-async fn catch_up_text(
+pub(super) async fn catch_up_text(
     store: &Arc<Store>,
     link: &dyn PeerLink,
     revision: u64,
@@ -412,20 +428,46 @@ async fn catch_up_text(
     let start_receipt = receipt.clone();
     let begun = blocking(store, move |store| {
         let _publication = text::publication(store)?;
-        if !super::bot_profile::pending_is(store, &start_stamp)? { return Ok(false) }
+        if !super::bot_profile::pending_is(store, &start_stamp)? {
+            return Ok(false);
+        }
         text::begin(store, &start_receipt)?;
         Ok(true)
-    }).await?;
-    if !begun { return Ok(false) }
+    })
+    .await?;
+    if !begun {
+        return Ok(false);
+    }
     let mut after = None;
     loop {
-        let request = TextRequest::Manifest { stamp: stamp.clone(), receipt: receipt.clone(), after: after.clone() };
-        let bytes = link.text(revision, node, &request).await.map_err(|_| io::Error::other("机器人文字副本暂不可用"))?;
-        let TextReply::Manifest(page) = open(&bytes).map_err(|_| io::Error::other("机器人文字副本格式无效"))? else {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "机器人文字副本格式无效"));
+        let request = TextRequest::Manifest {
+            stamp: stamp.clone(),
+            receipt: receipt.clone(),
+            after: after.clone(),
         };
-        if page.receipt != receipt || page.after != after || page.entries.iter().any(|entry| !profile.contains_scope(&entry.meta.scope)) {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "机器人文字副本范围无效"));
+        let bytes = link
+            .text(revision, node, &request)
+            .await
+            .map_err(|_| io::Error::other("机器人文字副本暂不可用"))?;
+        let TextReply::Manifest(page) =
+            open(&bytes).map_err(|_| io::Error::other("机器人文字副本格式无效"))?
+        else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "机器人文字副本格式无效",
+            ));
+        };
+        if page.receipt != receipt
+            || page.after != after
+            || page
+                .entries
+                .iter()
+                .any(|entry| !profile.contains_scope(&entry.meta.scope))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "机器人文字副本范围无效",
+            ));
         }
         let complete = page.complete;
         let next = page.entries.last().map(|entry| entry.meta.id.clone());
@@ -438,34 +480,65 @@ async fn catch_up_text(
         let page_stamp = stamp.clone();
         let missing = blocking(store, move |store| {
             let _publication = text::publication(store)?;
-            if !super::bot_profile::pending_is(store, &page_stamp)? { return Err(io::Error::new(io::ErrorKind::WouldBlock, "机器人配置副本已变化")) }
+            if !super::bot_profile::pending_is(store, &page_stamp)? {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "机器人配置副本已变化",
+                ));
+            }
             text::stage_manifest(store, &page)
         })
         .await?;
         for id in missing {
-            let request = TextRequest::Body { stamp: stamp.clone(), receipt: receipt.clone(), id: id.clone() };
-            let bytes = link.text(revision, node, &request).await.map_err(|_| io::Error::other("机器人文字副本暂不可用"))?;
-            let TextReply::Body(body) = open(&bytes).map_err(|_| io::Error::other("机器人文字副本格式无效"))? else {
-                return Err(io::Error::new(io::ErrorKind::InvalidData, "机器人文字副本格式无效"));
+            let request = TextRequest::Body {
+                stamp: stamp.clone(),
+                receipt: receipt.clone(),
+                id: id.clone(),
             };
-            if body.receipt != receipt || body.id != id { return Err(io::Error::new(io::ErrorKind::InvalidData, "机器人文字副本标识无效")) }
+            let bytes = link
+                .text(revision, node, &request)
+                .await
+                .map_err(|_| io::Error::other("机器人文字副本暂不可用"))?;
+            let TextReply::Body(body) =
+                open(&bytes).map_err(|_| io::Error::other("机器人文字副本格式无效"))?
+            else {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "机器人文字副本格式无效",
+                ));
+            };
+            if body.receipt != receipt || body.id != id {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "机器人文字副本标识无效",
+                ));
+            }
             blocking(store, move |store| text::stage_body(store, &body)).await?;
         }
-        if complete { break }
+        if complete {
+            break;
+        }
         after = next;
     }
-    if link.members()?.0 != revision { return Err(io::Error::new(io::ErrorKind::WouldBlock, "成员版本已变化")) }
+    if link.members()?.0 != revision {
+        return Err(io::Error::new(io::ErrorKind::WouldBlock, "成员版本已变化"));
+    }
     let membership_revision = store.revision(crate::cluster::membership::MANIFEST_RECORD)?;
     let local_revision = store.revision(crate::cluster::membership::LOCAL_RECORD)?;
     let final_stamp = stamp;
     blocking(store, move |store| {
         {
             let _publication = text::publication(store)?;
-            if !super::bot_profile::pending_is(store, &final_stamp)? { return Ok(false) }
+            if !super::bot_profile::pending_is(store, &final_stamp)? {
+                return Ok(false);
+            }
             if store.revision(crate::cluster::membership::MANIFEST_RECORD)? != membership_revision
                 || store.revision(crate::cluster::membership::LOCAL_RECORD)? != local_revision
-                || (membership_revision.is_some() && crate::cluster::membership::trust_snapshot(store)?.revisions != [revision])
-            { return Err(io::Error::new(io::ErrorKind::WouldBlock, "成员版本已变化")) }
+                || (membership_revision.is_some()
+                    && crate::cluster::membership::trust_snapshot(store)?.revisions != [revision])
+            {
+                return Err(io::Error::new(io::ErrorKind::WouldBlock, "成员版本已变化"));
+            }
             text::apply_locked(store, &receipt)?;
         }
         super::bot_profile::finish_pending_at(store, Some((membership_revision, local_revision)))
@@ -480,6 +553,8 @@ pub enum ServeRefusal {
     NotMember,
     /// Malformed or invalid copy (400).
     Invalid,
+    /// The peer has not proved support for the current complete-copy protocol.
+    Protocol,
     /// Store failure (500).
     Store,
 }
@@ -511,7 +586,9 @@ pub(crate) fn serve_push_guarded(
     guard: MemberGuard,
 ) -> Result<PushAck, ServeRefusal> {
     check_member(from, members)?;
-    if body.len() > super::bot_profile::WIRE_LIMIT { return Err(ServeRefusal::Invalid) }
+    if body.len() > super::bot_profile::WIRE_LIMIT {
+        return Err(ServeRefusal::Invalid);
+    }
     let copy: OpenidCopy = serde_json::from_slice(body).map_err(|_| ServeRefusal::Invalid)?;
     if copy
         .bot_control
@@ -533,60 +610,13 @@ pub fn serve_pull(
     store: &Store,
     from: &str,
     members: &[String],
-    credentials_sync: bool,
-    watch_sync: bool,
-    group_watch_sync: bool,
-    bot_profile_sync: bool,
-) -> Result<OpenidCopy, ServeRefusal> {
-    serve_pull_with_profile(
-        store,
-        from,
-        members,
-        credentials_sync,
-        watch_sync,
-        group_watch_sync,
-        |_| bot_profile_sync,
-    )
-}
-
-pub(crate) fn serve_pull_with_profile(
-    store: &Store,
-    from: &str,
-    members: &[String],
-    credentials_sync: bool,
-    watch_sync: bool,
-    group_watch_sync: bool,
-    bot_profile_sync: impl FnOnce(u8) -> bool,
+    current_protocol: bool,
 ) -> Result<OpenidCopy, ServeRefusal> {
     check_member(from, members)?;
-    let exported = store::export_copy_with_schema(store).map_err(|_| ServeRefusal::Store)?;
-    let bot_profile_sync = bot_profile_sync(exported.bot_profile_schema);
-    let mut copy = exported.copy;
-    if !credentials_sync {
-        // The same capability projection as push: old peers reject unknown
-        // fields and must never receive an AppSecret they cannot sync.
-        copy.credentials = None;
+    if !current_protocol {
+        return Err(ServeRefusal::Protocol);
     }
-    if !watch_sync {
-        copy.watch = None;
-    }
-    if !group_watch_sync {
-        copy.group_watch = None;
-        copy.groups = None;
-    }
-    if !bot_profile_sync {
-        copy.bot_profile = None;
-        copy.bot_control = None;
-    }
-    Ok(copy)
-}
-
-pub fn peer_supports_credentials(node: &str) -> bool {
-    crate::cluster::cluster_state_read()
-        .nodes
-        .get(node)
-        .and_then(|status| status.notify_credentials_sync)
-        .unwrap_or(false)
+    store::export_copy(store).map_err(|_| ServeRefusal::Store)
 }
 
 pub fn peer_supports_bot_profile(node: &str, required_schema: u8) -> bool {
@@ -598,7 +628,8 @@ pub fn peer_supports_bot_profile(node: &str, required_schema: u8) -> bool {
 }
 
 /// The authenticated pull header covers a just-upgraded peer whose new
-/// heartbeat has not arrived. Version 1 is the retired preset policy.
+/// heartbeat has not arrived. This is maximum reader capability; the actual
+/// exported envelope and its decoder still use the current schema.
 pub fn pull_sends_bot_profile(
     advertised: bool,
     request_version: Option<&str>,
@@ -608,35 +639,6 @@ pub fn pull_sends_bot_profile(
         || request_version
             .and_then(|version| version.parse::<u8>().ok())
             .is_some_and(|version| version >= required_schema)
-}
-
-pub fn peer_supports_group_watch(node: &str) -> bool {
-    crate::cluster::cluster_state_read()
-        .nodes
-        .get(node)
-        .and_then(|status| status.notify_group_watch_sync)
-        .unwrap_or(false)
-}
-
-pub fn peer_supports_watch(node: &str) -> bool {
-    crate::cluster::cluster_state_read()
-        .nodes
-        .get(node)
-        .and_then(|status| status.notify_watch_sync)
-        .unwrap_or(false)
-}
-
-/// Include the follow list on a pull when the peer heartbeat advertises
-/// `watch_sync`, or when the pull request itself does. A restart often pulls
-/// before either side has seen the other's heartbeat. Older peers send
-/// neither, so the field stays off their copy.
-pub fn pull_sends_watch(advertised: bool, request_flag: Option<&str>) -> bool {
-    advertised || request_flag == Some("1")
-}
-
-/// Same for the group fields: a pre-group build never sends this header.
-pub fn pull_sends_group_watch(advertised: bool, request_flag: Option<&str>) -> bool {
-    advertised || request_flag == Some("1")
 }
 
 /// Addendum C transport rule, sending side: the openid goes to a member
@@ -1010,20 +1012,8 @@ impl PeerLink for SignedLink {
         open(&reply)
     }
 
-    fn credentials_sync(&self, node: &str) -> bool {
-        peer_supports_credentials(node)
-    }
-
-    fn watch_sync(&self, node: &str) -> bool {
-        peer_supports_watch(node)
-    }
-
-    fn group_watch_sync(&self, node: &str) -> bool {
-        peer_supports_group_watch(node)
-    }
-    fn bot_profile_sync(&self, node: &str) -> bool {
-        super::bot_profile::published_schema(&self.store)
-            .is_ok_and(|schema| peer_supports_bot_profile(node, schema))
+    fn current_protocol(&self, node: &str) -> bool {
+        peer_supports_bot_profile(node, super::bot_profile::SUPPORTED_SCHEMA)
     }
 
     async fn forward(
@@ -1033,6 +1023,10 @@ impl PeerLink for SignedLink {
         save: &super::credentials::CredentialSave,
     ) -> Result<super::credentials::SaveOutcome, super::credentials::SaveError> {
         use super::credentials::SaveError;
+        if !self.current_protocol(node) {
+            log_forward_failure(node, "peer_protocol_unsupported", None);
+            return Err(SaveError::ForwardRefused);
+        }
         let body =
             zeroize::Zeroizing::new(serde_json::to_vec(save).map_err(|_| SaveError::Invalid)?);
         let (status, reply) = match self
@@ -1211,9 +1205,9 @@ fn log_round(result: &io::Result<PushReport>) {
         Err(error) if membership_changing(error) => tracing::warn!(
             "QQ 通知管理员 openid 本轮同步失败：成员版本在全部重试期间都在变化，其他节点会在下次拉取时更新"
         ),
-        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => tracing::warn!(
-            "QQ 通知管理员 openid 本轮同步已停止：本节点已不在当前成员清单"
-        ),
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+            tracing::warn!("QQ 通知管理员 openid 本轮同步已停止：本节点已不在当前成员清单")
+        }
         Err(error) => tracing::warn!(
             "QQ 通知管理员 openid 本轮同步失败 ({:?})，其他节点会在下次拉取时更新",
             error.kind()
@@ -1247,22 +1241,6 @@ pub fn spawn_push(store: Arc<Store>, local: String) {
         return;
     }
     tokio::spawn(async move {
-        let seeded = {
-            let store = Arc::clone(&store);
-            let local = local.clone();
-            tokio::task::spawn_blocking(move || {
-                for list in [
-                    super::watch_sync::List::Private,
-                    super::watch_sync::List::Group,
-                ] {
-                    super::watch_sync::seed_if_needed(list, &store, &local, crate::storage::now())?;
-                }
-                Ok::<(), std::io::Error>(())
-            })
-        };
-        if let Err(error) = seeded.await {
-            tracing::warn!("QQ 关注列表迁移检查失败：{error}");
-        }
         PUSH_COALESCER
             .drive(|| {
                 let store = Arc::clone(&store);
@@ -1286,24 +1264,28 @@ pub fn spawn_pull(store: Arc<Store>, local: String) {
         return;
     }
     tokio::spawn(async move {
-        PULL_COALESCER.drive(|| {
-        let store = Arc::clone(&store);
-        let local = local.clone();
-        async move {
-        let link = SignedLink::new(Arc::clone(&store), local);
-        match pull_all(&store, &link).await {
-            Ok(true) => {
-                tracing::info!("QQ 通知管理员 openid 已从其他节点同步 (openid=<set>)");
-                let _ = super::send_command(super::Command::Reload);
-            }
-            Ok(false) => {}
-            // The error is local (membership read, store, changing revision):
-            // peers render as `Ok(false)`. Without this the pull silently
-            // waits for the next 10-minute pass.
-            Err(error) => tracing::warn!("QQ 通知管理员 openid 拉取失败：{:?}", error.kind()),
-        }
-        }
-        }).await;
+        PULL_COALESCER
+            .drive(|| {
+                let store = Arc::clone(&store);
+                let local = local.clone();
+                async move {
+                    let link = SignedLink::new(Arc::clone(&store), local);
+                    match pull_all(&store, &link).await {
+                        Ok(true) => {
+                            tracing::info!("QQ 通知管理员 openid 已从其他节点同步 (openid=<set>)");
+                            let _ = super::send_command(super::Command::Reload);
+                        }
+                        Ok(false) => {}
+                        // The error is local (membership read, store, changing revision):
+                        // peers render as `Ok(false)`. Without this the pull silently
+                        // waits for the next 10-minute pass.
+                        Err(error) => {
+                            tracing::warn!("QQ 通知管理员 openid 拉取失败：{:?}", error.kind())
+                        }
+                    }
+                }
+            })
+            .await;
     });
 }
 

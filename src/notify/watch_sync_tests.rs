@@ -2,7 +2,7 @@ use super::*;
 use crate::notify::config::{WatchChannel, WatchConfig};
 use crate::notify::credentials::{self, CredentialsCopy, ForwardRefusal, SaveError};
 use crate::notify::openid_sync::{pull_all, push_all, RetryPolicy};
-use crate::notify::store::{self, accept_copy_as, save_settings, SecretChange};
+use crate::notify::store;
 use crate::notify::test_support::{fast_policy, MemCluster, TestStore};
 
 const SECRET: &str = "SYNTHETICwatchSECRETmarker0001";
@@ -29,8 +29,8 @@ fn saved(store: &Store) -> (bool, Vec<String>, u64) {
 }
 
 fn put_watch(store: &Store, enabled: bool, list: &[&str]) {
-    let (mut cfg, revision) = store::load_config(store).unwrap();
-    cfg.watch = WatchConfig {
+    let save = WatchSave {
+        base_revision: Some(load_meta(List::Private, store).unwrap().revision),
         enabled,
         channels: list
             .iter()
@@ -39,18 +39,22 @@ fn put_watch(store: &Store, enabled: bool, list: &[&str]) {
             })
             .collect(),
     };
-    store::save_config(store, &cfg, revision).unwrap();
+    apply_save(List::Private, store, &save, "test", 100).unwrap();
 }
 
 fn configure(store: &Store) {
-    let mut cfg = crate::notify::NotifyConfig::default();
-    cfg.qq.app_id = APPID.into();
-    save_settings(
+    credentials::apply_save(
         store,
-        Some((&cfg, 0)),
-        SecretChange::Set(zeroize::Zeroizing::new(SECRET.into())),
-        0,
-        None,
+        &credentials::CredentialSave {
+            base_generation: Some(0),
+            appid: Some(APPID.into()),
+            appsecret: Some(SECRET.into()),
+            watch: None,
+            group_watch: None,
+            clear_appsecret: false,
+        },
+        "test",
+        100,
     )
     .unwrap();
 }
@@ -70,8 +74,7 @@ fn an_unparseable_watch_record_never_exports_a_clear() {
     let record = serde_json::json!({
         "watch": {
             "enabled": true,
-            "channels": [{"kind": "future-kind", "name": "x"}],
-            "migration_notice": null
+            "channels": [{"kind": "future-kind", "name": "x"}]
         }
     });
     assert!(
@@ -96,26 +99,30 @@ fn an_unparseable_watch_record_never_exports_a_clear() {
     );
 }
 
-/// A legacy document without the member keeps the historical default, so the
-/// stricter parse does not break the migration path.
+/// Missing data stays distinguishable from an explicitly saved empty list.
 #[test]
-fn an_absent_watch_member_still_uses_the_default() {
+fn an_absent_watch_member_never_exports_a_clear() {
     assert_eq!(watch_of(&serde_json::json!({})).unwrap(), None);
     assert_eq!(
         watch_of(&serde_json::json!({"qq": {}})).unwrap(),
         None,
         "an unrelated member is not a watch record"
     );
+    for list in [List::Private, List::Group] {
+        let mut snapshot = std::collections::HashMap::from([(
+            list.record().into(),
+            document(serde_json::json!({"revision":3,"updated_by":"test","updated_at":100})),
+        )]);
+        assert!(export_snapshot(list, &snapshot).is_err());
+        snapshot.insert(store::CONFIG_RECORD.into(), document(serde_json::json!({})));
+        assert!(export_snapshot(list, &snapshot).is_err());
+    }
 }
 
 #[tokio::test]
 async fn an_existing_list_beats_empty_disabled_peers_without_another_save() {
     let (jp, ca, ny, blank) = (temp(), temp(), temp(), temp());
     put_watch(&jp.1, true, &["Kamito", "橘ひなの"]);
-    assert!(seed_if_needed(List::Private, &jp.1, "jp", 100).unwrap());
-    assert!(!seed_if_needed(List::Private, &ca.1, "ca", 200).unwrap());
-    assert!(!seed_if_needed(List::Private, &ny.1, "ny", 300).unwrap());
-    assert!(!seed_if_needed(List::Private, &blank.1, "blank", 400).unwrap());
     let cluster = MemCluster::new(&[
         ("jp", jp.1.clone()),
         ("ca", ca.1.clone()),
@@ -138,19 +145,30 @@ async fn an_existing_list_beats_empty_disabled_peers_without_another_save() {
 }
 
 #[tokio::test]
-async fn an_explicit_clear_replicates_and_a_holder_seed_beats_another_seed() {
+async fn an_explicit_clear_replicates_after_normal_revision_ordering() {
     let (jp, ca) = (temp(), temp());
     put_watch(&jp.1, true, &["Kamito", "橘ひなの"]);
     put_watch(&ca.1, true, &["other"]);
-    assert!(seed_if_needed(List::Private, &jp.1, "jp", 100).unwrap());
-    assert!(seed_if_needed(List::Private, &ca.1, "ca", 500).unwrap());
+    apply_save(
+        List::Private,
+        &jp.1,
+        &WatchSave {
+            base_revision: Some(1),
+            enabled: true,
+            channels: vec![WatchChannel::Configured {
+                name: "Kamito".into(),
+            }],
+        },
+        "jp",
+        200,
+    )
+    .unwrap();
     let incoming = store::export_copy(&ca.1).unwrap();
-    let outcome = accept_copy_as(&jp.1, &incoming, Some("jp"), 600).unwrap();
-    assert!(outcome.restamped);
+    store::accept_copy(&jp.1, &incoming).unwrap();
     assert_eq!(
         saved(&jp.1),
-        (true, vec!["Kamito".into(), "橘ひなの".into()], 2),
-        "the gateway holder keeps its seed"
+        (true, vec!["Kamito".into()], 2),
+        "a lower revision cannot replace the current list"
     );
     let cleared = apply_save(
         List::Private,
@@ -177,7 +195,6 @@ async fn an_explicit_clear_replicates_and_a_holder_seed_beats_another_seed() {
 fn a_stale_or_missing_base_changes_nothing() {
     let jp = temp();
     put_watch(&jp.1, true, &["Kamito"]);
-    seed_if_needed(List::Private, &jp.1, "jp", 100).unwrap();
     let before = saved(&jp.1);
     let stale = apply_save(
         List::Private,
@@ -214,40 +231,33 @@ fn a_stale_or_missing_base_changes_nothing() {
 }
 
 #[tokio::test]
-async fn a_peer_without_watch_sync_keeps_its_own_list() {
+async fn unsupported_peer_cannot_receive_credentials_or_watch_as_a_partial_copy() {
     let (jp, ca) = (temp(), temp());
     configure(&jp.1);
-    credentials::seed_if_needed(&jp.1, "jp", 100, true).unwrap();
     put_watch(&jp.1, true, &["Kamito", "橘ひなの"]);
-    seed_if_needed(List::Private, &jp.1, "jp", 100).unwrap();
     put_watch(&ca.1, true, &["local-only"]);
     let cluster = MemCluster::new(&[("jp", jp.1.clone()), ("ca", ca.1.clone())]);
-    cluster.no_watch.lock().unwrap().insert("ca".into());
+    cluster.unsupported.lock().unwrap().insert("ca".into());
     let report = push_all(&jp.1, &cluster.link("jp"), FAST).await.unwrap();
-    assert!(report.failed.is_empty());
+    assert_eq!(report.failed, ["ca"]);
+    assert!(report.acked.is_empty());
     assert_eq!(saved(&ca.1).1, vec!["local-only".to_string()]);
     assert_eq!(
         saved(&ca.1).2,
-        0,
-        "the omitted field must not seed a revision"
+        1,
+        "a refused copy must not change a revision"
     );
     let secret = store::load_secret(&ca.1).unwrap().0;
     assert_eq!(
         secret.as_ref().map(|s| s.expose().to_string()).as_deref(),
-        Some(SECRET)
+        None
     );
-    let pulled = crate::notify::openid_sync::serve_pull(
-        &jp.1,
-        "ca",
-        &["jp".into(), "ca".into()],
-        true,
-        false,
-        false,
-        false,
-    )
-    .unwrap();
-    assert!(pulled.watch.is_none());
-    assert!(pulled.credentials.is_some());
+    let pulled =
+        crate::notify::openid_sync::serve_pull(&jp.1, "ca", &["jp".into(), "ca".into()], false);
+    assert!(matches!(
+        pulled,
+        Err(crate::notify::openid_sync::ServeRefusal::Protocol)
+    ));
 }
 
 #[test]
@@ -270,21 +280,18 @@ fn credential_and_watch_writes_do_not_clobber_each_other() {
             openid_appid: String::new(),
             updated_by: "jp".into(),
             updated_at: 50,
-            holder_seed: false,
         }
     }
     let store = temp();
     configure(&store.1);
-    credentials::seed_if_needed(&store.1, "ca", 10, false).unwrap();
     put_watch(&store.1, true, &["Kamito"]);
-    seed_if_needed(List::Private, &store.1, "ca", 10).unwrap();
     let watch_bytes = store::load_config(&store.1).unwrap().0.watch.clone();
     store
         .1
         .transaction({
             let copy = credential_copy(APPID2);
             move |tx| {
-                credentials::accept_tx(tx, &copy, None, false, 80)?;
+                credentials::accept_tx(tx, &copy)?;
                 let watch = watch_tx(List::Private, tx)?;
                 assert_eq!(watch, watch_bytes);
                 Ok(())
@@ -295,9 +302,7 @@ fn credential_and_watch_writes_do_not_clobber_each_other() {
 
     let other = temp();
     configure(&other.1);
-    credentials::seed_if_needed(&other.1, "ca", 10, false).unwrap();
     put_watch(&other.1, true, &["Kamito"]);
-    seed_if_needed(List::Private, &other.1, "ca", 10).unwrap();
     let generation = credentials::load_meta(&other.1).unwrap().generation;
     other
         .1
@@ -305,8 +310,8 @@ fn credential_and_watch_writes_do_not_clobber_each_other() {
             let watch = watch_copy(2, "橘ひなの", "jp");
             let credentials = credential_copy(APPID2);
             move |tx| {
-                accept_tx(List::Private, tx, &watch, None, 80)?;
-                credentials::accept_tx(tx, &credentials, None, false, 80)?;
+                accept_tx(List::Private, tx, &watch)?;
+                credentials::accept_tx(tx, &credentials)?;
                 Ok(())
             }
         })
@@ -327,7 +332,7 @@ fn credential_and_watch_writes_do_not_clobber_each_other() {
         .1
         .transaction({
             let watch = watch_copy(1, "Kamito", "jp");
-            move |tx| accept_tx(List::Private, tx, &watch, None, 80).map(|_| ())
+            move |tx| accept_tx(List::Private, tx, &watch).map(|_| ())
         })
         .unwrap();
     assert_eq!(
@@ -424,12 +429,18 @@ fn an_unseeded_list_rejects_a_stale_base_and_an_empty_one_still_saves() {
 }
 
 #[test]
-fn a_pull_sends_the_list_when_the_request_advertises_watch_sync() {
-    use crate::notify::openid_sync::pull_sends_watch;
-    assert!(pull_sends_watch(false, Some("1")));
-    assert!(pull_sends_watch(true, None));
-    assert!(!pull_sends_watch(false, None));
-    assert!(!pull_sends_watch(false, Some("true")));
+fn complete_copy_capability_rejects_old_watch_only_versions() {
+    use crate::notify::openid_sync::pull_sends_bot_profile;
+    let current = crate::notify::bot_profile::SUPPORTED_SCHEMA;
+    assert!(pull_sends_bot_profile(
+        false,
+        Some(&current.to_string()),
+        current
+    ));
+    assert!(pull_sends_bot_profile(true, None, current));
+    assert!(!pull_sends_bot_profile(false, None, current));
+    assert!(!pull_sends_bot_profile(false, Some("1"), current));
+    assert!(!pull_sends_bot_profile(false, Some("true"), current));
 }
 
 /// `notify-config.watch` and the `notify-watch` meta exactly as 28a20792's
@@ -507,9 +518,9 @@ fn a_notify_watch_with_manual_entries_written_by_28a20792_still_loads() {
     assert_eq!(incoming.channels, expected);
     let outcome = store
         .1
-        .transaction(move |tx| accept_tx(List::Private, tx, &incoming, None, 1760000200))
+        .transaction(move |tx| accept_tx(List::Private, tx, &incoming))
         .unwrap();
-    assert!(outcome.applied);
+    assert!(outcome);
     assert_eq!(load_meta(List::Private, &store.1).unwrap().revision, 4);
     assert_eq!(
         store::load_config(&store.1).unwrap().0.watch.channels,
@@ -675,8 +686,8 @@ fn an_unreadable_watch_record_logs_no_field_content() {
 }
 
 fn put_group_watch(store: &Store, enabled: bool, list: &[&str]) {
-    let (mut cfg, revision) = store::load_config(store).unwrap();
-    cfg.group_watch = WatchConfig {
+    let save = WatchSave {
+        base_revision: Some(load_meta(List::Group, store).unwrap().revision),
         enabled,
         channels: list
             .iter()
@@ -685,7 +696,7 @@ fn put_group_watch(store: &Store, enabled: bool, list: &[&str]) {
             })
             .collect(),
     };
-    store::save_config(store, &cfg, revision).unwrap();
+    apply_save(List::Group, store, &save, "test", 100).unwrap();
 }
 
 fn saved_group(store: &Store) -> (bool, Vec<String>, u64) {
@@ -699,8 +710,6 @@ fn group_watch_is_a_separate_record_and_revision() {
     let jp = temp();
     put_watch(&jp.1, false, &[]);
     put_group_watch(&jp.1, false, &[]);
-    seed_if_needed(List::Private, &jp.1, "jp", 100).unwrap();
-    seed_if_needed(List::Group, &jp.1, "jp", 100).unwrap();
     assert_eq!(load_meta(List::Private, &jp.1).unwrap().revision, 0);
     assert_eq!(load_meta(List::Group, &jp.1).unwrap().revision, 0);
 
@@ -754,7 +763,6 @@ fn group_watch_is_a_separate_record_and_revision() {
 fn group_list_only_accepts_configured_names() {
     let jp = temp();
     put_group_watch(&jp.1, false, &[]);
-    seed_if_needed(List::Group, &jp.1, "jp", 100).unwrap();
     let error = apply_save(
         List::Group,
         &jp.1,

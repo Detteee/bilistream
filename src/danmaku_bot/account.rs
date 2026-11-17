@@ -149,7 +149,8 @@ impl WriterGuard {
     }
 
     pub(crate) fn capture(store: &Store, cfg: &Config) -> io::Result<Self> {
-        if (cfg.snapshot.is_some() && !crate::config::config_is_current(cfg))
+        if crate::notify::assistant_transition::pending(store)?
+            || (cfg.snapshot.is_some() && !crate::config::config_is_current(cfg))
             || !crate::cluster::local_monitoring_allowed(cfg)
             || !super::sync::ready(cfg)
         {
@@ -171,6 +172,11 @@ impl WriterGuard {
     }
 
     pub(crate) fn check(&self, tx: &Transaction<'_>) -> io::Result<()> {
+        if crate::notify::assistant_transition::pending_document(
+            tx.read(crate::notify::assistant_transition::RECORD)?,
+        )? {
+            return Err(conflict());
+        }
         self.membership.check(tx)?;
         if self.admission.as_ref().is_some_and(|check| !check()) {
             return Err(conflict());

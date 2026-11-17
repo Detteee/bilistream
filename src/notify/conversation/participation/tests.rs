@@ -1581,92 +1581,110 @@ fn drain_force_jev_still_runs_after_flight_consumed_arm() {
 }
 
 #[test]
-fn memory_consolidation_triggers_at_twenty_or_six_after_idle() {
+fn learning_seals_sixty_four_events_or_substantive_idle_input() {
     let mut book = ParticipationBook::default();
-    for i in 0..19 {
+    for i in 0..63 {
         book.entry(
             GROUP,
-            1_000 + i,
-            member(1_000 + i, "新的群聊记录", &format!("m{i}")),
+            1000,
+            member(1000, "测试术语：明确的定义", &format!("m{i}")),
             Signal::Skip,
         );
     }
-    assert!(book.take_consolidation(GROUP, 1_020).is_none());
-    // Duplicate delivery does not spend another line.
+    assert!(book.take_consolidation(GROUP, 1089).is_none());
     book.entry(
         GROUP,
-        1_021,
-        member(1_021, "新的群聊记录", "m18"),
+        1000,
+        member(1000, "测试术语：明确的定义", "m62"),
         Signal::Addressed,
     );
-    assert!(book.take_consolidation(GROUP, 1_021).is_none());
-    book.entry(GROUP, 1_022, member(1_022, "第二十条", "m19"), Signal::Skip);
-    let window = book.take_consolidation(GROUP, 1_022).unwrap();
-    assert_eq!(window.captured, 20);
-    assert_eq!(window.received, 20);
-    assert_eq!(book.consolidating(), 1);
-    assert!(book.take_consolidation(GROUP, 2_000).is_none());
-
+    assert!(book.take_consolidation(GROUP, 1089).is_none());
+    book.entry(
+        GROUP,
+        1000,
+        member(1000, "另一个术语：明确的定义", "m63"),
+        Signal::Skip,
+    );
+    let sealed = book.take_consolidation(GROUP, 1000).unwrap();
+    assert_eq!(sealed.log.len(), 64);
+    assert_eq!(sealed.received, 64);
+    assert!(book.take_consolidation(GROUP, 1090).is_none());
     let mut idle = ParticipationBook::default();
-    for i in 0..6 {
-        idle.entry(
+    idle.entry(
+        GROUP,
+        1000,
+        member(1000, "短词=解释", "short"),
+        Signal::Skip,
+    );
+    assert!(idle.take_consolidation(GROUP, 1089).is_none());
+    assert_eq!(idle.take_consolidation(GROUP, 1090).unwrap().log.len(), 1);
+
+    let mut busy = ParticipationBook::default();
+    for i in 0..64 {
+        busy.entry(
             GROUP,
-            1_000 + i,
-            member(1_000 + i, "新的群聊记录", &format!("i{i}")),
+            1000,
+            member(1000, "short conversation", &format!("noise{i}")),
             Signal::Skip,
         );
     }
-    assert!(idle.take_consolidation(GROUP, 1_604).is_none());
-    assert!(idle.take_consolidation(GROUP, 1_605).is_some());
+    assert!(busy.take_consolidation(GROUP, 1000).is_none());
+    busy.entry(
+        GROUP,
+        1000,
+        member(1000, "status=ready", "definition"),
+        Signal::Skip,
+    );
+    let sealed = busy.take_consolidation(GROUP, 1000).unwrap();
+    assert_eq!(sealed.log.len(), 64);
+    assert_eq!(sealed.received, 65);
+    assert_eq!(sealed.log.last().unwrap().msg_id, "definition");
+    assert!(busy.take_consolidation(GROUP, 1001).is_none());
+    *sealed.admitted.lock().unwrap() = sealed.log.iter().map(|line| line.msg_id.clone()).collect();
+    sealed
+        .consumed
+        .store(true, std::sync::atomic::Ordering::Release);
+    busy.finish_consolidation(GROUP, &sealed, Err("unknown_dispatch"), 1001);
+    assert_eq!(busy.snapshot(1001).groups[0].memory_status.pending, 1);
+    assert!(busy.take_consolidation(GROUP, 1091).is_none());
 }
 
 #[test]
-fn failed_consolidation_cools_down_and_success_keeps_new_lines_pending() {
+fn only_exact_admitted_input_is_consumed_including_failed_dispatch() {
     let mut book = ParticipationBook::default();
-    for i in 0..20 {
+    for i in 0..171 {
         book.entry(
             GROUP,
-            1_000,
-            member(1_000, "新的群聊记录", &format!("m{i}")),
+            1000,
+            member(1000, "测试活动：周六开展", &format!("m{i}")),
             Signal::Skip,
         );
     }
-    let first = book.take_consolidation(GROUP, 1_000).unwrap();
-    book.finish_consolidation(GROUP, &first, Err("relay"), 1_001);
-    assert_eq!(
-        book.snapshot(1_001).groups[0].memory_status.outcome,
-        Some("failed")
-    );
-    assert!(book.take_consolidation(GROUP, 1_600).is_none());
-    let retry = book.take_consolidation(GROUP, 1_601).unwrap();
-    assert_eq!(retry.log, first.log);
-    for i in 0..6 {
-        book.entry(
-            GROUP,
-            1_602,
-            member(1_602, "整理中到达的新消息", &format!("n{i}")),
-            Signal::Skip,
-        );
-    }
-    book.finish_consolidation(
+    let first = book.take_consolidation(GROUP, 1000).unwrap();
+    assert_eq!(first.log.len(), 64);
+    book.finish_consolidation(GROUP, &first, Err("before_dispatch"), 1001);
+    assert_eq!(book.snapshot(1001).groups[0].memory_status.pending, 171);
+    assert!(book.take_consolidation(GROUP, 1090).is_none());
+    let next = book.take_consolidation(GROUP, 1091).unwrap();
+    *next.admitted.lock().unwrap() = next
+        .log
+        .iter()
+        .take(31)
+        .map(|line| line.msg_id.clone())
+        .collect();
+    next.consumed
+        .store(true, std::sync::atomic::Ordering::Release);
+    book.entry(
         GROUP,
-        &retry,
-        Ok(ConsolidationCounts {
-            episodes: 1,
-            members: 2,
-        }),
-        1_603,
+        1092,
+        member(1092, "新到达消息：保留", "new"),
+        Signal::Skip,
     );
-    let status = &book.snapshot(1_603).groups[0].memory_status;
-    assert_eq!(status.pending, 6);
-    assert_eq!(status.outcome, Some("ok"));
-    assert_eq!(status.counts.members, 2);
-    assert!(book.take_consolidation(GROUP, 2_202).is_none());
-    let next = book.take_consolidation(GROUP, 2_203).unwrap();
-    assert_eq!(next.log.len(), 6);
-    assert_eq!(next.captured, 26);
-    assert_eq!(next.received, 6);
-    assert!(next.log.iter().all(|line| line.msg_id.starts_with('n')));
+    book.finish_consolidation(GROUP, &next, Err("unknown_dispatch"), 1093);
+    assert_eq!(book.snapshot(1093).groups[0].memory_status.pending, 141);
+    let remaining = book.take_consolidation(GROUP, 1183).unwrap();
+    assert_eq!(remaining.log.first().unwrap().msg_id, "m31");
+    assert!(!remaining.log.iter().any(|line| line.msg_id == "m0"));
 }
 
 #[test]
@@ -1682,7 +1700,11 @@ fn social_silence_preserves_learning_without_allowing_participation() {
         book.entry(
             GROUP,
             1_001,
-            member(1_001, "游戏的新赛季开始了", &format!("silent-{index}")),
+            member(
+                1_001,
+                "新赛季：周六开始，维护时延期",
+                &format!("silent-{index}"),
+            ),
             Signal::Skip,
         );
     }
@@ -1696,8 +1718,47 @@ fn social_silence_preserves_learning_without_allowing_participation() {
         ),
         Plan::Ignore(_)
     ));
-    let window = book.take_consolidation(GROUP, 1_002).unwrap();
+    assert!(book.take_consolidation(GROUP, 1_002).is_none());
+    let window = book.take_consolidation(GROUP, 1_092).unwrap();
     assert!(window.log.iter().any(|line| line.msg_id == "silent-19"));
+}
+
+#[test]
+fn operational_observations_stay_ineligible_when_a_member_duplicate_arrives() {
+    let mut book = ParticipationBook::default();
+    book.note_notice(GROUP, 1_000, "活动通知：这是自动消息", "notice-first");
+    book.observe_other_bot(
+        GROUP,
+        1_000,
+        LogLine::other_bot(1_000, "机器人术语：自动生成", "other-first"),
+    );
+    book.observe_reply(
+        GROUP,
+        1_000,
+        Trigger::Mention,
+        Purpose::Conversation,
+        "source",
+        "助手输出：自动生成",
+        "reply-first",
+        false,
+    );
+    for id in ["notice-first", "other-first", "reply-first"] {
+        book.entry(
+            GROUP,
+            1_001,
+            member(1_001, "活动定义：不应由较弱的重复分类变成学习证据", id),
+            Signal::Skip,
+        );
+    }
+    book.entry(
+        GROUP,
+        1_001,
+        member(1_001, "活动安排：周六举办，雨天延期", "human-only"),
+        Signal::Skip,
+    );
+    let window = book.take_consolidation(GROUP, 1_092).unwrap();
+    assert_eq!(window.log.len(), 1);
+    assert_eq!(window.log[0].msg_id, "human-only");
 }
 
 #[test]
@@ -1712,7 +1773,7 @@ fn consolidation_resolves_observed_unambiguous_member_labels() {
         (0, None, Signal::Addressed),
     ];
     for (i, (tag, author, signal)) in entries.into_iter().enumerate() {
-        let mut line = member(1_000, "只记有依据的事", &format!("m{i}"));
+        let mut line = member(1_000, "测试活动：周六举办，雨天延期", &format!("m{i}"));
         line.speaker = Speaker::Member(tag);
         book.entry_from(GROUP, 1_000, line, signal, author);
     }
@@ -1904,4 +1965,36 @@ fn retiring_a_send_policy_clears_pending_judges_without_resetting_restrictions()
     assert!(book.groups[GROUP].continuation.is_none());
     assert!(!book.groups[GROUP].post_bot_next);
     assert_eq!(book.control(GROUP, 1002), before);
+}
+
+#[test]
+fn changed_learning_binding_discards_old_input_and_old_completion() {
+    let mut book = ParticipationBook::default();
+    book.bind_learning(GROUP, Some("binding_a".into()), 1000);
+    for i in 0..64 {
+        book.entry(
+            GROUP,
+            1000,
+            member(1000, "测试活动：旧绑定", &format!("old_{i}")),
+            Signal::Skip,
+        );
+    }
+    let old = book.take_consolidation(GROUP, 1000).unwrap();
+    book.bind_learning(GROUP, Some("binding_b".into()), 1000);
+    for i in 0..64 {
+        book.entry(
+            GROUP,
+            1000,
+            member(1000, "测试活动：新绑定", &format!("new_{i}")),
+            Signal::Skip,
+        );
+    }
+    let next = book.take_consolidation(GROUP, 1000).unwrap();
+    old.consumed
+        .store(true, std::sync::atomic::Ordering::Release);
+    book.finish_consolidation(GROUP, &old, Err("revoked"), 1001);
+    assert_eq!(book.consolidating(), 1);
+    assert!(next.log.iter().all(|line| line.msg_id.starts_with("new_")));
+    book.retain_learning(|_| false);
+    assert_eq!(book.snapshot(1001).groups[0].memory_status.pending, 0);
 }

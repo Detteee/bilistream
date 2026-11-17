@@ -16,8 +16,8 @@ use std::{
 };
 use tokio::sync::mpsc;
 
-mod runtime;
 mod emotes;
+mod runtime;
 pub(crate) use emotes::{edit_emote, emote_view, recognize_emotes, refresh_emotes};
 #[cfg(test)]
 mod frontend_tests;
@@ -96,15 +96,6 @@ pub(crate) fn holder_ready() -> bool {
 pub(crate) fn holder_guard() -> Option<Guard> {
     let permit = current_context()?.permit;
     Some(Arc::new(move || permit.is_current()))
-}
-
-pub(crate) fn holder_publication_guard() -> Option<Guard> {
-    let context = current_context()?;
-    Some(Arc::new(move || {
-        context.permit.publication_current()
-            && authority::PermitIdentity::read(&context.settings).as_ref()
-                == Some(context.permit.identity())
-    }))
 }
 
 /// WebSocket input never waits for a model, disk write, or cross-node metadata.
@@ -349,73 +340,47 @@ pub(crate) fn preview(store: &Store, room_id: u64, text: &str) -> io::Result<ser
     let (policy, _) = policy::load(store)?;
     let cfg = &settings.config.0.llm;
     let sources = llm::knowledge::SourcePlan::for_bilibili(cfg, policy.knowledge_docs);
-    let hits = sources.reply(store, text, None, Vec::new());
     let binding =
         llm::memory_binding::snapshot(store, llm::memory::Scope::Bilibili(room_id), (0, 0, 0, 0))?;
-    let mut recalled = if policy.episodic {
-        match binding.domain {
-            llm::learning::Domain::BiliRoom { room_id } => {
-                llm::memory::bilibili::recall(store, room_id, text, "", now(), &cfg.memory)
-            }
-            llm::learning::Domain::QqGroup { local_id, .. } => llm::memory::Memory::recall_with(
-                &llm::memory::load_episodes(store)?,
-                llm::memory::Scope::Group(local_id),
-                text,
-                "",
-                now(),
-                &cfg.memory,
-            ),
-        }
-    } else {
-        Vec::new()
-    };
-    if policy.episodic {
-        for line in
-            llm::memory::learning::recall(store, &binding.domain, text, "", now(), &cfg.memory)
-        {
-            if !recalled.contains(&line) {
-                recalled.insert(0, line);
-            }
-        }
-        recalled.truncate(4);
-    }
+    let sources = sources.with_community(Some(&binding.domain));
+    let preview = sources
+        .reference_preview(store, text, None, false)
+        .map_err(|error| io::Error::other(error.to_string()))?;
     if !binding.is_current(store, binding.source_binding) {
         return Err(io::Error::new(
             io::ErrorKind::WouldBlock,
             "共享记忆关联已改变，请重新读取",
         ));
     }
-    Ok(
-        serde_json::json!({"room_id":room_id,"hits":hits,"sources":sources.rows(store),"memory":recalled}),
-    )
+    Ok(serde_json::json!({"room_id":room_id,"preview":preview,"sources":sources.rows(store)}))
 }
 
 pub(crate) fn memory_view(store: &Store, room_id: u64) -> io::Result<serde_json::Value> {
-    use llm::learning::Domain;
+    use crate::notify::scope::Domain;
     let _publication = llm::knowledge::replication::publication(store)?;
     let knowledge_receipt = llm::knowledge::replication::receipt(store)?;
     let binding =
         llm::memory_binding::snapshot(store, llm::memory::Scope::Bilibili(room_id), (0, 0, 0, 0))?;
     let mut view = match &binding.domain {
         Domain::BiliRoom { .. } => llm::memory::bilibili::view(store, room_id)?,
-        Domain::QqGroup { local_id, .. } => serde_json::json!({
-            "episodes":llm::memory::load_episodes(store)?.into_iter().filter(|entry|entry.local_id == *local_id).collect::<Vec<_>>(),
-            "members":llm::memory::load_members(store)?.into_iter().filter(|entry|entry.local_id == *local_id).map(|entry|serde_json::json!({
-                "local_id":entry.local_id,"key":entry.key,"label":entry.label,"display_name":entry.display_name(),"names":entry.names,"origin":entry.origin,"facts":entry.facts,"at":entry.at,
-            })).collect::<Vec<_>>(),
-            "revision":store.revision(llm::memory::MEMORY_RECORD)?.unwrap_or(0),
-            "names_limited":llm::memory::names_limited(store),
-        }),
+        Domain::QqGroup { local_id, .. } => {
+            let snapshot = llm::memory::panel_snapshot(store)?;
+            let rows = llm::memory::member_rows(store, &snapshot, &Default::default());
+            serde_json::json!({
+                "members":rows.into_iter().filter(|row|row["local_id"] == *local_id && row["domain"] == serde_json::json!(binding.domain)).collect::<Vec<_>>(),
+                "revision":snapshot.revision,
+                "names_limited":llm::memory::names_limited(store),
+            })
+        }
     };
-    view["learned"] = serde_json::to_value(llm::memory::learning::entries(store, &binding.domain)?)
-        .map_err(io::Error::other)?;
+
     view["shared_with_qq"] = serde_json::json!(matches!(binding.domain, Domain::QqGroup { .. }));
     view["domain"] = serde_json::to_value(&binding.domain).map_err(io::Error::other)?;
     view["link_generation"] = binding.link_generation.into();
     view["room_id"] = room_id.into();
     view["knowledge_receipt"] = knowledge_receipt.into();
-    view["cleanup_pending"] = (!llm::memory::cleanup::ready(store, &binding.domain)).into();
-    view["memory_ready"] = llm::memory::learning::ready(store, &binding.domain).into();
+
+    view["memory_ready"] = llm::memory::community::ready(store, &binding.domain).into();
     view["origin"] = serde_json::to_value(llm::memory_binding::origin_for_scope(
         store,
         llm::memory::Scope::Bilibili(room_id),
@@ -436,7 +401,7 @@ pub(crate) struct MemberNameEdit {
     pub key: String,
     pub name: String,
     pub expected_revision: u64,
-    pub expected_domain: llm::learning::Domain,
+    pub expected_domain: crate::notify::scope::Domain,
     pub expected_link_generation: u64,
 }
 
@@ -472,8 +437,8 @@ pub(crate) async fn set_member_name(
             && held_binding.is_current(&saved, held_binding.source_binding)
     });
     let saved = Arc::clone(&store);
-    let revision = tokio::task::spawn_blocking(move || match binding.domain {
-        llm::learning::Domain::BiliRoom { .. } => llm::memory::bilibili::set_member_name(
+    let revision = tokio::task::spawn_blocking(move || match &binding.domain {
+        crate::notify::scope::Domain::BiliRoom { .. } => llm::memory::bilibili::set_member_name(
             &saved,
             room_id,
             &edit.key,
@@ -482,30 +447,31 @@ pub(crate) async fn set_member_name(
             &writer,
             current,
         ),
-        llm::learning::Domain::QqGroup { local_id, .. } => llm::memory::set_member_name_guarded(
-            &saved,
-            local_id,
-            &edit.key,
-            edit.expected_revision,
-            &edit.name,
-            current,
-        ),
+        crate::notify::scope::Domain::QqGroup { local_id, .. } => {
+            llm::memory::set_member_name_guarded(
+                &saved,
+                *local_id,
+                &edit.key,
+                edit.expected_revision,
+                &edit.name,
+                current,
+            )
+        }
     })
     .await
     .map_err(io::Error::other)??;
     Ok(serde_json::json!({"revision":revision}))
 }
 
-/// The operator clears facts on the effective holder. Existing admission and
+/// The operator clears member records in the selected effective domain. Existing admission and
 /// membership checks run again in the same transaction as the revision CAS.
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct MemoryClear {
     pub expected_revision: u64,
-    pub expected_knowledge_receipt: String,
-    pub expected_domain: llm::learning::Domain,
+    pub expected_domain: crate::notify::scope::Domain,
     pub expected_link_generation: u64,
-    pub origin: Option<llm::learning::Origin>,
+    pub origin: Option<crate::notify::scope::Origin>,
 }
 
 pub(crate) async fn clear_memory(
@@ -530,6 +496,17 @@ pub(crate) async fn clear_memory(
         return Err(io::Error::new(
             io::ErrorKind::WouldBlock,
             "共享记忆关联已改变，请重新读取后确认",
+        ));
+    }
+    if clear.origin.is_some()
+        && matches!(
+            binding.domain,
+            crate::notify::scope::Domain::BiliRoom { .. }
+        )
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "独立直播间清空不接受来源筛选",
         ));
     }
     if clear.origin.as_ref().is_some_and(|origin| {
@@ -558,40 +535,23 @@ pub(crate) async fn clear_memory(
             .is_ok_and(|current| current == held_binding)
     });
     let saved = Arc::clone(&store);
-    tokio::task::spawn_blocking(move || {
-        if let Some(origin) = clear.origin {
-            return llm::memory::cleanup::clear_origin(
-                &saved,
-                &binding.domain,
-                &origin,
-                clear.expected_revision,
-                Some(&clear.expected_knowledge_receipt),
-                &writer,
-                current,
-            );
-        }
-        match binding.domain {
-            llm::learning::Domain::BiliRoom { .. } => {
-                llm::memory::bilibili::clear_with_knowledge_receipt(
-                    &saved,
-                    room_id,
-                    clear.expected_revision,
-                    Some(&clear.expected_knowledge_receipt),
-                    &writer,
-                    current,
-                )
-            }
-            llm::learning::Domain::QqGroup { local_id, .. } => {
-                llm::memory::clear_long_memory_with_knowledge_receipt(
-                    &saved,
-                    Some(local_id),
-                    Some(clear.expected_revision),
-                    Some(&clear.expected_knowledge_receipt),
-                    current,
-                )
-                .map(|_| ())
-            }
-        }
+    tokio::task::spawn_blocking(move || match &binding.domain {
+        crate::notify::scope::Domain::BiliRoom { .. } => llm::memory::bilibili::clear_members(
+            &saved,
+            room_id,
+            clear.expected_revision,
+            &writer,
+            current,
+        ),
+        crate::notify::scope::Domain::QqGroup { local_id, .. } => llm::memory::clear_members(
+            &saved,
+            Some(*local_id),
+            clear.origin,
+            Some(binding.domain.clone()),
+            Some(clear.expected_revision),
+            current,
+        )
+        .map(|_| ()),
     })
     .await
     .map_err(io::Error::other)??;

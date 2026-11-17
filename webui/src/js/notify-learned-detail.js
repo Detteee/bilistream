@@ -1,0 +1,90 @@
+import { learnedText, learnedTitle, validLearnedContent } from './notify-learned-model.js';
+import { formatUtc8 } from './notify-state.js';
+
+function node(doc, tag, text, className) {
+  const value = doc.createElement(tag);
+  if (text != null) value.textContent = text;
+  if (className) value.className = className;
+  return value;
+}
+
+export function learnedEvidence(doc, evidence, title = '来源') {
+  const section = node(doc, 'section', null, 'notify-learned-sources');
+  section.append(node(doc, 'h5', title));
+  for (const source of evidence || []) {
+    const quote = node(doc, 'blockquote', source.excerpt || '来源正文未提供');
+    const label = source.source?.label || ({
+      message: '原会话消息', web: '公开网页', administrator: '管理员', operator: '人工编写',
+    }[source.source?.kind] || '原始来源');
+    quote.append(node(doc, 'footer', `${label}${source.observed_at ? ` · ${formatUtc8(source.observed_at)}` : ''}`));
+    if (source.source?.kind === 'web') {
+      try {
+        const url = new URL(source.source.url);
+        if (['https:', 'http:'].includes(url.protocol)) {
+          const link = node(doc, 'a', url.hostname, 'notify-learned-source-link');
+          link.href = url.href;
+          link.target = '_blank';
+          link.rel = 'noopener noreferrer';
+          quote.append(link);
+        }
+      } catch { /* An unavailable source link does not hide its evidence. */ }
+    }
+    section.append(quote);
+  }
+  if (!evidence?.length) section.append(node(doc, 'p', '没有可显示的来源摘录。', 'settings-help-text'));
+  return section;
+}
+
+function contentSection(doc, item, heading) {
+  const section = node(doc, 'section', null, 'notify-learned-revision');
+  section.append(node(doc, 'h5', heading), node(doc, 'strong', learnedTitle(item)),
+    node(doc, 'p', learnedText(item), 'notify-learned-text'));
+  if (item.kind === 'term' && item.content.aliases.length) {
+    section.append(node(doc, 'p', `同义称呼：${item.content.aliases.join('、')}`, 'settings-help-text'));
+  }
+  section.append(learnedEvidence(doc, item.evidence));
+  return section;
+}
+
+export function replacementReady(item, replacement) {
+  const target = replacement?.item;
+  return Boolean(item?.replaces && target && !replacement.loading && !replacement.error
+    && target.id === item.replaces.id && target.revision === item.replaces.revision
+    && target.kind === item.kind && JSON.stringify(target.audience) === JSON.stringify(item.audience));
+}
+
+export function learnedReplacement(doc, item, replacement) {
+  const section = node(doc, 'section', null, 'notify-learned-replacement');
+  section.append(node(doc, 'h5', '本次更正'));
+  if (!replacementReady(item, replacement)) {
+    const text = replacement?.loading ? '正在读取被替换的原修订…'
+      : replacement?.error || '原修订尚未核对，请重新读取后再确认。';
+    section.append(node(doc, 'p', text, 'settings-help-text is-invalid'));
+    section.append(contentSection(doc, item, '本次提案'));
+    return section;
+  }
+  section.append(node(doc, 'p', '确认后，以本次提案替换下列原内容。', 'settings-help-text'));
+  const comparison = node(doc, 'div', null, 'notify-learned-comparison');
+  comparison.append(contentSection(doc, replacement.item, `原内容 · 修订 ${replacement.item.revision}`),
+    contentSection(doc, item, '本次提案'));
+  section.append(comparison);
+  return section;
+}
+
+export function learnedHistory(doc, item) {
+  if (!Array.isArray(item.prior) || !item.prior.length) return null;
+  const details = node(doc, 'details', null, 'disclosure-panel disclosure-panel--detail');
+  details.dataset.learnedDisclosure = 'history';
+  details.append(node(doc, 'summary', `历史修订（${Math.min(item.prior.length, 4)}）`));
+  for (const prior of item.prior.slice(-4).reverse()) {
+    const content = prior.content;
+    if (!Number.isSafeInteger(prior.revision) || !validLearnedContent(content?.kind, content?.content)) {
+      details.append(node(doc, 'p', '这条历史修订未读取完整。', 'settings-help-text'));
+      continue;
+    }
+    const previous = { ...content, evidence: Array.isArray(prior.evidence) ? prior.evidence : [] };
+    const heading = `修订 ${prior.revision}${prior.updated_at ? ` · ${formatUtc8(prior.updated_at)}` : ''}`;
+    details.append(contentSection(doc, previous, heading));
+  }
+  return details;
+}

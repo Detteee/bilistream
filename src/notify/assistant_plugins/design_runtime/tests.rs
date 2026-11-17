@@ -1,9 +1,7 @@
 use super::*;
+use crate::notify::assistant_operations as operations;
 use crate::notify::assistant_plugins::{
-    test_support::{
-        design_fixture, execute, initialized_with_characters as initialized, key as operation,
-        saved_design as saved,
-    },
+    test_support::{design_fixture, execute, initialized, key as operation, saved_design as saved},
     Command, DesignReference, ReferencePurpose,
 };
 use crate::notify::stickers;
@@ -33,7 +31,7 @@ fn version_ids_match_whole_names_and_ambiguous_selection_is_explicit() {
     assert_eq!(explicit.designs()[0].id, "a");
     assert!(matches!(
         DesignSnapshot::for_request(&fixture.1, &ids, "Gemini 版本 a 和 normal"),
-        Err(learning::Error::Invalid("ambiguous_character_design"))
+        Err(Error::Invalid("ambiguous_character_design"))
     ));
 }
 
@@ -69,21 +67,21 @@ fn reference(store: &Store, color: u8, id: &str) -> characters::assets::Handle {
             source: "管理员测试参考".into(),
             reference: true,
         },
-        learning::Audience::Global,
+        crate::notify::scope::Audience::Global,
         0,
         &operation(store, id),
         true,
         &|| true,
     )
     .unwrap();
-    let learning::OperationResult::Entries { entries } = receipt.result else {
+    let operations::OperationResult::Entries { entries } = receipt.result else {
         panic!("association result");
     };
     characters::assets::Handle {
         entry_id: entries[0].id.clone(),
         revision: entries[0].revision,
         sha256: hash,
-        audience: learning::Audience::Global,
+        audience: crate::notify::scope::Audience::Global,
         characters: vec!["gemini.cat".into()],
     }
 }
@@ -293,4 +291,82 @@ fn missing_reference_bytes_revoke_only_the_selected_local_reference() {
         .unwrap();
     std::fs::remove_file(store.data_dir().join("stickers").join(&selected.file)).unwrap();
     assert!(!captured.current(store));
+}
+
+#[test]
+fn nine_reference_guards_use_metadata_without_redecoding_profiles_and_revoke_disabled_profile() {
+    use characters::profiles;
+    let fixture = initialized("design-nine-reference-guard");
+    let store = &fixture.1;
+    let mut primary = design("design-nine", "保留九张参考图并使用当前指定的图片。");
+    let handles = (1..=9)
+        .map(|index| reference(store, index, &format!("reference_{index}")))
+        .collect::<Vec<_>>();
+    primary.reference_bindings = handles
+        .iter()
+        .enumerate()
+        .map(|(index, handle)| DesignReference {
+            id: format!("reference_{}", index + 1),
+            source: DesignReferenceSource::Association {
+                handle: handle.clone(),
+            },
+            purpose: ReferencePurpose::Identity,
+            enabled: true,
+        })
+        .collect();
+    save(store, "save_nine_references", primary);
+    let (captured, capture_reads) = profiles::measure_reads(|| {
+        DesignSnapshot::capture(
+            store,
+            &["gemini.cat".into()],
+            &[("gemini.cat".into(), "design-nine".into())],
+        )
+        .unwrap()
+    });
+    assert_eq!(
+        capture_reads.selected_profile_rows + capture_reads.cold_profile_rows,
+        0
+    );
+    let (references, guard_reads) = profiles::measure_reads(|| {
+        for _ in 0..4 {
+            assert!(captured.current(store));
+        }
+        captured.references(store).unwrap()
+    });
+    assert_eq!(
+        guard_reads.selected_profile_rows + guard_reads.cold_profile_rows,
+        0
+    );
+    assert_eq!(references.len(), 9);
+    assert_eq!(references[8].handle, handles[8]);
+
+    let original = profiles::lookup(store, "gemini.cat").unwrap().unwrap();
+    let impact = profiles::delete_preview(
+        store,
+        &profiles::Target {
+            id: original.profile.id.clone(),
+            expected_revision: original.revision,
+        },
+    )
+    .unwrap();
+    profiles::save_guarded(
+        store,
+        &profiles::SaveRequest {
+            profile: original.profile,
+            expected_revision: original.revision,
+            operation: operation(store, "disable_referenced_profile"),
+            enabled: false,
+            impact_hash: Some(impact.impact_hash),
+        },
+        &|| true,
+    )
+    .unwrap();
+    let (_, revoked_reads) = profiles::measure_reads(|| {
+        assert!(!captured.current(store));
+        assert!(characters::assets::authorized(store, &handles[8]).is_err());
+    });
+    assert_eq!(
+        revoked_reads.selected_profile_rows + revoked_reads.cold_profile_rows,
+        0
+    );
 }

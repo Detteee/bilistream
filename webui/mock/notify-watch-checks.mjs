@@ -81,11 +81,11 @@ export async function checkNotifyWatch({ base, context, command, evaluate, waitF
     assert.equal(await evaluate(`${el('notify-watch-body')}.hidden`), false, 'escape does not collapse the roster');
     assert.equal(await evaluate(checked), 2, 'selected channels stay visible');
 
-    await type('notify-watch-search', '星海');
+    await type('notify-watch-search', '示例甲');
     assert.equal(await evaluate(`${options}.length`), 1);
     await evaluate(`${el('notify-watch-search')}.focus(); window.watchSearch=${el('notify-watch-search')}`);
     await refresh();
-    assert.equal(await evaluate(`${el('notify-watch-search')}.value`), '星海');
+    assert.equal(await evaluate(`${el('notify-watch-search')}.value`), '示例甲');
     assert.equal(await evaluate('document.activeElement===window.watchSearch'), true);
     await type('notify-watch-search', '没有这个频道');
     assert.equal(await evaluate(`${options}.length`), 0);
@@ -118,8 +118,8 @@ export async function checkNotifyWatch({ base, context, command, evaluate, waitF
     assert.equal(saved[0].patch.base_generation, 7);
     const channels = saved[0].patch.config.watch.channels;
     assert.equal(channels.length, 3);
-    assert.deepEqual(channels.find(c => c.name === '星海频道'), { kind: 'configured', name: '星海频道' });
-    assert.deepEqual(channels.find(c => c.name === '电台夜话'), { kind: 'manual', name: '电台夜话', platforms: { youtube: 'UCmanualradio', twitch: 'manualradio' } }, 'historical payload is retained unchanged');
+    assert.deepEqual(channels.find(c => c.name === '示例甲频道'), { kind: 'configured', name: '示例甲频道' });
+    assert.deepEqual(channels.find(c => c.name === '示例手动频道'), { kind: 'manual', name: '示例手动频道', platforms: { youtube: 'UCmanualradio', twitch: 'manualradio' } }, 'historical payload is retained unchanged');
     assert.equal(channels.filter(c => c.kind !== 'configured').length, 1, 'no new manual entry');
     assert.equal(await evaluate(`${options}.length`), 24, 'save response preserves full roster');
     await command('browsingContext.reload', { context, wait: 'complete' });

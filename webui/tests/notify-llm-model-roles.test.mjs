@@ -12,7 +12,7 @@ const {
   modelRoleOptions, modelRolePlan, modelRolesHelp, providerThinkingFormat,
   reasoningChoices, validateLlmPatch, visionFileProblem,
   parseModelTokens, modelTokensInput, modelTokensHint, cloneProvider, validateProviders, providersPayload,
-  modelGroupRoutes, modelRouteRows, editModelRoutes, modelRoutesProblem, LLM_MAX_MODEL_ROUTES,
+  modelRouteRows, editModelRoutes, modelRoutesProblem, LLM_MAX_MODEL_ROUTES,
 } = await import('../src/js/notify-llm-view.js');
 
 class Element {
@@ -71,7 +71,7 @@ function makeDocument() {
     createTextNode: text => Object.assign(new Element('#text'), { _text: String(text) }),
     getElementById: id => created.findLast(el => el.id === id) || nodes.get(id) || null,
     querySelectorAll: selector => selector === '.notify-llm-route-row button'
-      ? [IDS.replyRoutes, IDS.plannerRoutes].flatMap(id => nodes.get(id)?.querySelectorAll('button') || []) : [],
+      ? nodes.get(IDS.replyRoutes)?.querySelectorAll('button') || [] : [],
     addEventListener() {}, removeEventListener() {},
   };
   for (const id of Object.values(IDS)) {
@@ -102,14 +102,14 @@ const pair = modelPairValue;
 const route = (provider, model = 'same') => ({ provider_id: provider, model_id: model });
 const routeValues = list => list.children.map(row => row.dataset.routePair);
 const pickRoute = (doc, els, role, provider, model = 'same', replaceIndex = null) => {
-  const trigger = replaceIndex === null ? role === 'reply' ? els.modelChoose : els.plannerChoose
+  const trigger = replaceIndex === null ? els.modelChoose
     : doc.getElementById(`notify-llm-${role}-route-${replaceIndex}-choose`);
   trigger.click();
   const option = els.providerBrowserList.children.find(child => child.dataset.pair === pair(provider, model));
   assert.ok(option, `picker contains ${provider}/${model}`);
   option.click();
 };
-const roleConfig = { model_provider: 'p1', model: 'same', vision_provider: 'p2', vision_model: 'same' };
+const roleConfig = { reply_routes: [route('p1')], vision_provider: 'p2', vision_model: 'same' };
 const data = (llm = roleConfig, catalog = providers(), revision = 11) => ({
   revision, secret_revision: 3, config: { llm: { enabled: true, ...llm } }, llm: { providers: catalog },
 });
@@ -178,7 +178,7 @@ test('writer refresh preserves draft controls and revisions while blocking each 
     assert.equal(els.saveConfig.disabled, false);
     await els.saveConfig.click();
     assert.equal(calls[0].body.expected_revision, revision);
-    assert.equal(calls[0].body.config.llm.model_provider, 'p2');
+    assert.deepEqual(calls[0].body.config.llm.reply_routes, [route('p2')]);
   });
 });
 
@@ -319,7 +319,7 @@ test('a newer read in the same namespace prevents a late saved response from low
 test('independent provider success retains every ordinary common draft and advances only its acknowledged revision', async () => {
   const catalog = providers();
   await withPanel(async ({ doc, els, panel, calls }) => {
-    const values = { pins: '保留置顶', aliases: '别名', talkValue: '77', memoryRoomLines: '53', memoryShortTurns: '5', wakeKeywords: '主题词' };
+    const values = { pins: '保留置顶', talkValue: '77', memoryRoomLines: '53', memoryShortTurns: '5', wakeKeywords: '主题词' };
     for (const [key, value] of Object.entries(values)) { els[key].value = value; els[key].dispatch('input'); }
     doc.getElementById('notify-llm-learning-topics').value = '待保存话题';
     doc.getElementById('notify-llm-learning-topics').dispatch('input');
@@ -451,11 +451,11 @@ test('common save preserves existing and newly created independent drafts edited
   }
 });
 
-test('QQ cleanup and member-name uncertainty publish independent pending scopes until accepted readback',async()=>{
+test('QQ clear and member-name uncertainty stay independent until verified readback or explicit acceptance',async()=>{
+  const member={key:'member-key',local_id:1,group:'示例群',label:'已保存名字',notes:[{id:'note',revision:1,text:'备注',enabled:true}],names:{revision:4,preferred:{value:'已保存名字'}}};
+  const memoryData=()=>({...data(),llm:{providers:providers(),members:[member],memory_stamp:{memory_revision:2,memory_generation:1}}});
   await withPanel(async({doc,els,panel,calls})=>{
-    const member={key:'member-key',local_id:1,group:'示例群',label:'已保存名字',facts:'备注',names:{revision:4,preferred:{value:'已保存名字'}}};
-    const memoryData=pending=>({...data(),llm:{providers:providers(),members:[member],memory_cleanup_pending:pending}});
-    panel.update(memoryData(false));
+    panel.update(memoryData());
     const scope=id=>doc.events.findLast(event=>event.type==='bilistream:notify-scope-change'&&event.detail.id===id)?.detail;
     const input=doc.getElementById('notify-llm-member-name-1%3Amember-key');
     input.value='private-name-draft';input.dispatch('input');
@@ -466,21 +466,29 @@ test('QQ cleanup and member-name uncertainty publish independent pending scopes 
     await save.click();assert.equal(calls.length,1);
     await els.memoryClear.click();
     assert.equal(scope('qq-memory-cleanup').state,'pending');
+    const clear=new URL(calls[1].path,'http://localhost');
+    assert.deepEqual(Object.fromEntries(clear.searchParams),{all:'true',expected_revision:'2'});
     await els.memoryClear.click();assert.equal(calls.length,2);
-    panel.update(memoryData(true));
+    panel.update(memoryData());
     assert.equal(scope('qq-name-1%3Amember-key').state,'pending');
     assert.equal(scope('qq-memory-cleanup').state,'pending');
     member.names={revision:5,preferred:{value:'private-name-draft'}};
-    panel.update(memoryData(false));
+    panel.update(memoryData());
     assert.equal(scope('qq-name-1%3Amember-key').state,'clean');
+    assert.equal(scope('qq-memory-cleanup').state,'pending','a name update does not prove a clear result');
+    const recovery=doc.getElementById('notify-shared-recovery-memoryPending');
+    assert.equal(recovery.children[1].disabled,true);
+    await recovery.children[0].click();
+    assert.equal(recovery.children[1].disabled,false);
+    await recovery.children[1].click();
     assert.equal(scope('qq-memory-cleanup').state,'clean');
-    assert.equal(calls.length,2);
-  },{respond:()=>response(503,{success:false,data:{outcome:'committed',code:'memory_cleanup_pending'}})});
+    assert.equal(calls.filter(call=>call.method!=='GET').length,2,'read and acceptance never repeat a mutation');
+  },{respond:request=>request.method==='GET'?response(200,{success:true,data:memoryData()}):response(503,{success:false,data:{outcome:'unknown',code:'shared_outcome_unknown'}})});
 });
 
 test('member-name request locks its editor across selection and preserves unrelated AI drafts until confirmed readback',async()=>{
   let release;
-  const member={key:'member-key',local_id:1,group:'示例群',label:'已保存名字',facts:'备注',names:{revision:4,preferred:{value:'已保存名字'}}};
+  const member={key:'member-key',local_id:1,group:'示例群',label:'已保存名字',notes:[{id:'note',revision:1,text:'备注',enabled:true}],names:{revision:4,preferred:{value:'已保存名字'}}};
   const memoryData=()=>({...data(),llm:{providers:providers(),members:[member]}});
   await withPanel(async({doc,els,panel,calls})=>{
     panel.update(memoryData());
@@ -509,7 +517,7 @@ test('member-name request locks its editor across selection and preserves unrela
   },{reloadData:memoryData,respond:()=>new Promise(resolve=>{release=resolve;})});
 });
 
-const administratorPath='/api/notify/llm/learning/administrators';
+const administratorPath='/api/notify/llm/administrators';
 const administratorScope=(local_id=1,binding='a'.repeat(64))=>({platform:'qq',local_id,room_id:null,binding,label:`QQ群 ${local_id} · 示例群`,available:true});
 const administratorView=()=>({revision:11,scopes:[administratorScope(),{platform:'bilibili',local_id:null,room_id:25,binding:'b'.repeat(64),label:'B站直播间 25',available:true}],
   grants:[{id:`ag_${'1'.repeat(64)}`,label:'同名管理员',resolved:true,scope:administratorScope()},
@@ -653,12 +661,12 @@ test('administrator reading works without writer ownership while grant and revok
 
 test('common local validation focuses its stable control without making a write', async () => {
   await withPanel(async ({ doc, els, calls }) => {
-    els.aliases.value = '字'.repeat(13); els.aliases.dispatch('input');
+    els.pins.value = '字'.repeat(3000); els.pins.dispatch('input');
     await els.saveConfig.click();
     assert.equal(calls.length, 0);
-    assert.equal(doc.activeElement, els.aliases);
-    assert.match(els.configError.textContent, /名字最多/);
-    assert.equal(els.aliases.value, '字'.repeat(13));
+    assert.equal(doc.activeElement, els.pins);
+    assert.match(els.configError.textContent, /置顶合计最多/);
+    assert.equal(els.pins.value, '字'.repeat(3000));
   });
 });
 
@@ -694,14 +702,17 @@ test('provider draft remains present across writer changes and cannot submit rem
   });
 });
 
-test('pair 编解码保留身份与旧 bare id，配置字段按显式输入保存', () => {
+test('pair 编解码只接受提供商与型号身份，共用设置只保存当前字段', () => {
   assert.deepEqual(modelPair(pair('p,2', 'm["id"]')), { providerId: 'p,2', modelId: 'm["id"]' });
-  assert.deepEqual(modelPair('legacy'), { providerId: '', modelId: 'legacy' });
-  assert.deepEqual(modelRoleValues(llmView(data())), { reply: pair('p1', 'same'), vision: pair('p2', 'same'), replyRoutes: null, plannerRoutes: [] });
-  const patch = llmPatch({ modelProvider: 'p1', model: 'same', visionProvider: 'p2', visionModel: 'same' });
+  for (const invalid of ['same', '"same"', '["p1"]', '["p1",12]', '{"model":"same"}']) {
+    assert.deepEqual(modelPair(invalid), { providerId: '', modelId: '' });
+  }
+  assert.deepEqual(modelRoleValues(llmView(data())), { reply: pair('p1', 'same'), vision: pair('p2', 'same'), replyRoutes: [route('p1')] });
+  const patch = llmPatch({ replyRoutes: [route('p1')], visionProvider: 'p2', visionModel: 'same',
+    modelProvider: 'removed', model: 'removed', plannerRoutes: [route('p2')], imageGeneration: { enabled: true } });
   assert.equal(llmPatchMatches(patch, { ...patch }), true);
-  assert.equal(llmPatchMatches(patch, { ...patch, model_provider: 'p2' }), false);
-  assert.equal(Object.hasOwn(llmPatch({ model: 'legacy' }), 'model_provider'), false);
+  assert.equal(llmPatchMatches(patch, { ...patch, reply_routes: [route('p2')] }), false);
+  for (const key of ['model', 'model_provider', 'planner_routes', 'image_generation']) assert.equal(Object.hasOwn(patch, key), false);
   assert.match(validateLlmPatch({ vision_provider: 'p2', vision_model: '' })[0], /同时选择/);
 });
 
@@ -713,37 +724,38 @@ test('两个提供商的同名型号有不同选择值，Image View 排除文本
   assert.deepEqual(modelRoleOptions(catalog, '', true).map(row => row.value), ['', pair('p2', 'same')]);
   const missing = modelRoleOptions(catalog, pair('removed', 'same'), true).at(-1);
   assert.equal(missing.value, pair('removed', 'same')); assert.match(missing.label, /选择已失效/);
-  assert.match(modelRoleOptions(catalog, pair('', 'removed')).at(-1).label, /removed.*原型号已失效/);
+  assert.match(modelRoleOptions(catalog, pair('', 'removed')).at(-1).label, /未选提供商.*removed.*选择已失效/);
 });
 
-test('失效精确回话选择不重绑同名型号，专用 Image View 不作为文字备用', () => {
-  const plan = modelRolePlan(providers(), pair('removed', 'same'), pair('p2', 'same'));
+test('失效回话线路只使用组内备用，专用 Image View 不会变成回话线路', () => {
+  const routes = [route('removed'), route('p1')];
+  const plan = modelRolePlan(providers(), routes, pair('p2', 'same'));
   assert.equal(plan.chosen, null); assert.equal(plan.reply.provider.id, 'p1');
   assert.equal(plan.vision.provider.id, 'p2');
-  assert.match(modelRolesHelp(providers(), pair('removed', 'same'), pair('p2', 'same')), /暂不可用，会尝试备用/);
+  assert.match(modelRolesHelp(providers(), routes, pair('p2', 'same')), /暂不可用，会按顺序尝试组内备用/);
+  assert.equal(modelRolePlan(providers(), [route('removed')], pair('p2', 'same')).reply, null);
 });
 
-test('自动或失效 bare id 不把唯一 Image View 当回话，能力移除仍隔离；明确同 pair 可回话', () => {
+test('空组和缺省组都关闭回话，显式选入的 Image View 可兼作回话', () => {
   const onlyVision = [providers()[1]];
-  for (const reply of ['', pair('', 'removed')]) {
-    assert.equal(modelRolePlan(onlyVision, reply, pair('p2', 'same')).reply, null);
-    assert.equal(llmReadiness({ providers: onlyVision, visionProvider: 'p2', visionModel: 'same', model: modelPair(reply).modelId })[0].state, 'warn');
+  for (const routes of [[], undefined, null]) {
+    assert.equal(modelRolePlan(onlyVision, routes, pair('p2', 'same')).reply, null);
+    assert.equal(llmReadiness({ providers: onlyVision, visionProvider: 'p2', visionModel: 'same', replyRoutes: routes })[0].state, 'warn');
   }
   onlyVision[0].models[0].vision = false;
-  const lost = modelRolePlan(onlyVision, '', pair('p2', 'same'));
+  const lost = modelRolePlan(onlyVision, [], pair('p2', 'same'));
   assert.equal(lost.reply, null); assert.equal(lost.vision, null);
   onlyVision[0].models[0].vision = true;
-  for (const reply of [pair('p2', 'same'), pair('', 'same')]) {
-    assert.equal(modelRolePlan(onlyVision, reply, pair('p2', 'same')).reply.provider.id, 'p2');
-    assert.match(modelRolesHelp(onlyVision, reply, pair('p2', 'same')), /图片、动图采样和视频抽帧会直接交给它/);
-  }
+  assert.equal(modelRolePlan(onlyVision, [route('p2')], pair('p2', 'same')).reply.provider.id, 'p2');
+  assert.match(modelRolesHelp(onlyVision, [route('p2')], pair('p2', 'same')), /图片、动图采样和视频抽帧会直接交给它/);
 });
 
-test('同卡其它型号可作文字备用，失效 Image View 不会换成另一家', () => {
+test('同卡其它型号只有显式选入才作备用，失效 Image View 不会换成另一家', () => {
   const catalog = providers(); catalog[0].api_key_set = false;
   catalog[1].models.push({ id: 'text', vision: false });
-  assert.equal(modelRolePlan(catalog, pair('p1', 'same'), pair('p2', 'same')).reply.model.id, 'text');
-  assert.equal(modelRolePlan(catalog, pair('p1', 'same'), pair('missing', 'same')).vision, null);
+  assert.equal(modelRolePlan(catalog, [route('p1')], pair('p2', 'same')).reply, null);
+  assert.equal(modelRolePlan(catalog, [route('p1'), route('p2', 'text')], pair('p2', 'same')).reply.model.id, 'text');
+  assert.equal(modelRolePlan(catalog, [route('p1')], pair('missing', 'same')).vision, null);
 });
 
 test('显式路由严格按 pair 排序，失效与缺密钥项可见且不引入未选择的备用', () => {
@@ -755,14 +767,14 @@ test('显式路由严格按 pair 排序，失效与缺密钥项可见且不引�
   assert.match(rows[0].problem, /已移除/);
   assert.match(rows[1].problem, /未配置密钥/);
   assert.deepEqual(rows.map(row => row.value), routes.map(item => pair(item.provider_id, item.model_id)));
-  const plan = modelRolePlan(catalog, pair('removed', 'same'), '', routes);
+  const plan = modelRolePlan(catalog, routes);
   assert.deepEqual(plan.routes.map(row => [row.provider.id, row.model.id]), [['p1', 'other'], ['p1', 'same']]);
-  assert.equal(modelRolePlan(catalog, pair('p1', 'same'), '', [route('removed')]).reply, null);
-  assert.equal(modelRolePlan(catalog, pair('p1', 'same'), '', []).reply, null);
+  assert.equal(modelRolePlan(catalog, [route('removed')]).reply, null);
+  assert.equal(modelRolePlan(catalog, []).reply, null);
   assert.equal(llmReadiness(llmView(data({ ...roleConfig, reply_routes: [], planner_routes: [route('p1')] }, catalog)))[0].state, 'warn');
   const roles = modelRoleValues(llmView(data({ ...roleConfig, reply_routes: [route('p1')], planner_routes: [] }, catalog)));
-  assert.deepEqual(modelGroupRoutes(catalog, roles, 'planner'), []);
-  assert.equal(modelRolePlan(catalog, roles.reply, roles.vision, roles.replyRoutes).reply.provider.id, 'p1');
+  assert.equal(Object.hasOwn(roles, 'plannerRoutes'), false);
+  assert.equal(modelRolePlan(catalog, roles.replyRoutes, roles.vision).reply.provider.id, 'p1');
 });
 
 test('路由编辑拒绝重复和半个 pair，保留同提供商不同型号和显式空组', () => {
@@ -781,12 +793,12 @@ test('路由编辑拒绝重复和半个 pair，保留同提供商不同型号和
   for (const invalid of [[route('p1', '')], [route(' p1')], [route('p1', 'bad\nmodel')], [route('p1', 'x'.repeat(121))]]) {
     assert.ok(modelRoutesProblem(invalid));
   }
-  assert.deepEqual(validateLlmPatch({ reply_routes: [], planner_routes: [] }), []);
-  const patch = llmPatch({ replyRoutes: selected, plannerRoutes: [] });
+  assert.deepEqual(validateLlmPatch({ reply_routes: [] }), []);
+  const patch = llmPatch({ replyRoutes: selected });
   assert.equal(llmPatchMatches(patch, { ...patch, reply_routes: selected.map(item => ({ model_id: item.model_id, provider_id: item.provider_id })) }), true);
   assert.equal(llmPatchMatches(patch, { ...patch, reply_routes: [...selected].reverse() }), false);
   assert.equal(llmPatchMatches(patch, { ...patch, reply_routes: null }), false);
-  assert.equal(llmPatchMatches(patch, { ...patch, planner_routes: undefined }), false);
+  assert.equal(llmPatchMatches(patch, { ...patch, reply_routes: undefined }), false);
 });
 
 test('回话路由增删排序随共用设置保存，生图规划保持独立', async () => {
@@ -812,7 +824,7 @@ test('回话路由增删排序随共用设置保存，生图规划保持独立',
   }, { providers: catalog, llm: { ...roleConfig, reply_routes: [route('p1')], planner_routes: [] } });
 });
 
-test('编辑回话首次固定现有线路，普通设置和 Image View 保存不写图片插件设置', async () => {
+test('编辑回话保留显式线路，普通设置和 Image View 保存不写图片插件设置', async () => {
   const catalog = [...providers(), { ...providers()[0], id: 'p3' }];
   await withPanel(async ({ doc, els, calls }) => {
     assert.deepEqual(routeValues(els.replyRoutes), [pair('p1', 'same'), pair('p3', 'same')]);
@@ -820,12 +832,12 @@ test('编辑回话首次固定现有线路，普通设置和 Image View 保存�
     await els.saveConfig.click();
     assert.deepEqual(calls[0].body.config.llm.reply_routes, [route('p1'), route('p3'),route('p2')]);
     assert.equal(Object.hasOwn(calls[0].body.config.llm,'planner_routes'),false);
-  }, { providers: catalog });
+  }, { providers: catalog, llm: { ...roleConfig, reply_routes: [route('p1'), route('p3')] } });
   await withPanel(async ({ els, calls }) => {
     els.pins.value = '保留当前运行线路'; els.pins.dispatch('input');
     choose(els.visionModel, '');
     await els.saveConfig.click();
-    assert.equal(Object.hasOwn(calls[0].body.config.llm, 'reply_routes'), false);
+    assert.deepEqual(calls[0].body.config.llm.reply_routes, [route('p1')]);
     assert.equal(Object.hasOwn(calls[0].body.config.llm, 'planner_routes'), false);
   });
 });
@@ -864,19 +876,6 @@ test('失效线路保持原 pair，writer 变化锁定每个路由按钮并拒�
     assert.equal(panel.state.dirty, false);
     assert.equal(calls.length, 0);
   }, { llm: { ...roleConfig, reply_routes: [route('removed'), route('p1')], planner_routes: [] } });
-});
-
-test('节点未就绪的首次激活拒绝保留回话草稿与原 CAS，不当成配置冲突重试', async () => {
-  await withPanel(async ({ doc, els, panel, calls }) => {
-    pickRoute(doc, els, 'reply', 'p2');
-    await els.saveConfig.click();
-    assert.equal(panel.state.commonConflict, false);
-    assert.equal(panel.state.commonRevision, 11);
-    assert.equal(panel.state.dirty, true);
-    assert.deepEqual(panel.state.modelRoleDraft.replyRoutes, [route('p1'),route('p2')]);
-    assert.match(els.configError.textContent, /节点.*草稿已保留/);
-    assert.equal(calls.length, 1);
-  }, { respond: () => response(409, { success: false, data: { code: 'route_group_members_not_ready' } }) });
 });
 
 test('路由保存成功响应缺字段时保留待核对状态，只以相同顺序完整回读确认', async () => {
@@ -949,18 +948,6 @@ test('相同修订的新 writer 比较替换旧快照，原回话路由草稿不
   }, { sharedWire: true, sharedMetadata: original, status: { openid_writer: { node_id: 'ny', is_local: false } } });
 });
 
-test('共用AI保存忽略旧图片控件事件，保留插件配置的独立所有权', async () => {
-  await withPanel(async ({els,panel,calls})=>{
-    els.imageModel.value='旧表单图片草稿';els.imageModel.dispatch('input');
-    els.imageHourly.value='1.5';els.imageHourly.dispatch('input');
-    assert.equal(panel.state.dirty,false);
-    els.pins.value='仅保存置顶';els.pins.dispatch('input');await els.saveConfig.click();
-    assert.equal(calls.length,1);
-    assert.equal(Object.hasOwn(calls[0].body.config.llm,'image_generation'),false);
-    assert.equal(Object.hasOwn(calls[0].body.config.llm,'planner_routes'),false);
-  });
-});
-
 test('用量导航打开 planner 和图片设置时保留普通模型目录草稿', async () => {
   const pluginFixture=createPluginFixture();
   const shared=remoteMetadata('ny','a');
@@ -1006,8 +993,9 @@ test('媒体路由说明随模型草稿变化，无看图能力时保留文字�
   catalog[0].api_key_set = false;
   catalog.push({ id: 'p3', name: '示例备用提供商 003', base_url: 'https://fallback.example/v1', api_key_set: true,
     models: [{ id: 'text', vision: false }] });
-  assert.match(modelRolesHelp(catalog, pair('p1', 'same'), pair('p2', 'same')), /暂不可用.*视频抽帧先由 示例图片提供商 002 看懂.*示例备用提供商 003 回话/);
-  assert.match(modelRolesHelp([], '', ''), /尚无可用的回话模型/);
+  assert.match(modelRolesHelp(catalog, [route('p1'), route('p3', 'text')], pair('p2', 'same')), /暂不可用.*视频抽帧先由 示例图片提供商 002 看懂.*示例备用提供商 003 回话/);
+  assert.match(modelRolesHelp([], []), /未选择回话线路.*回话已关闭/);
+  assert.match(modelRolesHelp([], [route('p1')]), /尚无可用的回话模型/);
 });
 
 test('Google 官方兼容预设只有模型声明的档位；off 文案与实际方言一致', () => {
@@ -1021,7 +1009,7 @@ test('Google 官方兼容预设只有模型声明的档位；off 文案与实际
   assert.equal(providerThinkingFormat({ thinking_format: 'deepseek', protocol: 'responses' }), 'openai');
 });
 
-test('实际选择保存发送四字段，回读仍指向各自提供商，未夹带凭据', async () => {
+test('实际选择保存发送路由与 Image View pair，回读保留提供商身份且不夹带凭据', async () => {
   await withPanel(async ({ els, panel, calls, saved }) => {
     assert.match(els.modelSelected.textContent, /001/); assert.match(els.visionSelected.textContent, /002/);
     assert.match(els.modelRolesHelp.textContent, /先由 Image View 模型理解，再交给回话模型/);
@@ -1029,9 +1017,9 @@ test('实际选择保存发送四字段，回读仍指向各自提供商，未�
     await els.saveConfig.click();
     assert.equal(calls.length, 1);
     assert.equal(calls[0].body.expected_revision, 11);
-    for (const [field, value] of Object.entries({ ...roleConfig, model_provider: 'p2' })) assert.equal(calls[0].body.config.llm[field], value);
+    for (const [field, value] of Object.entries({ ...roleConfig, reply_routes: [route('p2')] })) assert.deepEqual(calls[0].body.config.llm[field], value);
     assert.equal(JSON.stringify(calls).includes('api_key'), false);
-    assert.equal(saved().config.llm.model_provider, 'p2');
+    assert.deepEqual(saved().config.llm.reply_routes, [route('p2')]);
     assert.equal(els.model.value, pair('p2', 'same')); assert.equal(panel.state.dirty, false);
     assert.equal(els.saveConfig.disabled, true);
   });
@@ -1072,8 +1060,8 @@ test('可搜索线路更换使用精确 pair，只有保存路由组才发请求
     assert.equal(panel.state.dirty, true);
     assert.equal(calls.length, 0);
     await els.saveConfig.click();
-    assert.equal(calls[0].body.config.llm.model_provider, 'p2');
-    assert.equal(calls[0].body.config.llm.model, 'same');
+    assert.equal(Object.hasOwn(calls[0].body.config.llm, 'model_provider'), false);
+    assert.equal(Object.hasOwn(calls[0].body.config.llm, 'model'), false);
     assert.deepEqual(calls[0].body.config.llm.reply_routes, [route('p2')]);
   });
 });

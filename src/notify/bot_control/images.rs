@@ -38,7 +38,7 @@ pub(crate) fn image_checkpoint(
     schema: u8,
     now: u64,
 ) -> Option<ImageControl> {
-    if schema < bot_profile::ROUTE_GROUP_SCHEMA {
+    if schema < bot_profile::SCHEMA {
         return None;
     }
     let mut images = previous
@@ -107,7 +107,7 @@ pub(crate) fn reserve_image(
         let Some(mut snapshot) = parse(tx.read(RECORD)?.as_ref())? else {
             return Ok(ImageAdmission::Unknown);
         };
-        if meta.schema < bot_profile::ROUTE_GROUP_SCHEMA
+        if meta.schema < bot_profile::SCHEMA
             || !snapshot.same_bot(&Identity::of(&meta))
             || snapshot.source != source
             || snapshot.validate_at(now).is_err()

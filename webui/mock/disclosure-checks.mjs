@@ -359,13 +359,10 @@ export async function checkDisclosures({ base, context, command, evaluate, waitF
   assert.equal(await sharedWrites(), writesBefore.shared, 'disclosure suite performs no shared writes');
 
   await page('assistants/learning');
-  await waitFor(`Boolean(${element('notify-learning-change-lc_change')})`);
-  await evaluate(`${element('notify-learning-change-lc_change')}.click()`);
-  await waitFor("Boolean(document.querySelector('[data-learning-section=evidence] .disclosure-source-card'))");
-  await exercise('[data-learning-section=evidence]', 'learning-evidence', 'detail');
-  assert.match(await evaluate("document.querySelector('[data-learning-section=evidence] .disclosure-source-meta').textContent"), /收录时间.*发生时间.*未记录/);
-  assert.match(await evaluate("document.querySelector('[data-learning-section=evidence] blockquote').textContent"), /示例词语的修订信息/);
-  await captureStates('[data-learning-section=evidence]', 'disclosure-evidence-timeline', { hierarchy: 'detail', closed: false });
+  await waitFor("document.querySelectorAll('.notify-learning-run').length>0");
+  await exercise('.notify-learning-run details','learning-run-metrics','detail');
+  assert.match(await evaluate("document.querySelector('.notify-learning-run details').textContent"),/模型调用/);
+  await captureStates('.notify-learning-run details','disclosure-learning-run',{hierarchy:'detail',closed:false});
 
   await evaluate(`${element('tab-analytics')}.click()`);
   await waitFor(`Boolean(${element('usage-purposes')}) && ${element('view-analytics')}.classList.contains('is-active')`);

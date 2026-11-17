@@ -1,5 +1,6 @@
-use super::{learning::Domain, memory::Scope};
+use super::memory::Scope;
 use crate::danmaku_bot::policy::{self, MemoryLink};
+use crate::notify::scope::Domain;
 use crate::notify::{bot_profile, config::NotifyConfig, credentials, groups, store};
 use crate::storage::{Document, Store, Transaction};
 use serde_json::{json, Value};
@@ -202,8 +203,11 @@ pub(crate) fn snapshot_for_publication(
     )
 }
 
-pub(crate) fn origin_for_scope(store: &Store, scope: Scope) -> io::Result<super::learning::Origin> {
-    use super::learning::{hash_json, Origin};
+pub(crate) fn origin_for_scope(
+    store: &Store,
+    scope: Scope,
+) -> io::Result<crate::notify::scope::Origin> {
+    use crate::notify::{assistant_operations::hash_json, scope::Origin};
     let records = store.read_many(&[
         store::CONFIG_RECORD,
         groups::GROUPS_RECORD,

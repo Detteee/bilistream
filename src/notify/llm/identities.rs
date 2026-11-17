@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use serde::Serialize;
 use unicode_normalization::UnicodeNormalization;
@@ -9,14 +9,12 @@ use crate::storage::Store;
 const MAX_CHANNELS: usize = 512;
 const MAX_NAMES: usize = 8192;
 const MAX_NAME_BYTES: usize = 256 * 1024;
-const MAX_SELECTED: usize = 8;
 
 #[derive(Clone)]
 pub(super) struct Snapshot {
     pub revision: Option<u64>,
     pub digest: String,
     pub complete: bool,
-    pub channels: Vec<Channel>,
     identities: Vec<Identity>,
 }
 
@@ -25,17 +23,6 @@ struct Identity {
     canonical: String,
     platforms: BTreeMap<String, String>,
     names: Vec<String>,
-}
-
-#[derive(Clone, Serialize)]
-pub(super) struct Configured {
-    pub id: String,
-    pub canonical: String,
-    pub platforms: BTreeMap<String, String>,
-    pub terms: Vec<String>,
-    pub ambiguous: bool,
-    #[serde(skip)]
-    pub group: usize,
 }
 
 pub(crate) fn normalized(value: &str) -> String {
@@ -105,7 +92,6 @@ impl Snapshot {
         let mut complete = rows.len() <= MAX_CHANNELS;
         let mut name_count = 0usize;
         let mut name_bytes = 0usize;
-        let mut channels = Vec::new();
         let mut identities = Vec::new();
         'channels: for row in rows.iter().take(MAX_CHANNELS) {
             let names = row
@@ -148,7 +134,6 @@ impl Snapshot {
                 platforms: platforms(&channel),
                 names,
             });
-            channels.push(channel);
         }
         identities.sort_by(|left, right| {
             left.canonical
@@ -156,12 +141,11 @@ impl Snapshot {
                 .then_with(|| left.platforms.cmp(&right.platforms))
                 .then_with(|| left.names.cmp(&right.names))
         });
-        let digest = super::learning::hash_json(&(1u8, complete, &identities));
+        let digest = crate::notify::assistant_operations::hash_json(&(1u8, complete, &identities));
         Ok(Self {
             revision,
             digest,
             complete,
-            channels,
             identities,
         })
     }
@@ -170,12 +154,6 @@ impl Snapshot {
         store
             .revision("channels.json")
             .is_ok_and(|revision| revision == self.revision)
-    }
-
-    pub(super) fn anchors(&self) -> impl Iterator<Item = &str> {
-        self.identities
-            .iter()
-            .flat_map(|identity| identity.names.iter().map(String::as_str))
     }
 
     fn canonical_identity(&self, topic: &str) -> Option<&Identity> {
@@ -210,62 +188,6 @@ impl Snapshot {
                     .map(|id| format!("canonical:{platform}:{id}"))
             })
     }
-
-    pub(super) fn select(&self, text: &str) -> Vec<Configured> {
-        let text = normalized(text);
-        let mut matching = BTreeMap::<String, Vec<usize>>::new();
-        for (index, identity) in self.identities.iter().enumerate() {
-            for name in &identity.names {
-                if contains_name(&text, name) {
-                    matching.entry(name.clone()).or_default().push(index);
-                }
-            }
-        }
-        let mut groups = Vec::<BTreeSet<usize>>::new();
-        for indices in matching.values() {
-            let mut group = indices.iter().copied().collect::<BTreeSet<_>>();
-            let mut index = 0;
-            while index < groups.len() {
-                if !groups[index].is_disjoint(&group) {
-                    group.extend(groups.remove(index));
-                } else {
-                    index += 1;
-                }
-            }
-            groups.push(group);
-        }
-        let mut selected = Vec::new();
-        for (group_index, group) in groups.into_iter().enumerate() {
-            if selected.len() + group.len() > MAX_SELECTED {
-                continue;
-            }
-            for index in &group {
-                let identity = &self.identities[*index];
-                let terms = matching
-                    .iter()
-                    .filter(|(_, indices)| indices.contains(index))
-                    .map(|(name, _)| name.clone())
-                    .collect::<Vec<_>>();
-                selected.push(Configured {
-                    id: format!("config{}", selected.len()),
-                    canonical: identity.canonical.clone(),
-                    platforms: identity.platforms.clone(),
-                    terms,
-                    ambiguous: !self.complete || group.len() != 1 || identity.platforms.is_empty(),
-                    group: group_index,
-                });
-            }
-        }
-        selected
-    }
-}
-
-pub(crate) fn configured_for_topic(
-    store: &Store,
-    topic: &str,
-) -> Result<serde_json::Value, &'static str> {
-    let snapshot = Snapshot::read(store)?;
-    serde_json::to_value(snapshot.select(topic)).map_err(|_| "identities")
 }
 
 pub(crate) fn contains_name(text: &str, name: &str) -> bool {
@@ -288,10 +210,33 @@ pub(crate) fn contains_name(text: &str, name: &str) -> bool {
     })
 }
 
-pub(super) fn pop_group(configured: &mut Vec<Configured>) -> bool {
-    let Some(group) = configured.last().map(|identity| identity.group) else {
-        return false;
-    };
-    configured.retain(|identity| identity.group != group);
-    true
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    #[test]
+    fn canonical_identity_uses_only_unambiguous_configured_public_names() {
+        let store = crate::notify::test_support::TestStore::new("public-identity");
+        store.1.write("channels.json",json!({"channels":[
+            {"name":"频道甲","aliases":["别名甲","重名"],"platforms":{"twitch":"test_a"},"riot_puuid":"private-metadata"},
+            {"name":"频道乙","aliases":["重名"],"platforms":{"twitch":"test_b"}}
+        ]})).unwrap();
+        let snapshot = Snapshot::read(&store.1).unwrap();
+        assert_eq!(snapshot.canonical_name("别名甲"), Some("频道甲"));
+        assert_eq!(
+            snapshot.canonical_key("频道甲").as_deref(),
+            Some("canonical:twitch:test_a")
+        );
+        assert_eq!(snapshot.canonical_name("重名"), None);
+        assert_eq!(snapshot.canonical_name("private-metadata"), None);
+        assert!(!serde_json::to_string(&snapshot.identities)
+            .unwrap()
+            .contains("private-metadata"));
+        store
+            .1
+            .write("channels.json", json!({"channels":null}))
+            .unwrap();
+        assert!(!snapshot.is_current(&store.1));
+        assert!(Snapshot::read(&store.1).is_err());
+    }
 }

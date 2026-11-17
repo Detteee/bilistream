@@ -22,15 +22,14 @@ pub(crate) mod characters;
 pub(crate) mod comment;
 pub(crate) mod complete;
 pub(crate) mod context;
-pub(crate) mod generation;
 pub(crate) mod decide;
-pub(crate) mod expression;
+pub(crate) mod generation;
 pub(crate) mod identities;
 pub(crate) mod image_generation;
 pub(crate) mod image_state;
 pub(crate) mod knowledge;
+pub(crate) mod learned;
 pub(crate) mod learner;
-pub(crate) mod learning;
 pub(crate) mod live;
 pub(crate) mod meme;
 pub(crate) mod memory;
@@ -91,79 +90,12 @@ pub(crate) struct ReplyPlan {
 }
 
 pub(crate) fn plan_routes(cfg: &LlmConfig, providers: &[LlmProvider]) -> ReplyPlan {
-    if let Some(routes) = &cfg.reply_routes {
-        return ReplyPlan {
-            reply: resolve_routes(cfg, providers, routes),
-            vision: cfg.vision_selected().and_then(|(entry, model)| {
-                exact_route(entry, model, providers)
-            }),
-        };
+    ReplyPlan {
+        reply: resolve_routes(cfg, providers, &cfg.reply_routes),
+        vision: cfg
+            .vision_selected()
+            .and_then(|(entry, model)| exact_route(entry, model, providers)),
     }
-    let selected = cfg.selected();
-    let primary = selected.and_then(|(wanted, _)| {
-        cfg.providers
-            .iter()
-            .position(|entry| std::ptr::eq(entry, wanted))
-    });
-    let resolve = |index: usize, model: &crate::notify::config::LlmModel| {
-        let entry = &cfg.providers[index];
-        let secret = secret_for(entry, providers, index)?;
-        (secret.is_set() && crate::notify::config::llm_base_url_allowed(&secret.base_url))
-            .then(|| Route::new(entry, secret.clone(), model.clone()))
-    };
-    let vision_pick = cfg.vision_selected();
-    // A configured Image View pair keeps its role even if its capability/key
-    // disappears. Only an explicit reply pick may give the same pair both roles.
-    let same_pick = !cfg.model.trim().is_empty()
-        && cfg.model == cfg.vision_model
-        && selected.is_some_and(|(entry, model)| {
-            entry.id == cfg.vision_provider && model.id == cfg.vision_model
-        });
-    let allowed = |entry: &crate::notify::config::Provider,
-                   model: &crate::notify::config::LlmModel| {
-        same_pick
-            || cfg.vision_provider.is_empty()
-            || cfg.vision_model.is_empty()
-            || entry.id != cfg.vision_provider
-            || model.id != cfg.vision_model
-    };
-    let mut reply = Vec::new();
-    for index in primary
-        .into_iter()
-        .chain((0..cfg.providers.len()).filter(|index| Some(*index) != primary))
-    {
-        let entry = &cfg.providers[index];
-        let model = if Some(index) == primary {
-            selected
-                .map(|(_, model)| model)
-                .filter(|model| allowed(entry, model))
-                .or_else(|| entry.models.iter().find(|model| allowed(entry, model)))
-        } else {
-            // A stale exact pick is not a request to silently choose another
-            // model from that same card. Other providers remain ordinary fallback.
-            if !cfg.model_provider.is_empty() && entry.id == cfg.model_provider {
-                continue;
-            }
-            entry
-                .models
-                .iter()
-                .find(|m| m.id == cfg.model && allowed(entry, m))
-                .or_else(|| entry.models.iter().find(|m| allowed(entry, m)))
-        };
-        if let Some(route) = model.and_then(|model| resolve(index, model)) {
-            reply.push(route);
-        }
-        if reply.len() == 2 {
-            break;
-        }
-    }
-    let vision = vision_pick.and_then(|(entry, model)| {
-        cfg.providers
-            .iter()
-            .position(|p| std::ptr::eq(p, entry))
-            .and_then(|index| resolve(index, model))
-    });
-    ReplyPlan { reply, vision }
 }
 
 pub(crate) fn planner_routes(cfg: &LlmConfig, providers: &[LlmProvider]) -> Vec<Route> {
@@ -205,21 +137,15 @@ fn exact_route(
         .then(|| Route::new(entry, secret.clone(), model.clone()))
 }
 
-/// The sealed half of a provider entry: by `id` when both sides have one, by
-/// position otherwise (a record from before ids existed).
+/// The sealed half of a provider entry, matched only by its permanent id.
 pub(crate) fn secret_for<'a>(
     entry: &crate::notify::config::Provider,
     providers: &'a [LlmProvider],
-    index: usize,
 ) -> Option<&'a LlmProvider> {
     let id = entry.id.trim();
-    if id.is_empty() {
-        // A record from before ids existed: position is all there is.
-        return providers.get(index);
-    }
-    // An id with no secret is a provider whose key was deleted — never fall
-    // back to the position, which is how a key would land on the wrong card.
-    providers.iter().find(|provider| provider.id == id)
+    providers
+        .iter()
+        .find(|provider| !id.is_empty() && provider.id == id)
 }
 
 /// Whether the assistant could answer right now. One definition, so the panel
@@ -329,7 +255,15 @@ mod tests {
     fn config(providers: Vec<Provider>, model: &str) -> LlmConfig {
         LlmConfig {
             enabled: true,
-            model: model.to_string(),
+            reply_routes: providers
+                .first()
+                .filter(|_| !model.is_empty())
+                .map(|provider| ModelRoute {
+                    provider_id: provider.id.clone(),
+                    model_id: model.into(),
+                })
+                .into_iter()
+                .collect(),
             providers,
             ..LlmConfig::default()
         }
@@ -350,13 +284,17 @@ mod tests {
 
     #[test]
     fn a_provider_without_a_key_is_skipped_rather_than_half_used() {
-        let cfg = config(
+        let mut cfg = config(
             vec![
                 entry("p1", vec![model("a", false)]),
                 entry("p2", vec![model("b", false)]),
             ],
             "a",
         );
+        cfg.reply_routes.push(ModelRoute {
+            provider_id: "p2".into(),
+            model_id: "b".into(),
+        });
         let providers = vec![secret("p1", ""), secret("p2", "k")];
         assert!(
             !ready(&cfg, &providers[..1]),
@@ -391,7 +329,7 @@ mod tests {
     }
 
     #[test]
-    fn records_without_ids_still_pair_by_position() {
+    fn records_without_ids_cannot_borrow_positional_keys() {
         let cfg = config(
             vec![
                 entry("", vec![model("a", false)]),
@@ -400,7 +338,7 @@ mod tests {
             "b",
         );
         let providers = vec![secret("p1", "k1"), secret("p2", "k2")];
-        assert_eq!(ids(&plan_routes(&cfg, &providers).reply), ["b", "a"]);
+        assert!(plan_routes(&cfg, &providers).reply.is_empty());
     }
 
     #[test]
@@ -432,8 +370,8 @@ mod tests {
     }
 
     #[test]
-    fn only_two_providers_are_planned_even_with_three_configured() {
-        let cfg = config(
+    fn only_explicit_routes_are_planned_even_with_three_configured() {
+        let mut cfg = config(
             vec![
                 entry("p1", vec![model("a", false)]),
                 entry("p2", vec![model("b", false)]),
@@ -441,6 +379,10 @@ mod tests {
             ],
             "a",
         );
+        cfg.reply_routes.push(ModelRoute {
+            provider_id: "p2".into(),
+            model_id: "b".into(),
+        });
         let providers = vec![secret("p1", "k1"), secret("p2", "k2"), secret("p3", "k3")];
         assert_eq!(
             ids(&plan_routes(&cfg, &providers).reply),
@@ -450,9 +392,9 @@ mod tests {
     }
 
     #[test]
-    fn a_stale_model_pick_falls_back_to_the_first_model() {
+    fn a_stale_model_pick_does_not_choose_another_model() {
         let cfg = config(vec![entry("p1", vec![model("a", false)])], "gone");
-        assert_eq!(ids(&plan_routes(&cfg, &[secret("p1", "k")]).reply), ["a"]);
+        assert!(plan_routes(&cfg, &[secret("p1", "k")]).reply.is_empty());
     }
 
     #[test]
@@ -472,7 +414,16 @@ mod tests {
             ],
             "same",
         );
-        cfg.model_provider = "b".into();
+        cfg.reply_routes = vec![
+            ModelRoute {
+                provider_id: "b".into(),
+                model_id: "same".into(),
+            },
+            ModelRoute {
+                provider_id: "a".into(),
+                model_id: "same".into(),
+            },
+        ];
         cfg.vision_provider = "b".into();
         cfg.vision_model = "same".into();
         let keys = [secret("a", "a"), secret("b", "b"), secret("c", "c")];
@@ -485,7 +436,16 @@ mod tests {
             ["b", "a"]
         );
         assert_eq!(plan.vision.unwrap().provider.id, "b");
-        cfg.model_provider = "a".into();
+        cfg.reply_routes = vec![
+            ModelRoute {
+                provider_id: "a".into(),
+                model_id: "same".into(),
+            },
+            ModelRoute {
+                provider_id: "c".into(),
+                model_id: "other".into(),
+            },
+        ];
         assert_eq!(
             plan_routes(&cfg, &keys)
                 .reply
@@ -516,14 +476,17 @@ mod tests {
         let keys = [secret("eyes", "key")];
         assert!(!ready(&cfg, &keys));
         assert!(plan_routes(&cfg, &keys).vision.is_some());
-        cfg.model = "stale-bare-model".into();
+        cfg.reply_routes = vec![ModelRoute {
+            provider_id: "eyes".into(),
+            model_id: "missing".into(),
+        }];
         assert!(
             !ready(&cfg, &keys),
-            "legacy fallback is not an explicit assignment of both roles"
+            "an unavailable reply route cannot borrow the vision role"
         );
         cfg.providers[0].models.push(model("text", false));
-        assert_eq!(ids(&plan_routes(&cfg, &keys).reply), ["text"]);
-        cfg.model = "vision".into();
+        assert!(plan_routes(&cfg, &keys).reply.is_empty());
+        cfg.reply_routes[0].model_id = "vision".into();
         assert_eq!(ids(&plan_routes(&cfg, &keys).reply), ["vision"]);
     }
 
@@ -536,16 +499,24 @@ mod tests {
             ],
             "chosen",
         );
-        cfg.model_provider = "a".into();
-        assert!(cfg.selected().is_none());
+        cfg.reply_routes = vec![
+            ModelRoute {
+                provider_id: "a".into(),
+                model_id: "chosen".into(),
+            },
+            ModelRoute {
+                provider_id: "b".into(),
+                model_id: "chosen".into(),
+            },
+        ];
         let plan = plan_routes(&cfg, &[secret("a", "k"), secret("b", "k")]);
         assert_eq!(plan.reply.len(), 1);
         assert_eq!(
             plan.reply[0].provider.id, "b",
-            "ordinary fallback may answer, but the selection stays a/chosen"
+            "only the explicitly selected fallback may answer"
         );
-        assert_eq!(cfg.model_provider, "a");
-        assert_eq!(cfg.model, "chosen");
+        assert_eq!(cfg.reply_routes[0].provider_id, "a");
+        assert_eq!(cfg.reply_routes[0].model_id, "chosen");
     }
 
     #[test]
@@ -562,22 +533,35 @@ mod tests {
             provider_id: provider.into(),
             model_id: model.into(),
         };
-        cfg.reply_routes = Some(vec![pair("a", "two"), pair("b", "one"), pair("a", "one")]);
+        cfg.reply_routes = vec![pair("a", "two"), pair("b", "one"), pair("a", "one")];
         cfg.planner_routes = vec![pair("b", "one"), pair("a", "two")];
         cfg.vision_provider = "b".into();
         cfg.vision_model = "one".into();
-        let keys = [secret("b", "b-key"), secret("a", "a-key"), secret("unselected", "unused")];
-        let pairs = |routes: Vec<Route>| routes.into_iter()
-            .map(|route| (route.provider.id, route.model.id))
-            .collect::<Vec<_>>();
-        assert_eq!(pairs(plan_routes(&cfg, &keys).reply), vec![
-            ("a".into(), "two".into()), ("b".into(), "one".into()), ("a".into(), "one".into()),
-        ]);
-        assert_eq!(pairs(planner_routes(&cfg, &keys)), vec![
-            ("b".into(), "one".into()), ("a".into(), "two".into()),
-        ]);
+        let keys = [
+            secret("b", "b-key"),
+            secret("a", "a-key"),
+            secret("unselected", "unused"),
+        ];
+        let pairs = |routes: Vec<Route>| {
+            routes
+                .into_iter()
+                .map(|route| (route.provider.id, route.model.id))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            pairs(plan_routes(&cfg, &keys).reply),
+            vec![
+                ("a".into(), "two".into()),
+                ("b".into(), "one".into()),
+                ("a".into(), "one".into()),
+            ]
+        );
+        assert_eq!(
+            pairs(planner_routes(&cfg, &keys)),
+            vec![("b".into(), "one".into()), ("a".into(), "two".into()),]
+        );
         assert_eq!(plan_routes(&cfg, &keys).vision.unwrap().provider.id, "b");
-        cfg.reply_routes = Some(Vec::new());
+        cfg.reply_routes.clear();
         assert!(!ready(&cfg, &keys));
         assert_eq!(planner_routes(&cfg, &keys).len(), 2);
         cfg.planner_routes.clear();
@@ -600,50 +584,14 @@ mod tests {
             "one",
         );
         let selected = vec![pair("gone-key", "one"), pair("a", "one"), pair("", "one")];
-        cfg.reply_routes = Some(selected.clone());
+        cfg.reply_routes = selected.clone();
         let keys = [secret("a", "a-key"), secret("b", "b-key")];
         assert!(plan_routes(&cfg, &keys).reply.is_empty());
-        assert_eq!(cfg.reply_routes.as_ref().unwrap(), &selected);
-        cfg.reply_routes.as_mut().unwrap().push(pair("b", "one"));
+        assert_eq!(cfg.reply_routes, selected);
+        cfg.reply_routes.push(pair("b", "one"));
         let routes = plan_routes(&cfg, &keys).reply;
         assert_eq!(routes.len(), 1);
         assert_eq!(routes[0].provider.id, "b");
-    }
-
-    #[test]
-    fn explicit_conversion_preserves_the_current_two_route_plan() {
-        let mut cfg = config(
-            vec![
-                entry("a", vec![model("one", false)]),
-                entry("b", vec![model("two", false)]),
-                entry("c", vec![model("three", false)]),
-            ],
-            "two",
-        );
-        let keys = [
-            secret("c", "c-key"),
-            secret("a", "a-key"),
-            secret("b", "b-key"),
-        ];
-        let original: Vec<_> = plan_routes(&cfg, &keys)
-            .reply
-            .into_iter()
-            .map(|route| ModelRoute {
-                provider_id: route.provider.id,
-                model_id: route.model.id,
-            })
-            .collect();
-        cfg.reply_routes = Some(original.clone());
-        let explicit: Vec<_> = plan_routes(&cfg, &keys)
-            .reply
-            .into_iter()
-            .map(|route| ModelRoute {
-                provider_id: route.provider.id,
-                model_id: route.model.id,
-            })
-            .collect();
-        assert_eq!(explicit, original);
-        assert_eq!(explicit.len(), 2);
     }
 }
 
@@ -762,7 +710,6 @@ pub(crate) struct Job {
     /// Operator switches, copied so a settings save mid-reply cannot change
     /// what this one reply is allowed to do.
     pub(crate) pins: Vec<String>,
-    pub(crate) episodic: bool,
     pub(crate) sources: knowledge::SourcePlan,
     /// The room as one transcript, already capped by
     /// [`room::RoomLog::transcript`]. Empty in private chat.
@@ -886,7 +833,8 @@ async fn send_sticker(
     let (item, bytes) = tokio::task::spawn_blocking(move || catalog.read(&store, &key))
         .await
         .ok()??;
-    let source_guard = super::stickers::plugin::guard(Arc::clone(&job.store), job.stickers.clone(), item.clone());
+    let source_guard =
+        super::stickers::plugin::guard(Arc::clone(&job.store), job.stickers.clone(), item.clone());
     let original_sender = sender.clone();
     let guarded_sender = sender.clone().with_current(Arc::new(move || {
         original_sender.is_current() && source_guard()
@@ -929,6 +877,7 @@ fn replay(history: Vec<(String, String)>, scope: memory::Scope) -> Vec<(String, 
 /// their own contribution and nothing else. Only the relay call itself is
 /// allowed to end the attempt without a send.
 pub(crate) async fn run(mut job: Job) -> Option<String> {
+    let _activity = crate::notify::assistant_transition::activity::enter(&job.store).ok()?;
     let store = Arc::clone(&job.store);
     let scope = job.lease.scope();
     let behavior = tokio::task::spawn_blocking(move || behavior::snapshot(&store, scope))
@@ -937,9 +886,9 @@ pub(crate) async fn run(mut job: Job) -> Option<String> {
         .ok()?;
     let context_guard = behavior.guard(Arc::clone(&job.store));
     let previous = job.sender.clone();
-    job.sender = job.sender.with_current(Arc::new(move || {
-        previous.is_current() && context_guard()
-    }));
+    job.sender = job
+        .sender
+        .with_current(Arc::new(move || previous.is_current() && context_guard()));
     let job = Arc::new(job);
     // The lease is the proof this reply owns the slot, so it is also where the
     // scope comes from: holding it keeps the slot, dropping it frees the slot.
@@ -959,13 +908,18 @@ pub(crate) async fn run(mut job: Job) -> Option<String> {
     if !job.is_current() {
         return None;
     }
-    let (text, picture_seen, context_guard) = match generated {
+    let (text, picture_seen, context_guard, references) = match generated {
         Ok(generated) => {
             let context = generated.context_guard;
             let evidence = generated.live_guard;
             let guard: live::Guard =
                 Arc::new(move || context() && evidence.as_ref().is_none_or(|guard| guard()));
-            (generated.text, generated.picture_seen, guard)
+            (
+                generated.text,
+                generated.picture_seen,
+                guard,
+                generated.references,
+            )
         }
         Err(generation::Error::Revoked) => return None,
         Err(generation::Error::Model { fail, current }) => {
@@ -988,6 +942,7 @@ pub(crate) async fn run(mut job: Job) -> Option<String> {
         .with_current(Arc::new(move || previous.is_current() && context_guard()));
     // 表情包标记只按名字查本地清单，查不到就当没写过：正文照发。
     let (mut text, sticker) = split_sticker(&text);
+    let generated_text = !text.trim().is_empty();
     let mut sticker_sent: Option<String> = None;
     let (outcome, text) = match sticker.as_deref() {
         Some(name) if matches!(scope, memory::Scope::Group(_)) => {
@@ -1019,6 +974,9 @@ pub(crate) async fn run(mut job: Job) -> Option<String> {
             send(&job, &sender, text, &behavior).await
         }
     };
+    if outcome.sent && (generated_text || sticker_sent.is_some()) {
+        references.delivered(&format!("{scope:?}"));
+    }
     if !job.is_current() {
         return None;
     }
@@ -1288,87 +1246,9 @@ impl Job {
     }
 }
 
-/// E: the episodes that match what is being asked, not just the one sentence
-/// that happens to be the current turn.
-///
-/// The query is the message plus the tail of the room transcript: 「那你还记得
-/// 上次说的吗」 carries no keyword on its own, but the lines right before it do.
-/// A broken sealed record costs the episodes, not the reply.
-fn recall_bound(
-    job: &generation::Request<'_>,
-    asked: &context::Asked,
-    binding: Option<&memory_binding::MemoryBinding>,
-) -> Vec<String> {
-    if !job.episodic {
-        return Vec::new();
-    }
-    let scope = binding
-        .map(|binding| match binding.domain {
-            learning::Domain::QqGroup { local_id, .. } => memory::Scope::Group(local_id),
-            learning::Domain::BiliRoom { room_id } => memory::Scope::Bilibili(room_id),
-        })
-        .unwrap_or_else(|| job.lease.scope());
-    let mut recalled = match scope {
-        memory::Scope::Bilibili(room) => memory::bilibili::recall(
-            job.store,
-            room,
-            &asked.focus(),
-            &asked.window,
-            job.now,
-            job.memory_cfg,
-        ),
-        _ => match memory::load_episodes(job.store) {
-            // The scope goes in, not a pre-filtered slice: making the boundary a
-            // parameter of `recall` is what stops a future caller from injecting
-            // another group's history by forgetting to filter.
-            Ok(episodes) => memory::Memory::recall_with(
-                &episodes,
-                scope,
-                &asked.focus(),
-                &asked.window,
-                job.now,
-                job.memory_cfg,
-            ),
-            Err(_) => {
-                tracing::debug!("LLM 助手：情景记忆读取失败，本轮不带记忆");
-                Vec::new()
-            }
-        },
-    };
-    if let Some(binding) = binding {
-        let learned = memory::learning::recall(
-            job.store,
-            &binding.domain,
-            &asked.focus(),
-            &asked.window,
-            job.now,
-            job.memory_cfg,
-        );
-        for text in learned {
-            if !recalled.contains(&text) {
-                recalled.insert(0, text);
-            }
-        }
-    }
-    recalled.truncate(4);
-    recalled
-}
-
-/// P: the operator's card, or the shipped one when they have not written one.
-/// Read per reply from the store cache, so a panel save lands on the next turn.
-/// The card as the compose path reads it, for callers outside `run`.
-pub(crate) fn persona(store: &Store) -> String {
-    card(store)
-}
-
-fn card(store: &Store) -> String {
-    match crate::notify::store::default_card(store) {
-        Ok(card) => card,
-        Err(_) => {
-            tracing::debug!("LLM 助手：人格卡读取失败，本轮用内置卡");
-            String::new()
-        }
-    }
+/// The selected saved text. Missing or malformed identity refuses use.
+pub(crate) fn persona(store: &Store) -> std::io::Result<String> {
+    crate::notify::persona::default_card(store)
 }
 
 /// One turn as a relay sees it. Text plus at most one attachment, because the

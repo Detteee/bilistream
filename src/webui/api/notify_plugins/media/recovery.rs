@@ -3,7 +3,7 @@ use super::*;
 pub(in super::super) async fn cancel(
     permit: ResourcePermit,
     auth: Mutation,
-    operation: learning::OperationKey,
+    operation: operations::OperationKey,
     expected_revision: u64,
     plugin_id: String,
 ) -> Response {
@@ -14,7 +14,7 @@ pub(in super::super) async fn cancel(
             Err(problem) => return super::super::super::notify_stickers::error_reply(problem),
         };
         if item.as_ref().and_then(|item| item.plugin_owner.as_ref()).is_some_and(|owner| plugin_id != owner.identity.plugin_id) {
-            return learning_error(learning::Error::Invalid("plugin_import_owner"));
+            return domain_error(Error::Invalid("plugin_import_owner"));
         }
         match stickers::plugin::cancel_staged(&store, &operation, expected_revision, &|| auth.current()) {
             Ok(()) => reply(StatusCode::OK, Some(json!({"outcome":"cancelled","operation":operation,"gallery_revision":stickers::library(&store).ok().map(|library| library.revision)})), "已取消本节点未提交的素材暂存"),
@@ -26,31 +26,31 @@ pub(in super::super) async fn cancel(
 pub(in super::super) async fn recover(
     permit: ResourcePermit,
     auth: Mutation,
-    operation: learning::OperationKey,
+    operation: operations::OperationKey,
     expected_revision: u64,
     plugin_id: String,
 ) -> Response {
     let store = auth.store();
-    let receipt = match learning::operation_receipt(&store, &operation) {
+    let receipt = match operations::operation_receipt(&store, &operation) {
         Ok(receipt) => receipt,
-        Err(problem) => return learning_error(problem),
+        Err(problem) => return domain_error(problem),
     };
     let import = match &receipt.result {
-        learning::OperationResult::PluginChanged {
+        operations::OperationResult::PluginChanged {
             import: Some(import),
             ..
         } if receipt.operation_kind == "plugin_write" => (**import).clone(),
-        _ => return learning_error(learning::Error::Invalid("plugin_import_receipt")),
+        _ => return domain_error(Error::Invalid("plugin_import_receipt")),
     };
     if plugin_id != import.identity.plugin_id {
-        return learning_error(learning::Error::Invalid("plugin_import_owner"));
+        return domain_error(Error::Invalid("plugin_import_owner"));
     }
     let selected = match artwork(&store, &import.identity.artwork_id).and_then(|art| {
         check_source(&store, &art)?;
         Ok(art)
     }) {
         Ok(value) => value,
-        Err(problem) => return learning_error(problem),
+        Err(problem) => return domain_error(problem),
     };
     if selected.content_digest != import.identity.content_digest
         || selected.source_id != import.identity.source_id
@@ -58,21 +58,21 @@ pub(in super::super) async fn recover(
         || selected.plugin_id.as_deref() != Some(import.identity.plugin_id.as_str())
         || !selected.enabled
     {
-        return learning_error(learning::Error::Revoked);
+        return domain_error(Error::Revoked);
     }
     let plugin = match installed(&store, &import.identity.plugin_id, true) {
         Ok(plugin) => plugin,
-        Err(problem) => return learning_error(problem),
+        Err(problem) => return domain_error(problem),
     };
     let library = match stickers::library(&store) {
         Ok(library) => library,
         Err(problem) => return super::super::super::notify_stickers::error_reply(problem),
     };
     if library.revision != expected_revision {
-        return learning_error(learning::Error::Conflict(library.revision));
+        return domain_error(Error::Conflict(library.revision));
     }
     if !auth.current() {
-        return learning_error(learning::Error::Revoked);
+        return domain_error(Error::Revoked);
     }
     let bytes = match download(&selected.original_url, stickers::MAX_FILE_BYTES as usize).await {
         Ok(bytes) => bytes,

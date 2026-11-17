@@ -1349,21 +1349,7 @@ where
     Ok(result)
 }
 
-#[cfg(test)]
-pub(crate) async fn replace_channels_for_test(
-    store: Arc<Store>,
-    channels: ChannelsData,
-) -> Result<(), String> {
-    mutate_stored_document(
-        store,
-        "channels.json".into(),
-        move |held: &mut ChannelsData| {
-            *held = channels;
-            Ok(())
-        },
-    )
-    .await
-}
+
 
 fn managed_document_committed() {
     let _publication = CONFIG_PUBLICATION_LOCK

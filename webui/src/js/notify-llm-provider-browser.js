@@ -1,6 +1,6 @@
 import {
   LLM_PRESETS, PROTOCOL_LABELS, modelPair, modelPairValue, modelRoleOptions,
-  modelTokensInput, normalizeProvider, providerLabel, modelGroupRoutes,
+  modelTokensInput, normalizeProvider, providerLabel,
 } from './notify-llm-view.js';
 import { sharedBinding } from './notify-shared.js';
 
@@ -14,9 +14,7 @@ export function providerHost(value) {
 export function providerSummary(provider, roles = {}) {
   const current = normalizeProvider(provider);
   const used = [];
-  if (current.id && (roles.replyRoutes == null ? modelPair(roles.reply).providerId === current.id
-    : roles.replyRoutes.some(route => route.provider_id === current.id))) used.push('回话');
-  if (current.id && roles.plannerRoutes?.some(route => route.provider_id === current.id)) used.push('生图规划');
+  if (current.id && roles.replyRoutes?.some(route => route.provider_id === current.id)) used.push('回话');
   if (current.id && modelPair(roles.vision).providerId === current.id) used.push('Image View');
   return {
     host: providerHost(current.base_url),
@@ -49,7 +47,7 @@ export function rolePickerRows(providers, selected, vision = false, query = '') 
       name: option.value ? model?.name || pair.modelId || option.label : option.label,
       details: available
         ? `${model.id} · ${model.vision ? '支持图像' : '文字'} · ${model.context_window ? `${modelTokensInput(model.context_window)} 配置窗口` : '窗口未知'}${provider.set ? '' : ' · 未配置密钥'}`
-        : option.value ? option.label : vision ? '不使用独立 Image View 模型' : '沿用现有回话回退顺序',
+        : option.value ? option.label : vision ? '不使用独立 Image View 模型' : '关闭回话线路',
       stale: Boolean(option.value && !available),
       selected: option.value === selected,
     };
@@ -121,7 +119,7 @@ export function bindProviderBrowser({ doc, getView, getRoles, canChoose, onPrese
       list.setAttribute('role', 'listbox');
       list.setAttribute('aria-label', title.textContent);
       let group = null;
-      const existing = routeMode ? modelGroupRoutes(getView()?.providers, getRoles(), state.role)
+      const existing = routeMode ? getRoles().replyRoutes
         .map(route => modelPairValue(route.provider_id, route.model_id)) : [];
       const rows = rolePickerRows(getView()?.providers, selected, vision, search?.value)
         .filter(row => !routeMode || row.value && (!existing.includes(row.value) || row.value === selected));
@@ -161,7 +159,7 @@ export function bindProviderBrowser({ doc, getView, getRoles, canChoose, onPrese
     state.trigger = trigger;
     state.intent = mode === 'routes' ? {
       replace,
-      routes: JSON.stringify(modelGroupRoutes(getView()?.providers, getRoles(), role)),
+      routes: JSON.stringify(getRoles().replyRoutes),
       binding: sharedBinding(getView()),
     } : null;
     if (search) search.value = '';

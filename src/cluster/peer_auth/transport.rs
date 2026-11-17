@@ -13,14 +13,7 @@ use std::time::Duration;
 
 pub const HELLO_ROUTE: &str = "/api/cluster/v1/hello";
 pub const PAIRING_ROUTE: &str = "/api/cluster/v1/pairing/reserve";
-/// The openid pull asks for the shared follow list. Heartbeats also advertise
-/// `watch_sync`, but a restart pull often leaves before that round trip.
-/// Older peers do not send this header, so they are not given the field.
-pub const NOTIFY_WATCH_SYNC_HEADER: &str = "x-bilistream-watch-sync";
-/// Same idea for the group roster and group follow list. A separate header so
-/// a pre-group build (which sends the watch header) is never handed fields it
-/// refuses.
-pub const NOTIFY_GROUP_WATCH_SYNC_HEADER: &str = "x-bilistream-group-watch-sync";
+/// Current complete-copy reader capability, also sent before the first heartbeat.
 pub const NOTIFY_BOT_PROFILE_SYNC_HEADER: &str = "x-bilistream-bot-profile-sync";
 pub const NOTIFY_OPENID_PATH: &str = "/api/cluster/v1/notify/openid";
 /// Addendum F: a member forwards a credential / follow-list save to the
@@ -247,14 +240,11 @@ impl PeerClient {
                 )
                 .header(header::AUTHORIZATION, signed.authorization.clone())
                 .header(header::CONTENT_TYPE, "application/json");
-            if route.method == "GET" && route.path == NOTIFY_OPENID_PATH {
-                request = request
-                    .header(NOTIFY_WATCH_SYNC_HEADER, "1")
-                    .header(NOTIFY_GROUP_WATCH_SYNC_HEADER, "1")
-                    .header(
-                        NOTIFY_BOT_PROFILE_SYNC_HEADER,
-                        crate::notify::bot_profile::SUPPORTED_SCHEMA.to_string(),
-                    );
+            if matches!(route.path, NOTIFY_OPENID_PATH | NOTIFY_CREDENTIALS_PATH) {
+                request = request.header(
+                    NOTIFY_BOT_PROFILE_SYNC_HEADER,
+                    crate::notify::bot_profile::SUPPORTED_SCHEMA.to_string(),
+                );
             }
             let response = request
                 .body(body.clone())

@@ -11,7 +11,6 @@ fn write(mut action: Value) -> Value {
 fn reads_accept_only_their_own_fields_and_require_current_identifiers() {
     for body in [
         json!({"action":"overview"}),
-        json!({"action":"initialize_preview"}),
         json!({"action":"detail","plugin_id":"image-generation"}),
         json!({"action":"selected","plugin_id":"","character_id":"","offset":0,"limit":25}),
         json!({"action":"work","plugin_id":"characters","source_id":"source","work_id":"work","catalogue_stamp":"a".repeat(64)}),
@@ -39,6 +38,7 @@ fn reads_accept_only_their_own_fields_and_require_current_identifiers() {
         json!({"action":"registry"}),
         json!({"action":"plugin","plugin_id":"image-generation"}),
         json!({"action":"preview"}),
+        json!({"action":"initialize_preview"}),
     ] {
         assert!(
             serde_json::from_value::<Read>(body.clone()).is_err(),
@@ -50,7 +50,6 @@ fn reads_accept_only_their_own_fields_and_require_current_identifiers() {
 #[test]
 fn writes_keep_deployed_action_names_without_accepting_internal_commands() {
     for body in [
-        json!({"action":"activate","expected_config_revision":1}),
         json!({"action":"toggle","plugin_id":"characters","enabled":true}),
         json!({"action":"image_settings","plugin_id":"image-generation","settings":{}}),
         json!({"action":"reset_image_settings"}),
@@ -77,6 +76,7 @@ fn writes_keep_deployed_action_names_without_accepting_internal_commands() {
         );
     }
     for action in [
+        "activate",
         "initialize",
         "adopt_characters",
         "save_artwork",

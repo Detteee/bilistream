@@ -7,7 +7,7 @@ import {
 } from '../src/js/notify-watch.js';
 import { configToForm, formToPatch, mergeDraft, notifyRefusal, saveBody } from '../src/js/notify-state.js';
 
-const configured = { kind: 'configured', name: '星のチャンネル' };
+const configured = { kind: 'configured', name: 'テストチャンネル' };
 const settings = {
   configured_channels: [{ name: configured.name, platforms: ['youtube', 'twitch', 'niconico'] }],
   config: { watch: { enabled: false, channels: [] } },

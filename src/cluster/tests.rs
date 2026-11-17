@@ -676,11 +676,11 @@ fn push_applies_the_warning_hold_exemption_and_drops_gone_identities() {
     let mut payload = monitored_config_from_config(&config("source", 0));
     payload.channels_json = Some(serde_json::json!({
         "channels": [
-            { "name": "星海频道", "aliases": [], "platforms": { "youtube": "UC1" } }
+            { "name": "示例甲频道", "aliases": [], "platforms": { "youtube": "UC1" } }
         ]
     }));
     payload.warning_hold_exempt = vec![
-        ExemptChannel::new("YT", "UC1", "星海频道").unwrap(),
+        ExemptChannel::new("YT", "UC1", "示例甲频道").unwrap(),
         ExemptChannel::new("TW", "gone-id", "已移除").unwrap(),
     ];
     payload.warning_hold_exempt_reasons = vec![

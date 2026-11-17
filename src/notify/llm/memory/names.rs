@@ -159,12 +159,19 @@ impl MemberNames {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn display_for_audience(
     store: &crate::storage::Store,
-    audience: &crate::notify::llm::learning::Audience,
+    audience: &crate::notify::scope::Audience,
 ) -> Option<String> {
-    use crate::notify::llm::{learning::{Audience, Domain, Origin}, memory_binding};
-    let Audience::Member { domain, origin, key } = audience else {
+    use crate::notify::llm::memory_binding;
+    use crate::notify::scope::{Audience, Domain, Origin};
+    let Audience::Member {
+        domain,
+        origin,
+        key,
+    } = audience
+    else {
         return None;
     };
     let scope = match domain {
@@ -174,21 +181,29 @@ pub(crate) fn display_for_audience(
     let expected = memory_binding::origin_for_scope(store, scope).ok();
     let found = match domain {
         Domain::QqGroup { local_id, binding } => {
-            let domain_origin = Origin::QqGroup { local_id: *local_id, binding: binding.clone() };
+            let domain_origin = Origin::QqGroup {
+                local_id: *local_id,
+                binding: binding.clone(),
+            };
             if expected.as_ref() != Some(&domain_origin) {
                 None
             } else {
                 super::load_members(store).ok().and_then(|members| {
-                    members.into_iter().find(|member| {
-                        member.local_id == *local_id
-                            && member.key == *key
-                            && member.origin.as_ref() == Some(origin)
-                    }).map(|member| display_for_origin(&member.names, &member.label, key, origin))
+                    members
+                        .into_iter()
+                        .find(|member| {
+                            member.local_id == *local_id
+                                && member.key == *key
+                                && member.origin.as_ref() == Some(origin)
+                        })
+                        .map(|member| display_for_origin(&member.names, &member.label, key, origin))
                 })
             }
         }
         Domain::BiliRoom { room_id } if expected.as_ref() == Some(origin) => {
-            super::bilibili::member_display(store, *room_id, key).ok().flatten()
+            super::bilibili::member_display(store, *room_id, key)
+                .ok()
+                .flatten()
         }
         Domain::BiliRoom { .. } => None,
     };
@@ -199,11 +214,15 @@ pub(super) fn display_for_origin(
     names: &MemberNames,
     learned: &str,
     key: &str,
-    origin: &crate::notify::llm::learning::Origin,
+    origin: &crate::notify::scope::Origin,
 ) -> String {
-    names.preferred.as_ref()
+    names
+        .preferred
+        .as_ref()
         .map(|name| name.value.clone())
-        .or_else(|| (!learned.trim().is_empty() && !anonymous_label(learned)).then(|| learned.to_owned()))
+        .or_else(|| {
+            (!learned.trim().is_empty() && !anonymous_label(learned)).then(|| learned.to_owned())
+        })
         .or_else(|| names.observed.as_ref().map(|name| name.value.clone()))
         .unwrap_or_else(|| anonymous(key, origin))
 }
@@ -211,13 +230,15 @@ pub(super) fn display_for_origin(
 fn anonymous_label(label: &str) -> bool {
     ["成员#", "观众#", "群友#"].iter().any(|prefix| {
         label.strip_prefix(prefix).is_some_and(|suffix| {
-            !suffix.is_empty() && suffix.len() <= 16 && suffix.bytes().all(|byte| byte.is_ascii_hexdigit())
+            !suffix.is_empty()
+                && suffix.len() <= 16
+                && suffix.bytes().all(|byte| byte.is_ascii_hexdigit())
         })
     })
 }
 
-fn anonymous(key: &str, origin: &crate::notify::llm::learning::Origin) -> String {
-    let role = if matches!(origin, crate::notify::llm::learning::Origin::BiliRoom { .. }) {
+fn anonymous(key: &str, origin: &crate::notify::scope::Origin) -> String {
+    let role = if matches!(origin, crate::notify::scope::Origin::BiliRoom { .. }) {
         "观众"
     } else {
         "成员"
@@ -257,97 +278,239 @@ mod tests {
 
     #[test]
     fn member_display_resolves_exact_bilibili_origin_and_keeps_preferred_name() {
-        use crate::notify::llm::{learning::{Audience, Domain, Origin}, memory_binding};
+        use crate::notify::llm::memory_binding;
+        use crate::notify::scope::{Audience, Domain, Origin};
         let temporary = TestStore::new("display-bili-exact-origin");
         bilibili::observe_member(
-            &temporary.1, 42, "synthetic-private-id",
+            &temporary.1,
+            42,
+            "synthetic-private-id",
             ObservedName::new("实际观众名", NameSource::Bilibili, 10).unwrap(),
-            "holder", Arc::new(|| true),
-        ).unwrap();
+            "holder",
+            Arc::new(|| true),
+        )
+        .unwrap();
         let projected = bilibili::view(&temporary.1, 42).unwrap();
         let key = projected["members"][0]["key"].as_str().unwrap().to_owned();
         let origin = memory_binding::origin_for_scope(&temporary.1, Scope::Bilibili(42)).unwrap();
         assert_eq!(projected["members"][0]["origin"], json!(&origin));
-        let audience = Audience::Member { domain: Domain::BiliRoom { room_id:42 }, origin: origin.clone(), key: key.clone() };
-        assert_eq!(display_for_audience(&temporary.1, &audience).as_deref(), Some("实际观众名"));
+        let audience = Audience::Member {
+            domain: Domain::BiliRoom { room_id: 42 },
+            origin: origin.clone(),
+            key: key.clone(),
+        };
+        assert_eq!(
+            display_for_audience(&temporary.1, &audience).as_deref(),
+            Some("实际观众名")
+        );
         let before = serde_json::to_value(temporary.1.read(bilibili::RECORD).unwrap()).unwrap();
         for wrong in [
-            Audience::Member { domain: Domain::BiliRoom { room_id:43 }, origin: origin.clone(), key:key.clone() },
-            Audience::Member { domain: Domain::BiliRoom { room_id:42 }, origin: Origin::BiliRoom { room_id:42, binding:"old-binding".into() }, key:key.clone() },
-            Audience::Member { domain: Domain::BiliRoom { room_id:42 }, origin: origin.clone(), key:"other-key".into() },
+            Audience::Member {
+                domain: Domain::BiliRoom { room_id: 43 },
+                origin: origin.clone(),
+                key: key.clone(),
+            },
+            Audience::Member {
+                domain: Domain::BiliRoom { room_id: 42 },
+                origin: Origin::BiliRoom {
+                    room_id: 42,
+                    binding: "old-binding".into(),
+                },
+                key: key.clone(),
+            },
+            Audience::Member {
+                domain: Domain::BiliRoom { room_id: 42 },
+                origin: origin.clone(),
+                key: "other-key".into(),
+            },
         ] {
             let label = display_for_audience(&temporary.1, &wrong).unwrap();
             assert!(label.starts_with("观众#"));
             assert_ne!(label, "实际观众名");
         }
-        assert_eq!(serde_json::to_value(temporary.1.read(bilibili::RECORD).unwrap()).unwrap(), before);
-        bilibili::set_member_name(&temporary.1, 42, &key, 1, "人工称呼", "holder", Arc::new(|| true)).unwrap();
-        assert_eq!(display_for_audience(&temporary.1, &audience).as_deref(), Some("人工称呼"));
-        let names = MemberNames { observed: Some(ObservedName::new("平台名", NameSource::Bilibili, 10).unwrap()), ..Default::default() };
-        assert_eq!(display_for_origin(&names, "成员#abc", &key, &origin), "平台名");
-        assert_eq!(display_for_origin(&names, "群友#0c8", &key, &origin), "平台名");
-        assert_eq!(display_for_origin(&names, "成员#真正昵称", &key, &origin), "成员#真正昵称");
-        assert_eq!(display_for_origin(&names, "真实旧称呼", &key, &origin), "真实旧称呼");
+        assert_eq!(
+            serde_json::to_value(temporary.1.read(bilibili::RECORD).unwrap()).unwrap(),
+            before
+        );
+        bilibili::set_member_name(
+            &temporary.1,
+            42,
+            &key,
+            1,
+            "人工称呼",
+            "holder",
+            Arc::new(|| true),
+        )
+        .unwrap();
+        assert_eq!(
+            display_for_audience(&temporary.1, &audience).as_deref(),
+            Some("人工称呼")
+        );
+        let names = MemberNames {
+            observed: Some(ObservedName::new("平台名", NameSource::Bilibili, 10).unwrap()),
+            ..Default::default()
+        };
+        assert_eq!(
+            display_for_origin(&names, "成员#abc", &key, &origin),
+            "平台名"
+        );
+        assert_eq!(
+            display_for_origin(&names, "群友#0c8", &key, &origin),
+            "平台名"
+        );
+        assert_eq!(
+            display_for_origin(&names, "成员#真正昵称", &key, &origin),
+            "成员#真正昵称"
+        );
+        assert_eq!(
+            display_for_origin(&names, "真实旧称呼", &key, &origin),
+            "真实旧称呼"
+        );
     }
 
     #[test]
     fn member_display_keeps_linked_bilibili_names_separate_from_qq_binding() {
-        use crate::notify::llm::{learning::{Audience, Domain, Origin}, memory_binding};
+        use crate::notify::llm::memory_binding;
+        use crate::notify::scope::{Audience, Domain, Origin};
         let temporary = TestStore::new("display-linked-origin");
         let mut config = crate::notify::config::NotifyConfig::default();
         config.qq.app_id = "123456789".into();
         crate::notify::store::save_config(&temporary.1, &config, None).unwrap();
         crate::notify::groups::discovered(&temporary.1, "private-group-id", 1, "writer").unwrap();
         let qq = memory_binding::origin_for_scope(&temporary.1, Scope::Group(1)).unwrap();
-        let Origin::QqGroup { binding, .. } = &qq else { panic!("group"); };
-        let domain = Domain::QqGroup { local_id:1, binding:binding.clone() };
+        let Origin::QqGroup { binding, .. } = &qq else {
+            panic!("group");
+        };
+        let domain = Domain::QqGroup {
+            local_id: 1,
+            binding: binding.clone(),
+        };
         let origin = memory_binding::origin_for_scope(&temporary.1, Scope::Bilibili(42)).unwrap();
-        observe_member_from(&temporary.1, 1, Scope::Bilibili(42), "synthetic-private-id", ObservedName::new("关联观众名", NameSource::Bilibili, 10).unwrap(), Arc::new(|| true)).unwrap();
-        observe_member_from(&temporary.1, 1, Scope::Group(1), "synthetic-private-id", observed("群友名", 11), Arc::new(|| true)).unwrap();
+        observe_member_from(
+            &temporary.1,
+            1,
+            Scope::Bilibili(42),
+            "synthetic-private-id",
+            ObservedName::new("关联观众名", NameSource::Bilibili, 10).unwrap(),
+            Arc::new(|| true),
+        )
+        .unwrap();
+        observe_member_from(
+            &temporary.1,
+            1,
+            Scope::Group(1),
+            "synthetic-private-id",
+            observed("群友名", 11),
+            Arc::new(|| true),
+        )
+        .unwrap();
         let rows = load_members(&temporary.1).unwrap();
-        let bili = rows.iter().find(|member| member.origin.as_ref() == Some(&origin)).unwrap();
-        let audience = Audience::Member { domain:domain.clone(), origin:origin.clone(), key:bili.key.clone() };
-        assert_eq!(display_for_audience(&temporary.1, &audience).as_deref(), Some("关联观众名"));
-        let wrong_origin = Audience::Member { domain, origin:qq, key:bili.key.clone() };
-        assert!(display_for_audience(&temporary.1, &wrong_origin).unwrap().starts_with("成员#"));
-        let wrong_binding = Audience::Member { domain:Domain::QqGroup { local_id:1, binding:"old-binding".into() }, origin, key:bili.key.clone() };
-        assert!(display_for_audience(&temporary.1, &wrong_binding).unwrap().starts_with("观众#"));
+        let bili = rows
+            .iter()
+            .find(|member| member.origin.as_ref() == Some(&origin))
+            .unwrap();
+        let audience = Audience::Member {
+            domain: domain.clone(),
+            origin: origin.clone(),
+            key: bili.key.clone(),
+        };
+        assert_eq!(
+            display_for_audience(&temporary.1, &audience).as_deref(),
+            Some("关联观众名")
+        );
+        let wrong_origin = Audience::Member {
+            domain,
+            origin: qq,
+            key: bili.key.clone(),
+        };
+        assert!(display_for_audience(&temporary.1, &wrong_origin)
+            .unwrap()
+            .starts_with("成员#"));
+        let wrong_binding = Audience::Member {
+            domain: Domain::QqGroup {
+                local_id: 1,
+                binding: "old-binding".into(),
+            },
+            origin,
+            key: bili.key.clone(),
+        };
+        assert!(display_for_audience(&temporary.1, &wrong_binding)
+            .unwrap()
+            .starts_with("观众#"));
         assert_eq!(display_for_audience(&temporary.1, &Audience::Global), None);
     }
 
     #[test]
     fn unbound_legacy_name_does_not_acquire_the_current_qq_origin() {
-        use crate::notify::llm::{learning::{Audience, Domain, Origin}, memory_binding};
+        use crate::notify::llm::memory_binding;
+        use crate::notify::scope::{Audience, Domain, Origin};
         let temporary = TestStore::new("display-unproven-legacy-origin");
         let mut config = crate::notify::config::NotifyConfig::default();
         config.qq.app_id = "123456789".into();
         crate::notify::store::save_config(&temporary.1, &config, None).unwrap();
-        crate::notify::groups::discovered(&temporary.1, "synthetic-current-group", 1, "writer").unwrap();
-        observe_member_from(&temporary.1, 1, Scope::Group(1), "synthetic-person", observed("当前明确来源名", 10), Arc::new(|| true)).unwrap();
+        crate::notify::groups::discovered(&temporary.1, "synthetic-current-group", 1, "writer")
+            .unwrap();
+        observe_member_from(
+            &temporary.1,
+            1,
+            Scope::Group(1),
+            "synthetic-person",
+            observed("当前明确来源名", 10),
+            Arc::new(|| true),
+        )
+        .unwrap();
         let row = load_members(&temporary.1).unwrap().remove(0);
         let origin = memory_binding::origin_for_scope(&temporary.1, Scope::Group(1)).unwrap();
-        let Origin::QqGroup { binding, .. } = &origin else { panic!("group"); };
-        let audience = Audience::Member { domain:Domain::QqGroup { local_id:1, binding:binding.clone() }, origin:origin.clone(), key:row.key.clone() };
-        assert_eq!(display_for_audience(&temporary.1, &audience).as_deref(), Some("当前明确来源名"));
-        for legacy in [None, Some(Origin::QqGroup { local_id:1, binding:"0".repeat(64) })] {
+        let Origin::QqGroup { binding, .. } = &origin else {
+            panic!("group");
+        };
+        let audience = Audience::Member {
+            domain: Domain::QqGroup {
+                local_id: 1,
+                binding: binding.clone(),
+            },
+            origin: origin.clone(),
+            key: row.key.clone(),
+        };
+        assert_eq!(
+            display_for_audience(&temporary.1, &audience).as_deref(),
+            Some("当前明确来源名")
+        );
+        for legacy in [
+            None,
+            Some(Origin::QqGroup {
+                local_id: 1,
+                binding: "0".repeat(64),
+            }),
+        ] {
             let mut record = temporary.1.read(MEMORY_RECORD).unwrap().unwrap().value;
             record["members"][0]["origin"] = json!(legacy);
             temporary.1.write(MEMORY_RECORD, record.clone()).unwrap();
-            assert!(display_for_audience(&temporary.1, &audience).unwrap().starts_with("成员#"));
-            assert_eq!(temporary.1.read(MEMORY_RECORD).unwrap().unwrap().value, record);
+            assert!(display_for_audience(&temporary.1, &audience)
+                .unwrap()
+                .starts_with("成员#"));
+            assert_eq!(
+                temporary.1.read(MEMORY_RECORD).unwrap().unwrap().value,
+                record
+            );
         }
     }
 
     #[test]
-    fn observed_rename_migrates_without_losing_identity_facts_or_learned_label() {
+    fn observed_rename_preserves_identity_salt_and_retained_label() {
         let store = TestStore::new("member-name-migration");
         let salt = "ab".repeat(32);
         let key = member_key(&salt, Scope::Group(7), "real-outer-author").unwrap();
-        let legacy = json!({"revision":4,"updated_at":12,"salt":salt,"episodes":[],
-            "members":[{"local_id":7,"key":key,"label":"旧学习别名","facts":"喜欢茶","at":10}]});
-        store.1.write(MEMORY_RECORD, legacy.clone()).unwrap();
-        assert_eq!(load_members(&store.1).unwrap()[0].facts, "喜欢茶");
-        assert_eq!(store.1.read(MEMORY_RECORD).unwrap().unwrap().value, legacy);
+        let mut original = empty_copy();
+        original["revision"] = json!(4);
+        original["updated_at"] = json!(12);
+        original["salt"] = json!(salt);
+        original["members"] = json!([{"local_id":7,"key":key,"label":"保留称呼","at":10,"names":MemberNames::default(),"origin":null}]);
+        store.1.write(MEMORY_RECORD, original.clone()).unwrap();
+        assert_eq!(
+            store.1.read(MEMORY_RECORD).unwrap().unwrap().value,
+            original
+        );
         assert!(observe_member(
             &store.1,
             7,
@@ -375,17 +538,16 @@ mod tests {
         let rows = load_members(&store.1).unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].key, key);
-        assert_eq!(rows[0].facts, "喜欢茶");
-        assert_eq!(rows[0].label, "旧学习别名");
+        assert_eq!(rows[0].label, "保留称呼");
         assert_eq!(rows[0].at, 10);
         assert_eq!(rows[0].names.observed.as_ref().unwrap().value, "新昵称");
         assert_eq!(rows[0].names.aliases[0].value, "当前昵称");
         let persisted = store.1.read(MEMORY_RECORD).unwrap().unwrap().value;
-        assert_eq!(persisted["schema"], 3);
+        assert_eq!(persisted["schema"], 4);
         assert_eq!(persisted["salt"], salt);
         assert!(!persisted.to_string().contains("real-outer-author"));
         validate_copy(&persisted).unwrap();
-        assert!(validate_copy(&legacy).is_err());
+        assert_eq!(persisted["members"][0].get("facts"), None);
     }
 
     #[test]
@@ -404,9 +566,7 @@ mod tests {
         let rows = load_members(&store.1).unwrap();
         assert_eq!(rows.len(), 2);
         assert_ne!(rows[0].key, rows[1].key);
-        assert!(rows
-            .iter()
-            .all(|row| row.facts.is_empty() && row.display_name() == "相同昵称"));
+        assert!(rows.iter().all(|row| row.display_name() == "相同昵称"));
         assert!(profile(&store.1, Scope::Group(7), "author-one")
             .unwrap()
             .contains("相同昵称"));
@@ -430,7 +590,26 @@ mod tests {
                 .display_name(),
             "相同昵称"
         );
-        delete_member(&store.1, 7, &key).unwrap();
+        let snapshot = panel_snapshot(&store.1).unwrap();
+        let origin = snapshot
+            .members
+            .iter()
+            .find(|row| row.key == key)
+            .unwrap()
+            .origin
+            .clone();
+        delete_member_checked(
+            &store.1,
+            7,
+            &key,
+            Some((snapshot.revision, snapshot.generation)),
+            MemberSelection {
+                domain: None,
+                origin,
+            },
+            Arc::new(|| true),
+        )
+        .unwrap();
         assert!(set_member_name(&store.1, 7, &key, version, "不能复活").is_err());
         let anonymous = Member {
             key: "opaque-a".into(),
@@ -494,19 +673,25 @@ mod tests {
     }
 
     #[test]
-    fn name_metadata_total_stops_new_observations_without_deleting_facts() {
+    fn name_metadata_total_stops_new_observations_without_deleting_manual_names() {
         let store = TestStore::new("member-total-name-budget");
-        save_member(
+        observe_member(
             &store.1,
             1,
             "important",
-            "人工前的别名",
-            "必须保留的事实",
-            1,
+            observed("保留称呼", 1),
+            Arc::new(|| true),
         )
         .unwrap();
         let original = load_members(&store.1).unwrap().remove(0);
-        set_member_name(&store.1, 1, &original.key, 0, "手动名字").unwrap();
+        set_member_name(
+            &store.1,
+            1,
+            &original.key,
+            original.names.revision,
+            "手动名字",
+        )
+        .unwrap();
         let mut rejected = false;
         for index in 0..180 {
             let accepted = observe_member(
@@ -527,7 +712,7 @@ mod tests {
         let rows = load_members(&store.1).unwrap();
         assert!(rows.iter().map(|row| row.names.bytes()).sum::<usize>() <= MAX_BYTES);
         let held = rows.iter().find(|row| row.key == original.key).unwrap();
-        assert_eq!(held.facts, original.facts);
+        assert_eq!(held.key, original.key);
         assert_eq!(held.display_name(), "手动名字");
     }
 }

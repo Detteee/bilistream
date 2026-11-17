@@ -2,10 +2,10 @@
 
 use super::*;
 use crate::cluster::{ClusterHealth, ClusterNodeSnapshot, ClusterState, ClusterStatus};
-use crate::notify::{bot_control, bot_profile, openid_sync};
 use crate::notify::test_support::{fast_policy, MemCluster};
+use crate::notify::{bot_control, bot_profile, openid_sync};
 
-const PERSONA: &str = "合成接管人格：称自己为小灯，说话简洁温和";
+const PERSONA: &str = "合成接管人格：称自己为测试助手，说话简洁温和";
 
 fn config_for(local: &str) -> crate::config::Config {
     let mut cfg = crate::test_support::config(local, 0);
@@ -99,32 +99,13 @@ fn synchronized_backup_keeps_model_persona_and_controls_while_old_nodes_cannot_s
         let (mut cfg, revision) = store::load_config(&sa).unwrap();
         cfg.qq.keep_online = true;
         store::save_config(&sa, &cfg, revision).unwrap();
-        store::save_personas(
-            &sa,
-            &store::Personas {
-                default_id: Some("takeover".into()),
-                cards: vec![store::PersonaCard {
-                    id: "takeover".into(),
-                    name: "接管测试人格".into(),
-                    content: PERSONA.into(),
-                    updated_at: 0,
-                }],
-            },
-            None,
-            "a",
-            now_secs(),
-        )
-        .unwrap();
+        crate::notify::test_support::select_persona(&sa, "接管测试人格", PERSONA);
         let network = MemCluster::new(&[("a", sa.clone()), ("b", sb.clone()), ("c", sc.clone())]);
-        network.legacy.lock().unwrap().insert("c".into());
-        assert_eq!(
-            openid_sync::push_all(&sa, &network.link("a"), fast_policy(1))
-                .await
-                .unwrap()
-                .acked
-                .len(),
-            2
-        );
+        network.unsupported.lock().unwrap().insert("c".into());
+        let pushed = openid_sync::push_all(&sa, &network.link("a"), fast_policy(1))
+            .await.unwrap();
+        assert_eq!(pushed.acked, ["b"]);
+        assert_eq!(pushed.failed, ["c"]);
         assert_eq!(
             store::load_config(&sa).unwrap().0.llm,
             store::load_config(&sb).unwrap().0.llm
@@ -150,10 +131,10 @@ fn synchronized_backup_keeps_model_persona_and_controls_while_old_nodes_cannot_s
         ];
         for (peer, store) in peers.iter().zip([&sa, &sb]) {
             assert_eq!(
-                bot_profile::published_schema(store).unwrap(),
+                bot_profile::load(store).unwrap().unwrap().schema,
                 bot_profile::SCHEMA
             );
-            assert!(peer.notify_bot_profile.as_ref().unwrap().schema.is_none());
+            assert_eq!(peer.notify_bot_profile.as_ref().unwrap().schema, Some(bot_profile::SCHEMA));
             assert_eq!(
                 peer.notify_bot_profile_sync_version,
                 heartbeat.notify_bot_profile_sync_version,
@@ -372,10 +353,10 @@ fn synchronized_backup_keeps_model_persona_and_controls_while_old_nodes_cannot_s
     });
 }
 
-/// Drive the real writer publication/permit/seed chain. The command receiver
-/// models a live supervisor channel; Shared is populated only by Worker::publish.
+/// Existing canonical records without profile metadata require the explicit
+/// transition. Ordinary writer resolution must not seed them on another owner.
 #[test]
-fn a_legacy_pinned_installation_bootstraps_and_keeps_its_repair_writer() {
+fn a_pinned_installation_without_canonical_metadata_cannot_bootstrap_through_runtime() {
     // Existing Worker tests also publish Shared without the cluster guard.
     // Reexecute this exact test alone before touching process-wide state.
     const FIXTURE_ENV: &str = "BILISTREAM_NOTIFY_BOOTSTRAP_FIXTURE";
@@ -383,7 +364,7 @@ fn a_legacy_pinned_installation_bootstraps_and_keeps_its_repair_writer() {
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
-                "notify::worker::tests::llm::bot_failover::a_legacy_pinned_installation_bootstraps_and_keeps_its_repair_writer",
+                "notify::worker::tests::llm::bot_failover::a_pinned_installation_without_canonical_metadata_cannot_bootstrap_through_runtime",
                 "--nocapture",
             ])
             .env(FIXTURE_ENV, "1")
@@ -504,7 +485,7 @@ fn a_legacy_pinned_installation_bootstraps_and_keeps_its_repair_writer() {
                         local_node_id: peer.into(),
                         active_owner: Some("ca".into()),
                         lease_until: None,
-                        config_version: "legacy-rollout".into(),
+                        config_version: "transition-required".into(),
                         auto_failover: true,
                         public_status: Default::default(),
                         nodes: nodes.clone(),
@@ -526,46 +507,28 @@ fn a_legacy_pinned_installation_bootstraps_and_keeps_its_repair_writer() {
             assert!(digest.quorum && digest.owner_agreed != Some(false));
             worker.apply_digest(&digest, false, now);
             worker.publish(now, &digest);
-            assert!(worker
-                .writer
-                .as_ref()
-                .is_some_and(|writer| writer.is_local && writer.node_id == "ny"));
+            assert!(worker.writer.is_none());
             assert!(
                 !worker.gateway_owner
                     && !worker.bot_resolution.send
                     && !worker.bot_resolution.assistant
             );
-            crate::notify::check_writer("迁移测试").unwrap();
+            assert!(crate::notify::check_writer("迁移测试").is_err());
 
             // Same cache interval used by the production supervisor; heartbeat
             // time stays fresh while the domain refresh is explicitly due.
             worker.bot_profile_checked.2 = 0;
             worker.refresh_profile(now).await;
-            let meta = bot_profile::load(&target)
-                .unwrap()
-                .expect("selected writer seeded metadata");
-            assert_eq!(meta.schema, bot_profile::SCHEMA);
-            assert_eq!(meta.stamp.writer, "ny");
-            assert!(worker.bot_profile.profile_current && worker.bot_profile.text_data_current);
+            assert!(bot_profile::load(&target).unwrap().is_none());
+            assert!(!worker.bot_profile.profile_current && !worker.bot_profile.text_data_current);
             worker.apply_digest(&worker.digest(now), false, now);
             worker.publish(now, &worker.digest(now));
-            crate::notify::check_writer("修复设置").unwrap();
-            if enabled {
-                assert!(
-                    worker.gateway_owner
-                        && worker.bot_resolution.send
-                        && worker.bot_resolution.assistant
-                );
-            } else {
-                assert!(
-                    !worker.gateway_owner
-                        && !worker.bot_resolution.send
-                        && !worker.bot_resolution.assistant
-                );
-            }
-            let (mut saved, expected) = store::load_config(&target).unwrap();
-            saved.enabled = true;
-            store::save_config(&target, &saved, expected).unwrap();
+            assert!(crate::notify::check_writer("修复设置").is_err());
+            assert!(
+                !worker.gateway_owner
+                    && !worker.bot_resolution.send
+                    && !worker.bot_resolution.assistant
+            );
             assert_eq!(
                 target.read(store::SECRETS_RECORD).unwrap().unwrap().value,
                 original_secret
@@ -574,7 +537,10 @@ fn a_legacy_pinned_installation_bootstraps_and_keeps_its_repair_writer() {
                 store::load_openid(&target).unwrap().openid,
                 original_binding.openid
             );
-            assert_eq!(store::load_config(&target).unwrap().0.llm.model, "m-1");
+            assert_eq!(
+                store::load_config(&target).unwrap().0.llm.reply_routes[0].model_id,
+                "m-1"
+            );
         }
     });
 }

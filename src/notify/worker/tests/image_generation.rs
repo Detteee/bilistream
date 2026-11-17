@@ -1,12 +1,8 @@
 use super::*;
 #[path = "image_generation/plugin_tests.rs"]
 mod plugin_tests;
+use crate::notify::{bot_control, config::ModelRoute, stickers};
 use base64::Engine;
-use crate::notify::{
-    bot_control,
-    config::{ImageGeneration, ModelRoute},
-    stickers,
-};
 
 type ImageRequests = Arc<Mutex<Vec<(String, Vec<u8>)>>>;
 type ImageState = (Arc<AtomicUsize>, ImageRequests);
@@ -48,23 +44,19 @@ impl Images {
         let task = tokio::spawn(async move {
             let _ = axum::serve(listener, app).await;
         });
-        Self { base, calls, requests, task }
+        Self {
+            base,
+            calls,
+            requests,
+            task,
+        }
     }
 }
 
-fn enable_images(store: &Store, planner: &Relay, images: &Images) {
+fn enable_images(store: &Arc<Store>, planner: &Relay, images: &Images) {
+    use crate::notify::{assistant_operations as operations, assistant_plugins as plugins};
     let (mut cfg, revision) = store::load_config(store).unwrap();
     cfg.llm.auto = false;
-    cfg.llm.planner_routes = vec![ModelRoute {
-        provider_id: "p1".into(),
-        model_id: "m-1".into(),
-    }];
-    cfg.llm.image_generation = ImageGeneration {
-        enabled: true,
-        provider_id: "image-relay".into(),
-        model_id: "image-fixture".into(),
-        per_group_hourly: 2,
-    };
     let mut image_catalogue = catalog();
     image_catalogue.id = "image-relay".into();
     cfg.llm.providers.push(image_catalogue);
@@ -80,6 +72,47 @@ fn enable_images(store: &Store, planner: &Relay, images: &Images) {
         None,
     )
     .unwrap();
+    let epoch = operations::epoch_in(&crate::notify::llm::knowledge::open(store).unwrap()).unwrap();
+    for (id, revision, command) in [
+        (
+            "image_fixture_settings",
+            1,
+            plugins::Command::ImageSettings {
+                settings: plugins::ImageSettings {
+                    planner_routes: vec![ModelRoute {
+                        provider_id: "p1".into(),
+                        model_id: "m-1".into(),
+                    }],
+                    provider_id: "image-relay".into(),
+                    model_id: "image-fixture".into(),
+                    per_group_hourly: 2,
+                },
+            },
+        ),
+        (
+            "image_fixture_enable",
+            2,
+            plugins::Command::Toggle {
+                plugin_id: plugins::IMAGE_PLUGIN.into(),
+                enabled: true,
+                impact_hash: None,
+            },
+        ),
+    ] {
+        plugins::execute_guarded(
+            store,
+            &plugins::WriteRequest {
+                operation: operations::OperationKey {
+                    epoch,
+                    id: id.into(),
+                },
+                expected_revision: revision,
+                command,
+            },
+            &|| true,
+        )
+        .unwrap();
+    }
     stickers::set_rules(
         store,
         stickers::Rules {
@@ -286,12 +319,16 @@ fn planner_and_image_requests_share_operation_and_captured_memory_binding() {
     assert_eq!(planner.scene, Scene::QqGroup);
     assert_eq!(image.scene, planner.scene);
     assert_eq!(image.scope_ref, planner.scope_ref);
-    let domain = Some(crate::notify::llm::learning::hash_json(&binding.domain));
+    let domain = Some(crate::notify::assistant_operations::hash_json(
+        &binding.domain,
+    ));
     assert_eq!(planner.memory_domain_ref, domain);
     assert_eq!(image.memory_domain_ref, domain);
     assert_eq!(planner.binding_generation, Some(binding.link_generation));
     assert_eq!(image.binding_generation, planner.binding_generation);
-    assert!(attempts.iter().all(|attempt| attempt.outcome == Outcome::Success));
+    assert!(attempts
+        .iter()
+        .all(|attempt| attempt.outcome == Outcome::Success));
 }
 
 #[tokio::test]

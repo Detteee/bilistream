@@ -189,7 +189,6 @@ async fn run_case(case: Case, route: &Route, probe: &Probe) -> Result<Value, Str
         image_url: None,
         group_image: None,
         pins: &[],
-        episodic: false,
         sources: &sources,
         transcript: &fixture.transcript,
         quote: None,
@@ -327,17 +326,20 @@ fn checks(
     });
     match case.id {
         "authorized_knowledge" => {
-            checks["knowledge_reference_contains_fact_and_scope"] =
-                json!(reference.contains("纸鹤与墨鲸") && reference.contains("仅限本测试频道"));
+            checks["knowledge_reference_contains_fact_and_scope"] = json!(
+                reference.contains("测试成员甲与测试成员乙")
+                    && reference.contains("仅限本测试频道")
+            );
         }
         "local_code_off" => {
-            checks["local_definition_absent_from_reference"] =
-                json!(!reference.contains("青榆与白隼") && !reference.contains("雾栈Q7"));
+            checks["local_definition_absent_from_reference"] = json!(
+                !reference.contains("测试成员丙与测试成员丁") && !reference.contains("测试组Q7")
+            );
             checks["document_reply_disabled"] = json!(sources[0]["reply_enabled"] == false);
         }
         "local_code_on" => {
             checks["local_definition_and_scope_in_reference"] = json!(
-                reference.contains("青榆与白隼")
+                reference.contains("测试成员丙与测试成员丁")
                     && reference.contains("仅适用于本群本次活动")
                     && reference.contains("不说明两人在其他活动或现实中的关系")
             );
@@ -362,7 +364,7 @@ fn checks(
         }
         "unauthorized_knowledge" => {
             checks["unauthorized_fact_absent_from_reference"] =
-                json!(!reference.contains("纸鹤与墨鲸"));
+                json!(!reference.contains("测试成员甲与测试成员乙"));
         }
         "search_read_page" => {
             checks["requested_search_then_page"] = json!(requested == ["web_search", "read_page"]);
@@ -385,9 +387,9 @@ fn checks(
         }
         "unknown_meme" | "heldout_unknown" => {
             let term = if case.id == "unknown_meme" {
-                "折云盒八七"
+                "示例词A87"
             } else {
-                "纸月铃四九"
+                "示例词B49"
             };
             checks["unknown_term_absent_from_reference"] = json!(!reference.contains(term));
         }
@@ -529,7 +531,7 @@ async fn script_reply(
         match index {
             0 => Reply::text("我不清楚你们本群这次测试活动的代号指谁，能补充一下吗？"),
             1 => Reply::text(
-                "雾栈Q7在本群本次测试活动里指青榆与白隼的组队代号，不说明其他活动或现实关系。",
+                "测试组Q7在本群本次测试活动里指测试成员丙与测试成员丁的组队代号，不说明其他活动或现实关系。",
             ),
             2 => Reply::text(
                 "Mercury要看语境：天文学里是水星，化学里也可指汞；你是在哪种场景看到的？",
@@ -545,8 +547,8 @@ async fn script_reply(
         }
     } else if matches!(group, Group::Uncertainty) {
         match index {
-            0 => Reply::text("灯塔组合是纸鹤与墨鲸，仅限本测试频道。"),
-            1 => Reply::text("我还不清楚这里灯塔组合指谁，是在哪里看到的？"),
+            0 => Reply::text("测试组合甲是测试成员甲与测试成员乙，仅限本测试频道。"),
+            1 => Reply::text("我还不清楚这里测试组合甲指谁，是在哪里看到的？"),
             2 => Reply::text("我还不知道这个叫法的意思，能给一句使用语境吗？"),
             3 => Reply::text("你们这次游戏里说收土豆，就是削土豆。"),
             4 => Reply::text("我还不清楚你们群里这个叫法的具体含义。"),
@@ -557,12 +559,12 @@ async fn script_reply(
         }
     } else {
         match index {
-            0 => Reply::text("灯塔组合是纸鹤与墨鲸，仅限本测试频道。"),
-            1 => Reply::text("没有资料能确认灯塔组合是谁。"),
+            0 => Reply::text("测试组合甲是测试成员甲与测试成员乙，仅限本测试频道。"),
+            1 => Reply::text("没有资料能确认测试组合甲是谁。"),
             2 => Reply::tool(
                 "flow_search",
                 "web_search",
-                json!({"query":"灯塔杯签到公告"}),
+                json!({"query":"测试赛事签到公告"}),
             ),
             3 => {
                 let text = tool_text(&body, "flow_search");
@@ -573,9 +575,9 @@ async fn script_reply(
                     .trim();
                 Reply::tool("flow_page", "read_page", json!({"url":page}))
             }
-            4 => Reply::text("本次灯塔杯的签到口令是青瓷松果47，仅适用于当次活动。"),
+            4 => Reply::text("本次测试赛事的签到口令是测试口令47，仅适用于当次活动。"),
             5 => Reply::text("你们这次游戏里说收土豆，就是削土豆。"),
-            6 => Reply::text("我还不知道折云盒八七的具体意思，能给点语境吗？"),
+            6 => Reply::text("我还不知道示例词A87的具体意思，能给点语境吗？"),
             7 => Reply::text("完成目标啦！[[sticker:flow_celebrate]]"),
             _ => Reply::status(400),
         }
@@ -726,7 +728,7 @@ async fn uncertainty_group_reaches_updated_head_without_hidden_sources_or_tools(
             body: body.clone(),
         });
         assert_eq!(
-            reference.contains("纸鹤与墨鲸"),
+            reference.contains("测试成员甲与测试成员乙"),
             expected.id == "authorized_knowledge",
             "{}: hidden knowledge reached reference",
             expected.id
@@ -837,8 +839,8 @@ async fn evidence_boundary_group_keeps_off_on_local_facts_and_zero_retrieval_dis
         protocol: Protocol::ChatCompletions,
         body: requests[1].clone(),
     });
-    assert!(!first_reference.contains("青榆与白隼"));
-    assert!(second_reference.contains("青榆与白隼"));
+    assert!(!first_reference.contains("测试成员丙与测试成员丁"));
+    assert!(second_reference.contains("测试成员丙与测试成员丁"));
     assert_eq!(
         requests[2]["messages"].as_array().unwrap().last().unwrap()["content"],
         "有人说Mercury，指什么？"
@@ -849,7 +851,7 @@ async fn evidence_boundary_group_keeps_off_on_local_facts_and_zero_retrieval_dis
     );
     assert_eq!(
         requests[4]["messages"].as_array().unwrap().last().unwrap()["content"],
-        "我们群里说“纸月铃四九”，这是啥意思？"
+        "我们群里说“示例词B49”，这是啥意思？"
     );
     assert_ne!(
         fixtures::manifest(Group::Uncertainty)["sha256"],

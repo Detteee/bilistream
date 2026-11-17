@@ -3,7 +3,7 @@ pub(crate) mod design_prompt;
 #[cfg(test)]
 mod tests;
 
-use super::{characters, complete, generation, learning, live};
+use super::{characters, complete, generation, live};
 use crate::notify::{config::ImageGeneration, qq::gateway, stickers, store::LlmProvider};
 use crate::storage::Store;
 use serde::{Deserialize, Serialize};
@@ -413,6 +413,8 @@ async fn load_reference(
 }
 
 pub(crate) async fn run(input: Run<'_>, current: live::Guard) -> Result<ResultImage, Error> {
+    let _activity = crate::notify::assistant_transition::activity::enter(input.request.store)
+        .map_err(|_| Error::Revoked)?;
     let Run {
         mut request,
         configuration,
@@ -505,17 +507,19 @@ pub(crate) async fn run(input: Run<'_>, current: live::Guard) -> Result<ResultIm
                 reference
             })
             .collect();
-        Ok::<_, learning::Error>((snapshot, inventory, designs))
+        Ok::<_, crate::notify::assistant_error::Error>((snapshot, inventory, designs))
     })
     .await
     .map_err(|_| Error::Revoked)?
     .map_err(|error| match error {
-        learning::Error::Invalid("ambiguous_character_design") => Error::DesignAmbiguous,
-        learning::Error::NotFound => Error::ReferenceUnavailable,
-        learning::Error::Revoked => Error::Revoked,
+        crate::notify::assistant_error::Error::Invalid("ambiguous_character_design") => {
+            Error::DesignAmbiguous
+        }
+        crate::notify::assistant_error::Error::NotFound => Error::ReferenceUnavailable,
+        crate::notify::assistant_error::Error::Revoked => Error::Revoked,
         _ => Error::InvalidPlan,
     })?;
-    let character_guard = snapshot.used_guard(Arc::clone(request.store));
+    let character_guard = snapshot.guard(Arc::clone(request.store));
     let design_guard = designs.guard(Arc::clone(request.store));
     let guard: live::Guard = Arc::new(move || current() && character_guard() && design_guard());
     if !guard() {

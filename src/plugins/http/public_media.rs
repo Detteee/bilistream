@@ -24,7 +24,7 @@ pub(crate) fn public_media_client() -> io::Result<reqwest::Client> {
     Ok(client)
 }
 
-struct PublicDns;
+pub(crate) struct PublicDns;
 
 impl Resolve for PublicDns {
     fn resolve(&self, name: Name) -> Resolving {

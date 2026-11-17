@@ -8,7 +8,7 @@ export function sharedFixtureView(data, metadata = SHARED_METADATA) {
 
 const ROUTES = {
   settings: ['GET', '/api/notify'],
-  administrators: ['GET', '/api/notify/llm/learning/administrators'],
+  administrators: ['GET', '/api/notify/llm/administrators'],
   config: ['PUT', '/api/notify'],
   providers: ['PUT', '/api/notify/llm/providers'],
   search: ['PUT', '/api/notify/llm/search'],
@@ -18,8 +18,8 @@ const ROUTES = {
   meme_create: ['POST', '/api/notify/llm/meme'],
   meme_bulk: ['POST', '/api/notify/llm/meme/bulk'],
   pack_import: ['POST', '/api/notify/llm/packs/import'],
-  administrator_save: ['PUT', '/api/notify/llm/learning/administrators'],
-  administrator_delete: ['DELETE', '/api/notify/llm/learning/administrators'],
+  administrator_save: ['PUT', '/api/notify/llm/administrators'],
+  administrator_delete: ['DELETE', '/api/notify/llm/administrators'],
 };
 
 export function installSharedFixture(panel, metadata = SHARED_METADATA) {

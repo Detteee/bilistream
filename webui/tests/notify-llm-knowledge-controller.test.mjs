@@ -56,7 +56,7 @@ async function harness(run, options = {}) {
     const call = { path: String(path), method: request.method || 'GET', body: JSON.parse(request.body || '{}') };
     if(call.path.startsWith('/api/notify/shared/')){
       const wire=call.body;call.wire={path:call.path,method:call.method,...wire};
-      const routes={knowledge_document:['GET',`/api/notify/llm/knowledge/documents/${wire.payload.id}`],knowledge_list:['GET','/api/notify/llm/knowledge'],
+      const routes={knowledge_preview:['POST','/api/notify/llm/preview'],knowledge_document:['GET',`/api/notify/llm/knowledge/documents/${wire.payload.id}`],knowledge_list:['GET','/api/notify/llm/knowledge'],
         knowledge_create:['POST','/api/notify/llm/knowledge/documents'],knowledge_save:['PUT',`/api/notify/llm/knowledge/documents/${wire.payload.id}`],pack_import:['POST','/api/notify/llm/packs/import']};
       assert.ok(routes[wire.operation],`unexpected shared operation ${wire.operation}`);
       [call.method,call.path]=routes[wire.operation];call.body=wire.operation==='knowledge_save'?wire.payload.body:wire.payload;
@@ -65,7 +65,7 @@ async function harness(run, options = {}) {
     const override = await options.respond?.(call, documentData);
     if (override) return override;
     if (call.method === 'GET') return reply(200, { document: documentData, body: documentData.body });
-    if (call.path.endsWith('/preview')) return reply(200, { sections: [] });
+    if (call.path.endsWith('/preview')) return reply(200, {selected:[],omitted:[],query_limited:false});
     documentData = { ...documentData, ...call.body, title: call.body.title || call.body.filename, revision: documentData.revision + 1,
       scope: { all_assistant_groups: true } };
     return reply(200, { document: documentData });
@@ -108,9 +108,9 @@ test('remote knowledge allows open, download, filtering, preview and close while
 
 test('missing source removal edits only the source draft and survives the settings payload without deleting content', async () => {
   await harness(async ({ els, state, view, manager, calls, dirtyMarks, render }) => {
-    view.knowledgeSources={existing:{reply:'off',caption:false},'pack:pack':{reply:'always',caption:true},
-      removed:{reply:'off',caption:false},'pack:missing':{reply:'search',caption:true}};
-    state.knowledgeSourceDraft={...view.knowledgeSources,existing:{reply:'always',caption:false}};
+    view.knowledgeSources={existing:{reply:'off',caption:false},'pack:pack':{reply:'priority_excerpt',caption:true},
+      removed:{reply:'off',caption:false},'pack:missing':{reply:'on_demand',caption:true}};
+    state.knowledgeSourceDraft={...view.knowledgeSources,existing:{reply:'priority_excerpt',caption:false}};
     state.knowledgePreview=[{label:'先前预览',items:1,lines:['旧内容']}];
     await manager.handlers.openKnowledgeFile('existing');
     change(els.knowledgeEditorBody,'保留编辑中的正文');
@@ -131,28 +131,28 @@ test('missing source removal edits only the source draft and survives the settin
     assert.equal(state.knowledgePreview,null);
     assert.ok(Object.hasOwn(view.knowledgeSources,'removed'));
     assert.ok(!els.knowledgeList.children.some(item=>item.dataset.sourceKey==='removed'));
-    const remaining={existing:{reply:'always',caption:false},'pack:pack':{reply:'always',caption:true},'pack:missing':{reply:'search',caption:true}};
+    const remaining={existing:{reply:'priority_excerpt',caption:false},'pack:pack':{reply:'priority_excerpt',caption:true},'pack:missing':{reply:'on_demand',caption:true}};
     assert.deepEqual(manager.rules(),remaining);
     assert.deepEqual(llmPatch({knowledgeSources:manager.rules()}).knowledge_sources,remaining);
     manager.updated();render();
     assert.ok(!els.knowledgeList.children.some(item=>item.dataset.sourceKey==='removed'));
     await els.knowledgeList.children.find(item=>item.dataset.sourceKey==='pack:missing').children.at(-1).children[0].click();
     assert.equal(Object.hasOwn(manager.rules(),'pack:missing'),false);
-    assert.deepEqual(manager.rules()['pack:pack'],{reply:'always',caption:true});
+    assert.deepEqual(manager.rules()['pack:pack'],{reply:'priority_excerpt',caption:true});
     assert.equal(calls.length,1);
   });
 });
 
 test('source changes retain keyboard focus and removing a missing source focuses the next usable row', async () => {
   await harness(async ({ els, view, render, calls }) => {
-    view.knowledgeSources={existing:{reply:'search',caption:false},missing:{reply:'off',caption:false}};
+    view.knowledgeSources={existing:{reply:'on_demand',caption:false},missing:{reply:'off',caption:false}};
     render();
     const select=els.knowledgeList.children.find(row=>row.dataset.sourceKey==='existing').children[1].children[1];
-    select.focus();select.value='always';select.dispatch('change');
+    select.focus();select.value='priority_excerpt';select.dispatch('change');
     const focused=document.activeElement;
     assert.notEqual(focused,select);
     assert.equal(focused.dataset.sourceKey,'existing');
-    assert.equal(focused.value,'always');
+    assert.equal(focused.value,'priority_excerpt');
     assert.match(focused['aria-label'],/回话用法.*原文档/);
     const caption=els.knowledgeList.children.find(row=>row.dataset.sourceKey==='existing').children[2].children[0];
     caption.focus();caption.checked=true;caption.dispatch('change');
@@ -166,31 +166,16 @@ test('source changes retain keyboard focus and removing a missing source focuses
   });
 });
 
-test('knowledge preview retains its request scope through late response, input edits and failed refresh', async () => {
-  let resolvePreview;
-  let previews=0;
-  await harness(async ({ els, state, calls }) => {
-    els.knowledgePreviewGroup.value='1';
-    els.knowledgePreviewText.value='原先的问题';
-    const pending=els.knowledgePreviewRun.click();
-    await new Promise(resolve=>setImmediate(resolve));
-    els.knowledgePreviewText.value='后来的问题';els.knowledgePreviewText.dispatch('input');
-    resolvePreview(reply(200,{sections:[{label:'知识',items:1,chars:4,lines:['旧查询结果']}],model_called:false}));
-    await pending;
-    assert.deepEqual(calls[0].body,{text:'原先的问题',local_id:1});
-    assert.equal(state.knowledgePreviewRequest.label,'群一');
-    assert.match(els.knowledgePreviewResult.textContent,/群一.*原先的问题/);
-    assert.match(els.knowledgePreviewResult.textContent,/输入已修改/);
-    assert.match(els.knowledgePreviewResult.textContent,/4 字符/);
-    els.knowledgePreviewGroup.value='2';els.knowledgePreviewGroup.dispatch('change');
-    assert.doesNotMatch(els.knowledgePreviewResult.textContent,/预览请求：群二/);
-    await els.knowledgePreviewRun.click();
-    assert.match(els.knowledgePreviewResult.textContent,/重新读取失败.*上次成功预览/);
-    assert.match(els.knowledgePreviewResult.textContent,/旧查询结果/);
-    assert.equal(state.knowledgePreviewRequest.localId,1);
-    assert.equal(calls.length,2);
-  },{respond:call=>call.path.endsWith('/preview') ? ++previews===1
-    ? new Promise(resolve=>{resolvePreview=resolve;}) : reply(503,{},'暂时不能预览') : null});
+test('knowledge preview discards late changed-input responses and retains a valid prior preview on failure',async()=>{
+  let resolvePreview;let previews=0;
+  const data={selected:[{source_key:'existing',revision:4,attribution:'原文档',text:'完整参考内容'}],omitted:[{source_key:'large',reason:'oversize'}],query_limited:true};
+  await harness(async({els,state,calls})=>{
+    els.knowledgePreviewGroup.value='1';els.knowledgePreviewText.value='原先的问题';const pending=els.knowledgePreviewRun.click();await new Promise(resolve=>setImmediate(resolve));
+    els.knowledgePreviewText.value='后来的问题';els.knowledgePreviewText.dispatch('input');resolvePreview(reply(200,data));await pending;
+    assert.equal(state.knowledgePreview,null);assert.deepEqual(calls[0].body,{text:'原先的问题',local_id:1,caption:false});assert.deepEqual(calls[0].wire.binding,binding);
+    await els.knowledgePreviewRun.click();assert.match(els.knowledgePreviewResult.textContent,/完整参考内容/);assert.match(els.knowledgePreviewResult.textContent,/超过容量/);assert.match(els.knowledgePreviewResult.textContent,/覆盖有限/);
+    await els.knowledgePreviewRun.click();assert.match(els.knowledgePreviewResult.textContent,/上次成功预览/);assert.equal(state.knowledgePreviewRequest.text,'后来的问题');
+  },{respond:call=>call.path.endsWith('/preview')?++previews===1?new Promise(resolve=>{resolvePreview=resolve;}):previews===2?reply(200,data):reply(503,{},'暂时不能预览'):null});
 });
 
 test('missing source removal controls and direct handler obey writer, busy and pending publication guards', async () => {
@@ -222,8 +207,8 @@ test('missing source removal controls and direct handler obey writer, busy and p
 
 test('a missing-source button cannot remove settings for content that reappeared after rendering', async () => {
   await harness(async ({ els, state, view, manager, calls, dirtyMarks, render }) => {
-    view.knowledgeSources={existing:{reply:'off',caption:false},'pack:pack':{reply:'always',caption:true},
-      waiting:{reply:'always',caption:false},'pack:waiting':{reply:'off',caption:false}};
+    view.knowledgeSources={existing:{reply:'off',caption:false},'pack:pack':{reply:'priority_excerpt',caption:true},
+      waiting:{reply:'priority_excerpt',caption:false},'pack:waiting':{reply:'off',caption:false}};
     render();
     const buttons=['waiting','pack:waiting'].map(key=>els.knowledgeList.children.find(item=>item.dataset.sourceKey===key).children.at(-1).children[0]);
     view.knowledge.push({id:'waiting',title:'稍后同步的文档',kind:'document'});
@@ -453,5 +438,13 @@ test('unresolved creation does not block a different upload but requires acknowl
     assert.ok(state.knowledgeUnresolvedCreation);
     assert.deepEqual(manager.prepareNewCreation(draft),binding);
     assert.equal(state.knowledgeUnresolvedCreation,null);assert.equal(state.knowledgePreviousOutcome.committed,true);
+  });
+});
+
+test('a vanished preview scope stays selected and is rejected before any unscoped request',async()=>{
+  await harness(async({els,view,render,calls})=>{
+    els.knowledgePreviewGroup.value='2';els.knowledgePreviewText.value='待预览问题';view.assistantGroups=view.assistantGroups.filter(row=>row.local_id!==2);render();
+    assert.equal(els.knowledgePreviewGroup.value,'2');assert.match(els.knowledgePreviewGroup.textContent,/原群 2 当前不可用/);
+    await els.knowledgePreviewRun.click();assert.equal(calls.length,0);assert.match(els.knowledgePreviewError.textContent,/原群范围已不可用/);
   });
 });

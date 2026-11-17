@@ -236,38 +236,6 @@ fn ticket(room_id: u64) -> io::Result<Ticket> {
     })
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct RelayIdentity {
-    boot_id: String,
-    session: FfmpegSession,
-    room_id: u64,
-    stop_generation: u64,
-    pub source: BroadcastSource,
-}
-
-pub(crate) fn relay_identity(room_id: u64) -> Option<RelayIdentity> {
-    let registry = active_process(room_id).ok()?;
-    let process = registry.as_ref()?;
-    let progress = super::LAST_PUSH_PROGRESS_TIME.load(Ordering::Relaxed);
-    if super::unix_time_secs().checked_sub(progress)? > super::STARTUP_NO_STATS_TIMEOUT_SECS as u32
-        || ![
-            super::f32_from_atomic_bits(&super::FFMPEG_BITRATE_KBPS),
-            super::f32_from_atomic_bits(&super::FFMPEG_SPEED),
-        ]
-        .iter()
-        .any(|value| value.is_some_and(|value| value > 0.0))
-    {
-        return None;
-    }
-    Some(RelayIdentity {
-        boot_id: crate::runtime::restart::status().boot_id,
-        session: process.session,
-        room_id,
-        stop_generation: super::stop_restart_generation(),
-        source: process.log.identity.source.clone(),
-    })
-}
-
 /// Nonwaiting local check; busy media ownership conservatively rejects a frame.
 pub(crate) fn is_current(cursor: &FrameCursor) -> bool {
     if paused()
@@ -294,10 +262,6 @@ pub(crate) fn is_current(cursor: &FrameCursor) -> bool {
         && process.cache_dir.is_some()
         && !process.tasks.0.is_empty()
         && super::FFMPEG_PUSH_ACTIVE.load(Ordering::Relaxed)
-}
-
-pub(crate) fn relay_identity_current(identity: &RelayIdentity) -> bool {
-    relay_identity(identity.room_id).is_some_and(|current| current == *identity)
 }
 
 fn ticket_current(ticket: &Ticket) -> bool {

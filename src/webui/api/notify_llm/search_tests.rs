@@ -1,4 +1,5 @@
 use super::*;
+use super::search::run_search_probe;
 use crate::notify::test_support::TestStore;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -158,8 +159,7 @@ async fn aggregate_single_source_probe_never_calls_the_other_ready_row() {
         ],
     }))
     .unwrap();
-    let response =
-        run_search_probe(settings.clone(), &BTreeMap::new(), Some("bare probe")).await;
+    let response = run_search_probe(settings.clone(), &BTreeMap::new(), Some("bare probe")).await;
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(
         (
@@ -181,4 +181,135 @@ async fn aggregate_single_source_probe_never_calls_the_other_ready_row() {
         ),
         (1, 1)
     );
+}
+
+#[tokio::test]
+async fn a_changed_key_probe_makes_a_real_request_even_after_cached_success() {
+    crate::install_crypto_provider();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::clone(&calls);
+    let app = axum::Router::new().route(
+        "/search",
+        axum::routing::get(move |headers: HeaderMap| {
+            let seen = Arc::clone(&seen);
+            async move {
+                seen.fetch_add(1, Ordering::SeqCst);
+                if headers
+                    .get("X-Subscription-Token")
+                    .and_then(|value| value.to_str().ok())
+                    == Some("working-test-key")
+                {
+                    (StatusCode::OK, axum::Json(json!({"web": {"results": []}})))
+                } else {
+                    (
+                        StatusCode::FORBIDDEN,
+                        axum::Json(json!({"error": "rejected"})),
+                    )
+                }
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}/search", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let settings: LlmSearch = serde_json::from_value(json!({
+        "enabled": true, "active_id": "s1", "providers": [{
+            "id": "s1", "kind": "brave", "enabled": true, "base_url": base
+        }]
+    }))
+    .unwrap();
+    let mut keys = BTreeMap::from([(
+        "s1".into(),
+        zeroize::Zeroizing::new("working-test-key".into()),
+    )]);
+    let search = crate::notify::llm::search::Search::new(&settings, &keys).unwrap();
+    assert!(search
+        .run(&crate::notify::llm::complete::client(), "cached probe")
+        .await
+        .is_ok());
+    assert!(search
+        .run(&crate::notify::llm::complete::client(), "cached probe")
+        .await
+        .is_ok());
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    keys.insert(
+        "s1".into(),
+        zeroize::Zeroizing::new("rejected-test-key".into()),
+    );
+    let response = run_search_probe(settings.clone(), &keys, Some("cached probe")).await;
+    assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    keys.insert(
+        "s1".into(),
+        zeroize::Zeroizing::new("working-test-key".into()),
+    );
+    assert_eq!(
+        run_search_probe(settings, &keys, Some("cached probe"))
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+    server.abort();
+}
+
+#[tokio::test]
+async fn malformed_successful_http_search_probe_returns_safe_protocol_error() {
+    crate::install_crypto_provider();
+    for body in [
+        "not-json",
+        r#"{"error":"test-upstream-secret","web":{"results":[]}}"#,
+        r#"{"unexpected":[]}"#,
+        r#"{"web":{"results":null}}"#,
+        r#"{"web":{"results":[]}}"#,
+    ] {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&calls);
+        let app = axum::Router::new().route(
+            "/search",
+            axum::routing::get(move || {
+                let seen = Arc::clone(&seen);
+                async move {
+                    seen.fetch_add(1, Ordering::SeqCst);
+                    (
+                        [(axum::http::header::CONTENT_TYPE, "application/json")],
+                        body,
+                    )
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}/search", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let settings: LlmSearch = serde_json::from_value(json!({
+            "enabled":true,"active_id":"probe","max_uses":2,
+            "providers":[{"id":"probe","kind":"brave","enabled":true,"base_url":endpoint}]
+        }))
+        .unwrap();
+        let keys = BTreeMap::from([(
+            "probe".into(),
+            zeroize::Zeroizing::new("test-probe-key".into()),
+        )]);
+        let response = run_search_probe(settings, &keys, Some("test-private-query")).await;
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), 16 * 1024)
+            .await
+            .unwrap();
+        let view: Value = serde_json::from_slice(&bytes).unwrap();
+        server.abort();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        if body == r#"{"web":{"results":[]}}"# {
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(view["data"]["hits"], 0);
+        } else {
+            assert_eq!(status, StatusCode::BAD_GATEWAY);
+            assert_eq!(view["success"], false);
+            assert_eq!(view["data"]["code"], "search_protocol");
+            assert!(!view.to_string().contains("test-upstream-secret"));
+            assert!(!view.to_string().contains("test-probe-key"));
+            assert!(!view.to_string().contains("test-private-query"));
+        }
+    }
 }

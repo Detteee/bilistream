@@ -22,7 +22,6 @@ pub(crate) struct Request<'a> {
     pub image_url: Option<&'a str>,
     pub group_image: Option<&'a visual::Group>,
     pub pins: &'a [String],
-    pub episodic: bool,
     pub sources: &'a knowledge::SourcePlan,
     pub transcript: &'a room::Transcript,
     pub quote: Option<&'a room::Quoted>,
@@ -56,7 +55,6 @@ impl<'a> From<&'a Job> for Request<'a> {
             image_url: job.image_url.as_deref(),
             group_image: job.group_image.as_ref(),
             pins: &job.pins,
-            episodic: job.episodic,
             sources: &job.sources,
             transcript: &job.transcript,
             quote: job.quote.as_ref(),
@@ -80,6 +78,7 @@ pub(crate) struct Output {
     pub context_guard: live::Guard,
     pub behavior: behavior::Snapshot,
     pub usage_context: crate::ai_usage::UsageContext,
+    pub references: knowledge::reference_usage::Capture,
 }
 
 pub(crate) enum Error {
@@ -121,6 +120,8 @@ async fn run_with(
     current: impl Fn() -> bool + Send + Sync + Clone + 'static,
     planning: Option<(&str, complete::AttemptAdmission, characters::Snapshot)>,
 ) -> Result<Output, Error> {
+    let _activity = crate::notify::assistant_transition::activity::enter(job.store)
+        .map_err(|_| Error::Revoked)?;
     let scope = job.lease.scope();
     if !current() {
         return Err(Error::Revoked);
@@ -146,6 +147,7 @@ async fn run_with(
             .sources
             .with_community(binding.as_ref().map(|binding| &binding.domain));
         let document_tracker = sources.tracker();
+        let references=knowledge::reference_usage::Capture::new(Arc::clone(job.store),document_tracker.clone());
         usage::bind(&mut usage_context, binding.as_ref());
         usage::scope(usage_context.clone(), Vec::new(), Vec::new(), Box::pin(async {
         let asked = context::Asked::new(
@@ -166,49 +168,22 @@ async fn run_with(
         let (context_guard, behavior) = {
             let store = Arc::clone(job.store);
             let binding = binding.clone();
-            let identity = if planning.is_some() {
-                characters.used_guard(Arc::clone(&store))
-            } else {
-                characters.guard(Arc::clone(&store))
-            };
-            let documents_stamp = knowledge::replication::documents_stamp(&store)
-                .map_err(|_| Error::Revoked)?;
+            let identity = characters.guard(Arc::clone(&store));
             let origin = memory_binding::origin_for_scope(&store, scope).ok();
             let speaker = job.speaker.filter(|_| job.members).map(str::to_owned);
             let member_audience = binding.as_ref().and_then(|binding| {
                 speaker.as_deref().and_then(|speaker| origin.as_ref().and_then(|origin| {
-                    memory::learning::member_audience_for(&store, &binding.domain, origin, speaker)
+                    memory::community::member_audience_for(&store, &binding.domain, origin, speaker)
                 }))
             });
-            let mut audiences = vec![learning::Audience::Global];
-            if let Some(origin) = &origin {
-                audiences.push(learning::Audience::Conversation { origin: origin.clone() });
-            }
-            if let Some(binding) = &binding {
-                audiences.push(learning::Audience::Community {
-                    domain: binding.domain.clone(),
-                });
-                if let Some(audience) = &member_audience {
-                    audiences.push(audience.clone());
-                }
-            }
-            let image_knowledge = planning.is_some();
-            let knowledge_stamp = move |store: &Store, audience: &learning::Audience| {
-                if image_knowledge {
-                    learning::context_stamp_without_character_inventory(store, audience)
-                } else {
-                    learning::context_stamp(store, audience)
-                }
-            };
-            let knowledge_stamps = audiences.into_iter().map(|audience| {
-                knowledge_stamp(&store, &audience)
-                    .map(|stamp| (audience, stamp)).map_err(|_| Error::Revoked)
-            }).collect::<Result<Vec<_>, _>>()?;
             let memory_generation = binding.as_ref().map(|binding| {
-                if !memory::learning::ready(&store, &binding.domain) {
+                if !memory::community::ready(&store, &binding.domain) {
                     return Err(Error::Revoked);
                 }
-                memory::learning::generation(&store, &binding.domain).map_err(|_| Error::Revoked)
+                memory::community::generation(&store, &binding.domain).map_err(|_| Error::Revoked)
+            }).transpose()?;
+            let member_stamp = member_audience.as_ref().map(|audience| {
+                memory::curated::stamp(&store, audience).map_err(|_| Error::Revoked)
             }).transpose()?;
             let behavior_store = Arc::clone(&store);
             let behavior = tokio::task::spawn_blocking(move || behavior::snapshot(&behavior_store, scope))
@@ -217,20 +192,17 @@ async fn run_with(
             let checked_behavior = behavior.clone();
             let guard: live::Guard = Arc::new(move || checked_behavior.is_current(&store) && identity()
                 && document_tracker.current(&store)
-                && knowledge::replication::documents_stamp(&store)
-                    .is_ok_and(|current| current == documents_stamp)
-                && knowledge_stamps.iter().all(|(audience, stamp)| {
-                    knowledge_stamp(&store, audience).is_ok_and(|current| current == *stamp)
-                })
                 && binding.as_ref().and_then(|binding| {
                     speaker.as_deref().and_then(|speaker| origin.as_ref().and_then(|origin| {
-                        memory::learning::member_audience_for(&store, &binding.domain, origin, speaker)
+                        memory::community::member_audience_for(&store, &binding.domain, origin, speaker)
                     }))
                 }) == member_audience
+                && member_audience.as_ref().map(|audience| memory::curated::stamp(&store, audience))
+                    .transpose().is_ok_and(|stamp| stamp == member_stamp)
                 && binding.as_ref()
                 .is_none_or(|binding| binding.is_current(&store, binding.source_binding)
-                    && memory::learning::ready(&store, &binding.domain)
-                    && memory::learning::generation(&store, &binding.domain).ok() == memory_generation));
+                    && memory::community::ready(&store, &binding.domain)
+                    && memory::community::generation(&store, &binding.domain).ok() == memory_generation));
             (guard, behavior)
         };
         let original_current = current;
@@ -266,14 +238,14 @@ async fn run_with(
         };
         let mut omissions = selection_omissions(job);
         omissions.extend(image.character_omissions.iter().cloned());
-        let recalled = recall_bound(job, &asked, binding.as_ref());
+        let recalled = Vec::new();
         // Only the speaker's own profile, and only in the group it belongs to: the
         // lookup is keyed by the salted hash of the openid, so "somebody else's
         // dossier" is not a mistake this call can make.
         let member = match job.speaker {
             Some(openid) if job.members => binding.as_ref()
                 .and_then(|binding| memory_binding::origin_for_scope(job.store, scope).ok()
-                    .and_then(|origin| memory::learning::profile_for(job.store, &binding.domain, &origin, openid)))
+                    .and_then(|origin| memory::community::profile_for(job.store, &binding.domain, &origin, openid)))
                 .or_else(|| binding.is_none().then(|| memory::profile(job.store, scope, openid)).flatten()),
             _ => None,
         };
@@ -281,7 +253,7 @@ async fn run_with(
             memory::Scope::Group(id) => Some(id),
             _ => None,
         };
-        let mut knowledge = {
+        let (knowledge, expressions) = {
             let static_hits = if sources.enabled {
                 memory::lock(job.memory).knowledge(job.store, &asked.focus())
             } else {
@@ -290,8 +262,11 @@ async fn run_with(
             let store = Arc::clone(job.store);
             let sources = sources.clone();
             let query = asked.knowledge_query();
-            let selected = tokio::task::spawn_blocking(move || {
-                sources.reply_measured(&store, &query, local_id, static_hits)
+            let (selected, examples) = tokio::task::spawn_blocking(move || {
+                (
+                    sources.reply_measured(&store, &query, local_id, static_hits),
+                    sources.expression_measured(&store, &query),
+                )
             })
             .await
             .map_err(|_| Error::Revoked)?;
@@ -299,18 +274,9 @@ async fn run_with(
                 return Err(Error::Revoked);
             }
             omissions.extend(selected.omissions);
-            selected.lines
+            omissions.extend(examples.omissions);
+            (selected.lines, examples.lines)
         };
-        knowledge.extend(behavior::context_notes(job.store, scope, &asked.knowledge_query()));
-        // A known term anywhere in the member context can help interpret this turn.
-        let meme_hits = meme::match_window_with_sources(
-            job.store,
-            &asked,
-            job.transcript,
-            local_id,
-            &sources,
-        );
-        let meme_lines = meme::render_inject_lines(&meme_hits.hits);
         // C: 【群里叫法】 from channels.json — independent of snapshot / knowledge.
         let (aliases_body, aliases_omission) =
             prompt::build_roster_block_from_map(&crate::plugins::danmaku::channel_aliases());
@@ -329,7 +295,7 @@ async fn run_with(
             recalled: &recalled,
             member: member.as_deref(),
             knowledge: &knowledge,
-            memes: &meme_lines,
+            memes: &[],
             room: prompt::RoomView::of(job.transcript, speaker),
             brief: job.brief,
             stickers: job.sticker_hints,
@@ -345,7 +311,7 @@ async fn run_with(
         };
 
         let (mut messages, sections, history_omissions) =
-            prompt::assemble_with_omissions(&card(job.store), &history, job.user_text, &context);
+            prompt::assemble_with_omissions(&persona(job.store).map_err(|_| Error::Revoked)?, &history, job.user_text, &context);
         omissions.extend(history_omissions);
         use crate::ai_usage::{SourceCount, SourceKind};
         let mut source_counts = vec![SourceCount { kind: SourceKind::PersonaRules,
@@ -364,6 +330,15 @@ async fn run_with(
                 "pins" => SourceKind::PersonaRules, _ => SourceKind::Other,
             }, chars: section.chars as u64, items: section.items as u32,
         }));
+        if !expressions.is_empty() {
+            let examples = prompt::expression_examples(&expressions);
+            source_counts.push(SourceCount {
+                kind: SourceKind::Other,
+                chars: examples.chars().count() as u64,
+                items: expressions.len() as u32,
+            });
+            messages.insert(1, Message::system(examples));
+        }
         let (identity, identity_omission) = characters.self_context_measured();
         omissions.extend(identity_omission);
         if !identity.is_empty() {
@@ -376,8 +351,10 @@ async fn run_with(
             source_counts.push(SourceCount { kind: SourceKind::Knowledge, chars: character_context.chars().count() as u64, items: 1 });
             messages.insert(1, Message::system(character_context));
         }
-        if let Some(instructions) = behavior.prompt() {
-            source_counts.push(SourceCount { kind: SourceKind::PersonaRules, chars: instructions.chars().count() as u64, items: 1 });
+        let (instructions, rule_count, rule_omission) = behavior.prompt_measured();
+        omissions.extend(rule_omission);
+        if let Some(instructions) = instructions {
+            source_counts.push(SourceCount { kind: SourceKind::PersonaRules, chars: instructions.chars().count() as u64, items: rule_count });
             messages.insert(1, Message::system(instructions));
         }
         if let Some(units) = job.output_units {
@@ -389,13 +366,6 @@ async fn run_with(
             messages.insert(1, Message::system(format!(
                 "本次是B站弹幕：优先一条短答，每条最多{units}个半角单位（中文约占2）。不能上传图片或使用QQ查询；文字和原生表情合计最多3条。{emotes}"
             )));
-        }
-        let injected = sections
-            .iter()
-            .find(|section| section.key == "memes")
-            .map_or(0, |section| section.items);
-        if meme::note_injected(job.store, &meme_hits, injected, job.now).is_err() {
-            tracing::debug!("梗词表命中计数未保存");
         }
         if let Some(local_id) = local_id {
             let manifest = context::Manifest::new(job.now, job.trigger.label(), sections.clone());
@@ -494,7 +464,7 @@ async fn run_with(
         }
         source_counts.push(SourceCount { kind: SourceKind::CurrentInput,
             chars: input_chars, items: 1 });
-        let generated = usage::scope(usage_context.clone(), source_counts, omissions, async {
+        let generated = knowledge::reference_usage::scope(references.clone(),usage::scope(usage_context.clone(), source_counts, omissions, async {
             if let Some((_, admission, _)) = &planning {
                 complete::chat_planned(job.http, &job.plan.reply, &messages,
                     turn_tools.as_ref(), &current, Arc::clone(admission)).await
@@ -502,7 +472,7 @@ async fn run_with(
                 complete::chat_evidence(job.http, &job.plan.reply, &messages,
                     turn_tools.as_ref(), &current).await
             }
-        })
+        }))
         .await;
         if !current() {
             return Err(Error::Revoked);
@@ -516,6 +486,7 @@ async fn run_with(
             context_guard,
             behavior,
             usage_context,
+            references,
         })
         })).await
     })

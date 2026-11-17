@@ -1,24 +1,12 @@
 use super::*;
-use crate::notify::llm::{characters::profiles, learning};
+use crate::notify::llm::{characters::profiles, knowledge};
+use crate::notify::{assistant_operations as operations, scope::Audience};
 
-fn operation(store: &Store, id: &str) -> learning::OperationKey {
-    learning::OperationKey {
-        epoch: learning::lifecycle_state(store)
-            .unwrap()
-            .unwrap()
-            .operation_epoch,
+fn operation(store: &Store, id: &str) -> operations::OperationKey {
+    operations::OperationKey {
+        epoch: operations::epoch_in(&knowledge::open(store).unwrap()).unwrap(),
         id: id.into(),
     }
-}
-
-fn initialize(store: &Arc<Store>) {
-    crate::notify::bot_profile::activate_lifecycle(store, &|| true).unwrap();
-    crate::notify::bot_profile::initialize_characters(
-        store,
-        &operation(store, "worker_character_initialize"),
-        &|| true,
-    )
-    .unwrap();
 }
 
 fn save_profile(store: &Store, id: &str, description: &str, operation_id: &str) {
@@ -56,7 +44,6 @@ async fn published_character_edits_and_deletes_revoke_actual_held_reply() {
             None,
         )
         .unwrap();
-        initialize(&store);
         save_profile(
             &store,
             "gpt.dragon",
@@ -123,15 +110,12 @@ async fn character_context_survives_accounting_and_usage_updates_during_actual_h
     configure(&store, &mock, OPENID);
     configure_assistant(&store, &relay, true);
     tick_the_assistant(&store);
-    let (batch, _) = learned_preference(&store, "CHARACTERACCOUNTINGAUTHOR001");
     store::save_llm_providers(
         &store,
         vec![LlmProvider::new("p1", &barrier.base, "test-key")],
         None,
     )
     .unwrap();
-    initialize(&store);
-    let batch = learning::batch(&store, &batch.draft.id).unwrap();
     save_profile(
         &store,
         "gpt.dragon",
@@ -146,24 +130,7 @@ async fn character_context_survives_accounting_and_usage_updates_during_actual_h
     assert!(barrier.requests.lock().unwrap()[0]
         .to_string()
         .contains("角色资料计量对照哨兵"));
-    learning::reserve_attempt(
-        &store,
-        &batch.draft.guard,
-        &Default::default(),
-        learning::AttemptKind::Model,
-        now,
-    )
-    .unwrap();
-    learning::record_usage(
-        &store,
-        &batch.draft.id,
-        learning::Usage {
-            model_attempts: batch.usage.model_attempts + 1,
-            ..batch.usage
-        },
-        &|| true,
-    )
-    .unwrap();
+    record_learning_attempt(&store, now);
     assert!(
         !crate::notify::bot_profile::load(&store)
             .unwrap()
@@ -180,7 +147,7 @@ async fn character_context_survives_accounting_and_usage_updates_during_actual_h
 }
 
 #[tokio::test]
-async fn character_source_revocation_during_image_view_blocks_reply_and_fallback() {
+async fn character_disable_during_image_view_blocks_reply_and_fallback() {
     let mock = MockQq::start().await;
     let writer = Relay::start([]).await;
     let eyes = Relay::start([]).await;
@@ -203,7 +170,6 @@ async fn character_source_revocation_during_image_view_blocks_reply_and_fallback
         None,
     )
     .unwrap();
-    initialize(&store);
     save_profile(
         &store,
         "gpt.dragon",
@@ -221,8 +187,26 @@ async fn character_source_revocation_during_image_view_blocks_reply_and_fallback
         .to_string()
         .contains("读图采用资料哨兵"));
     let record = profiles::lookup(&store, "gpt.dragon").unwrap().unwrap();
-    let entry = learning::entry(&store, &record.entry_id).unwrap();
-    learning::reject_source(&store, &entry.value.evidence_ids[0]).unwrap();
+    let impact = profiles::delete_preview(
+        &store,
+        &profiles::Target {
+            id: record.profile.id.clone(),
+            expected_revision: record.revision,
+        },
+    )
+    .unwrap();
+    profiles::save_guarded(
+        &store,
+        &profiles::SaveRequest {
+            profile: record.profile,
+            expected_revision: record.revision,
+            operation: operation(&store, "disable_character_during_view"),
+            enabled: false,
+            impact_hash: Some(impact.impact_hash),
+        },
+        &|| true,
+    )
+    .unwrap();
     assert!(
         !crate::notify::bot_profile::load(&store)
             .unwrap()
@@ -236,8 +220,8 @@ async fn character_source_revocation_during_image_view_blocks_reply_and_fallback
 }
 
 #[tokio::test]
-async fn image_only_character_source_revocation_blocks_held_native_reply_and_fallback() {
-    use crate::notify::llm::{characters, knowledge};
+async fn selected_image_association_disable_blocks_held_native_reply_and_fallback() {
+    use crate::notify::llm::characters;
     use base64::Engine as _;
 
     for status in [200, 502] {
@@ -259,7 +243,6 @@ async fn image_only_character_source_revocation_blocks_held_native_reply_and_fal
             None,
         )
         .unwrap();
-        initialize(&store);
         save_profile(
             &store,
             "gpt.dragon",
@@ -287,27 +270,23 @@ async fn image_only_character_source_revocation_blocks_held_native_reply_and_fal
                 source: "本地合成图片审核".into(),
                 reference: true,
             },
-            learning::Audience::Global,
+            Audience::Global,
             0,
             &operation(&store, "worker_character_image_only_association"),
             true,
             &|| true,
         )
         .unwrap();
-        let learning::OperationResult::Entries { entries } = receipt.result else {
+        let operations::OperationResult::Entries { entries } = receipt.result else {
             panic!("saving the reviewed image association must identify its entry");
         };
         assert_eq!(entries.len(), 1);
-        let association = learning::entry(&store, &entries[0].id).unwrap();
+        let association =
+            characters::storage::association_in(&knowledge::open(&store).unwrap(), &entries[0].id)
+                .unwrap()
+                .unwrap();
         let profile = profiles::lookup(&store, "gpt.dragon").unwrap().unwrap();
-        let entry = learning::entry(&store, &profile.entry_id).unwrap();
-        assert_eq!(entry.value.evidence_ids.len(), 1);
         let profile_stamp = profiles::stamp(&store).unwrap();
-        let context_stamp = learning::context_stamp(&store, &learning::Audience::Global).unwrap();
-        let unadopted =
-            characters::Snapshot::capture(&store, memory::Scope::Group(1), "这张是谁").unwrap();
-        assert!(!unadopted.context_measured().0.contains("GPT"));
-        assert!(!unadopted.self_context().contains("GPT"));
         let (mut worker, now) = worker_with(&store).await;
         let mut event = at("这张是谁", "character-profile-image-only", now);
         if let GatewayEvent::GroupAt {
@@ -348,31 +327,20 @@ async fn image_only_character_source_revocation_blocks_held_native_reply_and_fal
             image::load_from_memory(&pixels).unwrap().to_rgb8()
         );
         assert_eq!(eyes.calls(), 0);
-        knowledge::replication::edit(&store, |tx| {
-            let removed = tx
-                .execute(
-                    "DELETE FROM learning_records WHERE kind='evidence' AND id=?1",
-                    [format!("learning_{}", entry.value.evidence_ids[0])],
-                )
-                .map_err(knowledge::Error::Db)?;
-            assert_eq!(removed, 1);
-            Ok(())
-        })
+        characters::save_managed_guarded(
+            &store,
+            association.association,
+            association.audience,
+            association.revision,
+            &operation(&store, "disable_selected_image_association"),
+            false,
+            &|| true,
+        )
         .unwrap();
-        assert_eq!(learning::entry(&store, &entry.id).unwrap(), entry);
-        assert_eq!(
-            learning::entry(&store, &association.id).unwrap(),
-            association
-        );
-        let revoked = profiles::lookup(&store, "gpt.dragon").unwrap().unwrap();
-        assert_eq!(revoked.digest, profile.digest);
-        assert!(!revoked.usable);
+        let current = profiles::lookup(&store, "gpt.dragon").unwrap().unwrap();
+        assert_eq!(current.digest, profile.digest);
+        assert!(current.usable);
         assert_eq!(profiles::stamp(&store).unwrap(), profile_stamp);
-        assert_eq!(
-            learning::context_stamp(&store, &learning::Audience::Global).unwrap(),
-            context_stamp
-        );
-        assert!(unadopted.is_current(&store));
         assert!(
             !crate::notify::bot_profile::load(&store)
                 .unwrap()

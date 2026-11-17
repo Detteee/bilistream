@@ -148,6 +148,8 @@ pub(crate) struct LogLine {
     /// The QQ message id, used to merge the `@` event and the ordinary group
     /// event for the same message.
     pub(crate) msg_id: String,
+    /// Exact platform reply handle, never inferred from neighboring speakers.
+    pub(crate) reply_to: Option<String>,
     /// The message this line quotes. Without it a reply such as 「真的吗」 is
     /// half a sentence to every reader of the log.
     pub(crate) quote: Option<Quoted>,
@@ -166,7 +168,7 @@ impl LogLine {
             at,
             speaker: Speaker::Member(member_label(author)),
             observed_name: None,
-            text: store_text(text.into()),
+            text: text.into().trim().to_owned(),
             rich_summary: String::new(),
             addressed,
             stop: false,
@@ -174,8 +176,15 @@ impl LogLine {
             notice: false,
             operational: false,
             msg_id: msg_id.into(),
+            reply_to: None,
             quote: None,
         }
+    }
+
+    pub(crate) fn with_reply_to(mut self, id: Option<String>) -> Self {
+        self.reply_to =
+            id.filter(|id| !id.is_empty() && id.len() <= 512 && !id.chars().any(char::is_control));
+        self
     }
 
     pub(crate) fn with_name(mut self, name: Option<super::memory::ObservedName>) -> Self {
@@ -242,6 +251,7 @@ impl LogLine {
             notice: false,
             operational: false,
             msg_id: msg_id.into(),
+            reply_to: None,
             quote: None,
         }
     }
@@ -262,6 +272,7 @@ impl LogLine {
             notice: true,
             operational: false,
             msg_id: msg_id.into(),
+            reply_to: None,
             quote: None,
         }
     }
@@ -279,6 +290,7 @@ impl LogLine {
             notice: false,
             operational: false,
             msg_id: msg_id.into(),
+            reply_to: None,
             quote: None,
         }
     }
@@ -295,7 +307,8 @@ impl RoomLog {
     /// once as `GROUP_AT_MESSAGE` and once as `GROUP_MESSAGE_CREATE` — so an id
     /// already in the bounded transcript updates that line instead of adding a second
     /// copy. Callers must not charge attention twice for one message.
-    pub(crate) fn push(&mut self, line: LogLine) -> bool {
+    pub(crate) fn push(&mut self, mut line: LogLine) -> bool {
+        line.text = store_text(line.text);
         if !line.msg_id.is_empty() {
             for old in self.lines.iter_mut().rev() {
                 if old.msg_id == line.msg_id {
@@ -305,9 +318,14 @@ impl RoomLog {
                     old.operational |= line.operational;
                     // A positively associated Bili echo may arrive after the
                     // initial unconfirmed sighting with the same platform ID.
-                    if line.speaker == Speaker::Bot { old.speaker = Speaker::Bot; }
+                    if line.speaker == Speaker::Bot {
+                        old.speaker = Speaker::Bot;
+                    }
                     if old.observed_name.is_none() && old.speaker == line.speaker {
                         old.observed_name = line.observed_name;
+                    }
+                    if old.reply_to.is_none() {
+                        old.reply_to = line.reply_to;
                     }
                     if old.quote.is_none() {
                         old.quote = line.quote;

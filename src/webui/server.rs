@@ -231,6 +231,9 @@ pub(crate) fn build_app(state: AppState, auth: std::sync::Arc<super::listen::Aut
             )),
         )
         .route("/notify/groups", put(api::update_notify_groups))
+        .route("/cluster/v1/notify/transition",post(api::notify_transition::peer).layer(axum::extract::DefaultBodyLimit::max(
+            crate::notify::assistant_transition::cluster::REQUEST_BYTES,
+        )))
         .route("/notify/llm/providers", put(api::update_llm_providers))
         .route(
             "/notify/llm/providers/models",
@@ -289,42 +292,23 @@ pub(crate) fn build_app(state: AppState, auth: std::sync::Arc<super::listen::Aut
         .route("/notify/llm/packs/import", post(api::import_llm_pack))
         .route("/notify/llm/packs/install", post(api::install_llm_pack))
         .route("/notify/llm/packs/community", get(api::community_llm_packs))
+        .route("/notify/llm/transition", get(api::notify_transition::status).post(api::notify_transition::apply))
+        .route("/notify/llm/transition/preview", get(api::notify_transition::preview))
         .route("/notify/llm/memory", delete(api::delete_llm_memory))
         .route("/notify/llm/members", delete(api::delete_llm_member))
         .route(
             "/notify/llm/members/name",
             post(api::update_llm_member_name),
         )
-        .route("/notify/llm/learning", get(api::notify_learning::list))
         .route(
-            "/notify/llm/learning/export",
-            get(api::notify_learning::export),
+            "/notify/llm/administrators",
+            get(api::notify_assistant::list_administrators)
+                .put(api::notify_assistant::administrators)
+                .delete(api::notify_assistant::remove_administrator),
         )
         .route(
-            "/notify/llm/learning/administrators",
-            get(api::notify_learning::list_administrators)
-                .put(api::notify_learning::administrators)
-                .delete(api::notify_learning::remove_administrator),
-        )
-        .route(
-            "/notify/llm/learning/characters",
-            get(api::notify_learning::characters).put(api::notify_learning::save_character),
-        )
-        .route(
-            "/notify/llm/learning/changes/{id}",
-            get(api::notify_learning::detail),
-        )
-        .route(
-            "/notify/llm/learning/changes/{id}/review",
-            post(api::notify_learning::review),
-        )
-        .route(
-            "/notify/llm/learning/changes/{id}/revert",
-            post(api::notify_learning::revert),
-        )
-        .route(
-            "/notify/llm/learning/entries/{id}",
-            put(api::notify_learning::edit),
+            "/notify/llm/characters",
+            get(api::notify_assistant::characters).put(api::notify_assistant::save_character),
         )
         .route("/notify/llm/personas", put(api::update_llm_personas))
         .route(
@@ -422,7 +406,12 @@ pub(crate) fn build_app(state: AppState, auth: std::sync::Arc<super::listen::Aut
             "/notify/llm/stickers/{file}",
             get(api::get_llm_sticker).delete(api::delete_llm_sticker),
         )
-        .route("/notify/fonts", get(api::get_fonts).post(api::create_font).put(api::update_card_fonts))
+        .route(
+            "/notify/fonts",
+            get(api::get_fonts)
+                .post(api::create_font)
+                .put(api::update_card_fonts),
+        )
         .route("/notify/fonts/selection", put(api::select_fonts))
         .route(
             "/notify/fonts/{id}",
@@ -431,9 +420,7 @@ pub(crate) fn build_app(state: AppState, auth: std::sync::Arc<super::listen::Aut
         .route("/notify/fonts/{id}/install", post(api::install_font))
         .route(
             "/notify/fonts/{id}/file",
-            post(api::upload_font).layer(axum::extract::DefaultBodyLimit::max(
-                40 * 1024 * 1024,
-            )),
+            post(api::upload_font).layer(axum::extract::DefaultBodyLimit::max(40 * 1024 * 1024)),
         )
         .route("/notify/fonts/{id}/preview", get(api::preview_font))
         .route("/notify/status", get(api::notify_status))
@@ -450,8 +437,14 @@ pub(crate) fn build_app(state: AppState, auth: std::sync::Arc<super::listen::Aut
                 .route("/account/check", post(api::danmaku_bot::check))
                 .route("/account/login", post(api::danmaku_bot::login_begin))
                 .route("/account/login/poll", post(api::danmaku_bot::login_poll))
-                .route("/account/login/commit", post(api::danmaku_bot::login_commit))
-                .route("/account/login/cancel", post(api::danmaku_bot::login_cancel))
+                .route(
+                    "/account/login/commit",
+                    post(api::danmaku_bot::login_commit),
+                )
+                .route(
+                    "/account/login/cancel",
+                    post(api::danmaku_bot::login_cancel),
+                )
                 .route("/sources", get(api::danmaku_bot::sources))
                 .route(
                     "/memory",

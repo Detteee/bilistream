@@ -226,7 +226,7 @@ pub(super) async fn handle(room: &Arc<Mutex<Room>>, mut event: ChatEvent, alive:
                 Arc::new(move || original() && binding.is_current(&current_store, source));
             if !matches!(
                 tokio::task::spawn_blocking(move || match domain {
-                    llm::learning::Domain::QqGroup { local_id, .. } =>
+                    crate::notify::scope::Domain::QqGroup { local_id, .. } =>
                         llm::memory::observe_member_from(
                             &store,
                             local_id,
@@ -235,7 +235,7 @@ pub(super) async fn handle(room: &Arc<Mutex<Room>>, mut event: ChatEvent, alive:
                             observed,
                             current
                         ),
-                    llm::learning::Domain::BiliRoom { .. } =>
+                    crate::notify::scope::Domain::BiliRoom { .. } =>
                         llm::memory::bilibili::observe_member(
                             &store, room_id, &identity, observed, &writer, current
                         ),
@@ -271,6 +271,11 @@ pub(super) async fn handle(room: &Arc<Mutex<Room>>, mut event: ChatEvent, alive:
             return;
         }
         held.last_input = now();
+        held.book.bind_learning(
+            &key,
+            llm::learner::input::binding_key(&ctx.store, &memory_binding),
+            event.at,
+        );
         if event.automation {
             held.observe_automation(&event, &id, &account, &mut llm::memory::lock(&ctx.memory));
             return;
@@ -283,7 +288,8 @@ pub(super) async fn handle(room: &Arc<Mutex<Room>>, mut event: ChatEvent, alive:
             crate::notify::format::emoji_only(&event.text),
             &id,
         )
-        .with_operation(event.command)
+        .with_reply_to(event.reply_message_id.clone())
+        .with_operation(event.command || event.ambiguous_self)
         .with_name(observed_name)
         .quoting(event.reply_message_id.as_ref().map(|_| llm::room::Quoted {
             text: String::new(),
@@ -297,55 +303,6 @@ pub(super) async fn handle(room: &Arc<Mutex<Room>>, mut event: ChatEvent, alive:
             && !event.ambiguous_self
             && policy.chat_enabled()
     };
-    let scope = llm::memory::Scope::Bilibili(event.room_id);
-    let source_binding = (
-        account.uid,
-        account.generation,
-        account.credential_revision,
-        account.local_epoch,
-    );
-    if let (Ok(binding), Ok(origin)) = (
-        llm::memory_binding::snapshot(&ctx.store, scope, source_binding),
-        llm::memory_binding::origin_for_scope(&ctx.store, scope),
-    ) {
-        if binding != memory_binding {
-            return;
-        }
-        let source = Arc::downgrade(room);
-        let group = key.clone();
-        let current = Arc::clone(&guard);
-        let expected_binding = binding.clone();
-        let reader: llm::learner::related::Reader = Arc::new(move |ids| {
-            if !current() {
-                return Vec::new();
-            }
-            source
-                .upgrade()
-                .map(|source| {
-                    let held = source.lock().unwrap_or_else(|error| error.into_inner());
-                    if held.memory_binding.as_ref() != Some(&expected_binding) {
-                        return Vec::new();
-                    }
-                    held.book.learning_lines(&group, ids)
-                })
-                .unwrap_or_default()
-        });
-        llm::learner::related::register(
-            &ctx.memory,
-            llm::learner::related::Registration {
-                binding,
-                origin,
-                message_id: id.clone(),
-                at: event.at,
-                topics: if event.command {
-                    Vec::new()
-                } else {
-                    llm::learner::related::topics(&event.text)
-                },
-            },
-            reader,
-        );
-    }
     if !should_chat {
         return;
     }

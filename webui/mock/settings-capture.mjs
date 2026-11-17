@@ -1,3 +1,4 @@
+import { checkAssistantRedesign } from './assistant-redesign-checks.mjs';
 import { spawn } from 'node:child_process';
 import { mkdtemp, mkdir, rm, readFile, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -7,14 +8,11 @@ import { checkNotifyBot } from './notify-bot-checks.mjs';
 import { checkSettingsEditors } from './settings-checks.mjs';
 import { checkMediaSettings } from './media-settings-checks.mjs';
 import { checkStickerInstall } from './sticker-install-checks.mjs';
-import { checkLearning, checkLearningHistory } from './learning-checks.mjs';
 import { checkResourceDetails } from './resource-checks.mjs';
 import { checkNotifyScopes } from './notify-scope-checks.mjs';
 import { checkQqMemoryAdministrators } from './qq-admin-checks.mjs';
-import { checkContentManagement } from './content-checks.mjs';
-import { checkCharacterBaseline, checkCharacterPublication, checkCharacters, checkCharacterUploads } from './character-checks.mjs';
+import { checkCharacterPublication, checkCharacters, checkCharacterUploads } from './character-checks.mjs';
 import { checkDisclosures } from './disclosure-checks.mjs';
-import { checkLearningDebug } from './learning-debug-checks.mjs';
 import { checkPlugins } from './plugin-checks.mjs';
 
 const server = createMockServer();
@@ -108,18 +106,15 @@ try {
       heldStickerRequest = null;
       await command('network.continueRequest', { request });
     } };
-  if (process.env.MOCK_CHECKS === 'plugins') await checkPlugins(tools);
+  if (process.env.MOCK_CHECKS === 'assistant-redesign') await checkAssistantRedesign(tools);
+  else if (process.env.MOCK_CHECKS === 'media') await checkMediaSettings(tools);
+  else if (process.env.MOCK_CHECKS === 'plugins') await checkPlugins(tools);
   else if (process.env.MOCK_CHECKS === 'disclosures') await checkDisclosures(tools);
-  else if (process.env.MOCK_CHECKS === 'characters-baseline') await checkCharacterBaseline(tools);
   else if (process.env.MOCK_CHECKS === 'characters') await checkCharacters(tools);
   else if (process.env.MOCK_CHECKS === 'character-uploads') await checkCharacterUploads(tools);
   else if (process.env.MOCK_CHECKS === 'characters-publication') await checkCharacterPublication(tools);
-  else if (process.env.MOCK_CHECKS === 'content') await checkContentManagement(tools);
   else if (process.env.MOCK_CHECKS === 'notify-scopes') await checkNotifyScopes(tools);
   else if (process.env.MOCK_CHECKS === 'qq-admin') await checkQqMemoryAdministrators(tools);
-  else if (process.env.MOCK_CHECKS === 'learning') await checkLearning(tools);
-  else if (process.env.MOCK_CHECKS === 'learning-history') await checkLearningHistory(tools);
-  else if (process.env.MOCK_CHECKS === 'learning-debug') await checkLearningDebug(tools);
   else if (process.env.MOCK_CHECKS === 'resources') await checkResourceDetails(tools);
   else if (process.env.MOCK_CHECKS === 'sticker-install') await checkStickerInstall(tools);
   else {

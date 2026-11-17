@@ -217,15 +217,15 @@ test('revision conflicts retain all participation fields, refresh the baseline, 
     els.replyLimitEnabled.checked = true;
     await els.replyLimitEnabled.dispatch('change');
     els.replyLimit.value = '222';
-    els.aliases.value = '新称呼';
-    await els.aliases.dispatch('input');
+    els.pins.value = '保留置顶';
+    await els.pins.dispatch('input');
     await els.saveConfig.click();
     assert.equal(els.talkValue.value, '81');
     assert.equal(els.talkRange.value, '81');
     assert.equal(els.postBotSeconds.value, '240');
     assert.equal(els.replyLimitEnabled.checked, true);
     assert.equal(els.replyLimit.value, '222');
-    assert.equal(els.aliases.value, '新称呼');
+    assert.equal(els.pins.value, '保留置顶');
     assert.equal(doc.getElementById('notify-llm-switch-auto').checked, true);
     assert.equal(panel.state.dirty, true);
     assert.match(els.configError.textContent, /草稿已保留/);

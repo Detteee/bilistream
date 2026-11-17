@@ -14,16 +14,16 @@ export async function checkBiliMemoryBrowser({ context, command, evaluate, waitF
   const origin = { kind: 'bili_room', room_id: 777, binding: 'bili-source' };
   const members = Array.from({ length: 225 }, (_, index) => {
     const number = String(index + 1).padStart(3, '0');
-    return { key: `audience-${number}`, label: `示例观众 ${number}`, display_name: `示例观众 ${number}`, facts: '', origin,
+    return { key: `audience-${number}`, label: `示例观众 ${number}`, display_name: `示例观众 ${number}`, notes: [], origin,
       names: { revision: 2, observed: { value: `示例平台昵称 ${number}` }, aliases: [{ value: `示例旧称呼 ${number}` }] } };
   });
   const snapshot = { domain, origin, room_id: 777, link_generation: 1, shared_with_qq: true, memory_ready: true,
-    revision: 9, names_limited: true, episodes: [], members, learned: [] };
+    revision: 9, names_limited: true, members };
   await control({ memories: snapshot });
   await chooseKind('notes');
   await input('memory-query', '');
   await reread();
-  assert.match(await evaluate(`${element('memory-summary')}.textContent`), /称呼记录 225 份 · 成员备注 0 条 · 事件 0 条/);
+  assert.match(await evaluate(`${element('memory-summary')}.textContent`), /称呼记录 225 份 · 成员备注 0 条/);
   assert.equal(await evaluate(`${element('memory-list')}.children.length`), 0);
   assert.match(await evaluate(`${element('memory-hint')}.textContent`), /并非完整观众名单/);
   assert.equal(await evaluate(`${element('memory-show-all')}.hidden`), false);
@@ -66,21 +66,18 @@ export async function checkBiliMemoryBrowser({ context, command, evaluate, waitF
   members[25].display_name = '示例偏好称呼 026';
   members[25].names = { ...members[25].names, revision: 3, preferred: { value: '示例偏好称呼 026' } };
   const fullNote = '示例观众偏好先了解完整背景，再讨论直播中的具体片段。此段完整备注用于检查详情换行与阅读，不应在详情中截断。';
-  const learned = [
-    { id: 'audience-note-026', updated_at: 200, value: { kind: 'member_note', text: fullNote, status: 'observed', context: '来自直播间上下文', audience: { kind: 'member', domain, origin, key: 'audience-026' } } },
-    { id: 'unlinked-note', updated_at: 201, value: { kind: 'member_note', text: '这条候选备注来自另一来源，尚无可确认的称呼关联。', status: 'candidate', audience: { kind: 'member', domain, origin: { ...origin, binding: 'other-source' }, key: 'audience-026' } } },
-    { id: 'community-event', updated_at: 202, value: { kind: 'episode', text: '示例社区事件：观众讨论了当天直播主题。', status: 'observed', audience: { kind: 'community', domain, origin } } },
-  ];
-  await control({ memories: { ...snapshot, learned } });
+  const note={id:'note_confirmed',revision:1,text:fullNote,enabled:true,principal:'operator',at:1700000000,valid_from:null,expires_at:null};
+  members[25].notes=[note];
+  const noteOnly={key:'audience-026',name_editable:false,display_name:'未关联称呼的观众',names:{},
+    origin:{...origin,binding:'other-source'},notes:[{...note,id:'note_separate_origin',text:'另一来源的人工备注，未关联称呼。',enabled:false,expires_at:1700100000}]};
+  await control({ memories: { ...snapshot, members:[...members,noteOnly] } });
   await reread();
-  assert.match(await evaluate(`${element('memory-summary')}.textContent`), /称呼记录 225 份 · 成员备注 2 条 · 事件 1 条/);
+  assert.match(await evaluate(`${element('memory-summary')}.textContent`), /称呼记录 225 份 · 成员备注 2 条/);
   await chooseKind('notes');
   assert.equal(await evaluate(`${element('memory-list')}.children.length`), 2);
   await evaluate(`${element('memory-list')}.querySelectorAll('button')[1].click()`);
-  assert.match(await evaluate(`${element('memory-detail')}.textContent`), /待核对.*这条候选备注/);
-  assert.equal(await evaluate(`${element('memory-detail')}.querySelectorAll('input').length`), 0, 'unproven provenance cannot borrow a name editor');
-  await chooseKind('events');
-  assert.equal(await evaluate(`${element('memory-list')}.children.length`), 1);
+  assert.match(await evaluate(`${element('memory-detail')}.textContent`), /人工备注 · 已停用.*11-16 10:00 到期.*另一来源的人工备注/);
+  assert.equal(await evaluate(`${element('memory-detail')}.querySelectorAll('input').length`), 0, 'note-only records cannot borrow a name editor');
   await chooseKind('all');
   await evaluate(`${element('memory-next')}.click();${element('memory-list')}.querySelector('button').click();${element('memory-detail')}.querySelector('summary').click()`);
   assert.ok(await evaluate(`${element('memory-detail')}.textContent.includes(${JSON.stringify(fullNote)})`));
@@ -119,5 +116,16 @@ export async function checkBiliMemoryBrowser({ context, command, evaluate, waitF
     const detail = await command('browsingContext.captureScreenshot', { context, origin: 'viewport' });
     await writeFile(join(out, `bili-memory-${width}-${theme}.png`), Buffer.from(detail.data, 'base64'));
   }
-  return { records: members.length, maxRows: 25, localSearchRequests: 0, explicitNameWrites: 1, measurements };
+  await control({next_clear_unknown:true});
+  await evaluate(`window.confirm=()=>true;${element('memory-clear')}.click()`);
+  await waitFor(`${element('memory-hint')}.textContent.includes('清理结果待核对')&&!${element('memory-refresh')}.disabled`);
+  const beforeRead=await statsNow();
+  assert.deepEqual(Object.keys(beforeRead.clear_requests.at(-1)).sort(),['expected_domain','expected_link_generation','expected_revision']);
+  await reread();
+  assert.equal(await evaluate(`${element('memory-clear')}.disabled`),true);
+  assert.equal((await statsNow()).memory_clear,beforeRead.memory_clear,'reread does not replay unknown clear');
+  await evaluate(`${element('memory-recovery')}.click()`);
+  assert.equal(await evaluate(`${element('memory-clear')}.disabled`),false);
+  assert.equal((await statsNow()).memory_clear,beforeRead.memory_clear,'acceptance does not replay unknown clear');
+  return { records: members.length, noteOnlyRecords:1, maxRows: 25, localSearchRequests: 0, explicitNameWrites: 1, unknownClearNoReplay:true, measurements };
 }

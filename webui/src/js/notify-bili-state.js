@@ -94,7 +94,7 @@ export function biliManagementView(status, config = {}) {
 
 export function policySummary(policy = {}) {
   const limit = value => value == null ? '不限' : `${value} 次/小时`;
-  return `${modeLabel(policyMode(policy))}，记忆${policy.memory_link ? `关联群 ${policy.memory_link.group_local_id}` : '本房间独立'}；画面观看${policy.live_view ? '开启' : '关闭'}，插话意愿 ${policy.talk}；回复任务${limit(policy.task_limit)}，接话判断${limit(policy.judge_limit)}；记住直播间里的事${policy.episodic ? '开启' : '关闭'}，观众备注${policy.members ? '开启' : '关闭'}；知识来源 ${Object.keys(policy.knowledge_docs || {}).length} 个。`;
+  return `${modeLabel(policyMode(policy))}，记忆${policy.memory_link ? `关联群 ${policy.memory_link.group_local_id}` : '本房间独立'}；画面观看${policy.live_view ? '开启' : '关闭'}，插话意愿 ${policy.talk}；回复任务${limit(policy.task_limit)}，接话判断${limit(policy.judge_limit)}；观众备注${policy.members ? '开启' : '关闭'}；知识来源 ${Object.keys(policy.knowledge_docs || {}).length} 个。`;
 }
 
 export function policyMode(policy) { return policy?.mode || (policy?.enabled ? 'participate' : 'off'); }
@@ -134,60 +134,21 @@ export function biliMemoryScope(memory) {
   return JSON.stringify([memoryDomain(memory?.domain), memory?.link_generation ?? null, memory?.room_id ?? null]);
 }
 
-export function biliMemoryRows(memory, query = '') {
-  const rows = [];
-  const linked = new Map();
-  for (const [index, member] of (memory?.members || []).entries()) {
-    const origin = memoryOrigin(member.origin);
-    const identity = origin && member.key ? `${origin}:${member.key}` : null;
-    const names = [member.names?.preferred, member.names?.observed, ...(member.names?.aliases || [])].map(name => name?.value).filter(Boolean);
-    const title = member.display_name || member.label || names[0] || '未命名成员';
-    const facts = String(member.facts || '').trim();
-    const row = { id: `member:${identity || `legacy:${member.key || index}`}`, kind: 'member', member, title,
-      source: origin ? memorySource(member.origin) : member.room_id ? `Bili 直播间 ${member.room_id} · 旧称呼记录` : '旧称呼记录',
-      notes: facts ? [{ text: facts, status: null, at: member.at || 0 }] : [], names, at: member.at || 0 };
-    rows.push(row);
-    if (identity) linked.set(identity, row);
-  }
-  for (const [index, entry] of (memory?.episodes || []).entries()) {
-    const content = String(entry.text || '').trim();
-    if (content) rows.push({ id: `episode:${entry.id || index}`, kind: 'episode', title: '社区事件', source: memorySource(entry.origin),
-      notes: [{ text: content, status: null, at: entry.at || 0 }], names: [], at: entry.at || 0 });
-  }
-  for (const [index, entry] of (memory?.learned || []).entries()) {
-    const value = entry.value;
-    if (!value || !['member_note', 'episode'].includes(value.kind) || ['retracted', 'disabled'].includes(value.status)) continue;
-    const content = String(value.text || '').trim();
-    if (!content) continue;
-    const audience = value.audience || {};
-    const origin = memoryOrigin(audience.origin);
-    const matchingDomain = memoryDomain(memory?.domain) && memoryDomain(audience.domain) === memoryDomain(memory.domain);
-    const identity = value.kind === 'member_note' && matchingDomain && origin && audience.key ? `${origin}:${audience.key}` : null;
-    let row = identity ? linked.get(identity) : null;
-    if (!row) {
-      row = { id: identity ? `member:${identity}` : `learned:${entry.id || index}`, kind: value.kind === 'member_note' ? 'member' : 'episode',
-        title: value.kind === 'member_note' ? entry.member_display || (audience.origin?.kind === 'bili_room' ? '观众备注' : '成员备注') : value.topic || '未命名事件', source: value.kind === 'member_note' && audience.origin ? memorySource(audience.origin) : '学习条目 · 来源详见当前内容', notes: [], names: [], at: 0 };
-      rows.push(row);
-      if (identity) linked.set(identity, row);
-    }
-    const at = entry.updated_at || entry.created_at || 0;
-    row.notes.push({ entry_id:entry.id, revision:entry.revision, text: content, context: value.context || '', status: value.status, at });
-    row.at = Math.max(row.at, at);
-  }
-  for (const row of rows) {
-    row.notes.sort((left, right) => right.at - left.at);
-    row.text = `${row.title} · ${row.source}${row.notes.length ? `：${row.notes.map(note => `${note.text}${note.status === 'candidate' ? '（待核对）' : ''}`).join('；')}` : ''}`;
-  }
-  const term = String(query).trim().toLowerCase();
-  return rows.filter(row => !term || `${row.text} ${row.names.join(' ')}`.toLowerCase().includes(term));
+export function biliMemoryRows(memory,query='') {
+  const rows=(memory?.members||[]).map((member,index)=>{
+    const origin=memoryOrigin(member.origin);
+    const names=[member.names?.preferred,member.names?.observed,...(member.names?.aliases||[])].map(name=>name?.value).filter(Boolean);
+    const notes=(member.notes||[]).filter(note=>typeof note.text==='string'&&typeof note.enabled==='boolean').map(note=>({...note})).sort((left,right)=>(right.at||0)-(left.at||0));
+    const title=member.display_name||member.label||names[0]||'未命名成员';
+    const source=`${origin?memorySource(member.origin):'来源未标明'}${member.current_domain===false?' · 原群关联':''}`;
+    return {id:JSON.stringify([member.domain??memory.domain,member.origin,member.key||index]),kind:'member',member:member.name_editable===false?null:member,title,source,notes,names,at:member.at||0,text:`${title} · ${source}${notes.length?`：${notes.map(note=>note.text).join('；')}`:''}`};
+  });
+  const term=String(query).trim().toLowerCase();return rows.filter(row=>!term||`${row.text} ${row.names.join(' ')}`.toLowerCase().includes(term));
 }
-
-export function biliMemoryPage(rows, { kind = 'notes', page = 0 } = {}) {
-  const selected = rows.filter(row => kind === 'all' || (kind === 'events' ? row.kind === 'episode'
-    : row.kind === 'member' && (kind === 'names' ? !row.notes.length : row.notes.length > 0)));
-  const pages = Math.max(1, Math.ceil(selected.length / 25));
-  const current = Math.max(0, Math.min(pages - 1, Math.floor(Number(page) || 0)));
-  return { rows: selected.slice(current * 25, (current + 1) * 25), count: selected.length, page: current, pages };
+export function biliMemoryPage(rows,{kind='notes',page=0}={}) {
+  const selected=rows.filter(row=>kind==='all'||(kind==='names'?!row.notes.length:row.notes.length>0));
+  const pages=Math.max(1,Math.ceil(selected.length/25));const current=Math.max(0,Math.min(pages-1,Math.floor(Number(page)||0)));
+  return {rows:selected.slice(current*25,(current+1)*25),count:selected.length,page:current,pages};
 }
 
 export function accountLine(account = {}) {

@@ -1,3 +1,4 @@
+use crate::notify::assistant_operations as operations;
 mod cache;
 #[cfg(test)]
 mod tests;
@@ -8,7 +9,7 @@ use base64::Engine;
 use serde::{Deserialize, Serialize};
 use unicode_normalization::UnicodeNormalization;
 
-use crate::notify::llm::{characters::profiles, learning};
+use crate::notify::llm::characters::profiles;
 #[cfg(test)]
 pub(crate) use cache::cache_fixture;
 pub(crate) use cache::{browse, cached_detail, cached_work};
@@ -44,8 +45,8 @@ pub(crate) struct SourceDescriptor {
 }
 
 impl SourceDescriptor {
-    pub(crate) fn validate(&self) -> Result<(), learning::Error> {
-        let invalid = || learning::Error::Invalid("plugin_source");
+    pub(crate) fn validate(&self) -> Result<(), Error> {
+        let invalid = || Error::Invalid("plugin_source");
         let base = parse_url(&self.base_url).map_err(|_| invalid())?;
         let catalogue = parse_url(&self.catalogue_url).map_err(|_| invalid())?;
         if !profiles::valid_id(&self.id)
@@ -95,7 +96,7 @@ impl SourceDescriptor {
     }
 
     pub(crate) fn digest(&self) -> String {
-        learning::hash_json(self)
+        operations::hash_json(self)
     }
 
     pub(crate) fn media_url(&self, raw: &str) -> Result<String, Error> {
@@ -292,7 +293,7 @@ impl Work {
     fn content_digest(&self) -> String {
         let mut value = self.clone();
         value.work_digest.clear();
-        learning::hash_json(&value)
+        operations::hash_json(&value)
     }
 }
 
@@ -554,7 +555,7 @@ pub(super) fn parse_catalogue(
 }
 
 fn catalogue_digest(catalogue: &Catalogue) -> String {
-    learning::hash_json(&(
+    operations::hash_json(&(
         &catalogue.descriptor_digest,
         &catalogue.works,
         &catalogue.types,
@@ -631,7 +632,7 @@ pub(super) fn page(
         .map(|value| normalized(value))
         .collect::<BTreeSet<_>>();
     let types = query.types.iter().collect::<BTreeSet<_>>();
-    let digest = learning::hash_json(&(
+    let digest = operations::hash_json(&(
         &query.character_id,
         &query.source_character_id,
         &needle,

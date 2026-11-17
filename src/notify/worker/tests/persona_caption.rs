@@ -10,26 +10,20 @@ async fn ordinary_reply_keeps_the_question_and_applies_evidence_rules_above_cust
     configure_assistant(&store, &relay, true);
     tick_the_assistant(&store);
     let custom = "保留的自定义人格，喜欢轻松聊天。";
-    store::save_personas(
-        &store,
-        &store::Personas {
-            default_id: Some("custom".into()),
-            cards: vec![store::PersonaCard {
-                id: "custom".into(), name: "自定义".into(), content: custom.into(), updated_at: 0,
-            }],
-        },
-        None,
-        "solo",
-        1,
-    ).unwrap();
+    crate::notify::test_support::select_persona(&store, "自定义", custom);
     let (mut worker, now) = worker_with(&store).await;
-    worker.handle_gateway_event(at("toitoi 怎么也打派了", "persona-question", now)).await;
+    worker
+        .handle_gateway_event(at("toitoi 怎么也打派了", "persona-question", now))
+        .await;
     assert_eq!(wait_messages(&mock, 1).await.len(), 1);
     let requests = relay.requests();
     assert_eq!(requests.len(), 1);
     let messages = requests[0].1["messages"].as_array().unwrap();
     let head = messages[0]["content"].as_str().unwrap();
-    assert!(head.starts_with(custom), "custom card is preserved verbatim");
+    assert!(
+        head.starts_with(custom),
+        "custom card is preserved verbatim"
+    );
     assert!(head.contains("当前场景：QQ 群聊"));
     assert!(head.contains("随口感叹或玩笑则接住它"));
     assert!(head.contains("没有本人说法或明确记录，就不知道为什么这样安排"));
@@ -47,12 +41,20 @@ async fn premiere_caption_carries_event_type_and_can_skip_without_second_model_c
     configure(&store, &mock, OPENID);
     configure_assistant(&store, &relay, true);
     let (worker, now) = worker_with(&store).await;
-    let mut event = go_live("stream.live:premiere:hinano", "橘ひなの", "Progress / 橘ひなの");
+    let mut event = go_live(
+        "stream.live:premiere:hinano",
+        "橘ひなの",
+        "Progress / 橘ひなの",
+    );
     event.extra.live.as_mut().unwrap().is_premiere = true;
     let result = worker.live_comment(&[event], now).await;
     assert_eq!(result, Err(Miss::NoComment));
     let requests = relay.requests();
-    assert_eq!(requests.len(), 1, "skipping never buys a rewrite or fallback call");
+    assert_eq!(
+        requests.len(),
+        1,
+        "skipping never buys a rewrite or fallback call"
+    );
     let messages = requests[0].1["messages"].as_array().unwrap();
     let head = messages[0]["content"].as_str().unwrap();
     assert!(head.starts_with(crate::notify::llm::prompt::DEFAULT_PERSONA));
@@ -64,7 +66,10 @@ async fn premiere_caption_carries_event_type_and_can_skip_without_second_model_c
     assert!(data.contains("不代表主播此刻在直播或现场演出"));
     assert!(data.contains("Progress / 橘ひなの"));
     assert!(!data.contains("本次联动信息"));
-    assert!(mock.messages().is_empty(), "caption generation itself sends no public message");
+    assert!(
+        mock.messages().is_empty(),
+        "caption generation itself sends no public message"
+    );
 }
 
 #[tokio::test]
@@ -123,11 +128,18 @@ async fn cover_pixels_and_description_keep_their_promotional_provenance() {
         configure(&store, &mock, OPENID);
         configure_image_roles(&store, &writer, &eyes, pixels);
         let (worker, now) = worker_with(&store).await;
-        let mut event = go_live("stream.live:cover:hinano", "橘ひなの", "Progress / 橘ひなの");
+        let mut event = go_live(
+            "stream.live:cover:hinano",
+            "橘ひなの",
+            "Progress / 橘ひなの",
+        );
         let live = event.extra.live.as_mut().unwrap();
         live.is_premiere = true;
         live.thumbnail = Some(image_attachment(&eyes).url);
-        assert_eq!(worker.live_comment(&[event], now).await, Err(Miss::NoComment));
+        assert_eq!(
+            worker.live_comment(&[event], now).await,
+            Err(Miss::NoComment)
+        );
         assert_eq!(writer.calls(), 1);
         assert_eq!(eyes.calls(), usize::from(!pixels));
         let request = writer.requests()[0].1.to_string();

@@ -9,7 +9,7 @@ export async function checkQqMemoryAdministrators({base,context,command,evaluate
   const select=async(id,value)=>evaluate(`${element(id)}.value=${JSON.stringify(value)};${element(id)}.dispatchEvent(new Event('change',{bubbles:true}))`);
   const control=async(path,body)=>assert.ok((await fetch(`${base}${path}`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)})).ok);
   const writes=async()=>(await(await fetch(`${base}/mock/writes`)).json());
-  const adminWrites=async()=>(await writes()).filter(call=>call.path==='/api/notify/llm/learning/administrators');
+  const adminWrites=async()=>(await writes()).filter(call=>call.path==='/api/notify/llm/administrators');
   const reload=async()=>{
     await command('browsingContext.reload',{context,wait:'complete'});
     await waitFor("document.documentElement.classList.contains('app-ready')");

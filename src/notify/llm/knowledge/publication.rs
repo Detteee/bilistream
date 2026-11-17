@@ -6,8 +6,21 @@ use serde::{Deserialize, Serialize};
 use super::documents::{self, Document};
 use super::lineage::{self, Block, DocumentPublication, EntryRef, Origin, RootOrigin, Route};
 use super::{DocDraft, DocKind, Error, PackMeta, Scope, Store};
-use crate::notify::llm::learning::{
-    self, Audience, Entry, Kind, OperationKey, OperationReceipt, OperationResult, Source,
+use crate::notify::assistant_error::Error as DomainError;
+use crate::notify::assistant_operations::{
+    self as operations, OperationKey, OperationReceipt, OperationResult,
+};
+use crate::notify::llm::learned::{self, Content, Item, Kind, State};
+use crate::notify::scope::Audience;
+
+mod storage;
+pub(crate) mod transition;
+pub(crate) use storage::{
+    get_in, initialize, list_in, origin_in, remove_in, restore_in, retain_staged_in,
+    root_denied_in, save_in, validate_inventory_in,
+};
+pub(crate) use transition::{
+    apply_in as apply_transition_in, preview_in as preview_transition_in, PublicationTransition,
 };
 
 const MAX_SELECTION: usize = 16;
@@ -57,7 +70,6 @@ pub(crate) struct Suggestion {
 #[derive(Debug, Serialize)]
 pub(crate) struct Prepared {
     pub operation_epoch: u64,
-    pub retirement_epoch: u64,
     pub materials: Vec<Material>,
     pub suggestions: Vec<Suggestion>,
     pub limited: bool,
@@ -93,7 +105,6 @@ pub(crate) struct BlockEdit {
 #[serde(deny_unknown_fields)]
 pub(crate) struct PreviewRequest {
     pub operation: OperationKey,
-    pub retirement_epoch: u64,
     pub identity_digest: String,
     pub target: Target,
     pub edits: Vec<BlockEdit>,
@@ -131,8 +142,8 @@ struct Plan {
     changed: bool,
 }
 
-fn invalid(code: &'static str) -> learning::Error {
-    learning::Error::Knowledge(Error::Publication(code))
+fn invalid(code: &'static str) -> DomainError {
+    DomainError::Knowledge(Error::Publication(code))
 }
 
 fn normalize(text: &str) -> String {
@@ -164,46 +175,72 @@ fn contains_fact(section: &str, text: &str) -> bool {
     false
 }
 
-fn material(entry: &Entry, identities: &super::super::identities::Snapshot) -> Material {
-    let text = normalize(&entry.value.text);
-    let context = normalize(&entry.value.context);
-    let mut draft = if entry.value.kind == Kind::Glossary {
-        format!("- {}：{}", entry.value.topic, text)
+fn topic(item: &Item) -> &str {
+    match &item.content {
+        Content::Fact { subject, .. } => subject,
+        Content::Term { term, .. } => term,
+        Content::Expression { scene, .. } => scene,
+    }
+}
+
+fn predicate(item: &Item) -> &'static str {
+    match item.content.kind() {
+        Kind::Fact => "fact",
+        Kind::Term => "term",
+        Kind::Expression => "expression",
+    }
+}
+
+fn material(item: &Item, identities: &super::super::identities::Snapshot) -> Material {
+    let (text, context) = match &item.content {
+        Content::Fact {
+            statement,
+            qualifiers,
+            ..
+        } => (
+            normalize(statement),
+            qualifiers
+                .iter()
+                .map(|value| normalize(value))
+                .collect::<Vec<_>>()
+                .join("；"),
+        ),
+        Content::Term {
+            meaning, context, ..
+        } => (normalize(meaning), normalize(context)),
+        Content::Expression { .. } => unreachable!("publication accepts facts and terms"),
+    };
+    let mut draft = if item.content.kind() == Kind::Term {
+        format!("- {}：{}", topic(item), text)
     } else {
         format!("- {text}")
     };
     if !context.is_empty() {
         draft.push_str(&format!("\n  语境：{context}"));
     }
-    if entry.value.valid_from.is_some() || entry.value.expires_at.is_some() {
-        let timestamp = |value: Option<u64>| {
-            value
-                .and_then(|value| i64::try_from(value).ok())
-                .and_then(|value| chrono::DateTime::from_timestamp(value, 0))
-                .map(|value| value.format("%Y-%m-%d %H:%M UTC").to_string())
-                .unwrap_or_else(|| "未指定".into())
-        };
-        draft.push_str(&format!(
-            "\n  适用时间：{} → {}",
-            timestamp(entry.value.valid_from),
-            timestamp(entry.value.expires_at)
-        ));
+    if let Some(at) = item.expires_at {
+        let at = i64::try_from(at)
+            .ok()
+            .and_then(|at| chrono::DateTime::from_timestamp(at, 0))
+            .map(|at| at.format("%Y-%m-%d %H:%M UTC").to_string())
+            .unwrap_or_else(|| "未指定".into());
+        draft.push_str(&format!("\n  适用至：{at}"));
     }
     draft.push('\n');
     Material {
         entry: EntryRef {
-            id: entry.id.clone(),
-            revision: entry.revision,
+            id: item.id.clone(),
+            revision: item.revision,
         },
-        topic: entry.value.topic.clone(),
-        predicate: entry.value.predicate.clone(),
-        kind: entry.value.kind,
+        topic: topic(item).into(),
+        predicate: predicate(item).into(),
+        kind: item.content.kind(),
         text,
         context,
-        valid_from: entry.value.valid_from,
-        valid_until: entry.value.expires_at,
+        valid_from: None,
+        valid_until: item.expires_at,
         draft,
-        subject_key: subject(entry, identities),
+        subject_key: subject(item, identities),
     }
 }
 
@@ -211,13 +248,12 @@ fn inputs(
     store: &Store,
     conn: &Connection,
     selected: &[EntryRef],
-) -> Result<Vec<Entry>, learning::Error> {
+    publishing: bool,
+) -> Result<Vec<Item>, DomainError> {
     if selected.is_empty() || selected.len() > MAX_SELECTION {
         return Err(invalid("publication_selection_invalid"));
     }
     let mut ids = BTreeSet::new();
-    let mut graph = BTreeSet::new();
-    let mut leaves = BTreeSet::new();
     let mut result = Vec::new();
     let at = super::now_secs();
     for reference in selected {
@@ -227,64 +263,47 @@ fn inputs(
         {
             return Err(invalid("publication_selection_invalid"));
         }
-        let entry = learning::entry_in(conn, &reference.id)?.ok_or(learning::Error::NotFound)?;
+        let entry = learned::item_in(conn, &reference.id)?.ok_or(DomainError::NotFound)?;
         if entry.revision != reference.revision {
-            return Err(learning::Error::Conflict(entry.revision));
+            return Err(DomainError::Conflict(entry.revision));
         }
-        if entry.value.audience != Audience::Global
-            || !matches!(entry.value.kind, Kind::Knowledge | Kind::Glossary)
-            || !lineage::entry_current(store, conn, reference, at)?
+        let current = if publishing {
+            learned::sources_current_for_publication(store, &entry)
+        } else {
+            learned::sources_current(store, &entry)
+        };
+        if entry.audience != Audience::Global
+            || !matches!(entry.content.kind(), Kind::Fact | Kind::Term)
+            || entry.state != State::Enabled
+            || entry.expires_at.is_some_and(|end| end <= at)
+            || !current
         {
             return Err(invalid("publication_source_ineligible"));
         }
-        for source in learning::entry_sources_in(store, conn, &entry, at)? {
-            if matches!(
-                source.audience,
-                Audience::Member { .. } | Audience::Conversation { .. }
-            ) {
-                return Err(invalid("publication_private_source"));
-            }
-            if matches!(
-                source.source,
-                Source::Projection {
-                    reviewed: false,
-                    ..
-                }
-            ) {
-                return Err(invalid("publication_unreviewed_source"));
-            }
-            graph.insert(source.id.clone());
-            if !matches!(
-                source.source,
-                Source::Projection { .. } | Source::Knowledge { .. }
-            ) {
-                leaves.insert(source.source_id());
-            }
-        }
-        if graph.len() > 256 || leaves.len() > 128 {
-            return Err(invalid("publication_source_capacity"));
+        if entry
+            .evidence
+            .iter()
+            .any(|source| source.audience != Audience::Global)
+        {
+            return Err(invalid("publication_private_source"));
         }
         result.push(entry);
     }
     Ok(result)
 }
 
-pub(crate) fn prepare(
-    store: &Store,
-    request: &PrepareRequest,
-) -> Result<Prepared, learning::Error> {
+pub(crate) fn prepare(store: &Store, request: &PrepareRequest) -> Result<Prepared, DomainError> {
     let identities = super::super::identities::Snapshot::read(store).map_err(invalid)?;
     let mut conn = super::open(store)?;
     let tx = conn.transaction()?;
-    let state = learning::lifecycle_state_in(&tx)?.ok_or(learning::Error::LifecycleInactive)?;
-    let entries = inputs(store, &tx, &request.entries)?;
+    operations::state_in(&tx)?.ok_or(DomainError::LifecycleInactive)?;
+    let entries = inputs(store, &tx, &request.entries, false)?;
     let (suggestions, limited) = suggestions(&tx, &entries, &identities)?;
     if !identities.is_current(store) {
-        return Err(learning::Error::Revoked);
+        return Err(DomainError::Revoked);
     }
     Ok(Prepared {
-        operation_epoch: state.operation_epoch,
-        retirement_epoch: state.retirement_epoch,
+        operation_epoch: crate::notify::assistant_operations::epoch_in(&tx)?,
         materials: entries
             .iter()
             .map(|entry| material(entry, &identities))
@@ -296,22 +315,21 @@ pub(crate) fn prepare(
     })
 }
 
-fn subject(entry: &Entry, identities: &super::super::identities::Snapshot) -> String {
+fn subject(entry: &Item, identities: &super::super::identities::Snapshot) -> String {
     identities
-        .canonical_key(&entry.value.topic)
-        .unwrap_or_else(|| format!("topic:{}", normalize(&entry.value.topic).to_lowercase()))
+        .canonical_key(topic(entry))
+        .unwrap_or_else(|| format!("topic:{}", normalize(topic(entry)).to_lowercase()))
 }
 
 fn suggestions(
     conn: &Connection,
-    entries: &[Entry],
+    entries: &[Item],
     identities: &super::super::identities::Snapshot,
-) -> Result<(Vec<Suggestion>, bool), learning::Error> {
+) -> Result<(Vec<Suggestion>, bool), DomainError> {
     let topics = entries
         .iter()
         .flat_map(|entry| {
-            std::iter::once(entry.value.topic.as_str())
-                .chain(identities.canonical_name(&entry.value.topic))
+            std::iter::once(topic(entry)).chain(identities.canonical_name(topic(entry)))
         })
         .map(|topic| normalize(topic).to_lowercase())
         .collect::<BTreeSet<_>>();
@@ -323,7 +341,7 @@ fn suggestions(
         .collect::<BTreeSet<_>>();
     let subjects =
         serde_json::to_string(&subjects).map_err(|_| invalid("publication_route_invalid"))?;
-    let mut statement = conn.prepare("SELECT json_extract(body,'$.value.data.document_id'),route.value FROM learning_records,json_each(body,'$.value.data.routes') AS route WHERE kind='document_publication' AND json_extract(route.value,'$.subject_key') IN (SELECT value FROM json_each(?1)) ORDER BY learning_records.id LIMIT 32")?;
+    let mut statement = conn.prepare("SELECT json_extract(body,'$.value.document_id'),route.value FROM document_publications,json_each(body,'$.value.routes') AS route WHERE json_extract(route.value,'$.subject_key') IN (SELECT value FROM json_each(?1)) ORDER BY document_publications.id LIMIT 32")?;
     for row in statement.query_map([subjects], |row| {
         Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
     })? {
@@ -331,8 +349,8 @@ fn suggestions(
         let route: Route =
             serde_json::from_str(&raw).map_err(|_| invalid("publication_route_invalid"))?;
         if entries.iter().any(|entry| {
-            route.claim_kind == entry.value.kind
-                && route.predicate == entry.value.predicate
+            route.claim_kind == entry.content.kind()
+                && route.predicate == predicate(entry)
                 && route.subject_key == subject(entry, identities)
         }) {
             ranked.push(id.clone());
@@ -436,16 +454,15 @@ fn build_plan(
     store: &Store,
     conn: &Connection,
     request: &PreviewRequest,
-) -> Result<Plan, learning::Error> {
+    publishing: bool,
+) -> Result<Plan, DomainError> {
     let identities = super::super::identities::Snapshot::read(store).map_err(invalid)?;
     if identities.digest != request.identity_digest {
-        return Err(learning::Error::Revoked);
+        return Err(DomainError::Revoked);
     }
-    let state = learning::lifecycle_state_in(conn)?.ok_or(learning::Error::LifecycleInactive)?;
-    if request.retirement_epoch != state.retirement_epoch
-        || request.operation.epoch != state.operation_epoch
-    {
-        return Err(learning::Error::Revoked);
+    let state = operations::state_in(conn)?.ok_or(DomainError::LifecycleInactive)?;
+    if request.operation.epoch != state.epoch {
+        return Err(DomainError::Revoked);
     }
     if request.edits.len() + request.remove_blocks.len() == 0
         || request.edits.len() + request.remove_blocks.len() > MAX_SELECTION
@@ -463,7 +480,7 @@ fn build_plan(
     let entries = if selected.is_empty() && request.edits.is_empty() {
         Vec::new()
     } else {
-        inputs(store, conn, &selected)?
+        inputs(store, conn, &selected, publishing)?
     };
     let entry_map = entries
         .iter()
@@ -490,7 +507,7 @@ fn build_plan(
             {
                 return Err(invalid("publication_target_invalid"));
             }
-            let hash = learning::hash_json(&(&state.publication_origin_id, &request.operation));
+            let hash = operations::hash_json(&(&state.origin_id, &request.operation));
             let id = format!("k{}", &hash[..16]);
             if documents::read(conn, &id)?.is_some() {
                 return Err(invalid("publication_target_exists"));
@@ -512,9 +529,9 @@ fn build_plan(
             revision,
             body_sha256,
         } => {
-            let old = documents::read(conn, id)?.ok_or(learning::Error::NotFound)?;
+            let old = documents::read(conn, id)?.ok_or(DomainError::NotFound)?;
             if old.meta.revision != *revision {
-                return Err(learning::Error::Conflict(old.meta.revision));
+                return Err(DomainError::Conflict(old.meta.revision));
             }
             if old.meta.kind != DocKind::Document
                 || lineage::digest(old.body.as_bytes()) != *body_sha256
@@ -608,12 +625,12 @@ fn build_plan(
             }
             let heading = normalize(
                 identities
-                    .canonical_name(&entry.value.topic)
-                    .unwrap_or(&entry.value.topic),
+                    .canonical_name(topic(entry))
+                    .unwrap_or(topic(entry)),
             );
             subject_groups.insert(index, (key, heading));
         }
-        let mut valid_from = None;
+        let valid_from = None;
         let mut valid_until = None;
         for reference in &references {
             let entry = entry_map
@@ -625,10 +642,7 @@ fn build_plan(
                     return Err(invalid("publication_qualifier_required"));
                 }
             }
-            if let Some(start) = entry.value.valid_from {
-                valid_from = Some(valid_from.unwrap_or(0).max(start));
-            }
-            if let Some(end) = entry.value.expires_at {
+            if let Some(end) = entry.expires_at {
                 valid_until = Some(valid_until.unwrap_or(u64::MAX).min(end));
             }
         }
@@ -679,7 +693,7 @@ fn build_plan(
         let text = format!("{prefix}{text}\n");
         let block_id = format!(
             "b{}",
-            &learning::hash_json(&(&request.operation, index, &references, &text))[..32]
+            &operations::hash_json(&(&request.operation, index, &references, &text))[..32]
         );
         let text_sha256 = lineage::digest(text.as_bytes());
         let block = Block {
@@ -690,7 +704,7 @@ fn build_plan(
             origin: Origin::Local {
                 entries: references,
                 root: RootOrigin {
-                    publisher: state.publication_origin_id.clone(),
+                    publisher: state.origin_id.clone(),
                     publication_reference: format!("{id}__{block_id}"),
                     source_text_sha256: text_sha256,
                 },
@@ -801,8 +815,8 @@ fn build_plan(
     for route in &request.routes {
         if !entries.iter().any(|entry| {
             route.subject_key == subject(entry, &identities)
-                && route.claim_kind == entry.value.kind
-                && route.predicate == entry.value.predicate
+                && route.claim_kind == entry.content.kind()
+                && route.predicate == predicate(entry)
         }) {
             return Err(invalid("publication_route_subject"));
         }
@@ -841,7 +855,7 @@ fn build_plan(
     publication.body_sha256 = lineage::digest(draft.body.as_bytes());
     publication.validate_body(&draft.body)?;
     if !identities.is_current(store) {
-        return Err(learning::Error::Revoked);
+        return Err(DomainError::Revoked);
     }
     Ok(Plan {
         old,
@@ -857,13 +871,13 @@ fn build_plan(
 }
 
 fn preview_digest(request: &PreviewRequest, plan: &Plan) -> String {
-    learning::hash_json(&(request, &plan.publication.body_sha256, &plan.publication))
+    operations::hash_json(&(request, &plan.publication.body_sha256, &plan.publication))
 }
 
-pub(crate) fn preview(store: &Store, request: &PreviewRequest) -> Result<Preview, learning::Error> {
+pub(crate) fn preview(store: &Store, request: &PreviewRequest) -> Result<Preview, DomainError> {
     let mut conn = super::open(store)?;
     let tx = conn.transaction()?;
-    let plan = build_plan(store, &tx, request)?;
+    let plan = build_plan(store, &tx, request, false)?;
     Ok(Preview {
         preview_digest: preview_digest(request, &plan),
         document_id: plan.publication.document_id,
@@ -880,10 +894,10 @@ pub(crate) fn commit(
     store: &Store,
     request: &CommitRequest,
     current: &dyn Fn() -> bool,
-) -> Result<OperationReceipt, learning::Error> {
-    learning::ensure_operation_capacity(store, &request.preview.operation, current)?;
+) -> Result<OperationReceipt, DomainError> {
+    operations::ensure_operation_capacity(store, &request.preview.operation, current)?;
     super::replication::edit_with_guarded(store, current, |tx| {
-        if let Some(receipt) = learning::operation_begin_in(
+        if let Some(receipt) = operations::operation_begin_in(
             tx,
             &request.preview.operation,
             "knowledge_publication",
@@ -891,7 +905,7 @@ pub(crate) fn commit(
         )? {
             return Ok(receipt);
         }
-        let plan = build_plan(store, tx, &request.preview)?;
+        let plan = build_plan(store, tx, &request.preview, true)?;
         if preview_digest(&request.preview, &plan) != request.preview_digest {
             return Err(invalid("publication_preview_changed"));
         }
@@ -905,11 +919,7 @@ pub(crate) fn commit(
             })
             .unwrap_or_default();
         let meta = if !plan.changed {
-            plan.old
-                .as_ref()
-                .ok_or(learning::Error::NotFound)?
-                .meta
-                .clone()
+            plan.old.as_ref().ok_or(DomainError::NotFound)?.meta.clone()
         } else {
             documents::write_published(
                 tx,
@@ -920,7 +930,7 @@ pub(crate) fn commit(
                 Some(&plan.publication),
             )?
         };
-        learning::operation_finish_in(
+        operations::operation_finish_in(
             tx,
             &request.preview.operation,
             "knowledge_publication",

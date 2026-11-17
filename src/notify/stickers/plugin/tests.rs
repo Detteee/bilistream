@@ -9,31 +9,15 @@ use serde_json::json;
 
 const PLUGIN: &str = "test-characters";
 
-fn key(store: &Store, id: &str) -> learning::OperationKey {
-    learning::OperationKey {
-        epoch: learning::lifecycle_state(store)
-            .unwrap()
-            .unwrap()
-            .operation_epoch,
+fn key(store: &Store, id: &str) -> operations::OperationKey {
+    operations::OperationKey {
+        epoch: operations::epoch_in(&knowledge::open(store).unwrap()).unwrap(),
         id: id.into(),
     }
 }
 
 fn fixture(label: &str) -> TestStore {
     let fixture = TestStore::new(label);
-    bot_profile::activate_lifecycle(&fixture.1, &|| true).unwrap();
-    plugins::execute_guarded(
-        &fixture.1,
-        &plugins::WriteRequest {
-            operation: key(&fixture.1, "plugins_initialize"),
-            expected_revision: 0,
-            command: plugins::Command::Initialize {
-                expected_config_revision: store::load_config(&fixture.1).unwrap().1.unwrap_or(0),
-            },
-        },
-        &|| true,
-    )
-    .unwrap();
     let mut conn = knowledge::open(&fixture.1).unwrap();
     let tx = conn.transaction().unwrap();
     let mut registry = plugins::registry_in(&tx).unwrap().unwrap();
@@ -97,7 +81,7 @@ fn fixture(label: &str) -> TestStore {
                 descriptor: descriptor.clone(),
                 digest: candidate
                     .as_ref()
-                    .map_or_else(|| learning::hash_json(&descriptor), learning::hash_json),
+                    .map_or_else(|| operations::hash_json(&descriptor), operations::hash_json),
                 profile: candidate,
             }),
         )
@@ -144,7 +128,7 @@ fn request(store: &Store, id: &str, bytes: &[u8]) -> ImportRequest {
         sha256: image_asset(bytes).unwrap().sha256,
     };
     ImportRequest {
-        request_digest: learning::hash_json(&("plugin_write", &identity)),
+        request_digest: operations::hash_json(&("plugin_write", &identity)),
         identity,
         operation: key(store, id),
         artwork_generation: 1,
@@ -155,12 +139,12 @@ fn request(store: &Store, id: &str, bytes: &[u8]) -> ImportRequest {
 fn commit_receipt(store: &Store, request: &ImportRequest) {
     let mut conn = knowledge::open(store).unwrap();
     let tx = conn.transaction().unwrap();
-    learning::operation_finish_in(
+    operations::operation_finish_in(
         &tx,
         &request.operation,
         "plugin_write",
         &request.identity,
-        learning::OperationResult::PluginChanged {
+        operations::OperationResult::PluginChanged {
             plugin_id: PLUGIN.into(),
             revision: 2,
             generation: 1,
@@ -379,8 +363,8 @@ fn only_uncommitted_original_stage_can_be_cancelled() {
     cancel_staged(&fixture.1, &staged.operation, revision, &|| true).unwrap();
     assert!(status(&fixture.1, &staged.operation).unwrap().is_none());
     assert!(matches!(
-        learning::operation_receipt(&fixture.1, &staged.operation),
-        Err(learning::Error::NotFound)
+        operations::operation_receipt(&fixture.1, &staged.operation),
+        Err(crate::notify::assistant_error::Error::NotFound)
     ));
     let committed = request(&fixture.1, "cancel_committed_refused", &bytes);
     stage(&fixture.1, &committed, &bytes, &|| true).unwrap();
@@ -446,7 +430,6 @@ fn independent_character_pins_are_reported_and_protect_the_last_scoped_copy() {
     use crate::notify::llm::characters::{self, Association, Depiction};
     let fixture = fixture("plugin-gallery-pins");
     let store = &fixture.1;
-    bot_profile::initialize_characters(store, &key(store, "pin_characters"), &|| true).unwrap();
     let bytes = png();
     let (_, item) = imported(store, "pin_import", &bytes);
     let receipt = characters::save_managed_guarded(
@@ -462,14 +445,14 @@ fn independent_character_pins_are_reported_and_protect_the_last_scoped_copy() {
             source: "管理员选用来源图片".into(),
             reference: true,
         },
-        learning::Audience::Global,
+        crate::notify::scope::Audience::Global,
         0,
         &key(store, "independent_reference"),
         true,
         &|| true,
     )
     .unwrap();
-    let learning::OperationResult::Entries { entries } = receipt.result else {
+    let operations::OperationResult::Entries { entries } = receipt.result else {
         panic!("association receipt");
     };
     let dependencies = delete_impact(store, PLUGIN).unwrap();
@@ -638,8 +621,8 @@ fn import_receipt_rehydrates_exact_member_without_local_owner_and_rejects_change
     let store = &fixture.1;
     let bytes = png();
     let (request, item) = imported(store, "original_import", &bytes);
-    let receipt = learning::operation_receipt(store, &request.operation).unwrap();
-    let learning::OperationResult::PluginChanged {
+    let receipt = operations::operation_receipt(store, &request.operation).unwrap();
+    let operations::OperationResult::PluginChanged {
         import: Some(saved),
         ..
     } = receipt.result

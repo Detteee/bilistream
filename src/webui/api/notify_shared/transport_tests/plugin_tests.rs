@@ -1,44 +1,29 @@
 use super::*;
-use crate::notify::{assistant_plugins as plugins, bot_profile, llm::learning};
+use crate::notify::{assistant_operations, assistant_plugins as plugins, bot_profile};
 use base64::Engine;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::io::{Cursor, Write as _};
 use zip::write::SimpleFileOptions;
 
-async fn activate(config: crate::notify::NotifyConfig) -> (Installation, Installation, Value, u64) {
+async fn ready(config: crate::notify::NotifyConfig) -> (Installation, Installation, Value, u64) {
     let (writer, source) = paired().await;
     notify_store::save_config(writer.store(), &config, None).unwrap();
-    bot_profile::activate_lifecycle(writer.store(), &|| true).unwrap();
     let (status, preview) = source
         .call(
             "ny",
-            json!({"operation":"plugin_read","payload":{"action":"initialize_preview"}}),
+            json!({"operation":"plugin_read","payload":{"action":"overview"}}),
         )
         .await
         .unwrap();
     assert_eq!(status, 200, "{preview}");
-    assert_eq!(preview["data"]["initialized"], false);
+    assert_eq!(preview["data"]["initialized"], true);
     let binding = preview["shared_edit"]["binding"].clone();
     let epoch = preview["data"]["operation_epoch"].as_u64().unwrap();
-    let (status, initialized) = source
-        .call(
-            "ny",
-            envelope(
-                &binding,
-                "plugin_write",
-                json!({
-                    "action":"activate","expected_revision":0,
-                    "expected_config_revision":preview["data"]["expected_config_revision"],
-                    "operation":{"epoch":epoch,"id":"signed_plugin_initialize"}
-                }),
-            ),
-        )
-        .await
-        .unwrap();
-    assert_eq!(status, 200, "{initialized}");
-    assert_eq!(initialized["shared_edit"]["binding"], binding);
-    assert_eq!(bot_profile::active_schema(writer.store()).unwrap(), 7);
+    assert_eq!(
+        bot_profile::active_schema(writer.store()).unwrap(),
+        bot_profile::SUPPORTED_SCHEMA
+    );
     (writer, source, binding, epoch)
 }
 
@@ -47,17 +32,8 @@ fn envelope(binding: &Value, operation: &str, payload: Value) -> Value {
 }
 
 #[tokio::test]
-async fn signed_plugin_activation_migrates_image_settings_and_keeps_common_save_independent() {
-    let mut legacy = crate::notify::NotifyConfig::default();
-    legacy.llm.planner_routes = vec![crate::notify::config::ModelRoute {
-        provider_id: "legacy-planner".into(),
-        model_id: "legacy-model".into(),
-    }];
-    legacy.llm.image_generation.enabled = true;
-    legacy.llm.image_generation.provider_id = "legacy-images".into();
-    legacy.llm.image_generation.model_id = "legacy-image-model".into();
-    legacy.llm.image_generation.per_group_hourly = 7;
-    let (writer, source, binding, epoch) = activate(legacy.clone()).await;
+async fn signed_plugin_settings_are_the_only_image_authority() {
+    let (writer, source, binding, epoch) = ready(crate::notify::NotifyConfig::default()).await;
     let (status, detail) = source
         .call(
             "ny",
@@ -71,12 +47,8 @@ async fn signed_plugin_activation_migrates_image_settings_and_keeps_common_save_
         .unwrap();
     assert_eq!(status, 200, "{detail}");
     assert_eq!(detail["data"]["plugin"]["origin"], "system");
-    assert_eq!(detail["data"]["plugin"]["enabled"], true);
-    assert_eq!(detail["data"]["plugin"]["settings"]["per_group_hourly"], 7);
-    assert_eq!(
-        detail["data"]["plugin"]["settings"]["planner_routes"],
-        serde_json::to_value(&legacy.llm.planner_routes).unwrap()
-    );
+    assert_eq!(detail["data"]["plugin"]["enabled"], false);
+    assert_eq!(detail["data"]["plugin"]["settings"]["per_group_hourly"], 3);
     let replacement = json!({
         "planner_routes":[{"provider_id":"other-planner","model_id":"selected-model"}],
         "provider_id":"other-images","model_id":"image-v2","per_group_hourly":9
@@ -106,14 +78,24 @@ async fn signed_plugin_activation_migrates_image_settings_and_keeps_common_save_
         .call("ny", envelope(&binding, "settings", json!({})))
         .await
         .unwrap();
-    assert_eq!(
-        settings["data"]["config"]["llm"]["planner_routes"],
-        replacement["planner_routes"]
-    );
-    assert_eq!(
-        settings["data"]["config"]["llm"]["image_generation"]["model_id"],
-        "image-v2"
-    );
+    assert!(settings["data"]["config"]["llm"]
+        .get("planner_routes")
+        .is_none());
+    assert!(settings["data"]["config"]["llm"]
+        .get("image_generation")
+        .is_none());
+    let (_, detail) = source
+        .call(
+            "ny",
+            envelope(
+                &binding,
+                "plugin_read",
+                json!({"action":"detail","plugin_id":plugins::IMAGE_PLUGIN}),
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(detail["data"]["plugin"]["settings"], replacement);
     let revision = settings["data"]["revision"].as_u64().unwrap();
     let (status, denied) = source
         .call(
@@ -126,8 +108,7 @@ async fn signed_plugin_activation_migrates_image_settings_and_keeps_common_save_
         )
         .await
         .unwrap();
-    assert_eq!(status, 409, "{denied}");
-    assert_eq!(denied["data"]["code"], "image_plugin_settings_required");
+    assert_eq!(status, 400, "{denied}");
     let (status, common) = source
         .call(
             "ny",
@@ -142,7 +123,7 @@ async fn signed_plugin_activation_migrates_image_settings_and_keeps_common_save_
     assert_eq!(status, 200, "{common}");
     assert_eq!(common["data"]["config"]["llm"]["enabled"], true);
     assert_eq!(
-        plugins::image_configuration(writer.store(), &legacy.llm)
+        plugins::image_configuration(writer.store())
             .unwrap()
             .settings
             .per_group_hourly,
@@ -164,20 +145,12 @@ fn design(raw: &str) -> Value {
 
 #[tokio::test]
 async fn signed_plugin_design_draft_preview_and_lost_save_preserve_exact_text_and_receipt() {
-    let (writer, source, binding, epoch) = activate(crate::notify::NotifyConfig::default()).await;
-    let (status, initialized) = source
-        .call(
-            "ny",
-            envelope(
-                &binding,
-                "character_initialize",
-                json!({"operation":{"epoch":epoch,"id":"signed_plugin_characters"}}),
-            ),
-        )
-        .await
-        .unwrap();
-    assert_eq!(status, 200, "{initialized}");
-    assert_eq!(bot_profile::active_schema(writer.store()).unwrap(), 7);
+    let (writer, source, binding, epoch) = ready(crate::notify::NotifyConfig::default()).await;
+    assert!(crate::notify::llm::characters::profiles::initialized(writer.store()).unwrap());
+    assert_eq!(
+        bot_profile::active_schema(writer.store()).unwrap(),
+        bot_profile::SUPPORTED_SCHEMA
+    );
     let raw = include_str!(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/src/notify/assistant_plugins/tests/gemini-design.txt"
@@ -217,7 +190,7 @@ async fn signed_plugin_design_draft_preview_and_lost_save_preserve_exact_text_an
         .await
         .unwrap();
     assert_eq!(before["data"]["total"], 0);
-    let operation = learning::OperationKey {
+    let operation = assistant_operations::OperationKey {
         epoch,
         id: "signed_gemini_design_save".into(),
     };
@@ -377,7 +350,7 @@ fn optional_archive() -> Vec<u8> {
 
 #[tokio::test]
 async fn signed_optional_archive_has_twenty_four_candidates_without_implicit_adoption() {
-    let (writer, source, binding, epoch) = activate(crate::notify::NotifyConfig::default()).await;
+    let (writer, source, binding, epoch) = ready(crate::notify::NotifyConfig::default()).await;
     let archive = optional_archive();
     let encoded = base64::engine::general_purpose::STANDARD.encode(&archive);
     let digest = format!("{:x}", Sha256::digest(&archive));
@@ -438,12 +411,7 @@ async fn signed_optional_archive_has_twenty_four_candidates_without_implicit_ado
             .unwrap()
             .is_none()
     );
-    assert!(
-        !learning::lifecycle_state(writer.store())
-            .unwrap()
-            .unwrap()
-            .characters_initialized
-    );
+    assert!(crate::notify::llm::characters::profiles::initialized(writer.store()).unwrap());
     assert!(crate::notify::stickers::library(writer.store())
         .unwrap()
         .items
@@ -468,7 +436,7 @@ async fn signed_optional_archive_has_twenty_four_candidates_without_implicit_ado
 
 #[tokio::test]
 async fn signed_plugin_api_refuses_internal_media_actions_and_unknown_fields() {
-    let (writer, source, binding, epoch) = activate(crate::notify::NotifyConfig::default()).await;
+    let (writer, source, binding, epoch) = ready(crate::notify::NotifyConfig::default()).await;
     for action in ["bind_reference", "import_sticker"] {
         let (status, refused) = source
             .call(

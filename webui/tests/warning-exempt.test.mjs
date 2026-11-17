@@ -8,8 +8,8 @@ import {
 } from '../src/js/warning-exempt.js';
 
 const catalog = [
-  { name: '星海频道', platforms: [{ platform: 'YT', channel_id: 'UC1' }, { platform: 'TW', channel_id: 'starsea' }] },
-  { name: '电台夜话', platforms: [{ platform: 'YT', channel_id: 'UC2' }] },
+  { name: '示例甲频道', platforms: [{ platform: 'YT', channel_id: 'UC1' }, { platform: 'TW', channel_id: 'example_channel_a' }] },
+  { name: '示例手动频道', platforms: [{ platform: 'YT', channel_id: 'UC2' }] },
 ];
 
 test('the built-in reason rows mirror the PRD table and default to low risk', () => {
@@ -35,13 +35,13 @@ test('reason ids normalize: unknown and duplicate ids drop, missing list uses th
 test('stored identities normalize: platform whitelist, blank ids and duplicates drop', () => {
   assert.deepEqual(
     normalizeEntries([
-      { platform: 'yt', channel_id: 'UC1', name: '星海频道' },
+      { platform: 'yt', channel_id: 'UC1', name: '示例甲频道' },
       { platform: 'YT', channel_id: 'UC1', name: '重复' },
       { platform: 'XX', channel_id: 'x', name: 'x' },
       { platform: 'TW', channel_id: '  ', name: 'x' },
       null,
     ]),
-    [{ platform: 'YT', channel_id: 'UC1', name: '星海频道' }],
+    [{ platform: 'YT', channel_id: 'UC1', name: '示例甲频道' }],
   );
   assert.equal(platformLabel('NC'), 'Niconico');
   assert.equal(platformLabel('XX'), 'XX');
@@ -50,35 +50,35 @@ test('stored identities normalize: platform whitelist, blank ids and duplicates 
 test('selecting a catalog channel expands every platform identity, deselect removes it', () => {
   const selected = toggleChannel([], catalog[0], true);
   assert.deepEqual(selected, [
-    { platform: 'YT', channel_id: 'UC1', name: '星海频道' },
-    { platform: 'TW', channel_id: 'starsea', name: '星海频道' },
+    { platform: 'YT', channel_id: 'UC1', name: '示例甲频道' },
+    { platform: 'TW', channel_id: 'example_channel_a', name: '示例甲频道' },
   ]);
   assert.equal(channelSelected(selected, catalog[0]), true);
   assert.equal(channelSelected(selected, catalog[1]), false);
-  assert.deepEqual(removeChannel(selected, '星海频道'), []);
+  assert.deepEqual(removeChannel(selected, '示例甲频道'), []);
   assert.deepEqual(toggleChannel(selected, catalog[1], true).length, 3);
 });
 
 test('grouped rows name each channel once with its platform labels', () => {
   const entries = toggleChannel([], catalog[0], true);
-  assert.deepEqual(groupedEntries(entries).map(row => row.name), ['星海频道']);
+  assert.deepEqual(groupedEntries(entries).map(row => row.name), ['示例甲频道']);
 });
 
 test('the picker filters by name and marks selected rows', () => {
   const entries = toggleChannel([], catalog[0], true);
   assert.deepEqual(pickerRows(catalog, entries, ''), [
-    { name: '星海频道', platforms: ['YouTube', 'Twitch'], selected: true },
-    { name: '电台夜话', platforms: ['YouTube'], selected: false },
+    { name: '示例甲频道', platforms: ['YouTube', 'Twitch'], selected: true },
+    { name: '示例手动频道', platforms: ['YouTube'], selected: false },
   ]);
-  assert.deepEqual(pickerRows(catalog, entries, '夜话').map(row => row.name), ['电台夜话']);
+  assert.deepEqual(pickerRows(catalog, entries, '手动').map(row => row.name), ['示例手动频道']);
 });
 
 test('gone roster identities are shown removable but never saved again', () => {
   const entries = normalizeEntries([
-    { platform: 'YT', channel_id: 'UC1', name: '星海频道' },
+    { platform: 'YT', channel_id: 'UC1', name: '示例甲频道' },
     { platform: 'YT', channel_id: 'UCgone', name: '已移除频道' },
   ]);
-  assert.deepEqual(knownEntries(entries, catalog).map(entry => entry.name), ['星海频道']);
+  assert.deepEqual(knownEntries(entries, catalog).map(entry => entry.name), ['示例甲频道']);
   assert.deepEqual(staleEntries(entries, catalog).map(entry => entry.name), ['已移除频道']);
 });
 

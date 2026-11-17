@@ -320,8 +320,10 @@ mod tests {
             let store = TestStore::new("vision-probe");
             let config = NotifyConfig {
                 llm: LlmConfig {
-                    model_provider: "p1".into(),
-                    model: "shared-model".into(),
+                    reply_routes: vec![crate::notify::config::ModelRoute {
+                        provider_id: "p1".into(),
+                        model_id: "shared-model".into(),
+                    }],
                     vision_provider: "p1".into(),
                     vision_model: "shared-model".into(),
                     providers: ["p1", "p2"]

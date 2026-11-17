@@ -156,23 +156,15 @@ where
                         let settings = settings.clone();
                         let after = Arc::clone(&after);
                         let result = tokio::task::spawn_blocking(move || {
-                            store::accept_copy_as_with(
-                                &store,
-                                &copy,
-                                None,
-                                crate::storage::now(),
-                                move |tx| {
-                                    if credentials::load_meta_tx(tx)?.generation
-                                        < outcome.generation
-                                    {
-                                        return Err(io::Error::other("通知凭据副本尚未更新"));
-                                    }
-                                    if let Some(settings) = settings {
-                                        settings.apply(tx)?;
-                                    }
-                                    after(tx)
-                                },
-                            )
+                            store::accept_copy_with(&store, &copy, move |tx| {
+                                if credentials::load_meta_tx(tx)?.generation < outcome.generation {
+                                    return Err(io::Error::other("通知凭据副本尚未更新"));
+                                }
+                                if let Some(settings) = settings {
+                                    settings.apply(tx)?;
+                                }
+                                after(tx)
+                            })
                         })
                         .await;
                         match result {

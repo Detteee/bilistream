@@ -9,10 +9,10 @@ pub(super) use recovery::{cancel, recover};
 #[cfg(test)]
 mod tests;
 
-pub(super) fn operation_view(store: &Store, receipt: learning::OperationReceipt) -> Value {
+pub(super) fn operation_view(store: &Store, receipt: crate::notify::assistant_operations::OperationReceipt) -> Value {
     let item = stickers::plugin::status(
         store,
-        &learning::OperationKey {
+        &crate::notify::assistant_operations::OperationKey {
             epoch: receipt.epoch,
             id: receipt.operation_id.clone(),
         },
@@ -34,7 +34,7 @@ pub(super) fn operation_view(store: &Store, receipt: learning::OperationReceipt)
         .or_else(|| {
             matches!(
                 &receipt.result,
-                learning::OperationResult::PluginChanged {
+                crate::notify::assistant_operations::OperationResult::PluginChanged {
                     import: Some(_),
                     ..
                 }
@@ -48,23 +48,22 @@ pub(super) fn operation_view(store: &Store, receipt: learning::OperationReceipt)
 
 pub(super) fn operation_status(
     store: &Store,
-    operation: &learning::OperationKey,
-) -> Result<Value, learning::Error> {
-    match learning::operation_receipt(store, operation) {
+    operation: &crate::notify::assistant_operations::OperationKey,
+) -> Result<Value, Error> {
+    match crate::notify::assistant_operations::operation_receipt(store, operation) {
         Ok(receipt) => Ok(operation_view(store, receipt)),
-        Err(learning::Error::NotFound) => {
-            let lifecycle =
-                learning::lifecycle_state(store)?.ok_or(learning::Error::LifecycleInactive)?;
-            if lifecycle.operation_epoch != operation.epoch {
-                return Err(learning::Error::ReceiptExpired);
+        Err(Error::NotFound) => {
+            let epoch = crate::notify::assistant_operations::epoch_in(&knowledge::open(store)?)?;
+            if epoch != operation.epoch {
+                return Err(Error::ReceiptExpired);
             }
             let item = stickers::plugin::status(store, operation)
-                .map_err(|_| learning::Error::Invalid("plugin_gallery_unavailable"))?;
+                .map_err(|_| Error::Invalid("plugin_gallery_unavailable"))?;
             if item
                 .as_ref()
                 .is_some_and(|item| item.plugin_owner.as_ref().is_none_or(|owner| owner.ready))
             {
-                return Err(learning::Error::ReceiptExpired);
+                return Err(Error::ReceiptExpired);
             }
             let available = item
                 .as_ref()
@@ -85,11 +84,11 @@ pub(super) fn operation_status(
     }
 }
 
-fn artwork(store: &Store, id: &str) -> Result<plugins::AdoptedArtwork, learning::Error> {
+fn artwork(store: &Store, id: &str) -> Result<plugins::AdoptedArtwork, Error> {
     let conn = knowledge::open(store)?;
     match plugins::record_in(&conn, &plugins::artwork_key(id))? {
         Some(plugins::PluginRecord::Artwork(value)) if !value.deleted => Ok(*value),
-        _ => Err(learning::Error::NotFound),
+        _ => Err(Error::NotFound),
     }
 }
 
@@ -97,16 +96,16 @@ fn installed(
     store: &Store,
     id: &str,
     enabled: bool,
-) -> Result<plugins::InstalledPlugin, learning::Error> {
+) -> Result<plugins::InstalledPlugin, Error> {
     plugins::registry(store)?
         .and_then(|registry| registry.plugins.get(id).cloned())
         .filter(|plugin| plugin.installed && (!enabled || plugin.enabled))
-        .ok_or(learning::Error::Revoked)
+        .ok_or(Error::Revoked)
 }
 
 async fn download(url: &str, maximum: usize) -> Result<Vec<u8>, Response> {
     let client = crate::plugins::http::public_media_client()
-        .map_err(|_| learning_error(learning::Error::Invalid("plugin_media_network")))?;
+        .map_err(|_| domain_error(Error::Invalid("plugin_media_network")))?;
     download_with(&client, url, maximum).await
 }
 
@@ -132,14 +131,14 @@ fn download_error() -> Response {
     )
 }
 
-fn check_source(store: &Store, artwork: &plugins::AdoptedArtwork) -> Result<(), learning::Error> {
+fn check_source(store: &Store, artwork: &plugins::AdoptedArtwork) -> Result<(), Error> {
     let result = match artwork.plugin_id.as_deref() {
         Some(id) => descriptor(store, id, &artwork.source_id)?.media_url(&artwork.original_url),
         None => plugins::source::retained_media_url(&artwork.original_url),
     };
     result
         .map(|_| ())
-        .map_err(|_| learning::Error::Invalid("plugin_media_origin"))
+        .map_err(|_| Error::Invalid("plugin_media_origin"))
 }
 
 fn media_current(
@@ -173,7 +172,7 @@ fn media_current(
 fn validate_saved_selection(
     input: &protocol::StickerImport,
     selected: &plugins::AdoptedArtwork,
-) -> Result<(), learning::Error> {
+) -> Result<(), Error> {
     if input.source_id != selected.source_id
         || input.work_id != selected.work_id
         || input.catalogue_stamp != selected.catalogue_stamp
@@ -183,7 +182,7 @@ fn validate_saved_selection(
             .as_ref()
             .is_some_and(|roles| *roles != selected.roles)
     {
-        return Err(learning::Error::Invalid("plugin_media_selection_changed"));
+        return Err(Error::Invalid("plugin_media_selection_changed"));
     }
     Ok(())
 }

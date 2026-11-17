@@ -3,20 +3,17 @@ use crate::notify::assistant_plugins::{
     self as plugins, CharacterAdoption, CharacterDesign, Command, DesignReference,
     DesignReferenceSource, Disposition, Query, ReferencePurpose, WriteRequest,
 };
-use crate::notify::bot_profile;
-use crate::notify::llm::{characters, learning};
+use crate::notify::llm::{characters, knowledge, learned};
 use crate::notify::store::LlmProvider;
+use crate::notify::{assistant_operations as operations, scope::Audience};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::sync::atomic::AtomicBool;
 use tokio::sync::Notify;
 
-fn operation(store: &Store, id: &str) -> learning::OperationKey {
-    learning::OperationKey {
-        epoch: learning::lifecycle_state(store)
-            .unwrap()
-            .unwrap()
-            .operation_epoch,
+fn operation(store: &Store, id: &str) -> operations::OperationKey {
+    operations::OperationKey {
+        epoch: operations::epoch_in(&knowledge::open(store).unwrap()).unwrap(),
         id: id.into(),
     }
 }
@@ -32,26 +29,6 @@ fn execute(store: &Arc<Store>, id: &str, revision: u64, command: Command) {
         &|| true,
     )
     .unwrap();
-}
-
-fn activate(store: &Arc<Store>, characters: bool) {
-    bot_profile::activate_lifecycle(store, &|| true).unwrap();
-    if characters {
-        bot_profile::initialize_characters(
-            store,
-            &operation(store, "initialize_characters"),
-            &|| true,
-        )
-        .unwrap();
-    }
-    execute(
-        store,
-        "initialize_plugins",
-        0,
-        Command::Initialize {
-            expected_config_revision: store::load_config(store).unwrap().1.unwrap_or(0),
-        },
-    );
 }
 
 fn design(store: &Arc<Store>, description: &str, reference_bindings: Vec<DesignReference>) {
@@ -128,14 +105,14 @@ fn reference(
             source: "管理员提供的测试图".into(),
             reference: true,
         },
-        learning::Audience::Global,
+        Audience::Global,
         0,
         &operation(store, id),
         true,
         &|| true,
     )
     .unwrap();
-    let learning::OperationResult::Entries { entries } = receipt.result else {
+    let operations::OperationResult::Entries { entries } = receipt.result else {
         panic!("association receipt");
     };
     (
@@ -146,7 +123,7 @@ fn reference(
                     entry_id: entries[0].id.clone(),
                     revision: entries[0].revision,
                     sha256: hash,
-                    audience: learning::Audience::Global,
+                    audience: Audience::Global,
                     characters: vec!["gemini.cat".into()],
                 },
             },
@@ -188,7 +165,6 @@ async fn disabled_image_plugin_has_zero_planner_and_image_requests() {
     configure_assistant(&store, &planner, true);
     tick_the_assistant(&store);
     enable_images(&store, &planner, &images);
-    activate(&store, false);
     set_enabled(&store, false, "disable_before_request");
     let (mut worker, now) = worker_with(&store).await;
     worker
@@ -228,7 +204,6 @@ async fn off_on_during_planning_never_resumes_the_captured_operation() {
     configure_assistant(&store, &planner, true);
     tick_the_assistant(&store);
     enable_images(&store, &planner, &images);
-    activate(&store, false);
     let (mut worker, now) = worker_with(&store).await;
     worker
         .handle_gateway_event(event(
@@ -267,7 +242,6 @@ async fn image_wire_preserves_full_design_current_request_and_reference_order() 
     configure_assistant(&store, &planner, true);
     tick_the_assistant(&store);
     enable_images(&store, &planner, &images);
-    activate(&store, true);
     let (identity, first_bytes) =
         reference(&store, 17, "identity_reference", ReferencePurpose::Identity);
     let (style, second_bytes) = reference(&store, 34, "style_reference", ReferencePurpose::Style);
@@ -341,7 +315,6 @@ async fn final_prompt_overflow_never_posts_an_image() {
     configure_assistant(&store, &planner, true);
     tick_the_assistant(&store);
     enable_images(&store, &planner, &images);
-    activate(&store, true);
     design(&store, &"a".repeat(8192), Vec::new());
     let (mut worker, now) = worker_with(&store).await;
     worker
@@ -374,7 +347,6 @@ async fn text_only_design_records_version_and_honors_explicit_turnaround_request
     configure_assistant(&store, &planner, true);
     tick_the_assistant(&store);
     enable_images(&store, &planner, &images);
-    activate(&store, true);
     let raw = include_str!("gemini-design.txt");
     design(&store, raw, Vec::new());
     upload_replies(&mock);
@@ -422,7 +394,6 @@ async fn editing_selected_design_during_planning_discards_old_result() {
     configure_assistant(&store, &planner, true);
     tick_the_assistant(&store);
     enable_images(&store, &planner, &images);
-    activate(&store, true);
     design(&store, "角色自身右眼粉红，左眼金色。", Vec::new());
     let (mut worker, now) = worker_with(&store).await;
     worker
@@ -473,7 +444,6 @@ async fn ninth_saved_reference_remains_selectable_for_the_current_request() {
     configure_assistant(&store, &planner, true);
     tick_the_assistant(&store);
     enable_images(&store, &planner, &images);
-    activate(&store, true);
     let mut bindings = Vec::new();
     let mut ninth_bytes = Vec::new();
     for number in 1..=9 {
@@ -784,12 +754,10 @@ async fn character_plugin_scene() -> (MockQq, Relay, PlannerBarrier, Images, Tem
     tick_the_assistant(&store);
     enable_images(&store, &planner, &images);
     retarget_planner(&store, barrier.base(), &images);
-    activate(&store, true);
     install_and_enable_character(&store);
     save_plugin_design(&store);
     (mock, planner, barrier, images, temp, store)
 }
-
 
 async fn image_barrier_scene() -> (MockQq, Relay, PlannerBarrier, Images, Temp, Arc<Store>) {
     crate::install_crypto_provider();
@@ -806,7 +774,6 @@ async fn image_barrier_scene() -> (MockQq, Relay, PlannerBarrier, Images, Temp, 
     tick_the_assistant(&store);
     enable_images(&store, &planner, &images);
     retarget_planner(&store, barrier.base(), &images);
-    activate(&store, true);
     (mock, planner, barrier, images, temp, store)
 }
 
@@ -875,7 +842,10 @@ async fn character_plugin_keep_uninstall_during_planning_blocks_subsequent_image
     let retained = characters::profiles::lookup(&store, "test.cat")
         .unwrap()
         .unwrap();
-    assert!(retained.usable, "Keep must preserve the character for recovery");
+    assert!(
+        retained.usable,
+        "Keep must preserve the character for recovery"
+    );
     assert!(!plugins::registry(&store).unwrap().unwrap().plugins["test-characters"].installed);
     let design = plugins::read(
         &store,
@@ -928,34 +898,22 @@ async fn ordinary_image_continues_after_unrelated_character_plugin_disable_and_k
     assert_eq!(mock.messages().len(), 2);
 }
 
-
 #[tokio::test]
 async fn selected_persona_identity_change_during_planning_blocks_subsequent_image_and_delivery() {
     let (mock, _planner, barrier, images, _temp, store) = image_barrier_scene().await;
-    let expected_revision = characters::view(&store).unwrap()["associations"]
-        .as_array()
+    let (mut personas, revision) = crate::notify::store::load_personas(&store).unwrap();
+    let selected = personas.default_id.clone();
+    personas
+        .cards
+        .iter_mut()
+        .find(|card| Some(&card.id) == selected.as_ref())
         .unwrap()
-        .iter()
-        .find(|item| item["association"]["persona_id"] == crate::notify::store::BUILTIN_CARD_ID)
-        .and_then(|item| item["entry"]["revision"].as_u64())
-        .unwrap_or(0);
-    let bound = characters::save_managed_guarded(
-        &store,
-        characters::Association::Persona {
-            persona_id: crate::notify::store::BUILTIN_CARD_ID.into(),
-            character_id: "gemini.cat".into(),
-        },
-        learning::Audience::Global,
-        expected_revision,
-        &operation(&store, "bind_selected_persona"),
-        true,
-        &|| true,
-    )
-    .unwrap();
-    let learning::OperationResult::Entries { entries } = bound.result else {
-        panic!("persona binding receipt");
-    };
-    let bound_revision = entries[0].revision;
+        .depiction = Some(crate::notify::store::PersonaDepiction {
+        character_id: "gemini.cat".into(),
+        enabled: true,
+    });
+    crate::notify::store::save_personas(&store, &personas, revision, "test", crate::storage::now())
+        .unwrap();
     let (mut worker, now) = worker_with(&store).await;
     worker
         .handle_gateway_event(event(
@@ -972,19 +930,18 @@ async fn selected_persona_identity_change_during_planning_blocks_subsequent_imag
         1,
         "planner request is already dispatched at the barrier and is not recalled"
     );
-    characters::save_managed_guarded(
-        &store,
-        characters::Association::Persona {
-            persona_id: crate::notify::store::BUILTIN_CARD_ID.into(),
-            character_id: "gpt.dragon".into(),
-        },
-        learning::Audience::Global,
-        bound_revision,
-        &operation(&store, "revoke_selected_persona"),
-        true,
-        &|| true,
-    )
-    .unwrap();
+    let (mut personas, revision) = crate::notify::store::load_personas(&store).unwrap();
+    personas
+        .cards
+        .iter_mut()
+        .find(|card| Some(&card.id) == selected.as_ref())
+        .unwrap()
+        .depiction = Some(crate::notify::store::PersonaDepiction {
+        character_id: "gpt.dragon".into(),
+        enabled: true,
+    });
+    crate::notify::store::save_personas(&store, &personas, revision, "test", crate::storage::now())
+        .unwrap();
     barrier.release();
     settled(&worker).await;
     assert_eq!(barrier.calls(), 1);
@@ -995,7 +952,11 @@ async fn selected_persona_identity_change_during_planning_blocks_subsequent_imag
 async fn used_reference_revocation_during_planning_blocks_subsequent_image_and_delivery() {
     let (mock, _planner, barrier, images, _temp, store) = image_barrier_scene().await;
     let (identity, _) = reference(&store, 17, "identity_reference", ReferencePurpose::Identity);
-    design(&store, "角色自身右眼粉红，左眼金色。", vec![identity.clone()]);
+    design(
+        &store,
+        "角色自身右眼粉红，左眼金色。",
+        vec![identity.clone()],
+    );
     let (mut worker, now) = worker_with(&store).await;
     worker
         .handle_gateway_event(event(
@@ -1028,7 +989,7 @@ async fn used_reference_revocation_during_planning_blocks_subsequent_image_and_d
             source: "管理员提供的测试图".into(),
             reference: true,
         },
-        learning::Audience::Global,
+        Audience::Global,
         handle.revision,
         &operation(&store, "revoke_used_reference"),
         false,
@@ -1041,112 +1002,33 @@ async fn used_reference_revocation_during_planning_blocks_subsequent_image_and_d
     assert_no_subsequent_image_or_delivery(&images, &mock);
 }
 
-fn now_secs() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_secs()
-}
-
 fn group_binding(store: &Store) -> crate::notify::llm::memory_binding::MemoryBinding {
     crate::notify::llm::memory_binding::snapshot(store, memory::Scope::Group(1), (0, 0, 0, 0))
         .expect("image group scene must have a real memory binding")
 }
 
-fn commit_global_knowledge(store: &Store, seed: &str) {
-    let binding = group_binding(store);
-    let origin = crate::notify::llm::memory_binding::origin_for_scope(store, memory::Scope::Group(1))
-        .unwrap();
-    let captured_at = now_secs();
-    let proposal = learning::Value {
-        kind: learning::Kind::Knowledge,
-        topic: "testgame".into(),
-        predicate: seed.into(),
-        text: format!("公开知识 {seed}"),
-        context: "赛季尚未定位，不作为当前参数".into(),
-        audience: learning::Audience::Global,
-        status: learning::Status::Observed,
-        evidence_ids: vec!["e1".into()],
-        valid_from: None,
-        expires_at: None,
-    };
-    let raw = learning::Evidence {
-        id: format!("raw_{seed}"),
-        source: learning::Source::Message {
-            origin: origin.clone(),
-            generation: 1,
-            message_id: seed.into(),
-            speaker_key: Some("ordinary-member".into()),
-        },
-        audience: learning::Audience::Community {
-            domain: binding.domain.clone(),
-        },
-        public_topic: false,
-        observed_at: captured_at,
-        occurred_at: None,
-        excerpt: "观众讨论公开游戏术语，原句仅限来源审阅".into(),
-    };
-    let projection = learning::Evidence {
-        id: "e1".into(),
-        source: learning::Source::Projection {
-            reviewed: true,
-            sources: vec![raw.source_id()],
-            subject: proposal.topic.clone(),
-            category: "game".into(),
-            claim: learning::hash_json(&(
-                proposal.kind,
-                &proposal.topic,
-                &proposal.predicate,
-                &proposal.text,
-                &proposal.context,
-            )),
-        },
-        audience: learning::Audience::Global,
-        public_topic: true,
-        observed_at: captured_at,
-        occurred_at: None,
-        excerpt: proposal.text.clone(),
-    };
-    let frozen = learning::freeze(
+fn create_global_knowledge(store: &Store, operation_id: &str) {
+    learned::create(
         store,
-        learning::BatchDraft {
-            id: format!("lb_{seed}"),
-            usage_batch_id: None,
-            captured_at,
-            guard: learning::Guard {
-                domain: binding.domain.clone(),
-                deletion_generation: learning::generation(store, &binding.domain).unwrap(),
-                memory_generation: memory::learning::generation(store, &binding.domain).unwrap(),
-                source: origin,
-                link_generation: binding.link_generation,
-                permission_generation: "image-knowledge-fixture".into(),
-                retirement_epoch: learning::retirement_epoch(store).unwrap(),
+        &learned::Create {
+            operation: operation(store, operation_id),
+            content: learned::Content::Fact {
+                subject: "活动安排".into(),
+                statement: "活动在周末举行".into(),
+                qualifiers: vec!["本次活动".into()],
+                retrieval_phrases: vec![],
             },
-            cursor: 20,
-            evidence: vec![projection, raw],
-            candidates: vec![learning::Candidate {
-                target_id: None,
-                expected_revision: 0,
-                before: None,
-                value: proposal,
-            }],
-            usage: learning::Usage {
-                received: 20,
-                retained: 20,
-                processed: 20,
-                model_attempts: 1,
-                ..learning::Usage::default()
-            },
+            audience: Audience::Global,
         },
+        &|| true,
     )
     .unwrap();
-    let committed = learning::commit(store, &frozen.draft.id, &frozen.draft.guard).unwrap();
-    assert!(committed.complete());
 }
 
 #[tokio::test]
-async fn ordinary_image_blocks_after_knowledge_entry_during_planning() {
+async fn ordinary_image_continues_after_unrelated_knowledge_creation_during_planning() {
     let (mock, _planner, barrier, images, _temp, store) = image_barrier_scene().await;
+    upload_replies(&mock);
     let (mut worker, now) = worker_with(&store).await;
     worker
         .handle_gateway_event(event(
@@ -1163,16 +1045,18 @@ async fn ordinary_image_blocks_after_knowledge_entry_during_planning() {
         1,
         "planner request is already dispatched at the barrier and is not recalled"
     );
-    commit_global_knowledge(&store, "stamp_image_flight_knowledge");
+    create_global_knowledge(&store, "unrelated_image_flight_knowledge");
     barrier.release();
     settled(&worker).await;
     assert_eq!(barrier.calls(), 1);
-    assert_no_subsequent_image_or_delivery(&images, &mock);
+    assert_eq!(images.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(mock.messages().len(), 2);
 }
 
 #[tokio::test]
-async fn ordinary_image_blocks_after_document_create_during_planning() {
+async fn ordinary_image_continues_after_unrelated_document_creation_during_planning() {
     let (mock, _planner, barrier, images, _temp, store) = image_barrier_scene().await;
+    upload_replies(&mock);
     let (mut worker, now) = worker_with(&store).await;
     worker
         .handle_gateway_event(event(
@@ -1194,7 +1078,7 @@ async fn ordinary_image_blocks_after_document_create_during_planning() {
         crate::notify::llm::knowledge::DocDraft {
             title: "新的合成资料".into(),
             filename: "image-stamp-fixture.md".into(),
-            body: "本次资料更新使先前捕获的语义快照失效。".into(),
+            body: "周末活动在下午举行。".into(),
             scope: crate::notify::llm::knowledge::Scope::all(),
             kind: crate::notify::llm::knowledge::DocKind::Document,
         },
@@ -1203,7 +1087,8 @@ async fn ordinary_image_blocks_after_document_create_during_planning() {
     barrier.release();
     settled(&worker).await;
     assert_eq!(barrier.calls(), 1);
-    assert_no_subsequent_image_or_delivery(&images, &mock);
+    assert_eq!(images.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(mock.messages().len(), 2);
 }
 
 #[tokio::test]
@@ -1211,7 +1096,7 @@ async fn ordinary_image_blocks_after_memory_clear_during_planning() {
     let (mock, _planner, barrier, images, _temp, store) = image_barrier_scene().await;
     let binding = group_binding(&store);
     assert!(
-        memory::learning::ready(&store, &binding.domain),
+        memory::community::generation(&store, &binding.domain).is_ok(),
         "memory protection coverage requires a real binding, not a missing one"
     );
     let (mut worker, now) = worker_with(&store).await;
@@ -1230,7 +1115,7 @@ async fn ordinary_image_blocks_after_memory_clear_during_planning() {
         1,
         "planner request is already dispatched at the barrier and is not recalled"
     );
-    memory::clear_long_memory(&store, Some(1)).unwrap();
+    memory::clear_members(&store, Some(1), None, None, None, Arc::new(|| true)).unwrap();
     barrier.release();
     settled(&worker).await;
     assert_eq!(barrier.calls(), 1);
@@ -1259,78 +1144,6 @@ async fn ordinary_image_blocks_after_settings_disable_during_planning() {
     let (mut cfg, revision) = store::load_config(&store).unwrap();
     cfg.enabled = false;
     store::save_config(&store, &cfg, revision).unwrap();
-    barrier.release();
-    settled(&worker).await;
-    assert_eq!(barrier.calls(), 1);
-    assert_no_subsequent_image_or_delivery(&images, &mock);
-}
-
-fn queue_pending_deletion_without_reconcile(store: &Store, local_id: Option<u32>) {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    let calls = Arc::new(AtomicUsize::new(0));
-    let result = memory::clear_long_memory_checked(
-        store,
-        local_id,
-        None,
-        Arc::new({
-            let calls = Arc::clone(&calls);
-            move || calls.fetch_add(1, Ordering::SeqCst) < 2
-        }),
-    );
-    assert!(
-        result.is_err(),
-        "production clear must stop after queue and leave pending; calls={} result={result:?}",
-        calls.load(Ordering::SeqCst)
-    );
-}
-
-#[tokio::test]
-async fn ordinary_image_blocks_after_pending_deletion_during_planning() {
-    let (mock, _planner, barrier, images, _temp, store) = image_barrier_scene().await;
-    let binding = group_binding(&store);
-    assert!(
-        memory::learning::ready(&store, &binding.domain),
-        "pending-deletion coverage requires a real group binding"
-    );
-    let (mut worker, now) = worker_with(&store).await;
-    worker
-        .handle_gateway_event(event(
-            "pending-deletion-flight",
-            "ordinary-member",
-            "生成一张普通橘猫图片",
-            None,
-            now,
-        ))
-        .await;
-    barrier.wait_entered().await;
-    assert_eq!(
-        barrier.calls(),
-        1,
-        "planner request is already dispatched at the barrier and is not recalled"
-    );
-    queue_pending_deletion_without_reconcile(&store, Some(1));
-    let pending = memory::cleanup::pending(&store).unwrap();
-    assert!(
-        pending.iter().any(|deletion| deletion.domain == binding.domain),
-        "in-flight mutation must be a production pending-deletion row, not a completed clear: {pending:?}"
-    );
-    let community = learning::Audience::Community {
-        domain: binding.domain.clone(),
-    };
-    assert!(
-        matches!(
-            learning::context_stamp(&store, &community),
-            Err(learning::Error::Revoked)
-        ),
-        "default context_stamp must be Revoked on the pending domain"
-    );
-    assert!(
-        matches!(
-            learning::context_stamp_without_character_inventory(&store, &community),
-            Err(learning::Error::Revoked)
-        ),
-        "image context_stamp must be Revoked on the pending domain"
-    );
     barrier.release();
     settled(&worker).await;
     assert_eq!(barrier.calls(), 1);

@@ -4,6 +4,8 @@ use crate::storage::{Document, Store};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, io};
 
+pub(crate) mod transition;
+
 pub(crate) const RECORD: &str = "bilibili-bot-policy-v1";
 const MAX_DOCS: usize = 128;
 const SCHEMA: u8 = 2;
@@ -46,7 +48,6 @@ pub(crate) struct Policy {
     pub talk: Talk,
     pub task_limit: Option<u32>,
     pub judge_limit: Option<u32>,
-    pub episodic: bool,
     pub members: bool,
     pub knowledge_docs: BTreeMap<String, KnowledgeSource>,
 }
@@ -61,7 +62,6 @@ impl Default for Policy {
             talk: Talk::default(),
             task_limit: None,
             judge_limit: Some(60),
-            episodic: true,
             members: true,
             knowledge_docs: BTreeMap::new(),
         }
@@ -190,31 +190,8 @@ pub(crate) fn parse(doc: Option<Document>) -> io::Result<(Record, u64)> {
         None => Ok((Record::default(), 0)),
         Some(doc) if doc.value.is_null() => Ok((Record::default(), doc.revision)),
         Some(doc) => {
-            let record: Record = if doc.value.get("schema").is_some() {
-                serde_json::from_value(doc.value)
-            } else {
-                #[derive(Deserialize)]
-                #[serde(deny_unknown_fields)]
-                struct Legacy {
-                    stamp: super::sync::Stamp,
-                    policy: Policy,
-                }
-                if doc.value.get("memory_link_generation").is_some()
-                    || doc.value["policy"].get("mode").is_some()
-                    || doc.value["policy"].get("memory_link").is_some()
-                {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "弹幕助手设置版本混合",
-                    ));
-                }
-                serde_json::from_value::<Legacy>(doc.value).map(|legacy| Record {
-                    stamp: legacy.stamp,
-                    policy: legacy.policy.canonicalized(),
-                    ..Record::default()
-                })
-            }
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "弹幕助手设置不可用"))?;
+            let record: Record = serde_json::from_value(doc.value)
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "弹幕助手设置不可用"))?;
             record.validate()?;
             Ok((record, doc.revision))
         }
@@ -223,35 +200,6 @@ pub(crate) fn parse(doc: Option<Document>) -> io::Result<(Record, u64)> {
 
 pub(crate) fn load(store: &Store) -> io::Result<(Policy, u64)> {
     parse(store.read(RECORD)?).map(|(r, revision)| (r.policy, revision))
-}
-
-pub(crate) fn migrate(store: &Store, guard: super::account::WriterGuard) -> io::Result<bool> {
-    let document = store.read(RECORD)?;
-    if document
-        .as_ref()
-        .is_none_or(|document| document.value.is_null() || document.value.get("schema").is_some())
-    {
-        parse(document)?;
-        return Ok(false);
-    }
-    let _publication = crate::notify::llm::knowledge::replication::publication(store)?;
-    store.transaction(move |transaction| {
-        guard.check(transaction)?;
-        let document = transaction.read(RECORD)?;
-        if document.as_ref().is_none_or(|document| {
-            document.value.is_null() || document.value.get("schema").is_some()
-        }) {
-            parse(document)?;
-            return Ok(false);
-        }
-        let (mut record, _) = parse(document)?;
-        record.stamp = record.stamp.next(&guard.node)?;
-        transaction.write(
-            RECORD,
-            serde_json::to_value(record).map_err(io::Error::other)?,
-        )?;
-        Ok(true)
-    })
 }
 
 pub(crate) fn export(document: Document) -> io::Result<Record> {
@@ -340,52 +288,34 @@ mod tests {
     }
 
     #[test]
-    fn legacy_projection_is_read_only_then_writer_migration_happens_once() {
+    fn predecessor_policy_requires_explicit_conversion() {
         for enabled in [false, true] {
             let temporary = TestStore::new("bili-policy-upgrade");
-            let config = config();
             let legacy = serde_json::json!({
                 "stamp":{"sequence":4,"writer":"old-active"},
-                "policy":{"enabled":enabled,"talk":37}
+                "policy":{"enabled":enabled,"talk":37,"episodic":true}
             });
             let revision = temporary.1.write(RECORD, legacy.clone()).unwrap();
-            let (policy, _) = load(&temporary.1).unwrap();
-            assert_eq!(policy.learning_enabled(), enabled);
-            assert_eq!(policy.chat_enabled(), enabled);
+            assert!(load(&temporary.1).is_err());
             assert_eq!(temporary.1.read(RECORD).unwrap().unwrap().value, legacy);
-            let projected = super::super::sync::export(&temporary.1).unwrap();
-            assert_eq!(projected.version, super::super::PROTOCOL_VERSION);
-            let wire = serde_json::to_value(&projected).unwrap();
-            let received: super::super::sync::Copy = serde_json::from_value(wire).unwrap();
-            let copied = received.policy.unwrap();
-            assert_eq!(copied.stamp.sequence, 4);
-            assert!(copied.policy.memory_link.is_none());
-            assert_eq!(copied.memory_link_generation, 0);
-            assert_eq!(temporary.1.revision(RECORD).unwrap(), Some(revision));
-            let refused = super::super::account::WriterGuard::capture(&temporary.1, &config)
+            assert!(super::super::sync::export(&temporary.1).is_err());
+            let target = transition::prepare(temporary.1.read(RECORD).unwrap().as_ref(), "source")
                 .unwrap()
-                .with_admission(std::sync::Arc::new(|| false));
-            assert_eq!(
-                migrate(&temporary.1, refused).unwrap_err().kind(),
-                io::ErrorKind::WouldBlock
-            );
-            assert_eq!(temporary.1.read(RECORD).unwrap().unwrap().value, legacy);
-            assert!(migrate(
-                &temporary.1,
-                super::super::account::WriterGuard::capture(&temporary.1, &config).unwrap(),
-            )
-            .unwrap());
-            let (converted, converted_revision) = parse(temporary.1.read(RECORD).unwrap()).unwrap();
+                .unwrap();
+            let converted: Record = serde_json::from_value(target.clone()).unwrap();
             assert_eq!(converted.stamp.sequence, 5);
-            assert_eq!(converted.policy, policy);
-            assert!(!migrate(
-                &temporary.1,
-                super::super::account::WriterGuard::capture(&temporary.1, &config).unwrap(),
-            )
-            .unwrap());
-            assert_eq!(
-                temporary.1.revision(RECORD).unwrap(),
-                Some(converted_revision)
+            assert_eq!(converted.stamp.writer, "source");
+            assert_eq!(converted.policy.learning_enabled(), enabled);
+            assert_eq!(converted.policy.chat_enabled(), enabled);
+            assert!(target["policy"].get("episodic").is_none());
+            assert_eq!(temporary.1.revision(RECORD).unwrap(), Some(revision));
+            assert_eq!(temporary.1.read(RECORD).unwrap().unwrap().value, legacy);
+            temporary.1.write(RECORD, target).unwrap();
+            assert!(load(&temporary.1).is_ok());
+            assert!(
+                transition::prepare(temporary.1.read(RECORD).unwrap().as_ref(), "source")
+                    .unwrap()
+                    .is_none()
             );
         }
     }
@@ -436,11 +366,18 @@ mod tests {
 
     #[test]
     fn existing_policy_keeps_viewing_off_and_roundtrip_preserves_explicit_opt_in() {
-        let legacy: Policy = serde_json::from_value(serde_json::json!({"enabled":true,"talk":37})).unwrap();
+        let legacy: Policy =
+            serde_json::from_value(serde_json::json!({"enabled":true,"talk":37})).unwrap();
         assert!(!legacy.live_view);
-        let viewing = Policy { live_view:true, ..legacy };
+        let viewing = Policy {
+            live_view: true,
+            ..legacy
+        };
         let serialized = serde_json::to_value(&viewing).unwrap();
-        assert_eq!(serialized["live_view"],true);
-        assert_eq!(serde_json::from_value::<Policy>(serialized).unwrap(),viewing);
+        assert_eq!(serialized["live_view"], true);
+        assert_eq!(
+            serde_json::from_value::<Policy>(serialized).unwrap(),
+            viewing
+        );
     }
 }

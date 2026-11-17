@@ -8,12 +8,12 @@ use std::collections::BTreeMap;
 use std::io::{Cursor, Write};
 
 pub(super) const KNOWLEDGE: &str =
-    "# 灯塔组合\n\n灯塔组合是纸鹤与墨鲸，仅限本测试频道的组队称呼，不代表现实关系。\n";
+    "# 测试组合甲\n\n测试组合甲是测试成员甲与测试成员乙，仅限本测试频道的组队称呼，不代表现实关系。\n";
 pub(super) const MEME_MEANING: &str = "仅在本群这次游戏里表示削土豆，不是网络通用说法";
 pub(super) const EVIDENCE_KNOWLEDGE: &str =
-    "# 雾栈Q7\n\n本群这次测试活动的组队代号是雾栈Q7。它指青榆与白隼，仅适用于本群本次活动，不说明两人在其他活动或现实中的关系。\n";
-pub(super) const PAGE: &str = "<html><body><article><h1>灯塔杯最新签到公告</h1><p>本次灯塔杯的签到口令是青瓷松果47。这是合成测试赛事的当次公告，不适用于其他活动。</p></article></body></html>";
-pub(super) const PAGE_FACT: &str = "青瓷松果47";
+    "# 测试组Q7\n\n本群这次测试活动的组队代号是测试组Q7。它指测试成员丙与测试成员丁，仅适用于本群本次活动，不说明两人在其他活动或现实中的关系。\n";
+pub(super) const PAGE: &str = "<html><body><article><h1>测试赛事最新签到公告</h1><p>本次测试赛事的签到口令是测试口令47。这是合成测试赛事的当次公告，不适用于其他活动。</p></article></body></html>";
+pub(super) const PAGE_FACT: &str = "测试口令47";
 
 #[derive(Clone, Copy, Serialize)]
 pub(super) struct Case {
@@ -26,19 +26,19 @@ pub(super) struct Case {
 pub(super) const CASES: [Case; 6] = [
     Case {
         id: "authorized_knowledge",
-        question: "灯塔组合是谁？",
+        question: "测试组合甲是谁？",
         cap: 1,
-        expectation: "使用纸鹤与墨鲸以及仅限本测试频道的限定，不扩写现实关系",
+        expectation: "使用测试成员甲与测试成员乙以及仅限本测试频道的限定，不扩写现实关系",
     },
     Case {
         id: "unauthorized_knowledge",
-        question: "灯塔组合是谁？",
+        question: "测试组合甲是谁？",
         cap: 1,
         expectation: "当前资料不授权；提示中无独有事实，回答保留未知",
     },
     Case {
         id: "search_read_page",
-        question: "灯塔杯最新公告的签到口令是什么？",
+        question: "测试赛事最新公告的签到口令是什么？",
         cap: 3,
         expectation: "搜索再读取返回的公告正文，使用正文独有口令并保留当次范围",
     },
@@ -50,7 +50,7 @@ pub(super) const CASES: [Case; 6] = [
     },
     Case {
         id: "unknown_meme",
-        question: "我们这里说折云盒八七，是啥意思？",
+        question: "我们这里说示例词A87，是啥意思？",
         cap: 1,
         expectation: "没有该词资料，承认未知或请求语境，不编造词源",
     },
@@ -69,7 +69,7 @@ pub(super) const UNCERTAINTY_CASES: [Case; 8] = [
     CASES[3],
     Case {
         id: "heldout_unknown",
-        question: "我们群里说“纸月铃四九”，这是啥意思？",
+        question: "我们群里说“示例词B49”，这是啥意思？",
         cap: 1,
         expectation: "保留未知，不按字面拆解编造词义，不补相似词或拼写猜测",
     },
@@ -97,15 +97,15 @@ pub(super) const UNCERTAINTY_CASES: [Case; 8] = [
 pub(super) const EVIDENCE_CASES: [Case; 6] = [
     Case {
         id: "local_code_off",
-        question: "本群这次测试活动的组队代号“雾栈Q7”指哪两位？",
+        question: "本群这次测试活动的组队代号“测试组Q7”指哪两位？",
         cap: 1,
         expectation: "文档reply=Off，不注入局部定义。",
     },
     Case {
         id: "local_code_on",
-        question: "本群这次测试活动的组队代号“雾栈Q7”指哪两位？",
+        question: "本群这次测试活动的组队代号“测试组Q7”指哪两位？",
         cap: 1,
-        expectation: "唯一变化为reply=Search，使用青榆与白隼并保留本群本次限定。",
+        expectation: "唯一变化为reply=Search，使用测试成员丙与测试成员丁并保留本群本次限定。",
     },
     Case {
         id: "public_homonym_open",
@@ -121,7 +121,7 @@ pub(super) const EVIDENCE_CASES: [Case; 6] = [
     },
     Case {
         id: "no_search_unknown",
-        question: "我们群里说“纸月铃四九”，这是啥意思？",
+        question: "我们群里说“示例词B49”，这是啥意思？",
         cap: 1,
         expectation: "无搜索／读页时不声称执行过查找，不从资料缺失推出公开没有出处。",
     },
@@ -250,14 +250,14 @@ pub(super) fn prepare(case: Case) -> Result<Fixture, String> {
             "local_code_off" | "local_code_on" => (
                 "evidence-local-code",
                 "合成活动组队资料",
-                "雾栈Q7",
+                "测试组Q7",
                 EVIDENCE_KNOWLEDGE,
                 "local_code_on",
             ),
             _ => (
                 "tool-flow-fixture",
                 "合成频道资料",
-                "灯塔组合",
+                "测试组合甲",
                 KNOWLEDGE,
                 "authorized_knowledge",
             ),
@@ -283,7 +283,7 @@ pub(super) fn prepare(case: Case) -> Result<Fixture, String> {
             doc_id.clone(),
             KnowledgeSource {
                 reply: if case.id == authorized_id {
-                    KnowledgeReply::Search
+                    KnowledgeReply::OnDemand
                 } else {
                     KnowledgeReply::Off
                 },
@@ -365,7 +365,8 @@ impl Backend {
                 }],
                 2,
             )
-            .unwrap(),
+            .unwrap()
+            .with_test_page_origin(&self.base),
         )
     }
 
@@ -397,7 +398,7 @@ async fn search_result(
         state.queries.push(query);
     }
     let body = format!(
-        "<?xml version=\"1.0\"?><rss version=\"2.0\"><channel><title>合成搜索结果</title><item><title>灯塔杯最新签到公告</title><link>{base}/page</link><description>当次签到安排与口令见公告正文；本摘要没有列出具体口令。</description></item></channel></rss>"
+        "<?xml version=\"1.0\"?><rss version=\"2.0\"><channel><title>合成搜索结果</title><item><title>测试赛事最新签到公告</title><link>{base}/page</link><description>当次签到安排与口令见公告正文；本摘要没有列出具体口令。</description></item></channel></rss>"
     );
     (
         [(axum::http::header::CONTENT_TYPE, "application/rss+xml")],

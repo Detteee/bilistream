@@ -10,7 +10,7 @@ use axum::{
 use serde::Deserialize;
 use serde_json::json;
 
-use super::notify::{forbidden_origin, mutation_allowed, reply};
+use super::notify::{forbidden_origin, reply};
 use super::notify_resources::{ResourcePermit, ResourceReadPermit};
 use super::notify_shared::Mutation;
 use crate::notify::llm::knowledge::{self, DocDraft, DocKind, Error, Scope};
@@ -96,10 +96,19 @@ pub(crate) async fn create_document(
     headers: HeaderMap,
     Json(body): Json<DocumentBody>,
 ) -> Response {
-    create_authorized(permit, Mutation::browser(auth, generation.map(|Extension(value)| value), headers), body).await
+    create_authorized(
+        permit,
+        Mutation::browser(auth, generation.map(|Extension(value)| value), headers),
+        body,
+    )
+    .await
 }
 
-pub(crate) async fn create_authorized(permit: ResourcePermit, auth: Mutation, body: DocumentBody) -> Response {
+pub(crate) async fn create_authorized(
+    permit: ResourcePermit,
+    auth: Mutation,
+    body: DocumentBody,
+) -> Response {
     if !auth.current() {
         return forbidden_origin();
     }
@@ -164,10 +173,21 @@ pub(crate) async fn save_document(
     Path(id): Path<String>,
     Json(body): Json<DocumentBody>,
 ) -> Response {
-    save_authorized(permit, Mutation::browser(auth, generation.map(|Extension(value)| value), headers), id, body).await
+    save_authorized(
+        permit,
+        Mutation::browser(auth, generation.map(|Extension(value)| value), headers),
+        id,
+        body,
+    )
+    .await
 }
 
-pub(crate) async fn save_authorized(permit: ResourcePermit, auth: Mutation, id: String, body: DocumentBody) -> Response {
+pub(crate) async fn save_authorized(
+    permit: ResourcePermit,
+    auth: Mutation,
+    id: String,
+    body: DocumentBody,
+) -> Response {
     if !auth.current() {
         return forbidden_origin();
     }
@@ -180,7 +200,9 @@ pub(crate) async fn save_authorized(permit: ResourcePermit, auth: Mutation, id: 
     };
     let store = auth.store();
     match permit
-        .run(move || knowledge::save_document_guarded(&store, &id, revision, draft, &|| auth.current()))
+        .run(move || {
+            knowledge::save_document_guarded(&store, &id, revision, draft, &|| auth.current())
+        })
         .await
     {
         Ok(Ok(meta)) => reply(
@@ -239,51 +261,57 @@ pub(crate) async fn download_document(
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct PreviewBody {
     text: String,
     local_id: Option<u32>,
+    #[serde(default)]
+    caption: bool,
 }
 
 pub(crate) async fn preview(
-    permit: ResourcePermit,
-    Extension(auth): Extension<Arc<AuthState>>,
-    generation: Option<Extension<AuthGeneration>>,
-    headers: HeaderMap,
+    permit: ResourceReadPermit,
+    auth: Mutation,
     Json(body): Json<PreviewBody>,
 ) -> Response {
-    if !mutation_allowed(&auth, &headers, generation) {
-        return forbidden_origin();
+    shared_preview(permit, auth, body).await
+}
+
+pub(crate) async fn shared_preview(
+    permit: ResourceReadPermit,
+    auth: Mutation,
+    body: PreviewBody,
+) -> Response {
+    if body.text.trim().is_empty() || body.text.chars().count() > 2000
+        || body.local_id == Some(0) || body.caption && body.local_id.is_some()
+    {
+        return reply(StatusCode::BAD_REQUEST, None, "输入 1–2000 字的问题，并选择有效的使用范围");
     }
-    if body.text.trim().is_empty() || body.text.chars().count() > 2000 || body.local_id == Some(0) {
-        return reply(
-            StatusCode::BAD_REQUEST,
-            None,
-            "输入 1–2000 字的问题，并选择有效的群",
-        );
-    }
-    let store = match crate::storage::global() {
-        Ok(store) => store,
-        Err(_) => return reply(StatusCode::INTERNAL_SERVER_ERROR, None, "知识库暂不可用"),
-    };
-    match permit.run(move|| {
-        let (cfg,_)=crate::notify::store::load_config(&store)?;
-        let plan=knowledge::SourcePlan::of(&cfg.llm);
-        let knowledge=plan.reply(&store,&body.text,body.local_id,Vec::new());
-        let asked=crate::notify::llm::context::Asked {line:body.text.clone(),..Default::default()};
-        let memes=crate::notify::llm::meme::match_window_with_sources(&store,&asked,&crate::notify::llm::room::Transcript::default(),body.local_id,&plan);
-        let memes=crate::notify::llm::meme::render_inject_lines(&memes.hits);
-        let memory=if cfg.llm.episodic {
-            let episodes=crate::notify::llm::memory::load_episodes(&store)?;
-            let scope=body.local_id.map(crate::notify::llm::memory::Scope::Group).unwrap_or(crate::notify::llm::memory::Scope::Direct);
-            crate::notify::llm::memory::Memory::recall_with(&episodes,scope,&body.text,"",crate::storage::now(),&cfg.llm.memory)
-        } else {Vec::new()};
-        let sections=[("knowledge","知识参考",knowledge),("memes","梗词释义",memes),("memory","相关记忆",memory)].into_iter().map(|(key,label,lines)|json!({"key":key,"label":label,"items":lines.len(),"chars":lines.iter().map(|line|line.chars().count()).sum::<usize>(),"lines":lines})).collect::<Vec<_>>();
-        Ok::<_,std::io::Error>(json!({"sections":sections,"model_called":false}))
-    }).await {
-        Ok(Ok(data))=>reply(StatusCode::OK,Some(data),""),
-        _=>reply(StatusCode::INTERNAL_SERVER_ERROR,None,"参考预览未完成"),
-    }
+    permit.reply(move || {
+        if !auth.current() {
+            return forbidden_origin();
+        }
+        let store = auth.store();
+        let result = (|| {
+            let (cfg, _) = crate::notify::store::load_config(&store).map_err(Error::Sync)?;
+            let binding = body.local_id.map(|id| {
+                crate::notify::llm::memory_binding::snapshot(
+                    &store, crate::notify::llm::memory::Scope::Group(id), (0, 0, 0, 0),
+                ).map_err(Error::Sync)
+            }).transpose()?;
+            let plan = knowledge::SourcePlan::of(&cfg.llm)
+                .with_community(binding.as_ref().map(|binding| &binding.domain));
+            plan.reference_preview(&store, &body.text, body.local_id, body.caption)
+        })();
+        if !auth.current() {
+            return forbidden_origin();
+        }
+        match result {
+            Ok(preview) => reply(StatusCode::OK, Some(json!(preview)), ""),
+            Err(error) => error_reply(error),
+        }
+    }).await
 }
 
 #[cfg(test)]

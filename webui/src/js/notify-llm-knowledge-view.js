@@ -27,12 +27,11 @@ export const KNOWLEDGE_IDS = {
 };
 
 export const KNOWLEDGE_DOCUMENT_PATH = '/api/notify/llm/knowledge/documents';
-export const KNOWLEDGE_PREVIEW_PATH = '/api/notify/llm/preview';
 export const KNOWLEDGE_FILE_MAX_BYTES = 512 * 1024;
 export const GLOSSARY_FILE_TEMPLATE = '# 群聊梗词\n\n# 每行：词 = 意思 | 可选的接话提示\n# 示例：群里常用的词 = 在这里写群里的约定含义\n';
 
 export function normalizeSourceUsage(raw = {}) {
-  return { reply: ['off', 'search', 'always'].includes(raw?.reply) ? raw.reply : 'search', caption: raw?.caption === true };
+  return { reply: ['off', 'on_demand', 'priority_excerpt'].includes(raw?.reply) ? raw.reply : 'on_demand', caption: raw?.caption === true };
 }
 
 export function normalizeSourceMap(raw) {
@@ -44,27 +43,8 @@ export function normalizeSourceMap(raw) {
 
 export function sourceMapsMatch(a,b) { return JSON.stringify(normalizeSourceMap(a)) === JSON.stringify(normalizeSourceMap(b)); }
 
-function legacyUsage(view,id,pack,glossary = false) {
-  const replyPacks = view?.knowledgePreferPacks || [];
-  const replyDocs = view?.knowledgePreferDocs || [];
-  const listed = replyDocs.includes(id) || (pack && replyPacks.includes(pack));
-  const reply = glossary ? (view?.tools?.meme_glossary_enabled === false ? 'off' : 'search')
-    : (!replyPacks.length && !replyDocs.length ? 'search' : listed ? 'always' : 'off');
-  return { reply, caption: (view?.captionPreferDocs || []).includes(id) || Boolean(pack && (view?.captionPreferPacks || []).includes(pack)) };
-}
-
 export function knowledgeSourceRules(view = {}) {
-  if (view.knowledgeSources !== null && view.knowledgeSources !== undefined) return normalizeSourceMap(view.knowledgeSources);
-  const rules = {};
-  for (const pack of Array.isArray(view.packs) ? view.packs : view.packs?.packs || []) rules[`pack:${pack.id}`] = legacyUsage(view,'',pack.id);
-  for (const doc of view.knowledge || []) {
-    if (!doc.source_pack || (view.knowledgePreferDocs || []).includes(doc.id) || (view.captionPreferDocs || []).includes(doc.id)) {
-      rules[doc.id] = doc.usage ? normalizeSourceUsage(doc.usage) : legacyUsage(view,doc.id,doc.source_pack,doc.kind === 'glossary');
-    }
-  }
-  for (const id of [...view.knowledgePreferPacks || [], ...view.captionPreferPacks || []]) if (!Object.hasOwn(rules,`pack:${id}`)) rules[`pack:${id}`] = legacyUsage(view,'',id);
-  for (const id of [...view.knowledgePreferDocs || [], ...view.captionPreferDocs || []]) if (!Object.hasOwn(rules,id)) rules[id] = legacyUsage(view,id,'');
-  return normalizeSourceMap(rules);
+  return normalizeSourceMap(view.knowledgeSources);
 }
 
 export function sourceUsage(rules,id,pack = '') {
@@ -96,7 +76,7 @@ export function knowledgeDraft(kind = 'document') {
 
 export function knowledgeDraftBody(draft) {
   const body = { title: String(draft?.title ?? '').trim(), filename: String(draft?.filename ?? '').trim(),
-    kind: draft?.kind === 'glossary' ? 'glossary' : 'document', body: String(draft?.body ?? ''), scope: String(draft?.scope || 'all') };
+    kind: draft?.kind === 'glossary' ? 'glossary' : 'document', body: String(draft?.body ?? ''), scope: String(draft?.scope ?? '') };
   if (draft?.id) body.expected_revision = draft.revision;
   return body;
 }

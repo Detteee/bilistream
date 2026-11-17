@@ -259,11 +259,10 @@ async fn signed_editor_uses_writer_revision_and_existing_replication_preserves_l
         {"provider_id":"relay","model_id":"second"},
         {"provider_id":"relay","model_id":"first"}
     ]);
-    let planner_routes = json!([{"provider_id":"planner","model_id":"reasoner"}]);
     let command = |revision, enabled| {
         json!({
             "binding":binding,"operation":"config",
-            "payload":{"expected_revision":revision,"config":{"llm":{"enabled":enabled,"reply_routes":reply_routes,"planner_routes":planner_routes}}}
+            "payload":{"expected_revision":revision,"config":{"llm":{"enabled":enabled,"reply_routes":reply_routes}}}
         })
     };
     let held = Arc::clone(&writer.operations).try_acquire_owned().unwrap();
@@ -303,11 +302,6 @@ async fn signed_editor_uses_writer_revision_and_existing_replication_preserves_l
         accepted["data"]["config"]["llm"]["reply_routes"],
         reply_routes
     );
-    assert_eq!(
-        accepted["data"]["config"]["llm"]["planner_routes"],
-        planner_routes
-    );
-    assert_eq!(accepted["data"]["llm"]["route_groups"]["active_profile"], 6);
     assert!(
         notify_store::load_config(writer.store())
             .unwrap()
@@ -328,7 +322,8 @@ async fn signed_editor_uses_writer_revision_and_existing_replication_preserves_l
             .enabled
     );
     let copy = notify_store::export_copy(writer.store()).unwrap();
-    notify_store::accept_copy_as(source.store(), &copy, None, crate::storage::now()).unwrap();
+    notify_store::accept_copy(source.store(), &copy).unwrap();
+    crate::notify::test_support::transfer_text(writer.store(), source.store());
     let replicated = notify_store::load_config(source.store()).unwrap().0;
     assert!(replicated.llm.enabled);
     assert_eq!(replicated.qq.api_base, local.qq.api_base);
@@ -337,19 +332,18 @@ async fn signed_editor_uses_writer_revision_and_existing_replication_preserves_l
         reply_routes
     );
     assert_eq!(
-        serde_json::to_value(replicated.llm.planner_routes).unwrap(),
-        planner_routes
-    );
-    assert_eq!(
-        crate::notify::bot_profile::published_schema(source.store()).unwrap(),
-        6
+        crate::notify::bot_profile::load(source.store())
+            .unwrap()
+            .unwrap()
+            .schema,
+        crate::notify::bot_profile::SUPPORTED_SCHEMA
     );
 }
 
 #[tokio::test]
 async fn signed_reference_upload_recovers_by_content_and_reads_only_current_associations() {
-    use base64::Engine;
     use crate::notify::llm::characters;
+    use base64::Engine;
     let (writer, source) = paired().await;
     notify_store::save_config(
         writer.store(),
@@ -411,12 +405,18 @@ async fn signed_reference_upload_recovers_by_content_and_reads_only_current_asso
         revision
     );
     let file = recovered["data"]["asset"]["file"].clone();
-    let save = |expected, enabled, id: &str| json!({"binding":binding,"operation":"character_save","payload":{
-        "type":"asset","file":file,"depicted":[{"character_id":"gemini.cat","region":"中央","role":"参考角色"}],
-        "variant":"三视图","source":"操作者提供；作者待补充","reference":true,
-        "expected_revision":expected,"operation_epoch":0,"operation_id":id,"enabled":enabled
-    }});
-    let (status, saved) = source.call("ny", save(0, true, "signed_reference_save")).await.unwrap();
+    let epoch = initial["data"]["operation_epoch"].as_u64().unwrap();
+    let save = |expected, enabled, id: &str| {
+        json!({"binding":binding,"operation":"character_save","payload":{
+            "type":"asset","file":file,"depicted":[{"character_id":"gemini.cat","region":"中央","role":"参考角色"}],
+            "variant":"三视图","source":"操作者提供；作者待补充","reference":true,
+            "expected_revision":expected,"operation_epoch":epoch,"operation_id":id,"enabled":enabled
+        }})
+    };
+    let (status, saved) = source
+        .call("ny", save(0, true, "signed_reference_save"))
+        .await
+        .unwrap();
     assert_eq!(status, 200, "{saved}");
     let (_, view) = source
         .call(
@@ -427,7 +427,7 @@ async fn signed_reference_upload_recovers_by_content_and_reads_only_current_asso
         .unwrap();
     let row = &view["data"]["associations"][0];
     let handle = json!({"entry_id":row["entry"]["id"],"revision":row["entry"]["revision"],"sha256":hash,
-        "audience":row["entry"]["value"]["audience"],"characters":["gemini.cat"]});
+        "audience":row["entry"]["audience"],"characters":["gemini.cat"]});
     let (status, read) = source
         .call(
             "ny",
@@ -728,8 +728,9 @@ async fn browser_source_checks_origin_and_auth_then_reports_one_forward_with_unk
 }
 
 #[tokio::test]
-async fn signed_learning_clear_unknown_readback_and_current_edit_survive_history_removal() {
-    use crate::notify::llm::learning;
+async fn signed_learned_unknown_readback_keeps_receipts_exact_edits_and_cas() {
+    use crate::notify::{assistant_operations, llm::knowledge};
+
     let (writer, source) = paired().await;
     notify_store::save_config(
         writer.store(),
@@ -737,68 +738,22 @@ async fn signed_learning_clear_unknown_readback_and_current_edit_survive_history
         None,
     )
     .unwrap();
-    let value = learning::Value {
-        kind: learning::Kind::Knowledge,
-        topic: "signed_learning_fact".into(),
-        predicate: "meaning".into(),
-        text: "Retained current fact".into(),
-        context: "An explicit operator fact".into(),
-        audience: learning::Audience::Global,
-        status: learning::Status::UserConfirmed,
-        evidence_ids: vec!["operator".into()],
-        valid_from: None,
-        expires_at: None,
+    let (status, initial) = source
+        .call("ny", json!({"operation":"learned_catalogue","payload":{}}))
+        .await
+        .unwrap();
+    assert_eq!(status, 200, "{initial}");
+    assert_eq!(initial["data"]["total"], 0);
+    let binding = initial["shared_edit"]["binding"].clone();
+    let epoch = initial["data"]["operation_epoch"].as_u64().unwrap();
+    let operation = assistant_operations::OperationKey {
+        epoch,
+        id: "signed_term_create".into(),
     };
-    let current = learning::update(
-        writer.store(),
-        &value.identity(),
-        0,
-        value,
-        vec![learning::Evidence {
-            id: "operator".into(),
-            source: learning::Source::Administrator {
-                principal: "signed_test".into(),
-                operation_id: "create_fact".into(),
-            },
-            audience: learning::Audience::Global,
-            public_topic: true,
-            observed_at: crate::storage::now(),
-            occurred_at: None,
-            excerpt: "Explicit management test".into(),
-        }],
-        learning::Author::Operator,
-        "create_fact",
-    )
-    .unwrap();
-    let (_, state) = source
-        .call("ny", json!({"operation":"learning_lifecycle","payload":{}}))
-        .await
-        .unwrap();
-    assert_eq!(state["data"]["active"], false);
-    let binding = state["shared_edit"]["binding"].clone();
-    let (status, activated) = source
-        .call(
-            "ny",
-            json!({"binding":binding,"operation":"learning_activate","payload":{}}),
-        )
-        .await
-        .unwrap();
-    assert_eq!(status, 200, "{activated}");
-    assert_eq!(activated["data"]["operation_epoch"], 1);
-    let (status, catalogue) = source.call("ny", json!({"binding":binding,"operation":"learning_catalogue","payload":{"q":"signed_learning_fact"}})).await.unwrap();
-    assert_eq!(status, 200, "{catalogue}");
-    assert_eq!(catalogue["data"]["total"], 1);
-    assert_eq!(catalogue["data"]["items"][0]["id"], current.id);
-    let (_, preview) = source
-        .call(
-            "ny",
-            json!({"binding":binding,"operation":"learning_history_preview","payload":{}}),
-        )
-        .await
-        .unwrap();
-    let operation = json!({"epoch":preview["data"]["operation_epoch"],"id":"clear_signed_history"});
-    let command = json!({"binding":binding,"operation":"learning_history_clear","payload":{
-        "operation":operation,"selection":{"mode":"all","cutoff":preview["data"]["cutoff"],"clear_token":preview["data"]["clear_token"]}
+    let command = json!({"binding":binding,"operation":"learned_create","payload":{
+        "operation":operation,"kind":"term",
+        "content":{"term":"signed_term","aliases":[],"meaning":"Written directly by the operator","context":"Explicit management test"},
+        "audience":{"kind":"global"}
     }});
     let client = reqwest::Client::new();
     let calls = writer.calls.load(Ordering::SeqCst);
@@ -817,92 +772,66 @@ async fn signed_learning_clear_unknown_readback_and_current_edit_survive_history
     let (status, proof) = source
         .call(
             "ny",
-            json!({"binding":binding,"operation":"learning_operation","payload":operation}),
+            json!({"binding":binding,"operation":"learned_operation","payload":operation}),
         )
         .await
         .unwrap();
     assert_eq!(status, 200, "{proof}");
-    assert_eq!(proof["data"]["result"]["removed_count"], 1);
-    assert_eq!(
-        learning::entry(writer.store(), &current.id).unwrap(),
-        current
-    );
-    let (status, detail) = source
-        .call(
-            "ny",
-            json!({"binding":binding,"operation":"learning_entry","payload":{"id":current.id}}),
-        )
-        .await
-        .unwrap();
-    assert_eq!(status, 200, "{detail}");
-    assert_eq!(detail["data"]["change_available"], false);
-    assert_eq!(detail["data"]["management_binding"]["kind"], "global");
-    assert!(detail["data"]["evidence"][0].get("source").is_none());
-    let edit = json!({"binding":binding,"operation":"learning_entry_edit","payload":{
-        "id":current.id,"binding":detail["data"]["management_binding"],"operation":{"epoch":1,"id":"edit_after_clear"},
-        "expected_revision":current.revision,"text":"Corrected without the old Change","context":current.value.context,
-        "status":"user_confirmed","valid_from":null,"expires_at":null
+    assert_eq!(proof["data"]["receipt"]["operation_id"], operation.id);
+    assert_eq!(proof["data"]["receipt"]["operation_kind"], "learned_create");
+    let id = proof["data"]["item"]["id"].clone();
+    assert_eq!(proof["data"]["item"]["revision"], 1);
+    assert_eq!(proof["data"]["item"]["state"], "enabled");
+    let (status, replay) = source.call("ny", command).await.unwrap();
+    assert_eq!(status, 200, "{replay}");
+    assert_eq!(replay["data"]["receipt"], proof["data"]["receipt"]);
+    assert_eq!(replay["data"]["item"]["revision"], 1);
+    let edit = json!({"binding":binding,"operation":"learned_command","payload":{
+        "id":id,"expected_revision":1,"action":"edit",
+        "operation":{"epoch":epoch,"id":"signed_term_edit"},
+        "content":{"term":"signed_term","aliases":[],"meaning":"Corrected by the operator","context":"Necessary qualifier retained"}
     }});
     let (status, edited) = source.call("ny", edit.clone()).await.unwrap();
     assert_eq!(status, 200, "{edited}");
+    assert_eq!(edited["data"]["item"]["revision"], 2);
     assert_eq!(
-        learning::entry(writer.store(), &current.id)
-            .unwrap()
-            .revision,
-        2
+        edited["data"]["item"]["content"]["meaning"],
+        "Corrected by the operator"
     );
-    let (status, replay) = source.call("ny", edit).await.unwrap();
+    let (status, replay) = source.call("ny", edit.clone()).await.unwrap();
     assert_eq!(status, 200, "{replay}");
     assert_eq!(replay["data"]["receipt"], edited["data"]["receipt"]);
-    assert_eq!(
-        learning::entry(writer.store(), &current.id)
-            .unwrap()
-            .revision,
-        2
-    );
-    let (status, pruned) = source.call("ny", json!({"binding":binding,"operation":"learning_change_revert","payload":{
-        "binding":{"kind":"global"},"request":{"operation":{"epoch":1,"id":"revert_pruned_history"},"change_id":current.change_id,"expected_revision":2,"fields":[]}
-    }})).await.unwrap();
-    assert_eq!(status, 410, "{pruned}");
-    assert_eq!(pruned["data"]["code"], "history_pruned");
-}
-
-#[tokio::test]
-async fn signed_learning_debug_is_writer_local_and_discard_does_not_publish_learning() {
-    let (writer, source) = paired().await;
-    writer.isolated_writer();
-    notify_store::save_config(writer.store(), &crate::notify::NotifyConfig::default(), None).unwrap();
-    let id = format!("lb_{}", "c".repeat(64));
-    let (status, readback) = source
-        .call("ny", json!({"operation":"learning_debug","payload":{"id":id}}))
-        .await
-        .unwrap();
-    assert_eq!(status, 200, "{readback}");
-    assert_eq!(readback["data"]["availability"], "not_recorded");
-    assert_eq!(readback["data"]["server_node"], "ny");
-    assert_eq!(readback["data"]["rows"], json!([]));
-    let binding = readback["shared_edit"]["binding"].clone();
-    let receipt = crate::notify::llm::knowledge::replication::receipt(writer.store()).unwrap();
-    for _ in 0..2 {
-        let (status, discarded) = source
-            .call("ny", json!({"binding":binding,"operation":"learning_debug_discard","payload":{"id":id,"execution_node":"ny","revision":1}}))
-            .await
-            .unwrap();
-        assert_eq!(status, 200, "{discarded}");
-        assert!(discarded["data"]["rows"].as_array().unwrap().is_empty());
-    }
-    let (status, refused) = source
-        .call("ny", json!({"binding":binding,"operation":"learning_debug_discard","payload":{"id":id,"execution_node":"jp","revision":1}}))
-        .await
-        .unwrap();
+    assert_eq!(replay["data"]["item"]["revision"], 2);
+    let mut stale = edit;
+    stale["payload"]["operation"]["id"] = json!("signed_term_stale_edit");
+    stale["payload"]["content"]["meaning"] = json!("Stale update must not apply");
+    let before = knowledge::replication::receipt(writer.store()).unwrap();
+    let (status, refused) = source.call("ny", stale).await.unwrap();
     assert_eq!(status, 409, "{refused}");
-    assert_eq!(crate::notify::llm::knowledge::replication::receipt(writer.store()).unwrap(), receipt);
-    assert!(crate::notify::llm::learning::batches(writer.store(), 10).unwrap().is_empty());
-    assert!(crate::notify::llm::learning::changes(writer.store(), 10).unwrap().is_empty());
+    assert_eq!(refused["data"]["code"], "revision_conflict");
+    assert_eq!(
+        knowledge::replication::receipt(writer.store()).unwrap(),
+        before
+    );
+    let (status, listed) = source
+        .call("ny", json!({"binding":binding,"operation":"learned_catalogue","payload":{"q":"signed_term"}}))
+        .await
+        .unwrap();
+    assert_eq!(status, 200, "{listed}");
+    assert_eq!(listed["data"]["total"], 1);
+    assert_eq!(listed["data"]["items"][0]["id"], id);
+    assert_eq!(listed["data"]["items"][0]["revision"], 2);
+    assert_eq!(listed["data"]["items"][0]["audience"]["kind"], "global");
+    assert_eq!(
+        listed["data"]["items"][0]["evidence"][0]["source"]["kind"],
+        "operator"
+    );
 }
 
 #[tokio::test]
-async fn lifecycle_readiness_requires_every_actual_committed_member_fresh_and_caught_up() {
+async fn current_profile_readiness_requires_every_committed_member_fresh_and_caught_up() {
+    use crate::notify::bot_profile;
+
     let (writer, source) = paired().await;
     notify_store::save_config(
         writer.store(),
@@ -910,9 +839,8 @@ async fn lifecycle_readiness_requires_every_actual_committed_member_fresh_and_ca
         None,
     )
     .unwrap();
-    crate::notify::bot_profile::seed(writer.store()).unwrap();
-    crate::notify::bot_profile::activate_lifecycle(writer.store(), &|| true).unwrap();
-    let profile = crate::notify::bot_profile::status(writer.store()).unwrap();
+    bot_profile::seed(writer.store()).unwrap();
+    let profile = bot_profile::status(writer.store()).unwrap();
     assert!(
         profile.profile_current && profile.text_data_current,
         "{profile:?}"
@@ -928,59 +856,39 @@ async fn lifecycle_readiness_requires_every_actual_committed_member_fresh_and_ca
     let mut peer = crate::cluster::empty_node("ca", "ca", &source.address, 1, false, now);
     peer.health = crate::cluster::ClusterHealth::healthy();
     peer.last_seen = Some(now);
-    peer.notify_bot_profile_sync_version = Some(3);
-    peer.danmaku_bot_version = Some(4);
+    peer.notify_bot_profile_sync_version = Some(bot_profile::SUPPORTED_SCHEMA - 1);
+    peer.danmaku_bot_version = Some(crate::danmaku_bot::PROTOCOL_VERSION);
     peer.notify_bot_profile = Some(profile.clone());
     crate::cluster::cluster_state_write().nodes.clear();
-    let ready = || {
-        serde_json::to_value(
-            crate::notify::bot_profile::lifecycle_upgrade_status(writer.store()).unwrap(),
-        )
-        .unwrap()
-    };
-    let character_ready = || serde_json::to_value(crate::notify::bot_profile::character_upgrade_status(writer.store()).unwrap()).unwrap();
-    let routes_ready = || serde_json::to_value(crate::notify::bot_profile::route_groups_upgrade_status(writer.store()).unwrap()).unwrap();
+    let ready =
+        || serde_json::to_value(bot_profile::plugin_readiness(writer.store()).unwrap()).unwrap();
     assert_eq!(ready()["all_members_ready"], false);
     crate::cluster::cluster_state_write()
         .nodes
         .insert("ca".into(), peer.clone());
     assert_eq!(ready()["all_members_ready"], false);
-    peer.notify_bot_profile_sync_version = Some(4);
+    peer.notify_bot_profile_sync_version = Some(bot_profile::SUPPORTED_SCHEMA);
     crate::cluster::cluster_state_write()
         .nodes
         .insert("ca".into(), peer.clone());
     assert_eq!(ready()["all_members_ready"], true);
-    assert_eq!(character_ready()["all_members_ready"], false);
-    peer.notify_bot_profile_sync_version = Some(5);
-    crate::cluster::cluster_state_write().nodes.insert("ca".into(),peer.clone());
-    assert_eq!(character_ready()["all_members_ready"], true);
-    assert_eq!(routes_ready()["all_members_ready"], false);
-    peer.notify_bot_profile_sync_version = Some(6);
-    crate::cluster::cluster_state_write()
-        .nodes
-        .insert("ca".into(), peer.clone());
-    assert_eq!(routes_ready()["all_members_ready"], true);
     peer.last_seen = Some(now.saturating_sub(10_000));
     crate::cluster::cluster_state_write()
         .nodes
         .insert("ca".into(), peer.clone());
     assert_eq!(ready()["all_members_ready"], false);
-    assert_eq!(character_ready()["all_members_ready"], false);
-    assert_eq!(routes_ready()["all_members_ready"], false);
     peer.last_seen = Some(now);
     peer.notify_bot_profile.as_mut().unwrap().pending_revision = Some(profile.revision + 1);
     crate::cluster::cluster_state_write()
         .nodes
         .insert("ca".into(), peer.clone());
     assert_eq!(ready()["all_members_ready"], false);
-    assert_eq!(routes_ready()["all_members_ready"], false);
     peer.notify_bot_profile = Some(profile.clone());
     peer.notify_bot_profile.as_mut().unwrap().revision = profile.revision.saturating_sub(1);
     crate::cluster::cluster_state_write()
         .nodes
         .insert("ca".into(), peer.clone());
     assert_eq!(ready()["all_members_ready"], false);
-    assert_eq!(routes_ready()["all_members_ready"], false);
     peer.notify_bot_profile = Some(profile);
     crate::cluster::cluster_state_write()
         .nodes
@@ -988,68 +896,139 @@ async fn lifecycle_readiness_requires_every_actual_committed_member_fresh_and_ca
     let view = ready();
     assert_eq!(view["all_members_ready"], true);
     assert_eq!(view["members"].as_array().unwrap().len(), 2);
-    assert_eq!(routes_ready()["all_members_ready"], true);
-    assert!(
-        crate::notify::llm::learning::lifecycle_state(writer.store())
-            .unwrap()
-            .is_some_and(|state| !state.characters_initialized)
-    );
 }
 
 #[tokio::test]
 async fn signed_character_profile_crud_keeps_receipts_cas_and_reference_summaries() {
-    use crate::notify::llm::{characters::profiles,learning};
-    let (writer,source) = paired().await;
-    notify_store::save_config(writer.store(),&crate::notify::NotifyConfig::default(),None).unwrap();
-    crate::notify::bot_profile::activate_lifecycle(writer.store(),&|| true).unwrap();
-    let (_,read) = source.call("ny",json!({"operation":"character_initialize_preview","payload":{}})).await.unwrap();
-    assert_eq!(read["data"]["initialized"],false);
-    assert_eq!(read["data"]["profiles"].as_array().unwrap().len(),9);
+    use crate::notify::llm::characters::profiles;
+    use crate::notify::{assistant_operations, persona};
+    let (writer, source) = paired().await;
+    notify_store::save_config(
+        writer.store(),
+        &crate::notify::NotifyConfig::default(),
+        None,
+    )
+    .unwrap();
+    let (mut personas, revision) = persona::load_personas(writer.store()).unwrap();
+    let selected = personas.default_id.clone().unwrap();
+    personas
+        .cards
+        .iter_mut()
+        .find(|card| card.id == selected)
+        .unwrap()
+        .depiction = Some(persona::PersonaDepiction {
+        character_id: "deepseek.whale".into(),
+        enabled: true,
+    });
+    persona::save_personas(
+        writer.store(),
+        &personas,
+        revision,
+        "ny",
+        crate::storage::now(),
+    )
+    .unwrap();
+    let (_, read) = source
+        .call(
+            "ny",
+            json!({"operation":"character_catalogue","payload":{}}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(read["data"]["initialized"], true);
+    assert_eq!(read["data"]["total"], 9);
     let binding = read["shared_edit"]["binding"].clone();
     let epoch = read["data"]["operation_epoch"].as_u64().unwrap();
-    let command = |operation:&str,payload:Value| json!({"binding":binding,"operation":operation,"payload":payload});
-    let (status,initialized) = source.call("ny",command("character_initialize",json!({"operation":{"epoch":epoch,"id":"signed_character_init"}}))).await.unwrap();
-    assert_eq!(status,200,"{initialized}");
-    assert_eq!(initialized["data"]["receipt"]["result"]["entries"].as_array().unwrap().len(),10);
-    let (status,listing) = source.call("ny",command("character_catalogue",json!({"limit":2,"query":"hnn"}))).await.unwrap();
-    assert_eq!(status,200,"{listing}");
-    assert_eq!(listing["data"]["total"],1);
-    assert_eq!(listing["data"]["items"][0]["id"],"vspo:tachibana_hinano");
-    let (_,detail) = source.call("ny",command("character_detail",json!({"id":"deepseek.whale"}))).await.unwrap();
-    let mut profile: profiles::Profile = serde_json::from_value(detail["data"]["profile"].clone()).unwrap();
+    let command = |operation: &str, payload: Value| json!({"binding":binding,"operation":operation,"payload":payload});
+    let (status, listing) = source
+        .call(
+            "ny",
+            command("character_catalogue", json!({"limit":2,"query":"hnn"})),
+        )
+        .await
+        .unwrap();
+    assert_eq!(status, 200, "{listing}");
+    assert_eq!(listing["data"]["total"], 1);
+    assert_eq!(listing["data"]["items"][0]["id"], "vspo:tachibana_hinano");
+    let (_, detail) = source
+        .call(
+            "ny",
+            command("character_detail", json!({"id":"deepseek.whale"})),
+        )
+        .await
+        .unwrap();
+    let mut profile: profiles::Profile =
+        serde_json::from_value(detail["data"]["profile"].clone()).unwrap();
     profile.name = "可维护的角色名称".into();
     {
-        let _publication = crate::notify::llm::knowledge::replication::publication(writer.store()).unwrap();
+        let _publication =
+            crate::notify::llm::knowledge::replication::publication(writer.store()).unwrap();
         let receipt = crate::notify::llm::knowledge::replication::receipt(writer.store()).unwrap();
-        crate::notify::bot_profile::begin_text_edit(writer.store(),&receipt).unwrap();
+        crate::notify::bot_profile::begin_text_edit(writer.store(), &receipt).unwrap();
     }
     let (status,blocked) = source.call("ny",command("character_profile_save",json!({"profile":profile,"expected_revision":1,"operation":{"epoch":epoch,"id":"signed_pending_blocked"},"enabled":true}))).await.unwrap();
-    assert_eq!(status,409,"{blocked}");
-    assert_eq!(blocked["data"]["code"],"text_publication_pending");
-    assert_eq!(blocked["data"]["outcome"],"not_sent");
-    assert_eq!(profiles::lookup(writer.store(),"deepseek.whale").unwrap().unwrap().revision,1);
+    assert_eq!(status, 409, "{blocked}");
+    assert_eq!(blocked["data"]["code"], "text_publication_pending");
+    assert_eq!(blocked["data"]["outcome"], "not_sent");
+    assert_eq!(
+        profiles::lookup(writer.store(), "deepseek.whale")
+            .unwrap()
+            .unwrap()
+            .revision,
+        1
+    );
     crate::notify::bot_profile::repair_publication(writer.store()).unwrap();
-    let key = learning::OperationKey {epoch,id:"signed_profile_edit".into()};
-    let edit = command("character_profile_save",json!({"profile":profile,"expected_revision":1,"operation":key,"enabled":true}));
+    let key = assistant_operations::OperationKey {
+        epoch,
+        id: "signed_profile_edit".into(),
+    };
+    let edit = command(
+        "character_profile_save",
+        json!({"profile":profile,"expected_revision":1,"operation":key,"enabled":true}),
+    );
     let calls = writer.calls.load(Ordering::SeqCst);
-    set_response_fault(&writer.address,Some(ResponseFault::TamperBody));
-    assert!(source.call("ny",edit).await.is_err());
-    set_response_fault(&writer.address,None);
-    assert_eq!(writer.calls.load(Ordering::SeqCst),calls+1);
-    let (_,receipt) = source.call("ny",command("learning_operation",json!(key))).await.unwrap();
-    assert_eq!(receipt["data"]["operation_id"],"signed_profile_edit");
+    set_response_fault(&writer.address, Some(ResponseFault::TamperBody));
+    assert!(source.call("ny", edit).await.is_err());
+    set_response_fault(&writer.address, None);
+    assert_eq!(writer.calls.load(Ordering::SeqCst), calls + 1);
+    let (_, receipt) = source
+        .call("ny", command("character_operation", json!(key)))
+        .await
+        .unwrap();
+    assert_eq!(
+        receipt["data"]["receipt"]["operation_id"],
+        "signed_profile_edit"
+    );
     let (status,stale) = source.call("ny",command("character_profile_save",json!({"profile":profile,"expected_revision":1,"operation":{"epoch":epoch,"id":"signed_stale"},"enabled":true}))).await.unwrap();
-    assert_eq!(status,409,"{stale}");
-    let (_,impact) = source.call("ny",command("character_profile_delete_preview",json!({"id":"deepseek.whale","expected_revision":2}))).await.unwrap();
-    assert_eq!(impact["data"]["references"].as_array().unwrap().len(),1);
+    assert_eq!(status, 409, "{stale}");
+    let (_, impact) = source
+        .call(
+            "ny",
+            command(
+                "character_profile_delete_preview",
+                json!({"id":"deepseek.whale","expected_revision":2}),
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(impact["data"]["references"].as_array().unwrap().len(), 1);
     let (status,deleted) = source.call("ny",command("character_profile_delete",json!({"id":"deepseek.whale","expected_revision":2,"impact_hash":impact["data"]["impact_hash"],"operation":{"epoch":epoch,"id":"signed_profile_delete"}}))).await.unwrap();
-    assert_eq!(status,200,"{deleted}");
-    let (_,associations) = source.call("ny",command("characters",json!({}))).await.unwrap();
+    assert_eq!(status, 200, "{deleted}");
+    let (_, associations) = source
+        .call("ny", command("characters", json!({})))
+        .await
+        .unwrap();
     assert!(associations["data"]["cards"].as_array().unwrap().is_empty());
-    assert_eq!(associations["data"]["identity"],"deepseek.whale");
-    assert_eq!(associations["data"]["references"][0]["status"],"retracted");
-    let (_,final_detail) = source.call("ny",command("character_detail",json!({"id":"deepseek.whale"}))).await.unwrap();
-    assert_eq!(final_detail["data"]["profile"]["name"],"可维护的角色名称");
-    assert_eq!(final_detail["data"]["revision"],3);
-    assert_eq!(final_detail["data"]["usable"],false);
+    assert_eq!(associations["data"]["identity"], "deepseek.whale");
+    assert_eq!(associations["data"]["references"][0]["status"], "retracted");
+    let (_, final_detail) = source
+        .call(
+            "ny",
+            command("character_detail", json!({"id":"deepseek.whale"})),
+        )
+        .await
+        .unwrap();
+    assert_eq!(final_detail["data"]["profile"]["name"], "可维护的角色名称");
+    assert_eq!(final_detail["data"]["revision"], 3);
+    assert_eq!(final_detail["data"]["usable"], false);
 }

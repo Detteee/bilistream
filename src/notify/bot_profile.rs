@@ -11,64 +11,39 @@ use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io;
 
-mod resources;
 mod lifecycle;
-pub(crate) use lifecycle::{
-    activate_lifecycle, lifecycle_upgrade_status, character_upgrade_status, initialize_characters,
-    route_groups_upgrade_status,
-    plugin_upgrade_status, plugins_ready,
-};
+mod resources;
+pub(crate) use lifecycle::{plugin_readiness, transition_members_ready};
 pub(crate) use resources::changed as resources_changed;
-pub(crate) use resources::changing as resources_changing;
 pub(crate) use resources::changed_locked as resources_changed_locked;
+pub(crate) use resources::changing as resources_changing;
 
 pub const RECORD: &str = "notify-bot-profile";
 pub const PENDING_RECORD: &str = "notify-bot-profile-pending";
 pub const PENDING_META_RECORD: &str = "notify-bot-profile-pending-meta";
 pub const WIRE_LIMIT: usize = 4 * 1024 * 1024;
-pub(crate) const SCHEMA: u8 = 3;
-pub(crate) const LIFECYCLE_SCHEMA: u8 = 4;
-pub(crate) const CHARACTER_SCHEMA: u8 = 5;
-pub(crate) const ROUTE_GROUP_SCHEMA: u8 = 6;
-pub(crate) const PLUGIN_SCHEMA: u8 = 7;
-pub(crate) const SUPPORTED_SCHEMA: u8 = PLUGIN_SCHEMA;
-
+pub(crate) const SCHEMA: u8 = 8;
+pub(crate) const SUPPORTED_SCHEMA: u8 = SCHEMA;
 pub(crate) fn supported_schema(schema: u8) -> bool {
-    (SCHEMA..=SUPPORTED_SCHEMA).contains(&schema)
+    schema == SCHEMA
 }
 
 pub(crate) fn active_schema(store: &Store) -> io::Result<u8> {
-    let base = super::llm::learning::lifecycle_state(store)
-        .map(|state| {
-            if state.as_ref().is_some_and(|state| state.plugins_initialized) {
-                PLUGIN_SCHEMA
-            } else if state.as_ref().is_some_and(|state| state.characters_initialized) {
-                CHARACTER_SCHEMA
-            } else if state.is_some() {
-                LIFECYCLE_SCHEMA
-            } else {
-                SCHEMA
-            }
-        })
-        .map_err(|error| io::Error::other(error.to_string()))?;
-    let config = store::load_config(store)?.0;
-    Ok(
-        if config.llm.requires_route_groups() || published_schema(store)? >= ROUTE_GROUP_SCHEMA {
-            base.max(ROUTE_GROUP_SCHEMA)
-        } else {
-            base
-        },
-    )
-}
-
-pub(crate) fn published_schema(store: &Store) -> io::Result<u8> {
-    Ok(load(store)?.map_or(SCHEMA, |meta| meta.schema.max(SCHEMA)))
-}
-
-pub(crate) fn runtime_schema() -> u8 {
-    super::local_bot_profile()
-        .and_then(|status| status.schema)
-        .unwrap_or(SCHEMA)
+    super::persona::persona_copy(store.read(super::persona::PERSONA_RECORD)?)?;
+    let conn =
+        super::llm::knowledge::open(store).map_err(|error| io::Error::other(error.to_string()))?;
+    super::assistant_operations::state_in(&conn)
+        .map_err(|error| io::Error::other(error.to_string()))?
+        .ok_or_else(|| write_refused("assistant_transition_required"))?;
+    if !super::llm::characters::profiles::initialized(store)
+        .map_err(|error| io::Error::other(error.to_string()))?
+    {
+        return Err(write_refused("assistant_transition_required"));
+    }
+    super::assistant_plugins::registry_in(&conn)
+        .map_err(|error| io::Error::other(error.to_string()))?
+        .ok_or_else(|| write_refused("assistant_transition_required"))?;
+    Ok(SCHEMA)
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -143,12 +118,18 @@ pub fn status(store: &Store) -> io::Result<Status> {
             .map(|stamp| stamp.revision),
         ..Default::default()
     };
+    if super::assistant_transition::pending_document(
+        snapshot.get(super::assistant_transition::RECORD).cloned(),
+    )? {
+        result.reason = Some("assistant_transition_pending".into());
+        return Ok(result);
+    }
     let Some(meta) = parse_meta(snapshot.get(RECORD).cloned())? else {
         result.reason = Some("profile_missing".into());
         return Ok(result);
     };
     result.revision = meta.stamp.revision;
-    result.schema = (meta.schema > SCHEMA).then_some(meta.schema);
+    result.schema = Some(meta.schema);
     result.writer = meta.stamp.writer.clone();
     result.send_revision = meta.send_revision;
     result.credentials_generation = meta.credentials_generation;
@@ -329,9 +310,16 @@ pub(crate) fn valid_receipt(receipt: &str) -> bool {
 }
 
 pub(crate) fn parse_meta(doc: Option<Document>) -> io::Result<Option<Meta>> {
+    parse_meta_with(doc, false)
+}
+pub(crate) fn transition_meta(doc: Option<Document>) -> io::Result<Option<Meta>> {
+    parse_meta_with(doc, true)
+}
+
+fn parse_meta_with(doc: Option<Document>, transition: bool) -> io::Result<Option<Meta>> {
     doc.map(|doc| {
         let meta: Meta = serde_json::from_value(doc.value).map_err(|_| invalid())?;
-        if !supported_schema(meta.schema)
+        if !(supported_schema(meta.schema) || transition && (3..=7).contains(&meta.schema))
             || !meta.stamp.valid()
             || meta.send_revision == 0
             || meta.send_revision > meta.stamp.revision
@@ -365,15 +353,34 @@ fn write_meta(tx: &mut Transaction<'_>, meta: &Meta) -> io::Result<()> {
 /// Domain writes share one small authorization/CAS boundary. Existing API
 /// record revisions remain authoritative for drafts; the captured profile
 /// stamp also rejects a concurrent change to a different shared document.
-struct WriteGuard {
+pub(crate) struct WriteGuard {
     writer: String,
     cluster: bool,
     revisions: Vec<(&'static str, Option<u64>)>,
     base: Option<Stamp>,
+    transition: bool,
+    transition_epoch: Option<u64>,
 }
 
 impl WriteGuard {
-    fn capture(store: &Store) -> io::Result<Self> {
+    pub(crate) fn capture(store: &Store) -> io::Result<Self> {
+        Self::capture_with(store, false, None)
+    }
+
+    pub(crate) fn capture_for_transition(store: &Store) -> io::Result<Self> {
+        let writer = super::assistant_transition::cluster::authority::writer(store)?;
+        Self::capture_for_transition_as(store, &writer)
+    }
+
+    pub(crate) fn capture_for_transition_as(store: &Store, writer: &str) -> io::Result<Self> {
+        Self::capture_with(store, true, Some(writer))
+    }
+
+    fn capture_with(store: &Store, transition: bool, selected: Option<&str>) -> io::Result<Self> {
+        if !transition && super::assistant_transition::pending(store)? {
+            return Err(write_refused("assistant_transition_pending"));
+        }
+        let epoch = crate::cluster::execution_epoch();
         let names = [
             "config.json",
             crate::cluster::membership::LOCAL_RECORD,
@@ -386,14 +393,23 @@ impl WriteGuard {
         }
         let config = records.get("config.json").map(|doc| &doc.value);
         let cluster = config.is_some_and(|cfg| cfg["cluster"]["enabled"] == true);
-        if cluster {
+        if cluster && !transition {
             super::check_writer("保存机器人设置").map_err(write_denied)?;
         }
-        let writer = config
-            .and_then(|cfg| cfg["cluster"]["node_id"].as_str())
-            .filter(|id| !id.is_empty())
+        let writer = selected
+            .or_else(|| {
+                config
+                    .and_then(|cfg| cfg["cluster"]["node_id"].as_str())
+                    .filter(|id| !id.is_empty())
+            })
             .unwrap_or("local")
             .to_string();
+        if transition {
+            super::assistant_transition::cluster::authority::check_read(
+                &|name| Ok(records.get(name).cloned()),
+                &writer,
+            )?;
+        }
         Ok(Self {
             writer,
             cluster,
@@ -401,12 +417,32 @@ impl WriteGuard {
                 .iter()
                 .map(|name| (*name, records.get(*name).map(|doc| doc.revision)))
                 .collect(),
-            base: parse_meta(records.get(RECORD).cloned())?.map(|meta| meta.stamp),
+            base: parse_meta_with(records.get(RECORD).cloned(), transition)?.map(|meta| meta.stamp),
+            transition,
+            transition_epoch: (transition && cluster).then_some(epoch),
         })
     }
 
-    fn check(&self, tx: &Transaction<'_>) -> io::Result<()> {
-        if self.cluster {
+    pub(crate) fn check(&self, tx: &Transaction<'_>) -> io::Result<()> {
+        if !self.transition
+            && super::assistant_transition::pending_document(
+                tx.read(super::assistant_transition::RECORD)?,
+            )?
+        {
+            return Err(write_refused("assistant_transition_pending"));
+        }
+        if self.transition {
+            if self
+                .transition_epoch
+                .is_some_and(|epoch| crate::cluster::execution_epoch() != epoch)
+            {
+                return Err(write_refused("execution_changed"));
+            }
+            super::assistant_transition::cluster::authority::check_read(
+                &|name| tx.read(name),
+                &self.writer,
+            )?;
+        } else if self.cluster {
             super::check_writer("保存机器人设置").map_err(write_denied)?;
         }
         for (name, expected) in &self.revisions {
@@ -414,7 +450,7 @@ impl WriteGuard {
                 return Err(write_refused("membership_changed"));
             }
         }
-        if parse_meta(tx.read(RECORD)?)?.map(|meta| meta.stamp) != self.base {
+        if parse_meta_with(tx.read(RECORD)?, self.transition)?.map(|meta| meta.stamp) != self.base {
             return Err(write_refused("profile_conflict"));
         }
         if pending_stamp(tx.read(PENDING_META_RECORD)?)?.is_some() {
@@ -422,6 +458,24 @@ impl WriteGuard {
         }
         Ok(())
     }
+
+    pub(crate) fn writer(&self) -> &str {
+        &self.writer
+    }
+}
+
+/// The one-time converter already holds publication and exact Store CAS.
+/// Preserve the predecessor profile while fencing use of its incomplete data.
+pub(crate) fn mark_transition_pending(
+    tx: &mut Transaction<'_>,
+    old_receipt: &str,
+) -> io::Result<()> {
+    let mut meta = transition_meta(tx.read(RECORD)?)?.ok_or_else(invalid)?;
+    if meta.knowledge_receipt != old_receipt {
+        return Err(write_refused("knowledge_changed"));
+    }
+    meta.text_pending = true;
+    write_meta(tx, &meta)
 }
 
 #[derive(Debug)]
@@ -496,36 +550,11 @@ fn bump_tx(
         return Err(invalid());
     }
     let previous = parse_meta(tx.read(RECORD)?)?;
-    let mut schema = target_schema.unwrap_or_else(|| {
-        previous
-            .as_ref()
-            .map_or(SCHEMA, |meta| meta.schema.max(SCHEMA))
-    });
+    let schema = target_schema.unwrap_or(SCHEMA);
     let config = store::parse_config(tx.read(store::CONFIG_RECORD)?)?.0;
-    if let Some(routes) = &config.llm.reply_routes {
-        config::validate_model_routes(routes).map_err(|_| invalid())?;
-    }
-    config::validate_model_routes(&config.llm.planner_routes).map_err(|_| invalid())?;
-    config
-        .llm
-        .image_generation
-        .validate()
-        .map_err(|_| invalid())?;
-    if config.llm.requires_route_groups() {
-        schema = schema.max(ROUTE_GROUP_SCHEMA);
-    }
-    if !supported_schema(schema) || previous.as_ref().is_some_and(|meta| meta.schema > schema) {
+    config::validate_model_routes(&config.llm.reply_routes).map_err(|_| invalid())?;
+    if !supported_schema(schema) || previous.as_ref().is_some_and(|meta| meta.schema != schema) {
         return Err(invalid());
-    }
-    if schema >= ROUTE_GROUP_SCHEMA
-        && previous
-            .as_ref()
-            .is_none_or(|meta| meta.schema < ROUTE_GROUP_SCHEMA)
-    {
-        lifecycle::require_route_group_members(tx)?;
-    }
-    if schema >= PLUGIN_SCHEMA && previous.as_ref().is_none_or(|meta| meta.schema < PLUGIN_SCHEMA) {
-        lifecycle::require_plugin_members(tx)?;
     }
     let policy_changed = previous.as_ref().is_some_and(|meta| meta.schema != schema);
     let revision = previous
@@ -644,10 +673,7 @@ pub(crate) fn activate_reference_assets(store: &Store, current: MutationCheck) -
         if previous.as_ref().is_some_and(|meta| meta.text_pending) {
             return Err(write_refused("text_publication_pending"));
         }
-        if previous
-            .as_ref()
-            .is_some_and(|meta| meta.schema >= ROUTE_GROUP_SCHEMA)
-        {
+        if previous.as_ref().is_some_and(|meta| meta.schema >= SCHEMA) {
             return Ok(());
         }
         bump_tx(
@@ -657,18 +683,14 @@ pub(crate) fn activate_reference_assets(store: &Store, current: MutationCheck) -
             true,
             Some(&resources),
             None,
-            Some(ROUTE_GROUP_SCHEMA),
+            Some(SCHEMA),
         )
     })?;
     schedule_push(store);
     Ok(())
 }
 
-pub(crate) fn mutate_checked<T, F>(
-    store: &Store,
-    current: MutationCheck,
-    edit: F,
-) -> io::Result<T>
+pub(crate) fn mutate_checked<T, F>(store: &Store, current: MutationCheck, edit: F) -> io::Result<T>
 where
     T: Send + 'static,
     F: FnOnce(&mut Transaction<'_>) -> io::Result<T> + Send + 'static,
@@ -683,32 +705,6 @@ where
         }
         Ok(result)
     })
-}
-
-pub(crate) fn mutate_with_knowledge_receipt<T, F, V>(
-    store: &Store,
-    expected_receipt: &str,
-    validate: V,
-    edit: F,
-) -> io::Result<T>
-where
-    T: Send + 'static,
-    F: FnOnce(&mut Transaction<'_>) -> io::Result<T> + Send + 'static,
-    V: FnOnce() -> io::Result<()>,
-{
-    mutate_with(
-        store,
-        false,
-        || {
-            if super::llm::knowledge::replication::receipt(store)? != expected_receipt
-                || load(store)?.is_some_and(|meta| meta.text_pending)
-            {
-                return Err(write_refused("knowledge_changed"));
-            }
-            validate()
-        },
-        edit,
-    )
 }
 
 /// Discovery updates last_seen on ordinary incoming messages. Its no-op
@@ -730,14 +726,6 @@ where
     let guard = WriteGuard::capture(store)?;
     let _publication = super::llm::knowledge::replication::publication(store)?;
     validate()?;
-    let image_configuration = if roster_only {
-        None
-    } else {
-        super::assistant_plugins::registry(store)
-            .map_err(|error| io::Error::other(error.to_string()))?
-            .and_then(|registry| registry.plugins.get(super::assistant_plugins::IMAGE_PLUGIN).cloned())
-            .and_then(|plugin| plugin.settings.map(|settings| (plugin.enabled, settings)))
-    };
     let receipt = match load(store)? {
         Some(meta) => meta.knowledge_receipt,
         None => super::llm::knowledge::replication::receipt(store)?,
@@ -761,27 +749,6 @@ where
         let memory_before = tx.revision(memory::MEMORY_RECORD)?;
         let result = edit(tx)?;
         let after = projection(tx)?;
-        if let Some((enabled, settings)) = &image_configuration {
-            let before_image = &before["settings"]["llm"]["image_generation"];
-            let after_image = &after["settings"]["llm"]["image_generation"];
-            let effective_image = serde_json::json!({"enabled":enabled,"provider_id":settings.provider_id,"model_id":settings.model_id,"per_group_hourly":settings.per_group_hourly});
-            let before_routes = &before["settings"]["llm"]["planner_routes"];
-            let after_routes = &after["settings"]["llm"]["planner_routes"];
-            let effective_routes = serde_json::to_value(&settings.planner_routes).map_err(|_| invalid())?;
-            if before_image != after_image && after_image != &effective_image
-                || before_routes != after_routes && after_routes != &effective_routes {
-                return Err(write_denied(super::Refusal::simple("image_plugin_settings_required", "图片生成已由插件独立管理，请在插件设置中保存规划线路与图像设置")));
-            }
-        }
-        if !roster_only
-            && before["settings"]["llm"]["reply_routes"].is_array()
-            && !after["settings"]["llm"]["reply_routes"].is_array()
-        {
-            return Err(write_denied(super::Refusal::simple(
-                "reply_routes_required",
-                "回话路由组启用后请使用列表保存；清空列表可关闭回话线路",
-            )));
-        }
         let send_changed = before != after;
         let changed = send_changed || memory_before != tx.revision(memory::MEMORY_RECORD)?;
         if changed {
@@ -872,7 +839,7 @@ pub(crate) fn publish_text(store: &Store, receipt: &str) -> io::Result<()> {
     let guard = WriteGuard::capture(store)?;
     let receipt = receipt.to_string();
     let schema = active_schema(store)?;
-    let behavior = super::llm::learning::behavior_index(store)
+    let behavior = super::assistant_rules::fingerprints(store)
         .map_err(|error| io::Error::other(error.to_string()))?;
     let resources = if guard.base.is_none() {
         Some(resources::snapshot(store)?)
@@ -892,6 +859,47 @@ pub(crate) fn publish_text(store: &Store, receipt: &str) -> io::Result<()> {
         )?;
         let mut meta = parse_meta(tx.read(RECORD)?)?.ok_or_else(invalid)?;
         meta.behavior_fingerprints = behavior;
+        write_meta(tx, &meta)
+    })?;
+    schedule_push(store);
+    Ok(())
+}
+
+/// Publish only the completed exact conversion. Ordinary writes and readers
+/// accept schema 8; predecessor metadata is decoded solely on this path.
+pub(crate) fn publish_transition(store: &Store, receipt: &str) -> io::Result<()> {
+    if !super::assistant_transition::pending(store)?
+        || !transition_members_ready(store)?
+        || active_schema(store)? != SCHEMA
+    {
+        return Err(write_refused("assistant_transition_required"));
+    }
+    let guard = WriteGuard::capture_for_transition(store)?;
+    let behavior = super::assistant_rules::fingerprints(store)
+        .map_err(|error| io::Error::other(error.to_string()))?;
+    let receipt = receipt.to_owned();
+    if !valid_receipt(&receipt) {
+        return Err(invalid());
+    }
+    store.transaction(move |tx| {
+        guard.check(tx)?;
+        let mut meta = transition_meta(tx.read(RECORD)?)?.ok_or_else(invalid)?;
+        if !meta.text_pending {
+            return Err(write_refused("assistant_transition_required"));
+        }
+        meta.schema = SCHEMA;
+        meta.stamp.revision = meta.stamp.revision.checked_add(1).ok_or_else(invalid)?;
+        meta.stamp.writer = guard.writer.clone();
+        meta.send_revision = meta.stamp.revision;
+        meta.credentials_generation = credentials::load_meta_tx(tx)?.generation;
+        let binding = store::parse_openid(tx.read(store::OPENID_RECORD)?)?;
+        meta.binding = Stamp {
+            revision: binding.revision,
+            writer: binding.writer,
+        };
+        meta.knowledge_receipt = receipt;
+        meta.behavior_fingerprints = behavior;
+        meta.text_pending = false;
         write_meta(tx, &meta)
     })?;
     schedule_push(store);
@@ -927,6 +935,11 @@ pub fn seed(store: &Store) -> io::Result<bool> {
 }
 
 pub(crate) fn export_snapshot(snapshot: &HashMap<String, Document>) -> io::Result<Option<Copy>> {
+    if super::assistant_transition::pending_document(
+        snapshot.get(super::assistant_transition::RECORD).cloned(),
+    )? {
+        return Ok(None);
+    }
     let Some(meta) = parse_meta(snapshot.get(RECORD).cloned())? else {
         return Ok(None);
     };
@@ -985,9 +998,6 @@ impl Copy {
         let mut cfg = config::NotifyConfig::default();
         self.settings.apply(&mut cfg);
         config::validate(&cfg).map_err(|_| invalid())?;
-        if cfg.llm.requires_route_groups() && self.schema < ROUTE_GROUP_SCHEMA {
-            return Err(invalid());
-        }
         store::validate_persona_copy(&self.personas)?;
         memory::validate_copy(&self.memory)?;
         let mut ids = HashSet::new();
@@ -1086,17 +1096,11 @@ pub(crate) fn finish_pending_at(
     let Some(copy) = pending(store)? else {
         return Ok(false);
     };
-    let plugins_initialized = super::llm::learning::lifecycle_state(store)
-        .map_err(|error| io::Error::other(error.to_string()))?
-        .is_some_and(|state| state.plugins_initialized);
-    if (copy.schema >= PLUGIN_SCHEMA) != plugins_initialized {
-        return Err(invalid());
-    }
-    if copy.schema < ROUTE_GROUP_SCHEMA && copy.meta.schema != active_schema(store)? {
+    if copy.meta.schema != active_schema(store)? {
         return Err(invalid());
     }
     if copy.meta.behavior_fingerprints
-        != super::llm::learning::behavior_index(store)
+        != super::assistant_rules::fingerprints(store)
             .map_err(|error| io::Error::other(error.to_string()))?
     {
         return Err(invalid());
@@ -1156,16 +1160,11 @@ impl Copy {
 /// Stage before changing any live record. Newer explicit empties win over old
 /// positive values; a stale or duplicate copy never resurrects removed state.
 pub(crate) fn stage_tx(tx: &mut Transaction<'_>, copy: &Copy) -> io::Result<bool> {
-    copy.validate()?;
-    if store::parse_config(tx.read(store::CONFIG_RECORD)?)?
-        .0
-        .llm
-        .reply_routes
-        .is_some()
-        && copy.settings.llm.reply_routes.is_none()
+    if super::assistant_transition::pending_document(tx.read(super::assistant_transition::RECORD)?)?
     {
-        return Err(invalid());
+        return Err(write_refused("assistant_transition_pending"));
     }
+    copy.validate()?;
     let current = parse_meta(tx.read(RECORD)?)?;
     if current
         .as_ref()
@@ -1210,6 +1209,10 @@ pub(crate) fn apply_tx(
     copy: &Copy,
     knowledge_receipt: &str,
 ) -> io::Result<bool> {
+    if super::assistant_transition::pending_document(tx.read(super::assistant_transition::RECORD)?)?
+    {
+        return Err(write_refused("assistant_transition_pending"));
+    }
     copy.validate()?;
     if copy.meta.knowledge_receipt != knowledge_receipt {
         return Ok(false);
@@ -1241,9 +1244,6 @@ pub(crate) fn apply_tx(
         return Ok(false);
     }
     let mut cfg = store::parse_config(tx.read(store::CONFIG_RECORD)?)?.0;
-    if cfg.llm.reply_routes.is_some() && copy.settings.llm.reply_routes.is_none() {
-        return Err(invalid());
-    }
     let before_roster = tx
         .revision(super::bot_control::RECORD)?
         .is_some()

@@ -25,30 +25,30 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-#[path = "image_understand.rs"]
-mod image_understand;
-#[path = "video.rs"]
-mod video;
-#[path = "session_boundaries.rs"]
-mod session_boundaries;
 #[path = "bot_failover.rs"]
 mod bot_failover;
-#[path = "talk_participation.rs"]
-mod talk_participation;
-#[path = "talk_duplicates.rs"]
-mod talk_duplicates;
-#[path = "live_caption_history.rs"]
-mod live_caption_history;
-#[path = "reply_failure.rs"]
-mod reply_failure;
-#[path = "persona_caption.rs"]
-mod persona_caption;
-#[path = "rich_messages.rs"]
-mod rich_messages;
-#[path = "knowledge_flow.rs"]
-mod knowledge_flow;
 #[path = "image_generation.rs"]
 mod image_generation;
+#[path = "image_understand.rs"]
+mod image_understand;
+#[path = "knowledge_flow.rs"]
+mod knowledge_flow;
+#[path = "live_caption_history.rs"]
+mod live_caption_history;
+#[path = "persona_caption.rs"]
+mod persona_caption;
+#[path = "reply_failure.rs"]
+mod reply_failure;
+#[path = "rich_messages.rs"]
+mod rich_messages;
+#[path = "session_boundaries.rs"]
+mod session_boundaries;
+#[path = "talk_duplicates.rs"]
+mod talk_duplicates;
+#[path = "talk_participation.rs"]
+mod talk_participation;
+#[path = "video.rs"]
+mod video;
 
 const GROUP: &str = "G1A2B3C4D5E6F708192A3B4C5D6E7F80";
 
@@ -293,9 +293,11 @@ fn catalog() -> crate::notify::config::Provider {
 fn configure_assistant(store: &Store, relay: &Relay, enabled: bool) {
     let (mut cfg, revision) = store::load_config(store).unwrap();
     cfg.llm.enabled = enabled;
-    cfg.llm.episodic = false;
     cfg.llm.members = false;
-    cfg.llm.model = "m-1".into();
+    cfg.llm.reply_routes = vec![crate::notify::config::ModelRoute {
+        provider_id: "p1".into(),
+        model_id: "m-1".into(),
+    }];
     cfg.llm.providers = vec![catalog()];
     store::save_config(store, &cfg, revision).unwrap();
     store::save_providers(
@@ -308,30 +310,95 @@ fn configure_assistant(store: &Store, relay: &Relay, enabled: bool) {
     .unwrap();
 }
 
-fn exhaust_learning_budget(store: &Arc<Store>) {
-    use crate::notify::llm::{learning, memory_binding};
-    let scope = memory::Scope::Group(1);
-    let binding = memory_binding::snapshot(store, scope, (0, 0, 0, 0)).unwrap();
-    let guard = learning::Guard {
-        deletion_generation: learning::generation(store, &binding.domain).unwrap(),
-        memory_generation: memory::learning::generation(store, &binding.domain).unwrap(),
-        source: memory_binding::origin_for_scope(store, scope).unwrap(),
-        domain: binding.domain,
-        link_generation: binding.link_generation,
-        permission_generation: "reply-count-fixture".into(),
-        retirement_epoch: 0,
+fn authored_fact(store: &Store, local_id: u32, subject: &str, statement: &str, id: &str) {
+    use crate::notify::{
+        assistant_operations as operations,
+        llm::{knowledge, learned, memory_binding},
+        scope::Audience,
     };
+    let binding =
+        memory_binding::snapshot(store, memory::Scope::Group(local_id), (0, 0, 0, 0)).unwrap();
+    learned::create(
+        store,
+        &learned::Create {
+            operation: operations::OperationKey {
+                epoch: operations::epoch_in(&knowledge::open(store).unwrap()).unwrap(),
+                id: id.into(),
+            },
+            content: learned::Content::Fact {
+                subject: subject.into(),
+                statement: statement.into(),
+                qualifiers: vec![],
+                retrieval_phrases: vec![],
+            },
+            audience: Audience::Community {
+                domain: binding.domain,
+            },
+        },
+        &|| true,
+    )
+    .unwrap();
+}
+
+fn curated_member_note(store: &Store, local_id: u32, identity: &str, text: &str, id: &str) {
+    use crate::notify::{llm::memory_binding, scope::Audience};
+    let scope = memory::Scope::Group(local_id);
+    let binding = memory_binding::snapshot(store, scope, (0, 0, 0, 0)).unwrap();
+    let origin = memory_binding::origin_for_scope(store, scope).unwrap();
+    let key = memory::community::identity_key(
+        store,
+        &binding.domain,
+        &origin,
+        identity,
+        "solo",
+        Arc::new(|| true),
+    )
+    .unwrap();
+    let note = memory::curated::Note {
+        id: id.into(),
+        revision: 1,
+        audience: Audience::Member {
+            domain: binding.domain,
+            origin,
+            key,
+        },
+        text: text.into(),
+        principal: "test_operator".into(),
+        operation_id: id.into(),
+        at: now_secs(),
+        enabled: true,
+        valid_from: None,
+        expires_at: None,
+    };
+    crate::notify::bot_profile::mutate(store, move |tx| {
+        let mut value = tx.read(memory::MEMORY_RECORD)?.unwrap().value;
+        value["notes"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::to_value(note).unwrap());
+        tx.write(memory::MEMORY_RECORD, value)
+    })
+    .unwrap();
+}
+
+fn exhaust_learning_budget(store: &Arc<Store>) {
+    use crate::notify::{
+        assistant_operations::hash_json,
+        llm::{knowledge, learner, memory_binding},
+    };
+    let origin = memory_binding::origin_for_scope(store, memory::Scope::Group(1)).unwrap();
     let limits = store::load_config(store).unwrap().0.llm.learning;
-    for _ in 0..limits.batches_per_scope_hour {
-        learning::reserve_attempt(
-            store,
-            &guard,
-            &limits,
-            learning::AttemptKind::Batch,
-            now_secs(),
-        )
-        .unwrap();
-    }
+    let attempts = (0..limits.batches_per_scope_hour)
+        .map(|_| learner::storage::Attempt {
+            kind: learner::storage::AttemptKind::Batch,
+            source: hash_json(&origin),
+            at: now_secs(),
+        })
+        .collect();
+    knowledge::replication::edit_accounting_with(store, |tx| {
+        learner::storage::import_budget_in(tx, attempts, now_secs())
+    })
+    .unwrap();
 }
 
 fn reference_message(body: &Value) -> &str {
@@ -358,7 +425,6 @@ fn configure_image_roles(store: &Store, writer: &Relay, eyes: &Relay, direct_pix
     vision.models[0].vision = true;
     // Duplicate model ids and the opposite card order exercise exact pairing.
     cfg.llm.providers = vec![vision, reply];
-    cfg.llm.model_provider = "p1".into();
     cfg.llm.vision_provider = "p2".into();
     cfg.llm.vision_model = "m-1".into();
     store::save_providers(
@@ -632,9 +698,7 @@ async fn real_outer_names_reach_durable_members_without_facts_or_model_calls() {
     let rows = memory::load_members(&store).unwrap();
     assert_eq!(rows.len(), 2);
     assert_ne!(rows[0].key, rows[1].key);
-    assert!(rows
-        .iter()
-        .all(|member| member.display_name() == "改名后" && member.facts.is_empty()));
+    assert!(rows.iter().all(|member| member.display_name() == "改名后"));
     assert_eq!(
         rows.iter()
             .flat_map(|member| &member.names.aliases)
@@ -695,7 +759,7 @@ async fn a_quiet_room_question_reaches_jev_and_the_real_reply_path() {
 }
 
 #[tokio::test]
-async fn a_jev_approved_question_assembles_transcript_memory_glossary_and_knowledge_once() {
+async fn a_jev_approved_question_assembles_transcript_facts_glossary_and_documents_once() {
     crate::install_crypto_provider();
     let mock = MockQq::start().await;
     let relay = Relay::start([(200, answer("可以把这些资料连起来聊"))]).await;
@@ -705,6 +769,25 @@ async fn a_jev_approved_question_assembles_transcript_memory_glossary_and_knowle
     configure_assistant(&store, &relay, true);
     configure_judge(&store, &judge);
     switch_auto(&store);
+    let (mut personas, revision) = store::load_personas(&store).unwrap();
+    let selected = personas.default_id.clone().unwrap();
+    personas
+        .cards
+        .iter_mut()
+        .find(|card| card.id == selected)
+        .unwrap()
+        .depiction = Some(crate::notify::persona::PersonaDepiction {
+        character_id: "deepseek.whale".into(),
+        enabled: true,
+    });
+    store::save_personas(
+        &store,
+        &personas,
+        revision,
+        "fixture",
+        crate::storage::now(),
+    )
+    .unwrap();
     tick_the_assistant(&store);
     use crate::notify::llm::knowledge::{self, DocDraft, DocKind, Scope};
     knowledge::create_document(
@@ -730,21 +813,10 @@ async fn a_jev_approved_question_assembles_transcript_memory_glossary_and_knowle
     )
     .unwrap();
     let (mut worker, now) = worker_with(&store).await;
-    worker.cfg.llm.episodic = true;
     worker.cfg.llm.knowledge = true;
     worker.cfg.llm.tools.meme_glossary_enabled = true;
     worker.sample_roll = Some(0.59);
-    memory::save_episodes(
-        &store,
-        &[memory::Episode {
-            local_id: 1,
-            text: "MEMENTO 是群内记忆证据".into(),
-            at: now,
-            importance: 5,
-            ..Default::default()
-        }],
-    )
-    .unwrap();
+    authored_fact(&store, 1, "MEMENTO", "群内知识证据", "assemble_fact");
     {
         let mut book = worker.participation.lock().unwrap();
         book.entry(
@@ -789,7 +861,7 @@ async fn a_jev_approved_question_assembles_transcript_memory_glossary_and_knowle
     assert_eq!(reference.matches("先前机器人回复证据").count(), 1);
     for evidence in [
         "【群聊记录】",
-        "群内记忆证据",
+        "群内知识证据",
         "群内梗词证据",
         "正式知识证据",
     ] {
@@ -798,10 +870,20 @@ async fn a_jev_approved_question_assembles_transcript_memory_glossary_and_knowle
 }
 
 #[test]
-fn legacy_prefer_lists_and_removed_memory_fields_roundtrip_through_the_store() {
+fn source_modes_and_independent_caption_grants_roundtrip_through_the_store() {
     let (_temp, store) = store();
     let (mut cfg, revision) = store::load_config(&store).unwrap();
-    cfg.llm=serde_json::from_value(json!({"knowledge":true,"knowledge_prefer_packs":["shared"],"knowledge_prefer_docs":["direct"],"caption_prefer_packs":["captions"],"caption_prefer_docs":["direct-cap"],"extract":true,"memory":{"room_lines":20,"room_chars":3000,"window_summary":{"enabled":true},"extract":true}})).unwrap();
+    cfg.llm = serde_json::from_value(json!({
+        "knowledge":true,
+        "knowledge_sources": {
+            "pack:shared":{"reply":"priority_excerpt","caption":false},
+            "direct":{"reply":"on_demand","caption":true},
+            "pack:captions":{"reply":"off","caption":true},
+            "direct-cap":{"reply":"off","caption":true}
+        },
+        "memory":{"room_lines":20,"room_chars":3000}
+    }))
+    .unwrap();
     let before = crate::notify::llm::knowledge::SourcePlan::of(&cfg.llm);
     store::save_config(&store, &cfg, revision).unwrap();
     let (loaded, _) = store::load_config(&store).unwrap();
@@ -820,10 +902,7 @@ fn legacy_prefer_lists_and_removed_memory_fields_roundtrip_through_the_store() {
     }
     assert_eq!(loaded.llm.memory.room_lines, 20);
     assert_eq!(loaded.llm.memory.room_chars, 3000);
-    let encoded = serde_json::to_value(&loaded.llm).unwrap();
-    assert!(encoded.get("extract").is_none());
-    assert!(encoded["memory"].get("extract").is_none());
-    assert!(encoded["memory"].get("window_summary").is_none());
+    assert_eq!(loaded.llm.knowledge_sources, cfg.llm.knowledge_sources);
 }
 
 #[tokio::test]
@@ -1219,7 +1298,7 @@ async fn private_chat_still_replays_its_turns() {
 }
 
 #[tokio::test]
-async fn recall_reads_what_the_room_was_talking_about() {
+async fn fact_retrieval_uses_the_recent_room_topic() {
     crate::install_crypto_provider();
     let mock = MockQq::start().await;
     let relay = Relay::start([(200, answer("记得，落日飞车嘛"))]).await;
@@ -1228,20 +1307,17 @@ async fn recall_reads_what_the_room_was_talking_about() {
     configure_assistant(&store, &relay, true);
     tick_the_assistant(&store);
     let (mut worker, now) = worker_with(&store).await;
-    worker.cfg.llm.episodic = true;
+    worker.cfg.llm.knowledge = true;
 
-    // The fact lives in episodic memory; the message that asks for it carries
-    // no keyword at all.
-    memory::save_episodes(
+    // The accepted scoped fact is recalled using the recent topic even though
+    // the current question itself has no matching keyword.
+    authored_fact(
         &store,
-        &[memory::Episode {
-            local_id: 1,
-            text: "落日飞车\n群里聊过这支乐队".to_string(),
-            at: now,
-            ..memory::Episode::default()
-        }],
-    )
-    .unwrap();
+        1,
+        "落日飞车",
+        "群里聊过这支乐队",
+        "recent_topic_fact",
+    );
 
     worker
         .handle_gateway_event(chat("昨晚那场落日飞车的直播真不错", "g-recall-1", now))
@@ -1254,7 +1330,7 @@ async fn recall_reads_what_the_room_was_talking_about() {
         .await;
     wait_messages(&mock, 1).await;
     let body = relay.seen.lock().unwrap()[0].1.to_string();
-    assert!(body.contains("【你记得的】"), "{body}");
+    assert!(body.contains("【频道知识】"), "{body}");
     assert!(
         body.contains("落日飞车"),
         "群里刚说过的话把记忆带了进来：{body}"
@@ -1262,7 +1338,7 @@ async fn recall_reads_what_the_room_was_talking_about() {
 }
 
 #[tokio::test]
-async fn a_live_notice_feeds_the_memory_lookup_and_the_transcript() {
+async fn a_live_notice_feeds_fact_retrieval_and_the_transcript() {
     crate::install_crypto_provider();
     let mock = MockQq::start().await;
     let relay = Relay::start([(200, answer("记得，Kamito 那场"))]).await;
@@ -1271,18 +1347,9 @@ async fn a_live_notice_feeds_the_memory_lookup_and_the_transcript() {
     configure_assistant(&store, &relay, true);
     tick_the_assistant(&store);
     let (mut worker, now) = worker_with(&store).await;
-    worker.cfg.llm.episodic = true;
+    worker.cfg.llm.knowledge = true;
 
-    memory::save_episodes(
-        &store,
-        &[memory::Episode {
-            local_id: 1,
-            text: "Kamito\n群里聊过这个台".to_string(),
-            at: now,
-            ..memory::Episode::default()
-        }],
-    )
-    .unwrap();
+    authored_fact(&store, 1, "Kamito", "群里聊过这个台", "notice_topic_fact");
     worker.participation.lock().unwrap().note_notice(
         GROUP,
         now,
@@ -1295,7 +1362,7 @@ async fn a_live_notice_feeds_the_memory_lookup_and_the_transcript() {
         .await;
     wait_messages(&mock, 1).await;
     let body = relay.seen.lock().unwrap()[0].1.to_string();
-    assert!(body.contains("【你记得的】"), "{body}");
+    assert!(body.contains("【频道知识】"), "{body}");
     assert!(
         body.contains("Kamito"),
         "the notice gives the memory query a topic: {body}"
@@ -1307,7 +1374,7 @@ async fn a_live_notice_feeds_the_memory_lookup_and_the_transcript() {
 }
 
 #[tokio::test]
-async fn recall_stays_empty_when_the_room_never_mentioned_it() {
+async fn unrelated_facts_stay_out_of_the_prompt() {
     crate::install_crypto_provider();
     let mock = MockQq::start().await;
     let relay = Relay::start([(200, answer("嗯"))]).await;
@@ -1316,18 +1383,9 @@ async fn recall_stays_empty_when_the_room_never_mentioned_it() {
     configure_assistant(&store, &relay, true);
     tick_the_assistant(&store);
     let (mut worker, now) = worker_with(&store).await;
-    worker.cfg.llm.episodic = true;
+    worker.cfg.llm.knowledge = true;
 
-    memory::save_episodes(
-        &store,
-        &[memory::Episode {
-            local_id: 1,
-            text: "落日飞车\n群里聊过这支乐队".to_string(),
-            at: now,
-            ..memory::Episode::default()
-        }],
-    )
-    .unwrap();
+    authored_fact(&store, 1, "落日飞车", "群里聊过这支乐队", "unrelated_fact");
 
     worker
         .handle_gateway_event(chat("今天好热", "g-recall-cold-1", now))
@@ -1339,7 +1397,7 @@ async fn recall_stays_empty_when_the_room_never_mentioned_it() {
     wait_messages(&mock, 1).await;
     let body = relay.seen.lock().unwrap()[0].1.to_string();
     assert!(
-        !body.contains("【你记得的】"),
+        !body.contains("群里聊过这支乐队"),
         "没有关键词就不硬塞记忆：{body}"
     );
 }
@@ -1741,7 +1799,7 @@ async fn failed_or_missing_image_view_keeps_a_picture_only_reply() {
 }
 
 #[tokio::test]
-async fn a_legacy_bare_reply_id_selects_its_provider_before_the_card_order() {
+async fn the_explicit_reply_pair_selects_its_provider_independently_of_card_order() {
     let mock = MockQq::start().await;
     let writer = Relay::start([(200, answer("选中的后卡回复"))]).await;
     let first = Relay::start([]).await;
@@ -1750,7 +1808,6 @@ async fn a_legacy_bare_reply_id_selects_its_provider_before_the_card_order() {
     configure_image_roles(&store, &writer, &first, false);
     tick_the_assistant(&store);
     let (mut worker, now) = worker_with(&store).await;
-    worker.cfg.llm.model_provider.clear();
     worker.cfg.llm.vision_model.clear();
     worker.cfg.llm.vision_provider.clear();
     worker.cfg.llm.providers[0].models[0].id = "different".into();
@@ -1866,6 +1923,12 @@ async fn image_and_provider_fallback_do_not_renew_the_slow_tool_deadline() {
     let mut other = catalog();
     other.id = "p3".into();
     cfg.llm.providers.push(other);
+    cfg.llm
+        .reply_routes
+        .push(crate::notify::config::ModelRoute {
+            provider_id: "p3".into(),
+            model_id: "m-1".into(),
+        });
     let (mut providers, _) = store::load_llm_providers(&store).unwrap();
     providers.push(LlmProvider::new("p3", fallback.base(), "fallback-test-key"));
     store::save_llm_providers(&store, providers, None).unwrap();
@@ -2044,7 +2107,7 @@ async fn a_voice_message_without_a_transcript_says_it_cannot_hear() {
 /// B with what group A's regulars said, which is both wrong and a privacy leak
 /// between two unrelated chats.
 #[tokio::test]
-async fn two_groups_never_see_each_others_memory() {
+async fn two_groups_never_see_each_others_scoped_facts() {
     crate::install_crypto_provider();
     const OTHER: &str = "G2B3C4D5E6F708192A3B4C5D6E7F809";
     let mock = MockQq::start().await;
@@ -2070,28 +2133,12 @@ async fn two_groups_never_see_each_others_memory() {
     )
     .unwrap();
 
-    // The same keyword, distilled separately in each group.
-    memory::save_episodes(
-        &store,
-        &[
-            memory::Episode {
-                local_id: 1,
-                text: "落日飞车\n一号群聊过的事".to_string(),
-                at: 100,
-                ..memory::Episode::default()
-            },
-            memory::Episode {
-                local_id: 2,
-                text: "落日飞车\n二号群聊过的事".to_string(),
-                at: 200,
-                ..memory::Episode::default()
-            },
-        ],
-    )
-    .unwrap();
+    // The same subject has separate authored claims in each community.
+    authored_fact(&store, 1, "落日飞车", "一号群聊过的事", "first_group_fact");
+    authored_fact(&store, 2, "落日飞车", "二号群聊过的事", "second_group_fact");
 
     let (mut worker, now) = worker_with(&store).await;
-    worker.cfg.llm.episodic = true;
+    worker.cfg.llm.knowledge = true;
     worker
         .handle_gateway_event(GatewayEvent::GroupAt {
             observed_name: None,
@@ -2300,20 +2347,16 @@ async fn private_and_group_budgets_do_not_share_a_window() {
     assert_eq!(relay.calls(), 2);
 }
 
-/// Private chat builds no episodes: what the admin says one-to-one is not
-/// material for a group's memory.
+/// Private chat never enters the community learning catalogue.
 #[tokio::test]
-async fn private_chat_never_distils_an_episode() {
+async fn private_chat_never_creates_learned_content() {
     crate::install_crypto_provider();
     let mock = MockQq::start().await;
     let relay = Relay::start([(200, answer("在的"))]).await;
     let (_temp, store) = store();
     configure(&store, &mock, OPENID);
     configure_assistant(&store, &relay, true);
-    // Distillation on: a group turn would make a second relay call from it.
-    let (mut cfg, revision) = store::load_config(&store).unwrap();
-    cfg.llm.episodic = true;
-    store::save_config(&store, &cfg, revision).unwrap();
+    // Community learning is enabled, but private turns have no community audience.
     let (mut worker, now) = worker_with(&store).await;
 
     worker
@@ -2321,11 +2364,16 @@ async fn private_chat_never_distils_an_episode() {
         .await;
     assert_eq!(wait_messages(&mock, 1).await.len(), 1);
     settle().await;
-    assert_eq!(relay.calls(), 1, "私聊不触发蒸馏");
-    assert!(
-        memory::load_episodes(&store).unwrap().is_empty(),
-        "私聊不写情景记忆"
-    );
+    assert_eq!(relay.calls(), 1, "私聊不触发社区学习");
+    let db = crate::notify::llm::knowledge::open(&store).unwrap();
+    let count: u64 = db
+        .query_row("SELECT COUNT(*) FROM learned_items", [], |row| row.get(0))
+        .unwrap();
+    let runs: u64 = db
+        .query_row("SELECT COUNT(*) FROM learning_runs", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(count, 0, "私聊不写学习内容");
+    assert_eq!(runs, 0, "私聊不预订社区学习任务");
 }
 
 /// The private-chat gate is five seconds. The handler's clock is the wall
@@ -2740,10 +2788,9 @@ async fn a_name_hit_skips_the_cold_line_gap() {
     assert_eq!(relay.calls(), 2);
 }
 
-/// Member profiles ride the same boundary as episodes: the row distilled in a
-/// group is the only one that group is offered, even for the same person.
+/// Curated notes keep their authoring community even for the same member identity.
 #[tokio::test]
-async fn a_member_profile_only_reaches_the_group_it_was_distilled_in() {
+async fn a_curated_member_note_only_reaches_its_authoring_group() {
     crate::install_crypto_provider();
     const OTHER: &str = "G2B3C4D5E6F708192A3B4C5D6E7F809";
     const SPEAKER: &str = "0A1B2C3D4E5F60718293A4B5C6D7E8F9";
@@ -2771,9 +2818,8 @@ async fn a_member_profile_only_reaches_the_group_it_was_distilled_in() {
     )
     .unwrap();
 
-    // The same listener left a profile in both groups, at different times.
-    memory::save_member(&store, 1, SPEAKER, "阿草", "一号群的他", 100).unwrap();
-    memory::save_member(&store, 2, SPEAKER, "阿草", "二号群的他", 200).unwrap();
+    curated_member_note(&store, 1, SPEAKER, "一号群的他", "first_group_note");
+    curated_member_note(&store, 2, SPEAKER, "二号群的他", "second_group_note");
 
     let (mut worker, now) = worker_with(&store).await;
     worker.cfg.llm.members = true;
@@ -4084,46 +4130,21 @@ async fn the_caption_uses_the_rosters_pet_name_not_the_channel_title() {
 }
 
 #[tokio::test]
-async fn background_consolidation_merges_two_eligible_members_in_one_call() {
-    use crate::notify::llm::{learning, memory_binding};
-
+async fn background_learning_proposes_fact_without_overwriting_member_notes() {
+    use crate::notify::llm::{learned, learner};
     crate::install_crypto_provider();
     let mock = MockQq::start().await;
-    let first_author = "private-member-a";
-    let second_author = "private-member-b";
-    let bystander = "private-unaddressed";
-    let label = |openid| {
-        crate::notify::llm::room::Speaker::Member(crate::notify::llm::room::member_label(Some(
-            openid,
-        )))
-        .label()
-    };
-    let changes = json!([
-        {"kind":"episode","topic":"周五联动","predicate":"计划","text":"周五一起看联动","context":"本群约定","evidence_ids":["e2"],"target":null,"member":null,"uncertain":false,"expires_days":7},
-        {"kind":"member_note","topic":"交流偏好","predicate":"interests","text":"喜欢美式，也看联动","context":"本人消息","evidence_ids":["e2"],"target":null,"member":label(first_author),"uncertain":false,"expires_days":null},
-        {"kind":"member_note","topic":"饮品偏好","predicate":"drink_preference","text":"爱喝茶","context":"本人消息","evidence_ids":["e1"],"target":null,"member":label(second_author),"uncertain":false,"expires_days":null}
-    ]);
-    let relay = Relay::start([(
-        200,
-        answer(&json!({"changes":changes,"public_claims":[],"search":null}).to_string()),
-    )])
-    .await;
+    let relay = Relay::start([(200, answer(&json!({"proposals":[{"kind":"fact","content":{"subject":"测试活动","statement":"周五一起观看","qualifiers":["群内约定"],"retrieval_phrases":[]},"sources":[{"id":"m0","quote":"测试活动：周五一起观看"}],"replaces":null}],"lookup":null}).to_string()))]).await;
     let (_temp, store) = store();
     configure(&store, &mock, OPENID);
     configure_assistant(&store, &relay, true);
     tick_the_assistant(&store);
-    let (mut config, revision) = store::load_config(&store).unwrap();
-    config.llm.episodic = true;
-    config.llm.members = true;
-    store::save_config(&store, &config, revision).unwrap();
-    memory::save_member(&store, 1, first_author, "阿甲", "喜欢美式", 100).unwrap();
-    memory::save_member(&store, 1, bystander, "阿丙", "保留既有备注", 100).unwrap();
     memory::observe_member(
         &store,
         1,
-        first_author,
+        "member_a",
         memory::ObservedName::new(
-            "甲的观察名",
+            "测试成员",
             memory::names::NameSource::QqNickname,
             now_secs(),
         )
@@ -4131,35 +4152,27 @@ async fn background_consolidation_merges_two_eligible_members_in_one_call() {
         Arc::new(|| true),
     )
     .unwrap();
-    let sealed_before = store.read(memory::MEMORY_RECORD).unwrap().unwrap().value;
-    let binding = memory_binding::snapshot(&store, memory::Scope::Group(1), (0, 0, 0, 0)).unwrap();
-    let origin = memory_binding::origin_for_scope(&store, memory::Scope::Group(1)).unwrap();
+    curated_member_note(&store, 1, "member_a", "显式备注", "existing_member_note");
+    let sealed = store.read(memory::MEMORY_RECORD).unwrap().unwrap().value;
     let (worker, now) = worker_with(&store).await;
     {
         let mut book = worker.participation.lock().unwrap();
-        for index in 0..20 {
-            let author = [first_author, second_author, bystander][index % 3];
-            let signal = if index < 2 {
-                participation::Signal::Addressed
-            } else {
-                participation::Signal::Skip
-            };
-            let text = if author == first_author {
-                "我喜欢美式，也看联动，周五一起看联动"
-            } else if author == second_author {
-                "我爱喝茶"
-            } else {
-                "我只是在旁边看大家聊天"
-            };
+        for index in 0..64 {
             let line = crate::notify::llm::room::LogLine::member(
                 now,
-                Some(author),
-                text,
+                Some("member_a"),
+                "测试活动：周五一起观看",
                 false,
                 false,
-                format!("memory-{index}"),
+                format!("learning-{index}"),
             );
-            book.entry_from(GROUP, now, line, signal, Some(author));
+            book.entry_from(
+                GROUP,
+                now,
+                line,
+                participation::Signal::Skip,
+                Some("member_a"),
+            );
         }
     }
     worker.maybe_consolidate(now);
@@ -4174,87 +4187,35 @@ async fn background_consolidation_merges_two_eligible_members_in_one_call() {
     assert_eq!(relay.calls(), 1);
     let request = &relay.requests()[0].1;
     assert!(request.get("tools").is_none());
-    assert!((768..=2048).contains(&request["max_tokens"].as_u64().unwrap()));
-    let input = request["messages"][1]["content"].as_str().unwrap();
-    assert!(input.contains("喜欢美式"));
-    for author in [first_author, second_author, bystander] {
-        assert!(!input.contains(author));
-    }
-    assert!(
-        memory::learning::profile_for(&store, &binding.domain, &origin, first_author)
-            .unwrap()
-            .contains("也看联动")
-    );
-    assert!(
-        memory::learning::profile_for(&store, &binding.domain, &origin, second_author)
-            .unwrap()
-            .contains("爱喝茶")
-    );
-    let bystander_profile = memory::profile(&store, memory::Scope::Group(1), bystander).unwrap();
-    assert!(bystander_profile.contains("保留既有备注"));
-    assert_eq!(
-        memory::learning::profile_for(&store, &binding.domain, &origin, bystander),
-        Some(bystander_profile)
-    );
+    assert!(request.to_string().chars().count() <= 16000);
+    assert!(!request["messages"][1]["content"]
+        .as_str()
+        .unwrap()
+        .contains("member_a"));
     assert_eq!(
         store.read(memory::MEMORY_RECORD).unwrap().unwrap().value,
-        sealed_before
+        sealed
     );
-    let entries = learning::list(&store, 10).unwrap();
-    assert_eq!(
-        entries
-            .iter()
-            .filter(|entry| entry.value.kind == learning::Kind::Episode)
-            .count(),
-        1
+    let items = learned::catalogue(&store, &Default::default())
+        .unwrap()
+        .items;
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].state, learned::State::Pending);
+    assert!(
+        matches!(&items[0].content, learned::Content::Fact{statement,..} if statement=="周五一起观看")
     );
-    assert_eq!(
-        entries
-            .iter()
-            .filter(|entry| entry.value.kind == learning::Kind::MemberNote)
-            .count(),
-        2
+    assert!(
+        matches!(&items[0].evidence[0].source, learned::Source::Message{message_id,..} if message_id=="learning-0")
     );
-    let bystander_audience =
-        memory::learning::member_audience_for(&store, &binding.domain, &origin, bystander).unwrap();
-    assert!(!entries.iter().any(|entry| {
-        entry.value.kind == learning::Kind::MemberNote && entry.value.audience == bystander_audience
-    }));
-    let first_note = entries
-        .iter()
-        .find(|entry| entry.value.text == "喜欢美式，也看联动")
-        .unwrap();
-    let second_note = entries
-        .iter()
-        .find(|entry| entry.value.text == "爱喝茶")
-        .unwrap();
-    for (entry, message_id) in [(first_note, "memory-18"), (second_note, "memory-19")] {
-        let source = learning::evidence(&store, &entry.value.evidence_ids[0]).unwrap();
-        let learning::Audience::Member { key, .. } = &entry.value.audience else {
-            panic!("member audience")
-        };
-        assert!(
-            matches!(source.source, learning::Source::Message { message_id: actual, speaker_key: Some(speaker), .. } if actual == message_id && speaker == *key)
-        );
-    }
-    worker.maybe_consolidate(now + 1);
-    assert_eq!(worker.participation.lock().unwrap().consolidating(), 0);
-    assert_eq!(relay.calls(), 1);
-    assert_eq!(
-        learning::batches(&store, 10)
-            .unwrap()
-            .iter()
-            .map(|batch| batch.usage.model_attempts)
-            .sum::<u32>(),
-        1
-    );
+    let runs = learner::storage::catalogue(&store, &Default::default()).unwrap();
+    assert_eq!(runs.items[0].model_attempts, 1);
+    assert_eq!(runs.items[0].admitted, 64);
     let book = worker.participation.lock().unwrap().snapshot(now);
-    assert_eq!(book.groups[0].memory_status.outcome, Some("ok"));
-    assert_eq!(book.groups[0].memory_status.counts.members, 2);
-    assert_eq!(book.groups[0].memory_status.counts.episodes, 1);
+    assert_eq!(book.groups[0].memory_status.pending, 0);
+    assert_eq!(book.groups[0].memory_status.counts.proposed, 1);
     assert!(
         mock.messages().is_empty(),
-        "consolidation sends no chat message"
+        "background learning sends no chat"
     );
 }
 
@@ -4301,13 +4262,23 @@ async fn ordinary_glossary_slang_reaches_jev_and_the_reply_reference() {
     wait_messages(&mock, 1).await;
     let body = &relay.requests()[0].1;
     let reference = reference_message(body);
-    assert!(reference.contains("【梗参考】"));
-    assert!(reference.contains("可能不准确"));
+    assert!(reference.contains("【频道知识】"));
     assert!(reference.contains("群里用来接这个梗"));
     let glossary = crate::notify::llm::meme::list(&store).unwrap();
-    assert_eq!(glossary[0].hit_count, 1);
-    assert!(
-        (now..=now_secs().max(now)).contains(&glossary[0].last_hit_at),
-        "the hit belongs to actual reply admission after the judge"
+    crate::notify::llm::knowledge::reference_usage::flush().await;
+    let counts = crate::notify::llm::knowledge::reference_usage::snapshot(&store).unwrap();
+    let doc = crate::notify::llm::knowledge::get_document(&store, &glossary[0].doc_id).unwrap();
+    let observed = &counts[&(
+        "document".into(),
+        glossary[0].doc_id.clone(),
+        doc.meta.revision,
+    )];
+    assert_eq!(
+        observed.model_requests, 1,
+        "judge hints are not model reference inclusion"
+    );
+    assert_eq!(
+        observed.delivered_replies, 1,
+        "the generated reply was accepted by QQ"
     );
 }

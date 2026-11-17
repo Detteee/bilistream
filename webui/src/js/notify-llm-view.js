@@ -1,23 +1,16 @@
+import { normalizePersonas, LLM_MAX_ALIASES, LLM_ALIAS_MAX_CHARS } from './notify-persona-model.js';
 // 群助手面板的纯函数层：把 GET 响应变成视图、把表单变成 patch、人格卡的校验与
 // 保存。这里不持有模块状态，也不碰 DOM —— 可以单独 import 来测。
 import { botProfileWriteError } from './notify-state.js';
 import { normalizeStickerGallery } from './notify-llm-sticker-view.js';
 import { sharedEdit } from './notify-shared-binding.js';
-import { normalizeImageGeneration, imageGenerationPatch, imageGenerationMatches, imageGenerationIssues } from './notify-image-generation.js';
 
 export const LLM_MAX_PROVIDERS = 8;
 export const LLM_MAX_MODELS = 8;
 export const LLM_MAX_MODEL_ROUTES = 8;
 export const LLM_MAX_EFFORTS = 8;
 export const LLM_MAX_PINS = 8;
-export const LLM_MAX_ALIASES = 8;
-export const LLM_ALIAS_MAX_CHARS = 12;
 export const LLM_MAX_PIN_BYTES = 2048;
-export const LLM_MAX_PERSONAS = 20;
-export const LLM_PERSONA_NAME_MAX = 40;
-export const LLM_PERSONA_CONTENT_MAX = 4096;
-export const PERSONA_BUILTIN_FALLBACK = { name: '内置卡：大肥鱼', content: '' };
-export const PERSONA_PATH = '/api/notify/llm/personas';
 export const LLM_PICKER_PATH = '/api/notify/llm/providers/models';
 export const LLM_SEARCH_PATH = '/api/notify/llm/search';
 export const LLM_SEARCH_TEST_PATH = '/api/notify/llm/search/test';
@@ -71,7 +64,7 @@ export const LLM_KNOWLEDGE_MAX_BYTES = 512 * 1024;
 export const LLM_KNOWLEDGE_REJECT = '只接受 .md / .txt，且不超过 512 KiB。';
 export const LLM_KNOWLEDGE_EMPTY = '还没有上传的文档。';
 export const LLM_KNOWLEDGE_DELETE_CONFIRM = '删除后无法恢复。';
-export const LLM_KNOWLEDGE_SECTION_HELP = '说明和梗词都放在文档里。每个来源选择回话时按需查、常驻参考或关闭；开播附句单独选择。打开文档即可编辑完整内容。';
+export const LLM_KNOWLEDGE_SECTION_HELP = '文档保留完整正文与适用范围。回话可按需查找、优先摘录或关闭；优先摘录仍受上下文容量限制。开播附句单独选择。';
 export const LLM_KB_SEARCH_LABEL = '让模型自己查知识库';
 export const LLM_KB_SEARCH_HELP = '打开后模型可主动查询允许本群使用的说明和梗词文档，仍遵守来源的回话用法与适用范围。';
 export const LLM_KB_TOOLS_DEFAULTS = Object.freeze({ kb_search_enabled: false, kb_max_uses: 1 });
@@ -94,15 +87,8 @@ export const LLM_MEMORY_DEFAULTS = Object.freeze({
   idle_secs: 1800,
   room_lines: 16,
   room_chars: 2400,
-  episodes_per_group: 40,
-  episodes_total: 200,
-  importance_default: 3,
-  fresh_half_days: 14,
 });
 export const NEW_SEARCH_PROVIDER_ID = '__new_search__';
-// 兼容旧导入名。
-export const LLM_SEARCH_BACKENDS = LLM_SEARCH_KINDS;
-export const LLM_SEARCH_BACKEND_LABELS = LLM_SEARCH_KIND_LABELS;
 
 // 值必须和 src/notify/config.rs 的 serde 表示一致，别按界面文案猜。
 export const LLM_PROTOCOLS = ['chat_completions', 'responses', 'anthropic_messages'];
@@ -134,16 +120,10 @@ export const THINKING_LABELS = {
 // 每个开关放在它管的那一页；`home` 是那一页里开关列表的容器。
 export const LLM_SWITCHES = [
   {
-    key: 'episodic',
-    home: 'memory',
-    label: '群里的事',
-    help: '从群聊记录里整理约定、共同经历和有用事实，下次聊到时想起来。',
-  },
-  {
     key: 'members',
     home: 'memory',
     label: '群友备注',
-    help: '只为找过机器人的群友记下有依据的稳定信息；回话时只读取当前群、当前发言人的备注。',
+    help: '回话时使用当前群、当前发言人的已确认备注与称呼。',
   },
   {
     key: 'auto',
@@ -329,17 +309,9 @@ export const IDS = {
   providerBrowserNote: 'notify-llm-provider-browser-note',
   providerBrowserClose: 'notify-llm-provider-browser-close',
   modelChoose: 'notify-llm-model-choose',
-  plannerChoose: 'notify-llm-planner-choose',
   replyRoutes: 'notify-llm-reply-routes',
-  plannerRoutes: 'notify-llm-planner-routes',
   replyRoutesSummary: 'notify-llm-reply-routes-summary',
-  plannerRoutesSummary: 'notify-llm-planner-routes-summary',
   routeGroupsStatus: 'notify-llm-route-groups-status',
-  imageEnabled: 'notify-llm-image-enabled',
-  imageProvider: 'notify-llm-image-provider',
-  imageModel: 'notify-llm-image-model',
-  imageHourly: 'notify-llm-image-hourly',
-  imageStatus: 'notify-llm-image-status',
   visionChoose: 'notify-llm-vision-choose',
   modelReturn: 'notify-llm-model-return',
   providerResult: 'notify-llm-provider-result',
@@ -365,8 +337,6 @@ export const IDS = {
   visionError: 'notify-llm-vision-error',
   pins: 'notify-llm-pins',
   pinsCount: 'notify-llm-pins-count',
-  aliases: 'notify-llm-aliases',
-  aliasesCount: 'notify-llm-aliases-count',
   searchEnabled: 'notify-llm-search-enabled',
   searchMode: 'notify-llm-search-mode',
   searchModeHelp: 'notify-llm-search-mode-help',
@@ -459,6 +429,14 @@ export const IDS = {
   personaEditorTitle: 'notify-llm-persona-editor-title',
   personaName: 'notify-llm-persona-name',
   personaContent: 'notify-llm-persona-content',
+  personaAliases: 'notify-llm-persona-aliases',
+  personaCharacter: 'notify-llm-persona-character',
+  personaCharacterEnabled: 'notify-llm-persona-character-enabled',
+  personaCharacterQuery: 'notify-llm-persona-character-query',
+  personaCharacterLoad: 'notify-llm-persona-character-load',
+  personaCharacterStatus: 'notify-llm-persona-character-status',
+  personaEditor: 'notify-llm-persona-editor',
+  personaActive: 'notify-llm-persona-active',
   personaSave: 'notify-llm-persona-save',
   personaCancel: 'notify-llm-persona-cancel',
   personaNew: 'notify-llm-persona-new',
@@ -473,14 +451,9 @@ export const IDS = {
   memoryFilterGroup: 'notify-llm-memory-filter-group',
   memoryFilterKind: 'notify-llm-memory-filter-kind',
   memorySearch: 'notify-llm-memory-search',
-  memoryStatus: 'notify-llm-memory-status',
   memoryShortTurns: 'notify-llm-memory-short-turns',
   memoryShortChars: 'notify-llm-memory-short-chars',
   memoryIdleSecs: 'notify-llm-memory-idle-secs',
-  memoryImportance: 'notify-llm-memory-importance',
-  memoryFreshHalfDays: 'notify-llm-memory-fresh-half-days',
-  memoryEpisodesPerGroup: 'notify-llm-memory-episodes-per-group',
-  memoryEpisodesTotal: 'notify-llm-memory-episodes-total',
   memoryKnobsHelp: 'notify-llm-memory-knobs-help',
   kbSearchEnabled: 'notify-llm-kb-search-enabled',
   kbSearchLabel: 'notify-llm-kb-search-label',
@@ -769,23 +742,20 @@ export function modelPair(value) {
     if (Array.isArray(pair) && pair.length === 2 && pair.every(item => typeof item === 'string')) {
       return { providerId: pair[0], modelId: pair[1] };
     }
-  } catch { /* Old callers and legacy bare ids remain readable. */ }
-  return { providerId: '', modelId: String(value) };
+  } catch { /* Invalid selections have no provider/model identity. */ }
+  return { providerId: '', modelId: '' };
 }
 
 export function modelRoleValues(view = {}) {
-  const replyRoutes = normalizeModelRoutes(view?.replyRoutes, true);
+  const replyRoutes = normalizeModelRoutes(view?.replyRoutes);
   return {
-    reply: replyRoutes === null ? modelPairValue(view?.modelProvider, view?.model)
-      : modelPairValue(replyRoutes[0]?.provider_id, replyRoutes[0]?.model_id),
+    reply: modelPairValue(replyRoutes[0]?.provider_id, replyRoutes[0]?.model_id),
     vision: modelPairValue(view?.visionProvider, view?.visionModel),
     replyRoutes,
-    plannerRoutes: normalizeModelRoutes(view?.plannerRoutes),
   };
 }
 
-export function normalizeModelRoutes(value, legacy = false) {
-  if (value == null && legacy) return null;
+export function normalizeModelRoutes(value) {
   return (Array.isArray(value) ? value : []).map(route => ({
     provider_id: String(route?.provider_id ?? ''),
     model_id: String(route?.model_id ?? ''),
@@ -809,53 +779,24 @@ export function modelRoutesProblem(value) {
   return '';
 }
 
-function catalogModel(providers, pair, legacy = false) {
-  const rows = providers.flatMap(provider => (provider.models || []).map(model => ({ provider, model })));
-  if (pair.providerId) return rows.find(row => row.provider.id === pair.providerId && row.model.id === pair.modelId) || null;
-  return legacy ? rows.find(row => row.model.id === pair.modelId) || rows[0] || null : null;
+function catalogModel(providers, pair) {
+  const provider = pair.providerId && providers.find(item => item.id === pair.providerId);
+  const model = pair.modelId && provider?.models.find(item => item.id === pair.modelId);
+  return model ? { provider, model } : null;
 }
 
 const usableModel = row => Boolean(row?.provider.set && !baseUrlProblem(row.provider.base_url) && row.provider.base_url.trim());
-const sameModelPair = (row, pair) => Boolean(row && row.provider.id === pair.providerId && row.model.id === pair.modelId);
 const modelRoleLabel = row => `${providerLabel(row.provider)} · ${row.model.name || row.model.id}${row.model.name && row.model.name !== row.model.id ? `（${row.model.id}）` : ''}`;
 
-// Same primary/fallback boundary as the backend planner; dedicated Image View never becomes implicit text fallback.
-export function modelRolePlan(providers, replyValue, visionValue, replyRoutes = null) {
+// Reply fallback is limited to the ordered group; Image View uses its exact pair.
+export function modelRolePlan(providers, replyRoutes = [], visionValue = '') {
   const list = (Array.isArray(providers) ? providers : []).map(normalizeProvider);
-  const replyPair = modelPair(replyValue);
   const visionPair = modelPair(visionValue);
   const vision = catalogModel(list, visionPair);
   const usableVision = vision?.model.vision && usableModel(vision) ? vision : null;
-  if (replyRoutes !== null) {
-    const rows = modelRouteRows(list, replyRoutes);
-    const routes = rows.filter(row => row.available).map(row => ({ provider: row.provider, model: row.model }));
-    return { chosen: rows[0]?.model ? rows[0] : null, reply: routes[0] || null, vision: usableVision, routes };
-  }
-  const chosen = catalogModel(list, replyPair, true);
-  const explicitSame = Boolean(replyPair.modelId && replyPair.modelId === visionPair.modelId && sameModelPair(chosen, visionPair));
-  const dedicated = Boolean(visionPair.providerId && visionPair.modelId && !explicitSame);
-  const allowed = row => !dedicated || !sameModelPair(row, visionPair);
-  const ordered = chosen ? [chosen.provider, ...list.filter(p => p !== chosen.provider)] : list;
-  const routes = [];
-  for (const provider of ordered) {
-    let row;
-    if (chosen?.provider === provider && allowed(chosen)) row = chosen;
-    else {
-      if (replyPair.providerId && provider.id === replyPair.providerId) continue;
-      const models = provider.models.map(model => ({ provider, model })).filter(allowed);
-      row = models.find(candidate => candidate.model.id === replyPair.modelId) || models[0];
-    }
-    if (usableModel(row)) routes.push(row);
-    if (routes.length === 2) break;
-  }
-  return { chosen, reply: routes[0] || null, vision: usableVision, routes };
-}
-
-export function modelGroupRoutes(providers, roles, role) {
-  if (role === 'planner') return normalizeModelRoutes(roles?.plannerRoutes);
-  if (roles?.replyRoutes != null) return normalizeModelRoutes(roles.replyRoutes);
-  return modelRolePlan(providers, roles?.reply, roles?.vision).routes
-    .map(row => ({ provider_id: row.provider.id, model_id: row.model.id }));
+  const rows = modelRouteRows(list, replyRoutes);
+  const routes = rows.filter(row => row.available).map(row => ({ provider: row.provider, model: row.model }));
+  return { chosen: rows[0]?.model ? rows[0] : null, reply: routes[0] || null, vision: usableVision, routes };
 }
 
 export function modelRouteRows(providers, routes) {
@@ -895,7 +836,7 @@ export function editModelRoutes(routes, action, value, nextValue = '') {
 
 export function modelRoleOptions(providers, selected, vision = false) {
   const list = (Array.isArray(providers) ? providers : []).map(normalizeProvider);
-  const options = [{ value: '', label: vision ? '未设置' : '自动（首个可用回话模型）' }];
+  const options = [{ value: '', label: vision ? '未设置' : '未选择回话线路' }];
   for (const provider of list) {
     // A new unsaved card has no durable pair identity.
     if (!provider.id || provider.id === NEW_PROVIDER_ID) continue;
@@ -908,25 +849,20 @@ export function modelRoleOptions(providers, selected, vision = false) {
   const value = modelPairValue(modelPair(selected).providerId, modelPair(selected).modelId);
   if (value && !options.some(option => option.value === value)) {
     const pair = modelPair(value);
-    const legacy = !vision && !pair.providerId ? catalogModel(list, pair, true) : null;
-    const label = legacy?.model.id === pair.modelId ? `${modelRoleLabel(legacy)}（原设置）`
-      : legacy ? `${pair.modelId}（原型号已失效，自动回退）`
-        : `${pair.providerId || '未选提供商'} · ${pair.modelId || '未选型号'}（选择已失效）`;
+    const label = `${pair.providerId || '未选提供商'} · ${pair.modelId || '未选型号'}（选择已失效）`;
     options.push({ value, label });
   }
   return options;
 }
 
-export function modelRolesHelp(providers, replyValue, visionValue, replyRoutes = null) {
-  const plan = modelRolePlan(providers, replyValue, visionValue, replyRoutes);
-  if (!plan.reply) return '尚无可用的回话模型；请先保存提供商、型号和密钥。';
-  const selected = modelPair(replyValue);
-  const fallback = selected.providerId && (!plan.chosen || !usableModel(plan.chosen))
-    ? replyRoutes === null ? '回话选择暂不可用，会尝试备用提供商。' : '首选线路暂不可用，会按顺序尝试组内备用线路。'
-    : selected.modelId && plan.chosen?.model.id !== selected.modelId ? '原回话型号已失效，会自动尝试可用型号。' : '';
+export function modelRolesHelp(providers, replyRoutes = [], visionValue = '') {
+  const plan = modelRolePlan(providers, replyRoutes, visionValue);
+  if (!normalizeModelRoutes(replyRoutes).length) return '未选择回话线路，回话已关闭；添加线路并保存后可启用。';
+  if (!plan.reply) return '尚无可用的回话模型；请检查已选线路的提供商、型号和密钥。';
+  const fallback = !usableModel(plan.chosen) ? '首选线路暂不可用，会按顺序尝试组内备用线路。' : '';
   const visualInput = '图片、动图采样和视频抽帧';
   if (plan.reply.model.vision) return `${fallback}回话模型支持看图，${visualInput}会直接交给它。`;
-  if (plan.vision) return sameModelPair(plan.reply, selected)
+  if (plan.vision) return !fallback
     ? `${visualInput}先由 Image View 模型理解，再交给回话模型。`
     : `${fallback}${visualInput}先由 ${providerLabel(plan.vision.provider)} 看懂，再由 ${providerLabel(plan.reply.provider)} 回话。`;
   return `${fallback}${visionValue ? 'Image View 选择暂不可用，请重新选择；' : '未设置 Image View 模型，'}仅按可用文字作答，不读取图片或视频画面；B站视频可参考能取得的标题和现有字幕。`;
@@ -1222,7 +1158,6 @@ export function normalizeParticipation(value) {
       post_bot_armed_at: intOr(row.post_bot_armed_at, 0),
       inflight_followup: row.inflight_followup === true,
       inflight_captured_at: intOr(row.inflight_captured_at, 0),
-      memory: normalizeMemoryStatus(row.memory),
     }];
   });
   const reasons = (Array.isArray(raw.reasons) ? raw.reasons : []).flatMap(item => {
@@ -1353,7 +1288,7 @@ export function llmReadiness(current) {
   const view = current && typeof current === 'object' ? current : {};
   const providers = Array.isArray(view.providers) ? view.providers : [];
   const roles = modelRoleValues(view);
-  const usable = modelRolePlan(providers, roles.reply, roles.vision, roles.replyRoutes).reply;
+  const usable = modelRolePlan(providers, roles.replyRoutes, roles.vision).reply;
   const decide = view.decide && typeof view.decide === 'object' ? view.decide : {};
   const search = view.search && typeof view.search === 'object' ? view.search : {};
   const searchReady = (Array.isArray(search.providers) ? search.providers : []).some(searchProviderReady);
@@ -1387,29 +1322,6 @@ export function llmReadiness(current) {
   ];
 }
 
-export function normalizeMemory(memory) {
-  if (!Array.isArray(memory)) return [];
-  return memory.flatMap(item => {
-    const raw = item && typeof item === 'object' ? item : {};
-    const localId = intOr(raw.local_id, null);
-    if (localId === null) return [];
-    return [{
-      local_id: localId,
-      group: String(raw.group ?? ''),
-      id: String(raw.id ?? ''),
-      text: String(raw.text ?? ''),
-      ...(typeof raw.entry_id === 'string' ? {entry_id:raw.entry_id,entry_revision:raw.entry_revision,topic:raw.topic || '',audience:raw.audience || null} : {}),
-      at: intOr(raw.at, 0),
-      // 旧记录没有这两个字段，按“普通、不过期”显示。
-      importance: intOr(raw.importance, 3),
-      expires_at: intOr(raw.expires_at, 0),
-      memory_revision: raw.memory_revision == null ? null : intOr(raw.memory_revision, null),
-      memory_generation: raw.memory_generation == null ? null : intOr(raw.memory_generation, null),
-      knowledge_receipt: typeof raw.knowledge_receipt === 'string' ? raw.knowledge_receipt : null,
-      status: raw.status || '',
-    }];
-  });
-}
 
 export function searchKindNeedsKey(kind) {
   return !LLM_SEARCH_FREE_KINDS.includes(String(kind ?? ''));
@@ -1417,7 +1329,6 @@ export function searchKindNeedsKey(kind) {
 
 export function normalizeSearchKind(value) {
   const raw = String(value ?? '').trim().toLowerCase();
-  if (raw === 'ddg' || raw === 'duck_duck_go') return 'duckduckgo';
   return LLM_SEARCH_KINDS.includes(raw) ? raw : 'bing';
 }
 
@@ -1427,9 +1338,9 @@ export function normalizeSearchProvider(provider = {}) {
     id: String(raw.id ?? ''),
     name: String(raw.name ?? ''),
     kind: normalizeSearchKind(raw.kind),
-    base_url: String(raw.base_url ?? raw.endpoint ?? ''),
+    base_url: String(raw.base_url ?? ''),
     enabled: raw.enabled !== false,
-    key_set: raw.key_set === true || raw.api_key_set === true,
+    key_set: raw.key_set === true,
   };
 }
 
@@ -1526,29 +1437,10 @@ export function moveSearchProviderInList(providers, key, delta) {
   return list;
 }
 
-function legacySearchProviders(source) {
-  const backend = String(source.backend ?? 'off');
-  if (!backend || backend === 'off') return [];
-  const kind = normalizeSearchKind(backend);
-  return [{
-    id: 's1',
-    name: LLM_SEARCH_KIND_LABELS[kind] || kind,
-    kind,
-    base_url: String(source.endpoint ?? ''),
-    enabled: true,
-    key_set: source.key_set === true,
-  }];
-}
-
 export function normalizeSearch(raw) {
   const source = raw && typeof raw === 'object' ? raw : {};
   const uses = intOr(source.max_uses, LLM_SEARCH_DEFAULT_USES);
-  let providers;
-  if (Array.isArray(source.providers)) {
-    providers = source.providers.slice(0, LLM_MAX_SEARCH_PROVIDERS).map(normalizeSearchProvider);
-  } else {
-    providers = legacySearchProviders(source).slice(0, LLM_MAX_SEARCH_PROVIDERS);
-  }
+  const providers = Array.isArray(source.providers) ? source.providers.slice(0, LLM_MAX_SEARCH_PROVIDERS).map(normalizeSearchProvider) : [];
   let activeId = String(source.active_id ?? '');
   if (activeId && !providers.some(p => p.id === activeId)) activeId = '';
   if (!activeId && providers.length) activeId = providers[0].id || '';
@@ -1603,10 +1495,8 @@ export function llmView(data) {
       groupModes: {},
       learning: normalizeLearning(),
       administrators: [],
-      switches: { episodic: true, knowledge: true, members: true, auto: false, direct: true, stickers: true },
+      switches: { knowledge: true, members: true, auto: false, direct: true, stickers: true },
       providers: [],
-      memory: [],
-      memoryCleanupPending: false,
       memoryKnobs: normalizeMemoryKnobs(null),
       tools: normalizeTools(null),
       kbStats: normalizeKbStats(null),
@@ -1614,21 +1504,12 @@ export function llmView(data) {
       memeStats: normalizeMemeStats(null),
       packs: [],
       packsErrors: 0,
-      knowledgePreferPacks: [],
-      captionPreferPacks: [],
-      knowledgePreferDocs: [],
-      captionPreferDocs: [],
       memberProfiles: [],
       stickerItems: [],
       stickerGallery: normalizeStickerGallery(),
-      model: '',
-      modelProvider: '',
       visionProvider: '',
       visionModel: '',
-      replyRoutes: null,
-      plannerRoutes: [],
-      routeGroups: null,
-      imageGeneration: normalizeImageGeneration(),
+      replyRoutes: [],
       collectImages: false,
       imageExtraHourly: 6,
       pins: [],
@@ -1667,10 +1548,8 @@ export function llmView(data) {
     groupModes: { ...(llm.group_modes || {}) },
     learning: normalizeLearning(llm.learning),
     administrators: Array.isArray(llm.administrators) ? llm.administrators : [],
-    memoryCleanupPending: root.llm?.memory_cleanup_pending === true,
     memoryStamp: root.llm?.memory_stamp || null,
     switches: {
-      episodic: llm.episodic !== false,
       knowledge: llm.knowledge !== false,
       members: llm.members !== false,
       auto: llm.auto === true,
@@ -1678,19 +1557,13 @@ export function llmView(data) {
       stickers: llm.stickers !== false,
     },
     providers,
-    memory: normalizeMemory(root.llm?.memory),
     memberProfiles: normalizeMemberProfiles(root.llm?.members),
     stickerItems: normalizeStickers(root.llm?.stickers),
     stickerGallery: normalizeStickerGallery(root.llm?.stickers),
     participation: normalizeParticipation(root.llm?.participation),
-    model: String(root.llm?.selection ?? llm.model ?? ''),
-    modelProvider: String(llm.model_provider ?? ''),
     visionProvider: String(llm.vision_provider ?? ''),
     visionModel: String(llm.vision_model ?? ''),
-    replyRoutes: normalizeModelRoutes(llm.reply_routes, true),
-    plannerRoutes: normalizeModelRoutes(llm.planner_routes),
-    routeGroups: root.llm?.route_groups ?? null,
-    imageGeneration: normalizeImageGeneration(llm.image_generation),
+    replyRoutes: normalizeModelRoutes(llm.reply_routes),
     collectImages: llm.collect_images === true,
     imageExtraHourly: llm.image_extra_hourly ?? 6,
     pins: Array.isArray(llm.pins) ? llm.pins.map(String) : [],
@@ -1705,18 +1578,6 @@ export function llmView(data) {
       ? normalizeSourceMap(root.llm?.knowledge_sources ?? llm.knowledge_sources) : null,
     packs: normalizePacks(root.llm?.packs).packs,
     packsErrors: normalizePacks(root.llm?.packs).errors,
-    knowledgePreferPacks: normalizeStoredPreferences(
-      root.llm?.knowledge_prefer_packs ?? llm.knowledge_prefer_packs,
-    ),
-    captionPreferPacks: normalizeStoredPreferences(
-      root.llm?.caption_prefer_packs ?? llm.caption_prefer_packs,
-    ),
-    knowledgePreferDocs: normalizeStoredPreferences(
-      root.llm?.knowledge_prefer_docs ?? llm.knowledge_prefer_docs,
-    ),
-    captionPreferDocs: normalizeStoredPreferences(
-      root.llm?.caption_prefer_docs ?? llm.caption_prefer_docs,
-    ),
     memoryKnobs: normalizeMemoryKnobs(root.llm?.memory_knobs ?? llm.memory),
     tools: normalizeTools(root.llm?.tools ?? llm.tools),
     kbStats: normalizeKbStats(root.llm?.kb_stats),
@@ -1903,7 +1764,8 @@ export function knowledgeUploadPath(filename, title = '', scope = 'all') {
   const params = new URLSearchParams();
   params.set('filename', String(filename ?? ''));
   if (title) params.set('title', String(title));
-  params.set('scope', String(scope || 'all'));
+  if (!String(scope).trim()) throw new Error('请至少选择一个有效的助手群。');
+  params.set('scope', String(scope));
   return `${LLM_KNOWLEDGE_PATH}?${params.toString()}`;
 }
 
@@ -1920,11 +1782,11 @@ export function knowledgeClientReject(file) {
 }
 
 export function knowledgeScopeQuery(scopeAll, localIds) {
-  if (scopeAll) return 'all';
-  const ids = (Array.isArray(localIds) ? localIds : [])
-    .map(id => intOr(id, null))
-    .filter(id => id !== null);
-  return ids.length ? ids.join(',') : 'all';
+  if (scopeAll === true) return 'all';
+  if (!Array.isArray(localIds) || !localIds.length) throw new Error('请至少选择一个助手群。');
+  const ids = localIds.map(id => Number(id));
+  if (ids.some(id => !Number.isSafeInteger(id) || id <= 0 || id > 4294967295)) throw new Error('群范围无效，请重新选择。');
+  return [...new Set(ids)].join(',');
 }
 
 export function knowledgeErrorMessage(error) {
@@ -1998,27 +1860,10 @@ export function packImportSummary(result) {
   return `已导入 ${ok} 个。`;
 }
 
-// Stored preference arrays can still exist in the current deployed configuration.
-// Only this read normalization remains; the editor writes per-source rules.
-function normalizeStoredPreferences(raw) {
-  const ids = new Set();
-  for (const id of Array.isArray(raw) ? raw : []) {
-    const value = [...String(id ?? '').trim()].slice(0, 64).join('');
-    if (value) ids.add(value);
-    if (ids.size === 32) break;
-  }
-  return [...ids];
-}
-
-// ---------- 纯函数：上下文与长期记忆设置 ----------
-
 function clampInt(value, min, max, fallback) {
-  if (value === undefined || value === null || (typeof value === 'string' && value.trim() === '')) {
-    return fallback;
-  }
+  if (value === undefined || value === null || (typeof value === 'string' && value.trim() === '')) return fallback;
   const n = Number(value);
-  if (!Number.isFinite(n)) return fallback;
-  return Math.min(max, Math.max(min, Math.round(n)));
+  return Number.isFinite(n) ? Math.min(max, Math.max(min, Math.round(n))) : fallback;
 }
 
 export function normalizeMemoryKnobs(raw) {
@@ -2030,30 +1875,7 @@ export function normalizeMemoryKnobs(raw) {
     idle_secs: clampInt(source.idle_secs, 60, 86400, d.idle_secs),
     room_lines: clampInt(source.room_lines, 6, 40, d.room_lines),
     room_chars: clampInt(source.room_chars, 800, 4000, d.room_chars),
-    episodes_per_group: clampInt(source.episodes_per_group, 1, 200, d.episodes_per_group),
-    episodes_total: clampInt(source.episodes_total, 1, 1000, d.episodes_total),
-    importance_default: clampInt(source.importance_default, 1, 5, d.importance_default),
-    fresh_half_days: clampInt(source.fresh_half_days, 1, 365, d.fresh_half_days),
   };
-}
-
-export function normalizeMemoryStatus(raw) {
-  const source = raw && typeof raw === 'object' ? raw : {};
-  return {
-    at: intOr(source.at, 0),
-    outcome: ['running', 'ok', 'failed'].includes(source.outcome) ? source.outcome : null,
-    episodes: Math.max(0, intOr(source.episodes, 0)),
-    members: Math.max(0, intOr(source.members, 0)),
-    pending: Math.max(0, intOr(source.pending, 0)),
-  };
-}
-
-export function memoryStatusLine(status) {
-  const s = normalizeMemoryStatus(status);
-  if (s.outcome === 'running') return '正在整理群聊';
-  if (s.outcome === 'ok') return `已整理 ${s.episodes} 条群里的事 · ${s.members} 份群友备注`;
-  if (s.outcome === 'failed') return '上次整理未完成，稍后自动重试';
-  return `已积累 ${s.pending} 条新消息`;
 }
 
 // ---------- 纯函数：知识库工具 kb_search（tool registry light panel） ----------
@@ -2104,8 +1926,6 @@ export function normalizeMeme(entry = {}) {
     scope_summary: String(raw.scope_summary ?? (scope.all_assistant_groups ? '全部助手群' : `${scope.local_ids.length} 个群`)),
     enabled: raw.enabled !== false,
     updated_at: intOr(raw.updated_at, 0),
-    hit_count: Math.max(0, intOr(raw.hit_count, 0)),
-    last_hit_at: Math.max(0, intOr(raw.last_hit_at, 0)),
   };
 }
 
@@ -2537,24 +2357,18 @@ export function llmPatch(input) {
     enabled: source.enabled === true,
     comment_live: source.commentLive === true,
     comment_grace_secs: clampCommentGrace(source.commentGrace),
-    episodic: switches.episodic !== false,
     members: switches.members !== false,
     auto: switches.auto === true,
     direct: switches.direct !== false,
     knowledge: switches.knowledge !== false,
     stickers: switches.stickers !== false,
-    model: String(source.model ?? ''),
     pins: Array.isArray(source.pins) ? source.pins.map(pin => String(pin).trim()).filter(Boolean) : [],
-    aliases: Array.isArray(source.aliases) ? source.aliases.map(name => String(name).trim()).filter(Boolean) : [],
   };
   if (source.groupModes !== undefined) patch.group_modes = { ...source.groupModes };
   if (source.learning !== undefined) patch.learning = source.learning;
-  if (source.modelProvider !== undefined) patch.model_provider = String(source.modelProvider);
   if (source.visionProvider !== undefined) patch.vision_provider = String(source.visionProvider);
   if (source.visionModel !== undefined) patch.vision_model = String(source.visionModel);
-  if (source.replyRoutes !== undefined) patch.reply_routes = normalizeModelRoutes(source.replyRoutes, true);
-  if (source.plannerRoutes !== undefined) patch.planner_routes = normalizeModelRoutes(source.plannerRoutes);
-  if (source.imageGeneration !== undefined) patch.image_generation = imageGenerationPatch(source.imageGeneration);
+  if (source.replyRoutes !== undefined) patch.reply_routes = normalizeModelRoutes(source.replyRoutes);
   if (source.collectImages !== undefined) patch.collect_images = source.collectImages === true;
   if (source.imageExtraHourly !== undefined) patch.image_extra_hourly = Number(source.imageExtraHourly);
   // wake 只在调用方显式带上时进 patch：老调用方与老测试的 payload 保持不变。
@@ -2581,29 +2395,23 @@ export function llmPatchMatches(patch, savedLlm) {
   if (patch.learning !== undefined && JSON.stringify(normalizeLearning(patch.learning)) !== JSON.stringify(normalizeLearning(savedLlm.learning))) return false;
   if ((savedLlm.comment_live === true) !== patch.comment_live) return false;
   if (clampCommentGrace(savedLlm.comment_grace_secs) !== patch.comment_grace_secs) return false;
-  if ((savedLlm.episodic !== false) !== patch.episodic) return false;
   if ((savedLlm.members !== false) !== patch.members) return false;
   if ((savedLlm.auto === true) !== patch.auto) return false;
   if ((savedLlm.direct !== false) !== patch.direct) return false;
   if ((savedLlm.knowledge !== false) !== patch.knowledge) return false;
   if ((savedLlm.stickers !== false) !== patch.stickers) return false;
-  if (String(savedLlm.model ?? '') !== patch.model) return false;
-  for (const key of ['model_provider', 'vision_provider', 'vision_model']) {
+  for (const key of ['vision_provider', 'vision_model']) {
     if (patch[key] !== undefined && String(savedLlm[key] ?? '') !== patch[key]) return false;
   }
-  for (const key of ['reply_routes', 'planner_routes']) {
-    if (patch[key] === undefined) continue;
-    if (!Array.isArray(patch[key]) || !Array.isArray(savedLlm[key]) || patch[key].length !== savedLlm[key].length) return false;
-    if (patch[key].some((route, index) => route.provider_id !== savedLlm[key][index]?.provider_id
-      || route.model_id !== savedLlm[key][index]?.model_id)) return false;
+  if (patch.reply_routes !== undefined) {
+    if (!Array.isArray(patch.reply_routes) || !Array.isArray(savedLlm.reply_routes) || patch.reply_routes.length !== savedLlm.reply_routes.length) return false;
+    if (patch.reply_routes.some((route, index) => route.provider_id !== savedLlm.reply_routes[index]?.provider_id
+      || route.model_id !== savedLlm.reply_routes[index]?.model_id)) return false;
   }
-  if (patch.image_generation !== undefined && !imageGenerationMatches(patch.image_generation, savedLlm.image_generation)) return false;
   if (patch.collect_images !== undefined && (savedLlm.collect_images === true) !== patch.collect_images) return false;
   if (patch.image_extra_hourly !== undefined && (savedLlm.image_extra_hourly ?? 6) !== patch.image_extra_hourly) return false;
   const pins = Array.isArray(savedLlm.pins) ? savedLlm.pins.map(String) : [];
   if (JSON.stringify(pins) !== JSON.stringify(patch.pins)) return false;
-  const aliases = Array.isArray(savedLlm.aliases) ? savedLlm.aliases.map(String) : [];
-  if (JSON.stringify(aliases) !== JSON.stringify(patch.aliases)) return false;
   if (!(patch.wake === undefined || wakeMatches(patch.wake, savedLlm.wake))) return false;
   if (patch.talk !== undefined && normalizeTalk(savedLlm.talk) !== patch.talk) return false;
   if (patch.reply_tasks_per_hour !== undefined && normalizeReplyTasksLimit(savedLlm.reply_tasks_per_hour) !== patch.reply_tasks_per_hour) return false;
@@ -2750,18 +2558,13 @@ export function llmPatchIssues(patch) {
   if (patch?.reply_tasks_per_hour !== undefined && patch.reply_tasks_per_hour !== null && (!Number.isInteger(patch.reply_tasks_per_hour) || patch.reply_tasks_per_hour < 1 || patch.reply_tasks_per_hour > 600)) add('reply_tasks_per_hour', '回话任务启动上限请填写每群每小时 1–600 次，或关闭限制。');
   if (patch?.post_bot_judge_secs !== undefined && (!Number.isInteger(patch.post_bot_judge_secs) || patch.post_bot_judge_secs < 60 || patch.post_bot_judge_secs > 300)) add('post_bot_judge_secs', '留意后续请填写 60–300 秒的整数。');
   if (Boolean(patch?.vision_provider) !== Boolean(patch?.vision_model)) add('vision_model', 'Image View 模型需要同时选择提供商和型号。');
-  if (patch?.image_generation !== undefined) problems.push(...imageGenerationIssues(patch.image_generation));
-  for (const key of ['reply_routes', 'planner_routes']) {
-    if (patch?.[key] !== undefined) {
-      const problem = modelRoutesProblem(patch[key]);
-      if (problem) add(key, problem);
-    }
+  if (patch?.reply_routes !== undefined) {
+    const problem = modelRoutesProblem(patch.reply_routes);
+    if (problem) add('reply_routes', problem);
   }
   if (patch?.image_extra_hourly !== undefined && (!Number.isInteger(patch.image_extra_hourly) || patch.image_extra_hourly < 1 || patch.image_extra_hourly > 30)) add('image_extra_hourly', '额外 Image View 调用上限需为每小时 1–30 次。');
   const pinIssue = pinsProblem(patch?.pins);
   if (pinIssue) add('pins', pinIssue);
-  const aliasIssue = aliasesProblem(patch?.aliases);
-  if (aliasIssue) add('aliases', aliasIssue);
   const wakeIssue = validateWake(patch?.wake);
   if (wakeIssue) add('wake.keywords', wakeIssue);
   return problems;
@@ -2773,11 +2576,8 @@ export function llmIssueTarget(field) {
   const targets = {
     talk: IDS.talkValue, reply_tasks_per_hour: IDS.replyLimit, post_bot_judge_secs: IDS.postBotSeconds,
     vision_model: IDS.visionChoose, vision_provider: IDS.visionChoose, image_extra_hourly: 'notify-sticker-collect-budget',
-    reply_routes: IDS.modelChoose, planner_routes: IDS.plannerChoose,
-    image_generation: IDS.imageProvider, 'image_generation.enabled': IDS.imageEnabled,
-    'image_generation.provider_id': IDS.imageProvider, 'image_generation.model_id': IDS.imageModel,
-    'image_generation.per_group_hourly': IDS.imageHourly,
-    pins: IDS.pins, aliases: IDS.aliases, wake: IDS.wakeKeywords, 'wake.keywords': IDS.wakeKeywords,
+    reply_routes: IDS.modelChoose,
+    pins: IDS.pins, wake: IDS.wakeKeywords, 'wake.keywords': IDS.wakeKeywords,
     'learning.public_topics': 'notify-llm-learning-topics', 'learning.batches_per_scope_hour': 'notify-llm-learning-batches',
     'learning.model_attempts_per_hour': 'notify-llm-learning-models', 'learning.searches_per_hour': 'notify-llm-learning-searches',
   };
@@ -2861,77 +2661,37 @@ export function assistantUpdate(localId, assistant) {
   return [{ local_id: localId, assistant: assistant === true }];
 }
 
-// 情景记忆按群隔离：先按 local_id 分组，组内 at 倒序；组间按最近一条倒序。
-export function memoryGroups(memory) {
-  const groups = new Map();
-  for (const item of normalizeMemory(memory)) {
-    if (!groups.has(item.local_id)) groups.set(item.local_id, []);
-    groups.get(item.local_id).push(item);
-  }
-  return [...groups.entries()]
-    .map(([localId, items]) => {
-      items.sort((a, b) => b.at - a.at);
-      return {
-        local_id: localId,
-        label: items[0].group || `群 ${localId}`,
-        items,
-      };
-    })
-    .sort((a, b) => (b.items[0]?.at ?? 0) - (a.items[0]?.at ?? 0) || a.local_id - b.local_id);
-}
-
-export function memoryDeletePath(localId, id) {
-  const path = localId === null || localId === undefined
-    ? '/api/notify/llm/memory'
-    : `/api/notify/llm/memory?local_id=${encodeURIComponent(localId)}`;
-  return id ? `${path}&id=${encodeURIComponent(id)}` : path;
-}
-
+// 清理范围与服务器快照版本一同提交。
 export function memoryClearPath(localId) {
-  return `${memoryDeletePath(localId)}${localId == null ? '?' : '&'}all=true`;
+  return `/api/notify/llm/memory?${localId==null?'':`local_id=${encodeURIComponent(localId)}&`}all=true`;
 }
 
-export function memoryDeletePrecondition(path, row) {
-  if(!row || row.memory_revision==null || row.memory_generation==null)return path;
-  const selection=row.selection?`&selection=${encodeURIComponent(JSON.stringify(row.selection))}`:'';
-  const receipt=row.knowledge_receipt?`&expected_knowledge_receipt=${encodeURIComponent(row.knowledge_receipt)}`:'';
-  return `${path}&expected_revision=${encodeURIComponent(row.memory_revision)}&expected_generation=${encodeURIComponent(row.memory_generation)}${receipt}${selection}`;
+export function memoryClearPrecondition(path, stamp) {
+  if (!Number.isSafeInteger(stamp?.memory_revision)) throw new Error('原成员资料版本未读取完整，请重新读取。');
+  return `${path}&expected_revision=${stamp.memory_revision}`;
 }
 
-/** Both stored kinds share the list, filters and sorting. */
-export function memoryRows(episodes, members, filters = {}) {
-  const rows = [
-    ...normalizeMemory(episodes).map(item => ({ ...item, kind: 'episode', title: item.topic || '群里的事' })),
-    ...normalizeMemberProfiles(members).map(item => ({
-      ...item, id: item.key, kind: 'member', title: item.display_name, text: item.facts,
-    })),
-  ];
-  const query = String(filters.query ?? '').trim().toLowerCase();
-  const group = filters.group == null ? '' : String(filters.group);
-  const kind = String(filters.kind ?? 'all');
-  return rows.filter(row => (!group || String(row.local_id) === group)
-    && (kind === 'all' || kind === 'content' && (row.kind === 'episode' || row.text.trim())
-      || kind === 'names' && row.kind === 'member' && !row.text.trim()
-      || kind === 'member' && row.kind === 'member' && row.text.trim()
-      || kind === 'episode' && row.kind === 'episode')
-    && (!query || `${row.group} ${row.title} ${row.text} ${JSON.stringify(row.names || {})}`.toLowerCase().includes(query)))
-    .sort((a, b) => b.at - a.at || a.local_id - b.local_id || a.id.localeCompare(b.id));
+export function memoryDeletePrecondition(path,row) {
+  if(!Number.isSafeInteger(row?.memory_revision)||!Number.isSafeInteger(row?.memory_generation))throw new Error('原成员资料版本未读取完整，请重新读取。');
+  if(!row.selection||!Object.hasOwn(row.selection,'domain')||!Object.hasOwn(row.selection,'origin')||row.selection.domain===undefined||row.selection.origin===undefined)throw new Error('原成员范围未读取完整，请重新读取。');
+  const selection=`&selection=${encodeURIComponent(JSON.stringify({domain:row.selection.domain,origin:row.selection.origin}))}`;
+  return `${path}&expected_revision=${row.memory_revision}&expected_generation=${row.memory_generation}${selection}`;
 }
 
-export function memoryRowKey(row) {
-  return JSON.stringify([row.kind, row.local_id, row.id, row.origin,
-    row.selection?.legacy, row.selection?.legacy_origin, row.selection?.audience]);
+export function memoryRows(members, filters = {}) {
+  const query=String(filters.query??'').trim().toLowerCase();
+  const group=filters.group==null?'':String(filters.group);const kind=String(filters.kind??'all');
+  return normalizeMemberProfiles(members).map(item=>({...item,id:item.key,kind:'member',title:item.display_name,text:item.facts}))
+    .filter(row=>(!group||String(row.local_id)===group)
+      && (kind==='all'||(kind==='content'||kind==='member')&&row.notes.length>0||kind==='names'&&!row.notes.length)
+      && (!query||`${row.group} ${row.title} ${row.notes.map(note=>note.text).join(' ')} ${JSON.stringify(row.names||{})}`.toLowerCase().includes(query)))
+    .sort((a,b)=>b.at-a.at||a.local_id-b.local_id||a.id.localeCompare(b.id));
 }
-
-export function memoryPage(episodes, members, filters = {}, page = 0) {
-  const all = memoryRows(episodes, members, { group: filters.group });
-  const matched = memoryRows(episodes, members, filters);
-  const pages = Math.max(1, Math.ceil(matched.length / 25));
-  const currentPage = Math.max(0, Math.min(pages - 1, Number.isInteger(page) ? page : 0));
-  return { all, matched, page: currentPage, pages, rows: matched.slice(currentPage * 25, currentPage * 25 + 25),
-    identities: all.filter(row => row.kind === 'member' && row.name_editable !== false).length,
-    notes: all.filter(row => row.kind === 'member' && row.text.trim()).length,
-    episodes: all.filter(row => row.kind === 'episode').length };
+export function memoryRowKey(row) {return JSON.stringify([row.local_id,row.key,row.selection?.domain??row.domain,row.origin]);}
+export function memoryPage(members,filters={},page=0) {
+  const all=memoryRows(members,{group:filters.group});const matched=memoryRows(members,filters);
+  const pages=Math.max(1,Math.ceil(matched.length/25));const currentPage=Math.max(0,Math.min(pages-1,Number.isInteger(page)?page:0));
+  return {all,matched,page:currentPage,pages,rows:matched.slice(currentPage*25,currentPage*25+25),identities:all.filter(row=>row.name_editable!==false).length,notes:all.reduce((count,row)=>count+row.notes.length,0)};
 }
 
 // 成员档案：GET 的 llm.members 数组。key 是不透明句柄，只用于删除，不在界面上解释。
@@ -2950,13 +2710,14 @@ export function normalizeMemberProfiles(members) {
       display_name: String(raw.display_name || raw.label || `成员 ${key.slice(0, 6)}`),
       names: raw.names || {},
       origin: raw.origin || null,
+      domain: raw.domain ?? null,
+      current_domain: raw.current_domain,
       name_editable: raw.name_editable !== false,
-      learned_ids: Array.isArray(raw.learned_ids) ? raw.learned_ids : [],
-      selection: raw.selection || null,
+      selection: raw.selection&&Object.hasOwn(raw.selection,'domain')&&Object.hasOwn(raw.selection,'origin')&&raw.selection.domain!==undefined&&raw.selection.origin!==undefined?{domain:raw.selection.domain,origin:raw.selection.origin}:null,
       memory_revision: raw.memory_revision == null ? null : intOr(raw.memory_revision, null),
       memory_generation: raw.memory_generation == null ? null : intOr(raw.memory_generation, null),
-      knowledge_receipt: typeof raw.knowledge_receipt === 'string' ? raw.knowledge_receipt : null,
-      facts: String(raw.facts ?? ''),
+      notes: Array.isArray(raw.notes)?raw.notes.filter(note=>typeof note.text==='string'&&typeof note.enabled==='boolean'):[],
+      facts: Array.isArray(raw.notes)?raw.notes.filter(note=>note.enabled&&typeof note.text==='string').map(note=>note.text).join('；'):'',
       at: intOr(raw.at, 0),
     }];
   });
@@ -3094,199 +2855,7 @@ export function stickerNameFromFile(fileName) {
   return Array.from(clean).slice(0, 12).join('');
 }
 
-// ---------- 人格卡：纯函数 ----------
-
-// 内置卡不住在 `cards` 里，它有自己的 id 和字段；`cards` 永远不含它。
-export const PERSONA_BUILTIN_ID = 'builtin';
-
-export function normalizePersonaCard(card = {}) {
-  const raw = card && typeof card === 'object' ? card : {};
-  return {
-    id: String(raw.id ?? ''),
-    name: String(raw.name ?? ''),
-    content: String(raw.content ?? ''),
-    updated_at: intOr(raw.updated_at, 0),
-  };
-}
-
-export function normalizePersonas(personas) {
-  const raw = personas && typeof personas === 'object' ? personas : {};
-  const cards = Array.isArray(raw.cards) ? raw.cards.slice(0, LLM_MAX_PERSONAS).map(normalizePersonaCard) : [];
-  const ids = new Set(cards.map(card => card.id).filter(Boolean));
-  const defaultId = typeof raw.default_id === 'string' ? raw.default_id : '';
-  const builtin = raw.builtin && typeof raw.builtin === 'object' ? raw.builtin : {};
-  return {
-    revision: intOr(raw.revision, 0),
-    ...(sharedEdit(raw) ? { sharedEdit: sharedEdit(raw) } : {}),
-    // "" 和 "builtin" 都指向内置卡；空串原样留着，用户没动过下拉就不改它。
-    default_id: defaultId === PERSONA_BUILTIN_ID || ids.has(defaultId) ? defaultId : '',
-    cards,
-    builtin: {
-      id: PERSONA_BUILTIN_ID,
-      name: String(builtin.name ?? '').trim() || PERSONA_BUILTIN_FALLBACK.name,
-      content: String(builtin.content ?? ''),
-      overridden: builtin.overridden === true,
-      updated_at: intOr(builtin.updated_at, 0),
-    },
-  };
-}
-
-// "" 与 "builtin" 在界面上是一件事（用内置卡），但提交时要保真：
-// 没动过下拉就回传服务端的原值，动过才发选中的那个。
-export function personaDefaultSemantic(value) {
-  return String(value ?? '') === '' ? PERSONA_BUILTIN_ID : String(value);
-}
-
-export function personaDefaultSelected(personas, draft) {
-  return personaDefaultSemantic(draft == null ? personas?.default_id : draft);
-}
-
-export function personaDefaultSubmit(personas, draft) {
-  if (draft !== null && draft !== undefined) return String(draft);
-  return String(personas?.default_id ?? '');
-}
-
-// 列表行也做成纯数据：内置卡永远第一张，副标题和可用按钮由这里定。
-export function personaRows(personas) {
-  const current = normalizePersonas(personas);
-  const builtinIsDefault = personaDefaultSemantic(current.default_id) === PERSONA_BUILTIN_ID;
-  const rows = [{
-    kind: 'builtin',
-    id: PERSONA_BUILTIN_ID,
-    name: current.builtin.name,
-    subtitle: current.builtin.overridden ? '已覆盖' : '出厂',
-    isDefault: builtinIsDefault,
-    // 没覆盖过就没有可恢复的东西，不画「恢复默认」。
-    actions: current.builtin.overridden ? ['edit', 'saveAs', 'restore'] : ['edit', 'saveAs'],
-  }];
-  for (const card of current.cards) {
-    rows.push({
-      kind: 'card',
-      id: card.id,
-      name: card.name,
-      updatedAt: card.updated_at,
-      isDefault: card.id === current.default_id,
-      actions: ['edit', 'default', 'delete'],
-    });
-  }
-  return rows;
-}
-
-// 编辑器有三种来路：自己的卡、改内置卡、把内置卡另存为新卡。
-export function personaEditorHeading(editor, personas) {
-  if (!editor?.open) return '新建人格卡';
-  if (editor.mode === 'builtin') return '编辑内置卡';
-  if (editor.mode === 'copy') return `另存为：${personas?.builtin?.name || PERSONA_BUILTIN_FALLBACK.name}`;
-  const card = (personas?.cards || []).find(item => item.id === editor.id);
-  return card ? `正在编辑：${card.name || '未命名'}` : '新建人格卡';
-}
-
-export function personaSaveLabel(editor) {
-  if (!editor?.open) return '保存这张';
-  if (editor.mode === 'builtin') return '保存覆盖';
-  if (editor.mode === 'copy') return '另存为';
-  return '保存这张';
-}
-
-export function personaEditorDirty(editor, personas, name, content) {
-  if (!editor?.open) return false;
-  if (editor.mode === 'builtin' || editor.mode === 'copy') {
-    const builtin = personas?.builtin || PERSONA_BUILTIN_FALLBACK;
-    return name !== builtin.name || content !== builtin.content;
-  }
-  if (editor.id) {
-    const card = (personas?.cards || []).find(item => item.id === editor.id);
-    if (!card) return true;
-    return name !== card.name || content !== card.content;
-  }
-  return name.trim() !== '' || content !== '';
-}
-
-/// 有未保存的改动吗：下拉选择算草稿，编辑器里的输入也算。
-export function personaDraftDirty(personas, editor, draftDefault, name, content) {
-  if (draftDefault !== null && draftDefault !== undefined
-    && personaDefaultSemantic(draftDefault) !== personaDefaultSemantic(personas?.default_id)) {
-    return true;
-  }
-  return personaEditorDirty(editor, personas, name, content);
-}
-
-// 整表替换：已有卡原样回传 id，新卡 id 传空串让服务端分配。
-// `builtin` / `clear_builtin` 都可选：都不带 = 保留服务端当前的覆盖。
-export function personaSaveBody(personas, cards, defaultId, options = {}) {
-  const body = {
-    expected_revision: intOr(personas?.revision, 0),
-    default_id: String(defaultId ?? ''),
-    cards: (Array.isArray(cards) ? cards : []).map(card => ({
-      id: String(card?.id ?? ''),
-      name: String(card?.name ?? '').trim(),
-      content: String(card?.content ?? ''),
-    })),
-  };
-  if (options.builtin && typeof options.builtin === 'object') {
-    body.builtin = {
-      name: String(options.builtin.name ?? '').trim(),
-      content: String(options.builtin.content ?? ''),
-    };
-  } else if (options.clearBuiltin === true) {
-    body.clear_builtin = true;
-  }
-  return body;
-}
-
-// 卡名与正文的通用校验：自己的卡和内置卡用同一套上限。
-function personaTextProblems(name, content, slot) {
-  const problems = [];
-  const trimmed = String(name ?? '').trim();
-  if (!trimmed) problems.push(`${slot}：卡名不能为空。`);
-  else if (charLength(trimmed) > LLM_PERSONA_NAME_MAX) problems.push(`${slot}：卡名最多 ${LLM_PERSONA_NAME_MAX} 个字符。`);
-  if (charLength(content ?? '') > LLM_PERSONA_CONTENT_MAX) {
-    problems.push(`${slot}：人格说明最多 ${LLM_PERSONA_CONTENT_MAX} 个字符。`);
-  }
-  return problems;
-}
-
-export function validatePersonaCards(cards, defaultId = '') {
-  const list = Array.isArray(cards) ? cards : [];
-  const problems = [];
-  if (list.length > LLM_MAX_PERSONAS) problems.push(`人格卡最多 ${LLM_MAX_PERSONAS} 张。`);
-  list.forEach((card, index) => {
-    problems.push(...personaTextProblems(card?.name, card?.content, `第 ${index + 1} 张`));
-  });
-  const target = String(defaultId ?? '');
-  if (target && target !== PERSONA_BUILTIN_ID && !list.some(card => card.id === target)) {
-    problems.push('默认卡不在列表里。');
-  }
-  return problems;
-}
-
-export function validatePersonaBuiltin(builtin) {
-  return personaTextProblems(builtin?.name, builtin?.content, '内置卡');
-}
-
-// 删除没有单独路由：从整表里去掉这张；删掉默认卡时把 default_id 交给服务端清空。
-export function personaTableAfterDelete(personas, id, selectedDefault) {
-  const cards = Array.isArray(personas?.cards) ? personas.cards : [];
-  const defaultId = selectedDefault === undefined
-    ? String(personas?.default_id ?? '')
-    : String(selectedDefault ?? '');
-  return {
-    default_id: defaultId === id ? '' : defaultId,
-    cards: cards.filter(card => card.id !== id).map(card => ({ ...card })),
-  };
-}
-
-export function personaCopyDraft(personas) {
-  const builtin = personas?.builtin || PERSONA_BUILTIN_FALLBACK;
-  const suffix = '（副本）';
-  const base = String(builtin.name ?? '').trim() || PERSONA_BUILTIN_FALLBACK.name;
-  const room = Math.max(1, LLM_PERSONA_NAME_MAX - charLength(suffix));
-  return {
-    id: '',
-    name: `${Array.from(base).slice(0, room).join('')}${suffix}`,
-    content: String(builtin.content ?? ''),
-  };
-}
+export * from './notify-persona-model.js';
 
 import { KNOWLEDGE_IDS, normalizeSourceMap, sourceMapsMatch, normalizeSourceUsage } from './notify-llm-knowledge-view.js';
 export * from './notify-llm-knowledge-view.js';

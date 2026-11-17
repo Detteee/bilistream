@@ -1,7 +1,8 @@
-use super::operations::{registry::system_image, uninstall::impact_in};
+use super::operations::uninstall::impact_in;
 use super::*;
-use crate::notify::llm::{knowledge, learning};
-use crate::notify::{bot_profile, store};
+use crate::notify::assistant_operations as operations;
+use crate::notify::bot_profile;
+use crate::notify::llm::knowledge;
 use crate::storage::Store;
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -38,11 +39,11 @@ pub(crate) enum Query {
     },
 }
 
-pub(crate) fn read(store: &Store, query: &Query) -> Result<Value, learning::Error> {
+pub(crate) fn read(store: &Store, query: &Query) -> Result<Value, Error> {
     let database = knowledge::open(store)?;
     let conn = database.unchecked_transaction()?;
-    let registry = registry_in(&conn)?;
-    let epoch = learning::lifecycle_state_in(&conn)?.map_or(0, |state| state.operation_epoch);
+    let registry = registry_in(&conn)?.ok_or(Error::Invalid("plugin_registry_missing"))?;
+    let epoch = operations::epoch_in(&conn)?;
     let publication = if bot_profile::load(store)
         .map_err(knowledge::Error::Sync)?
         .is_some_and(|meta| meta.text_pending)
@@ -53,34 +54,21 @@ pub(crate) fn read(store: &Store, query: &Query) -> Result<Value, learning::Erro
     };
     let mut value = match query {
         Query::Registry => {
-            let legacy = store::load_config(store).map_err(knowledge::Error::Sync)?;
             let plugins: Vec<_> = registry
-                .as_ref()
-                .map(|registry| {
-                    registry
-                        .plugins
-                        .values()
-                        .filter(|plugin| plugin.installed)
-                        .cloned()
-                        .collect()
-                })
-                .unwrap_or_else(|| vec![system_image(&legacy.0.llm)]);
-            json!({"initialized":registry.is_some(),"revision":registry.as_ref().map_or(0, |registry|registry.revision),"plugins":plugins,"expected_config_revision":legacy.1.unwrap_or(0),"readiness":bot_profile::plugin_upgrade_status(store).map_err(knowledge::Error::Sync)?})
+                .plugins
+                .values()
+                .filter(|plugin| plugin.installed)
+                .cloned()
+                .collect();
+            json!({"initialized":true,"revision":registry.revision,"plugins":plugins,"readiness":bot_profile::plugin_readiness(store).map_err(knowledge::Error::Sync)?})
         }
         Query::Plugin { plugin_id } => {
-            let plugin = if let Some(registry) = &registry {
-                registry
-                    .plugins
-                    .get(plugin_id)
-                    .filter(|plugin| plugin.installed)
-                    .cloned()
-                    .ok_or(learning::Error::NotFound)?
-            } else if plugin_id == IMAGE_PLUGIN {
-                let (config, _) = store::load_config(store).map_err(knowledge::Error::Sync)?;
-                system_image(&config.llm)
-            } else {
-                return Err(learning::Error::NotFound);
-            };
+            let plugin = registry
+                .plugins
+                .get(plugin_id)
+                .filter(|plugin| plugin.installed)
+                .cloned()
+                .ok_or(Error::NotFound)?;
             let sources = sources_in(&conn, plugin_id)?;
             let profiles = sources
                 .iter()
@@ -93,10 +81,10 @@ pub(crate) fn read(store: &Store, query: &Query) -> Result<Value, learning::Erro
             plugin_id,
             character_id,
         } => {
-            json!({"source":source_in(&conn,plugin_id,character_id)?.ok_or(learning::Error::NotFound)?})
+            json!({"source":source_in(&conn,plugin_id,character_id)?.ok_or(Error::NotFound)?})
         }
         Query::Artwork { id } => {
-            json!({"artwork":artwork_in(&conn,id)?.ok_or(learning::Error::NotFound)?})
+            json!({"artwork":artwork_in(&conn,id)?.ok_or(Error::NotFound)?})
         }
         Query::Artworks {
             plugin_id,
@@ -124,7 +112,7 @@ pub(crate) fn read(store: &Store, query: &Query) -> Result<Value, learning::Erro
             page(rows, *offset, *limit)?
         }
         Query::Design { id } => {
-            json!({"design":design_in(&conn,id)?.ok_or(learning::Error::NotFound)?})
+            json!({"design":design_in(&conn,id)?.ok_or(Error::NotFound)?})
         }
         Query::Designs {
             character_id,
@@ -144,7 +132,7 @@ pub(crate) fn read(store: &Store, query: &Query) -> Result<Value, learning::Erro
                 .collect::<Vec<_>>();
             let mut page = page(rows, *offset, *limit)?;
             page["default"] = serde_json::to_value(default_in(&conn, character_id)?)
-                .map_err(|_| learning::Error::Invalid("serialization"))?;
+                .map_err(|_| Error::Invalid("serialization"))?;
             page
         }
         Query::Impact { plugin_id } => impact_in(store, &conn, plugin_id)?,
@@ -158,10 +146,10 @@ fn page<Row: Serialize>(
     rows: Vec<Row>,
     offset: usize,
     limit: Option<usize>,
-) -> Result<Value, learning::Error> {
+) -> Result<Value, Error> {
     let limit = limit.unwrap_or(25);
     if limit == 0 || limit > 50 || offset > rows.len() {
-        return Err(learning::Error::Invalid("plugin_page"));
+        return Err(Error::Invalid("plugin_page"));
     }
     let total = rows.len();
     Ok(

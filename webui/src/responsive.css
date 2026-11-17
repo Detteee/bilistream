@@ -46,13 +46,10 @@
   #view-notify .notify-page-heading h2 { font-size: 20px; }
   #view-notify .notify-page-heading > div > p { font-size: var(--fs-sm); }
   #view-notify .notify-page-fragment > :is(section, details) { padding: var(--sp-3); }
-  #view-notify .notify-learning-review { grid-template-columns: minmax(0, 1fr); }
-  #view-notify .notify-learning-list { max-height: 24rem; }
   #view-notify .notify-sticker-detail-body { grid-template-columns: minmax(0, 1fr); }
   #view-notify .notify-save-scope-actions { justify-content: flex-start; }
   #view-notify .notify-save-scope-meta { display: block; }
-  #view-notify .notify-save-scope-actions :is(button, a),
-  #view-notify .notify-learning-filters > a { min-height: 44px; }
+  #view-notify .notify-save-scope-actions :is(button, a) { min-height: 44px; }
   .disclosure-panel > summary { gap: var(--sp-2); }
   #view-notify :is(.notify-media-limits, .notify-save-scopes) { grid-template-columns: minmax(0, 1fr); }
   #view-notify .notify-llm-context-row { padding: var(--sp-3); gap: var(--sp-3); }

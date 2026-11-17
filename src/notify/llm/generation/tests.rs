@@ -97,7 +97,6 @@ async fn generate(
         image_url: None,
         group_image: None,
         pins: &[],
-        episodic: false,
         sources: &sources,
         transcript: &transcript,
         quote: None,
@@ -118,15 +117,42 @@ async fn generate(
     .await
 }
 
-fn change_documents(store: &Store) {
+fn adopted_document(store: &Store) -> knowledge::DocMeta {
     knowledge::create_document(
         store,
         knowledge::DocDraft {
-            title: "新的合成资料".into(),
+            title: "回答规则".into(),
             filename: "guard-fixture.md".into(),
-            body: "本次资料更新使先前捕获的语义快照失效。".into(),
+            body: "合成回答需要使用已经确认的资料。".into(),
             scope: knowledge::Scope::all(),
             kind: knowledge::DocKind::Document,
+        },
+    )
+    .unwrap()
+}
+
+fn change_unrelated_document(store: &Store) {
+    knowledge::upload(
+        store,
+        "schedule.md",
+        "活动日程",
+        "本周活动安排在周末。".as_bytes(),
+        knowledge::Scope::all(),
+    )
+    .unwrap();
+}
+
+fn change_adopted_document(store: &Store, document: knowledge::DocMeta) {
+    knowledge::save_document(
+        store,
+        &document.id,
+        document.revision,
+        knowledge::DocDraft {
+            title: document.title,
+            filename: document.filename,
+            body: "合成回答需要再次确认已经更新的资料。".into(),
+            scope: document.scope,
+            kind: document.kind,
         },
     )
     .unwrap();
@@ -135,6 +161,7 @@ fn change_documents(store: &Store) {
 #[tokio::test]
 async fn successful_context_guard_excludes_admission_and_keeps_semantic_revocation() {
     let fixture = TestStore::new("generation-success-guard");
+    let document = adopted_document(&fixture.1);
     let relay = Relay::start(StatusCode::OK).await;
     let calls = Arc::new(AtomicUsize::new(0));
     let admitted = Arc::new(AtomicBool::new(true));
@@ -151,19 +178,26 @@ async fn successful_context_guard_excludes_admission_and_keeps_semantic_revocati
     assert_eq!(output.text, "合成回答");
     assert!(!output.picture_seen);
     assert_eq!(relay.requests.lock().unwrap().len(), 1);
+    assert!(relay.requests.lock().unwrap()[0]["messages"]
+        .to_string()
+        .contains("合成回答需要使用已经确认的资料。"));
     let before = calls.load(Ordering::SeqCst);
     assert!((output.context_guard)());
     assert_eq!(calls.load(Ordering::SeqCst), before);
     admitted.store(false, Ordering::Release);
     assert!((output.context_guard)());
     assert_eq!(calls.load(Ordering::SeqCst), before);
-    change_documents(&fixture.1);
+    change_unrelated_document(&fixture.1);
+    assert!((output.context_guard)());
+    assert_eq!(calls.load(Ordering::SeqCst), before);
+    change_adopted_document(&fixture.1, document);
     assert!(!(output.context_guard)());
 }
 
 #[tokio::test]
 async fn failed_generation_guard_checks_admission_once_and_keeps_semantic_revocation() {
     let fixture = TestStore::new("generation-failure-guard");
+    let document = adopted_document(&fixture.1);
     let relay = Relay::start(StatusCode::BAD_GATEWAY).await;
     let calls = Arc::new(AtomicUsize::new(0));
     let admitted = Arc::new(AtomicBool::new(true));
@@ -179,6 +213,9 @@ async fn failed_generation_guard_checks_admission_once_and_keeps_semantic_revoca
     };
     assert_eq!(fail, complete::Fail::Http(502));
     assert_eq!(relay.requests.lock().unwrap().len(), 1);
+    assert!(relay.requests.lock().unwrap()[0]["messages"]
+        .to_string()
+        .contains("合成回答需要使用已经确认的资料。"));
     let before = calls.load(Ordering::SeqCst);
     assert!(current());
     assert_eq!(calls.load(Ordering::SeqCst), before + 1);
@@ -186,6 +223,10 @@ async fn failed_generation_guard_checks_admission_once_and_keeps_semantic_revoca
     assert!(!current());
     assert_eq!(calls.load(Ordering::SeqCst), before + 2);
     admitted.store(true, Ordering::Release);
-    change_documents(&fixture.1);
+    change_unrelated_document(&fixture.1);
+    assert!(current());
+    assert_eq!(calls.load(Ordering::SeqCst), before + 3);
+    change_adopted_document(&fixture.1, document);
     assert!(!current());
+    assert_eq!(calls.load(Ordering::SeqCst), before + 4);
 }

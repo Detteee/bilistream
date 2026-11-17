@@ -1,10 +1,11 @@
+use crate::notify::assistant_error::Error;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use super::{
     artwork_key, default_key, design_key, CharacterDesign, DesignReferenceSource, PluginRecord,
 };
-use crate::notify::llm::{characters, knowledge, learning, live};
+use crate::notify::llm::{characters, knowledge, live};
 use crate::storage::Store;
 
 #[cfg(test)]
@@ -45,7 +46,7 @@ fn capture_plugin(
     conn: &rusqlite::Connection,
     id: &Option<String>,
     plugins: &mut Vec<(String, u64)>,
-) -> Result<bool, learning::Error> {
+) -> Result<bool, Error> {
     let Some(id) = id else { return Ok(true) };
     if plugins.iter().any(|(held, _)| held == id) {
         return Ok(true);
@@ -69,11 +70,11 @@ impl DesignSnapshot {
         store: &Store,
         characters: &[String],
         request: &str,
-    ) -> Result<Self, learning::Error> {
+    ) -> Result<Self, Error> {
         let conn = knowledge::open(store)?;
         let mut requested = Vec::new();
         for character in characters {
-            let mut statement = conn.prepare("SELECT json_extract(body,'$.value.data.value.id'),json_extract(body,'$.value.data.value.name') FROM learning_records WHERE kind='character_design' AND json_extract(body,'$.value.data.value.character_id')=?1 AND json_extract(body,'$.value.data.value.deleted')=0 ORDER BY id LIMIT 1025")?;
+            let mut statement = conn.prepare("SELECT json_extract(body,'$.value.id'),json_extract(body,'$.value.name') FROM character_designs WHERE json_extract(body,'$.value.character_id')=?1 AND json_extract(body,'$.value.deleted')=0 ORDER BY id LIMIT 1025")?;
             let choices = statement
                 .query_map([character], |row| {
                     Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
@@ -93,7 +94,7 @@ impl DesignSnapshot {
                 })
                 .collect::<Vec<_>>();
             if matching.len() > 1 {
-                return Err(learning::Error::Invalid("ambiguous_character_design"));
+                return Err(Error::Invalid("ambiguous_character_design"));
             }
             if let Some((id, _)) = matching.into_iter().next() {
                 requested.push((character.clone(), id));
@@ -106,7 +107,7 @@ impl DesignSnapshot {
         store: &Store,
         characters: &[String],
         requested: &[(String, String)],
-    ) -> Result<Self, learning::Error> {
+    ) -> Result<Self, Error> {
         let conn = knowledge::open(store)?;
         let tx = conn.unchecked_transaction()?;
         let mut captured = Vec::new();
@@ -137,14 +138,14 @@ impl DesignSnapshot {
                 continue;
             };
             let Some(design) = super::design_in(&tx, &design_id)? else {
-                return Err(learning::Error::Revoked);
+                return Err(Error::Revoked);
             };
             if design.character_id != *character || design.deleted || !design.enabled {
-                return Err(learning::Error::Revoked);
+                return Err(Error::Revoked);
             }
             let mut plugins = Vec::new();
             if !capture_plugin(&tx, &design.plugin_id, &mut plugins)? {
-                return Err(learning::Error::Revoked);
+                return Err(Error::Revoked);
             }
             let mut dependencies = Vec::new();
             let mut references = Vec::new();
@@ -160,7 +161,7 @@ impl DesignSnapshot {
                         expected_revision,
                     } => {
                         let Some(artwork) = super::artwork_in(&tx, artwork_id)? else {
-                            return Err(learning::Error::Revoked);
+                            return Err(Error::Revoked);
                         };
                         if artwork.deleted
                             || !artwork.enabled
@@ -171,14 +172,13 @@ impl DesignSnapshot {
                                 .any(|role| role.character_id == *character)
                             || !capture_plugin(&tx, &artwork.plugin_id, &mut plugins)?
                         {
-                            return Err(learning::Error::Revoked);
+                            return Err(Error::Revoked);
                         }
                         dependencies.push((artwork.id, artwork.revision, artwork.generation));
-                        artwork.reference.ok_or(learning::Error::NotFound)?
+                        artwork.reference.ok_or(Error::NotFound)?
                     }
                 };
-                characters::assets::authorized(store, &handle)?;
-                let stamp = super::reference_stamp(store, &handle)?;
+                let stamp = characters::assets::authorized_in(store, &tx, &handle)?;
                 let availability = characters::assets::availability(store, &handle);
                 references.push((handle, stamp, availability));
             }
@@ -191,7 +191,7 @@ impl DesignSnapshot {
                 references,
             });
             if captured.len() > 8 {
-                return Err(learning::Error::Capacity("selected_designs"));
+                return Err(Error::Capacity("selected_designs"));
             }
         }
         tx.commit()?;
@@ -200,7 +200,7 @@ impl DesignSnapshot {
             empty_defaults,
         };
         if !snapshot.current(store) {
-            return Err(learning::Error::Revoked);
+            return Err(Error::Revoked);
         }
         Ok(snapshot)
     }
@@ -212,11 +212,12 @@ impl DesignSnapshot {
             .collect()
     }
 
-    pub(crate) fn references(&self, store: &Store) -> Result<Vec<BoundReference>, learning::Error> {
+    pub(crate) fn references(&self, store: &Store) -> Result<Vec<BoundReference>, Error> {
         if !self.current(store) {
-            return Err(learning::Error::Revoked);
+            return Err(Error::Revoked);
         }
         let conn = knowledge::open(store)?;
+        let tx = conn.unchecked_transaction()?;
         let mut references = Vec::new();
         for captured in &self.captured {
             for binding in captured
@@ -231,20 +232,20 @@ impl DesignSnapshot {
                     DesignReferenceSource::Artwork {
                         artwork_id,
                         expected_revision,
-                    } => match super::record_in(&conn, &artwork_key(artwork_id))? {
+                    } => match super::record_in(&tx, &artwork_key(artwork_id))? {
                         Some(PluginRecord::Artwork(artwork))
                             if artwork.revision == *expected_revision =>
                         {
                             label = artwork.name;
-                            artwork.reference.ok_or(learning::Error::NotFound)?
+                            artwork.reference.ok_or(Error::NotFound)?
                         }
-                        _ => return Err(learning::Error::Revoked),
+                        _ => return Err(Error::Revoked),
                     },
                 };
                 if !handle.characters.contains(&captured.design.character_id) {
-                    return Err(learning::Error::Invalid("design_reference_character"));
+                    return Err(Error::Invalid("design_reference_character"));
                 }
-                characters::assets::authorized(store, &handle)?;
+                characters::assets::authorized_in(store, &tx, &handle)?;
                 references.push(BoundReference {
                     character_id: captured.design.character_id.clone(),
                     design_id: captured.design.id.clone(),
@@ -258,8 +259,9 @@ impl DesignSnapshot {
                 });
             }
         }
+        drop(tx);
         if !self.current(store) {
-            return Err(learning::Error::Revoked);
+            return Err(Error::Revoked);
         }
         Ok(references)
     }
@@ -268,8 +270,11 @@ impl DesignSnapshot {
         let Ok(conn) = knowledge::open(store) else {
             return false;
         };
+        let Ok(tx) = conn.unchecked_transaction() else {
+            return false;
+        };
         if !self.empty_defaults.iter().all(|(character, expected)| {
-            match super::record_in(&conn, &default_key(character)) {
+            match super::record_in(&tx, &default_key(character)) {
                 Ok(Some(PluginRecord::Default(current))) => expected.as_ref() == Some(&current),
                 Ok(None) => expected.is_none(),
                 _ => false,
@@ -277,24 +282,37 @@ impl DesignSnapshot {
         }) {
             return false;
         }
+        let registry = if self
+            .captured
+            .iter()
+            .any(|captured| !captured.plugins.is_empty())
+        {
+            match super::registry_in(&tx) {
+                Ok(Some(registry)) => Some(registry),
+                _ => return false,
+            }
+        } else {
+            None
+        };
         self.captured.iter().all(|captured| {
-            let same_design = matches!(super::record_in(&conn, &design_key(&captured.design.id)),
+            let same_design = matches!(super::record_in(&tx, &design_key(&captured.design.id)),
                 Ok(Some(PluginRecord::Design(current))) if !current.deleted && current.enabled
                     && current.revision == captured.design.revision && current.generation == captured.design.generation);
             let same_default = captured.default.as_ref().is_none_or(|(character, revision, generation)| {
-                matches!(super::record_in(&conn, &default_key(character)),
+                matches!(super::record_in(&tx, &default_key(character)),
                     Ok(Some(PluginRecord::Default(current))) if current.revision == *revision && current.generation == *generation
                         && current.design_id.as_deref() == Some(captured.design.id.as_str()))
             });
             same_design && same_default
                 && captured.references.iter().all(|(handle, stamp, availability)| {
-                    characters::assets::authorized(store, handle).is_ok()
-                        && super::reference_stamp(store, handle).is_ok_and(|current| current == *stamp)
+                    characters::assets::authorized_in(store, &tx, handle).is_ok_and(|current| current == *stamp)
                         && availability.as_ref().is_none_or(|value| value.is_current(store))
                 })
-                && captured.plugins.iter().all(|(id, generation)| super::plugin_current(store, id, *generation))
+                && captured.plugins.iter().all(|(id, generation)| registry.as_ref()
+                    .and_then(|registry| registry.plugins.get(id))
+                    .is_some_and(|plugin| plugin.installed && plugin.enabled && plugin.generation == *generation))
                 && captured.dependencies.iter().all(|(id, revision, generation)| {
-                    matches!(super::record_in(&conn, &artwork_key(id)),
+                    matches!(super::record_in(&tx, &artwork_key(id)),
                         Ok(Some(PluginRecord::Artwork(current))) if !current.deleted && current.enabled
                             && current.revision == *revision && current.generation == *generation)
                 })

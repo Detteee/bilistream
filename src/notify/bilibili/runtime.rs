@@ -132,7 +132,10 @@ fn progress(room: &Room, at: u64) -> (serde_json::Value, serde_json::Value) {
         .groups
         .into_iter()
         .find(|view| view.group == group(room.id));
-    let metrics = current.as_ref().map(|view| view.metrics).unwrap_or_default();
+    let metrics = current
+        .as_ref()
+        .map(|view| view.metrics)
+        .unwrap_or_default();
     let memory = current.map(|view| view.memory_status).unwrap_or_default();
     (
         serde_json::json!({"messages":metrics.messages,"replies":metrics.replies,"judged":metrics.judged}),
@@ -158,7 +161,12 @@ async fn maintenance(room: &Arc<Mutex<Room>>, alive: &Arc<AtomicBool>) {
     let (unknown, baseline, observation, consolidation) = {
         let held = room.lock().unwrap_or_else(|p| p.into_inner());
         let (observation, consolidation) = progress(&held, now());
-        (held.unknown_until, held.baseline, observation, consolidation)
+        (
+            held.unknown_until,
+            held.baseline,
+            observation,
+            consolidation,
+        )
     };
     let viewing = room.lock().unwrap_or_else(|p| p.into_inner()).view.status();
     *VIEW.lock().unwrap_or_else(|p| p.into_inner()) = serde_json::json!({"ready":policy.chat_enabled()&&now()>=unknown&&baseline&&(!ctx.cfg.cluster.enabled||sync::reconciled()),"enabled":policy.chat_enabled(),"mode":policy.effective_mode(),"learning_ready":policy.learning_enabled()&&now()>=unknown&&baseline&&(!ctx.cfg.cluster.enabled||sync::reconciled()),"control_current":baseline,"wait_until":(unknown>now()).then_some(unknown),"room_id":account.room_id,"view":viewing,"observation":observation,"consolidation":consolidation});
@@ -175,16 +183,18 @@ async fn maintenance(room: &Arc<Mutex<Room>>, alive: &Arc<AtomicBool>) {
     let Some(admission) = llm::memory::Memory::begin_consolidation(&ctx.memory) else {
         return;
     };
+    {
+        let mut held = room.lock().unwrap_or_else(|p| p.into_inner());
+        let key = held
+            .memory_binding
+            .as_ref()
+            .and_then(|binding| llm::learner::input::binding_key(&ctx.store, binding));
+        held.book.bind_learning(&group(account.room_id), key, now());
+    }
     let Some(mut flight) = ConsolidationFlight::capture(room, &guard, now()) else {
         return;
     };
     let routes = llm::plan_routes(&settings.config.0.llm, &settings.llm_providers).reply;
-    let options = llm::memory::ConsolidationOptions {
-        episodes: policy.episodic,
-        members: policy.members,
-        #[cfg(test)]
-        policy: settings.config.0.llm.memory.clone(),
-    };
     let source_binding = (
         account.uid,
         account.generation,
@@ -219,6 +229,7 @@ async fn maintenance(room: &Arc<Mutex<Room>>, alive: &Arc<AtomicBool>) {
     let publication_current: llm::learner::Current = Arc::new(move || {
         live.load(Ordering::Acquire)
             && saved.permit.publication_current()
+            && saved.permit.assistant_current_during_publication()
             && crate::danmaku_bot::sync::ready(&saved.cfg)
             && expected.is_current_in(&saved.store, &saved.cfg)
             && saved.store.revision(policy::RECORD).ok().flatten() == policy_revision
@@ -260,20 +271,16 @@ async fn maintenance(room: &Arc<Mutex<Room>>, alive: &Arc<AtomicBool>) {
         };
         let result = llm::learner::run(llm::learner::Request {
             store: ctx.store,
-            memory: &ctx.memory,
             http: &ctx.http,
             routes: &routes,
             search,
             config: &config,
             knowledge,
             binding: memory_binding,
-            writer: ctx.cfg.cluster.node_id.clone(),
             current: Arc::clone(&guard),
             publication_current,
             accounting_current,
             window,
-            options: &options,
-            related: Vec::new(),
         })
         .await;
         flight.finish(if guard() { result } else { Err("cancelled") });
@@ -291,14 +298,14 @@ mod tests {
             binding,
             ..Default::default()
         };
-        for index in 0..20 {
+        for index in 0..64 {
             room.book.entry_from(
                 &group(id),
                 at,
                 llm::room::LogLine::member(
                     at,
                     Some("viewer"),
-                    "值得留下的直播间事实",
+                    "测试活动：观众明确讨论的安排",
                     false,
                     false,
                     format!("question-{index}"),
@@ -329,7 +336,7 @@ mod tests {
         assert_eq!(room.lock().unwrap().book.consolidating(), 0);
         // Failed/cancelled work remains pending and can retry after its normal
         // cooldown; it is neither silently marked processed nor stuck forever.
-        let retry_at = now().max(at) + 601;
+        let retry_at = now().max(at) + 91;
         let retry = ConsolidationFlight::capture(&room, &live, retry_at).unwrap();
         let changed_at = retry_at + 1;
         *room.lock().unwrap() = populated(42, (222, 2, 1, 0), changed_at);
@@ -345,7 +352,7 @@ mod tests {
         let at = now();
         let room = Arc::new(Mutex::new(populated(42, (222, 1, 1, 0), at)));
         let first = llm::memory_binding::MemoryBinding {
-            domain: llm::learning::Domain::BiliRoom { room_id: 42 },
+            domain: crate::notify::scope::Domain::BiliRoom { room_id: 42 },
             source_scope: llm::memory::Scope::Bilibili(42),
             source_binding: (222, 1, 1, 0),
             link_generation: 0,

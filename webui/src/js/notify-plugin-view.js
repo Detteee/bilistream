@@ -37,15 +37,11 @@ export function createPluginView({ doc, state, getView, canWrite, onDetail, onTo
       : !canWrite() ? '共用设置暂不可写，已有内容仍可查看。'
       : `由 ${state.binding.writer} 保存插件与资料。启停立即提交，设置分别保存。`;
     if (element('access')) element('access').textContent = text;
-    if (element('initialize')) {
-      element('initialize').hidden = state.initialized || !state.loaded;
-      element('initialize').disabled = state.busy || Boolean(state.pending) || !canWrite() || state.readiness?.all_members_ready !== true;
-    }
     const sync = element('sync-state');
     if (sync) {
       const reason = !state.loaded ? '尚未读取' : changed || state.stale ? '需要重新读取'
         : state.pending ? '原操作待核对' : state.publication === 'pending' ? '正在发布'
-        : !state.initialized ? '尚未初始化' : state.readiness?.all_members_ready === true ? '各节点已就绪' : '节点就绪待核对';
+        : state.readiness?.all_members_ready === true ? '各节点已就绪' : '节点就绪待核对';
       sync.textContent = reason;
       sync.dataset.state = reason === '各节点已就绪' ? 'current' : 'waiting';
     }

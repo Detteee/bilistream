@@ -1,3 +1,4 @@
+use crate::notify::assistant_operations as operations;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -38,7 +39,7 @@ impl Drop for Refreshing {
 fn path(store: &Store, descriptor: &SourceDescriptor) -> PathBuf {
     store.data_dir().join(CACHE_DIRECTORY).join(format!(
         "{}.json",
-        learning::hash_json(&(&descriptor.id, &descriptor.base_url))
+        operations::hash_json(&(&descriptor.id, &descriptor.base_url))
     ))
 }
 

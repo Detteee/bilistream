@@ -18,7 +18,7 @@ impl Save {
         &self,
         store: &Store,
         revision: u64,
-    ) -> Result<(plugins::AdoptedArtwork, Option<plugins::InstalledPlugin>), learning::Error> {
+    ) -> Result<(plugins::AdoptedArtwork, Option<plugins::InstalledPlugin>), Error> {
         let (selected, plugin_id) = match self {
             Self::Reference(input) => (artwork(store, &input.artwork_id)?, &input.plugin_id),
             Self::Sticker(input) => {
@@ -31,12 +31,12 @@ impl Save {
             }
         };
         if selected.revision != revision || !selected.enabled {
-            return Err(learning::Error::Conflict(selected.revision));
+            return Err(Error::Conflict(selected.revision));
         }
         if selected.plugin_id.as_deref().unwrap_or("") != plugin_id
             || plugin_id.is_empty() && self.requires_enabled_plugin()
         {
-            return Err(learning::Error::Invalid("plugin_media_owner"));
+            return Err(Error::Invalid("plugin_media_owner"));
         }
         let plugin = if plugin_id.is_empty() {
             None
@@ -52,24 +52,24 @@ impl Save {
                         .iter()
                         .any(|role| role.character_id == input.character_id)
                 {
-                    return Err(learning::Error::Invalid("artwork_reference_character"));
+                    return Err(Error::Invalid("artwork_reference_character"));
                 }
             }
             Self::Sticker(input) => {
                 let owner = plugin
                     .as_ref()
-                    .ok_or(learning::Error::Invalid("plugin_media_owner"))?;
+                    .ok_or(Error::Invalid("plugin_media_owner"))?;
                 let import = import_identity(input, &selected, owner, "0".repeat(64))?;
                 let library = stickers::library(store)
-                    .map_err(|_| learning::Error::Invalid("plugin_gallery_unavailable"))?;
+                    .map_err(|_| Error::Invalid("plugin_gallery_unavailable"))?;
                 if library.revision != input.expected_gallery_revision {
-                    return Err(learning::Error::Conflict(library.revision));
+                    return Err(Error::Conflict(library.revision));
                 }
                 if !library.packs.iter().any(|pack| {
                     pack.manifest.id == import.pack_id
                         && pack.manifest.categories.contains_key(&import.category)
                 }) {
-                    return Err(learning::Error::Invalid("plugin_gallery_target"));
+                    return Err(Error::Invalid("plugin_gallery_target"));
                 }
             }
         }
@@ -81,7 +81,7 @@ impl Save {
 pub(in super::super) async fn save(
     permit: ResourcePermit,
     auth: Mutation,
-    operation: learning::OperationKey,
+    operation: operations::OperationKey,
     expected_revision: u64,
     input: Save,
 ) -> Response {
@@ -89,27 +89,27 @@ pub(in super::super) async fn save(
     let capturing = auth.clone();
     let captured_input = input.clone();
     let captured_operation = operation.clone();
-    let prepared = tokio::task::spawn_blocking(move || -> Result<_, learning::Error> {
+    let prepared = tokio::task::spawn_blocking(move || -> Result<_, Error> {
         let store = capturing.store();
         if !capturing.current() {
-            return Err(learning::Error::Revoked);
+            return Err(Error::Revoked);
         }
-        if learning::operation_receipt(&store, &captured_operation).is_ok() {
-            return Err(learning::Error::OperationReused);
+        if operations::operation_receipt(&store, &captured_operation).is_ok() {
+            return Err(Error::OperationReused);
         }
-        match learning::operation_begin_in(
+        match operations::operation_begin_in(
             &knowledge::open(&store)?,
             &captured_operation,
             "plugin_write",
             &captured_input,
         ) {
-            Err(learning::Error::Capacity("operation_receipts")) => {
-                learning::ensure_operation_capacity(&store, &captured_operation, &|| {
+            Err(Error::Capacity("operation_receipts")) => {
+                operations::ensure_operation_capacity(&store, &captured_operation, &|| {
                     capturing.current()
                 })?;
             }
             Err(problem) => return Err(problem),
-            Ok(Some(_)) => return Err(learning::Error::OperationReused),
+            Ok(Some(_)) => return Err(Error::OperationReused),
             Ok(None) => {}
         }
         captured_input.prepare(&store, expected_revision)
@@ -117,12 +117,12 @@ pub(in super::super) async fn save(
     .await;
     let (selected, plugin) = match prepared {
         Ok(Ok(value)) => value,
-        Ok(Err(problem)) => return learning_error(problem),
-        Err(_) => return learning_error(learning::Error::Revoked),
+        Ok(Err(problem)) => return domain_error(problem),
+        Err(_) => return domain_error(Error::Revoked),
     };
     let enabled = input.requires_enabled_plugin();
     if !auth.current() || !media_current(&store, plugin.as_ref(), &selected, enabled) {
-        return learning_error(learning::Error::Revoked);
+        return domain_error(Error::Revoked);
     }
     let maximum = if enabled {
         stickers::MAX_FILE_BYTES as usize
@@ -138,7 +138,7 @@ pub(in super::super) async fn save(
         let active =
             || auth.current() && media_current(&store, plugin.as_ref(), &selected, enabled);
         if !active() {
-            return learning_error(learning::Error::Revoked);
+            return domain_error(Error::Revoked);
         }
         let sha256 = format!("{:x}", Sha256::digest(&bytes));
         match input {
@@ -167,16 +167,16 @@ pub(in super::super) async fn save(
                         Some(json!({"receipt":receipt})),
                         "角色参考已保存，可添加到外观版本",
                     ),
-                    Err(problem) => learning_error(problem),
+                    Err(problem) => domain_error(problem),
                 }
             }
             Save::Sticker(input) => {
                 let Some(owner) = plugin.as_ref() else {
-                    return learning_error(learning::Error::Invalid("plugin_media_owner"));
+                    return domain_error(Error::Invalid("plugin_media_owner"));
                 };
                 let import = match import_identity(&input, &selected, owner, sha256) {
                     Ok(value) => value,
-                    Err(problem) => return learning_error(problem),
+                    Err(problem) => return domain_error(problem),
                 };
                 let request = plugins::WriteRequest {
                     operation: operation.clone(),
@@ -189,7 +189,7 @@ pub(in super::super) async fn save(
                 let staged = stickers::plugin::ImportRequest {
                     identity: import,
                     operation: operation.clone(),
-                    request_digest: learning::hash_json(&("plugin_write", &request)),
+                    request_digest: operations::hash_json(&("plugin_write", &request)),
                     artwork_generation: selected.generation.max(1),
                     expected_gallery_revision: input.expected_gallery_revision,
                 };
@@ -228,7 +228,7 @@ pub(in super::super) async fn save(
                                 );
                             }
                         }
-                        learning_error(problem)
+                        domain_error(problem)
                     }
                 }
             }
@@ -249,7 +249,7 @@ fn import_identity(
     artwork: &plugins::AdoptedArtwork,
     plugin: &plugins::InstalledPlugin,
     sha256: String,
-) -> Result<stickers::plugin::ImportIdentity, learning::Error> {
+) -> Result<stickers::plugin::ImportIdentity, Error> {
     let value = stickers::plugin::ImportIdentity {
         plugin_id: plugin.id.clone(),
         plugin_generation: plugin.generation,
@@ -264,7 +264,7 @@ fn import_identity(
         sha256,
     };
     if !value.valid() {
-        return Err(learning::Error::Invalid("plugin_sticker_identity"));
+        return Err(Error::Invalid("plugin_sticker_identity"));
     }
     Ok(value)
 }

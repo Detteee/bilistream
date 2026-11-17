@@ -55,7 +55,7 @@ export function createPluginImageEditor({doc,getView,canWrite,commit,onProviders
     if(!state.draft)return;
     const ready = modelRouteRows(providers(),state.draft.planner_routes).some(row=>row.available);
     if(element('status'))element('status').textContent = state.conflict ? '已保存设置或保存节点发生变化，原草稿保留，请重新读取后核对。'
-      : imageGenerationStatus({...state.draft,enabled:state.plugin?.enabled===true},providers(),ready).replace('下方提供商目录','共用提供商目录').replace('上方生图规划路由组','生图规划线路');
+      : imageGenerationStatus({...state.draft,enabled:state.plugin?.enabled===true},providers(),ready);
     if(element('dirty'))element('dirty').textContent = state.dirty ? '未保存' : '已保存';
     publishNotifyScope({id:'plugin-image',label:'图片生成设置',target:'notify-plugin-image-config',state:state.conflict?'conflict':state.dirty?'dirty':'clean',detail:state.conflict?'图片生成草稿保留，请重新读取核对。':''},doc);
   }

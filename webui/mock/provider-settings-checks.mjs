@@ -23,7 +23,7 @@ export async function checkProviderSettings({ base, context, command, evaluate, 
     await waitFor(`${element('notify-llm-provider-browser')}.hidden`);
   };
   const original = await settings();
-  const roles = ['model_provider', 'model', 'vision_provider', 'vision_model', 'reply_routes', 'planner_routes', 'image_generation'];
+  const roles = ['vision_provider', 'vision_model', 'reply_routes'];
   try {
     assert.ok((await fetch(`${base}/mock/notify-mode?mode=bot-takeover`)).ok);
     await put('/api/notify/llm/providers', {
@@ -38,7 +38,7 @@ export async function checkProviderSettings({ base, context, command, evaluate, 
       ],
     });
     let saved = await settings();
-    await put('/api/notify', { expected_revision: saved.revision, config: { llm: { model_provider: 'p1', model: 'same-model', vision_provider: 'p2', vision_model: 'same-model', reply_routes: null, planner_routes: [] } } });
+    await put('/api/notify', { expected_revision: saved.revision, config: { llm: { vision_provider: 'p2', vision_model: 'same-model', reply_routes: [{ provider_id: 'p1', model_id: 'same-model' }] } } });
     await command('browsingContext.reload', { context, wait: 'complete' });
     await waitFor("document.documentElement.classList.contains('app-ready')");
     await evaluate(`${element('tab-notify')}.click()`);
@@ -61,8 +61,6 @@ export async function checkProviderSettings({ base, context, command, evaluate, 
     await evaluate(`${element('notify-llm-save-config')}.click()`);
     await waitFor(`${element('notify-llm-save-config')}.disabled && !${element('notify-llm-model-choose')}.disabled`);
     saved = await settings();
-    assert.equal(saved.config.llm.model_provider, 'p2');
-    assert.equal(saved.config.llm.model, 'same-model');
     assert.deepEqual(saved.config.llm.reply_routes, [{ provider_id: 'p2', model_id: 'same-model' }]);
 
     await selectRole('reply', 'p1', 'same-model');
@@ -101,7 +99,7 @@ export async function checkProviderSettings({ base, context, command, evaluate, 
     await waitFor(`${element('notify-llm-provider-result')}.textContent.includes('已保存')`);
     assert.equal(await evaluate(`${element('notify-llm-model')}.value`), pair('p1', 'same-model'));
     saved = await settings();
-    assert.equal(saved.config.llm.model_provider, 'p2');
+    assert.deepEqual(saved.config.llm.reply_routes, [{ provider_id: 'p2', model_id: 'same-model' }]);
     assert.equal(saved.llm.providers.find(provider => provider.id === 'p1').models[1].context_window, 64000);
 
     const beforePreset = (await writes()).length;
@@ -129,7 +127,7 @@ export async function checkProviderSettings({ base, context, command, evaluate, 
     const replyRoutes = [{ provider_id: 'p2', model_id: 'same-model' }, { provider_id: 'p1', model_id: 'second-model' }];
     const plannerRoutes = [{ provider_id: 'p1', model_id: 'second-model' }, { provider_id: 'p1', model_id: 'same-model' }];
     assert.deepEqual(saved.config.llm.reply_routes, replyRoutes);
-    assert.deepEqual(saved.config.llm.planner_routes, []);
+    assert.equal(Object.hasOwn(saved.config.llm, 'planner_routes'), false);
     assert.equal(saved.config.llm.vision_provider, 'p2');
     await command('browsingContext.reload', { context, wait: 'complete' });
     await waitFor("document.documentElement.classList.contains('app-ready')");
@@ -154,7 +152,7 @@ export async function checkProviderSettings({ base, context, command, evaluate, 
     saved = await settings();
     assert.deepEqual((await plugins()).plugins.find(plugin=>plugin.id==='image-generation').settings, { planner_routes:plannerRoutes,provider_id: 'p2', model_id: 'example-image-model', per_group_hourly: 5 });
     assert.deepEqual(saved.config.llm.reply_routes, replyRoutes);
-    assert.deepEqual(saved.config.llm.planner_routes, []);
+    assert.equal(Object.hasOwn(saved.config.llm, 'planner_routes'), false);
     assert.equal(saved.llm.providers.some(provider => provider.models.some(model => model.id === 'example-image-model')), false);
 
     for (const width of [1440, 375]) for (const theme of ['dark', 'light']) {
@@ -186,7 +184,7 @@ export async function checkProviderSettings({ base, context, command, evaluate, 
     await put('/api/notify/llm/providers', { expected_revision: current.revision, expected_secret_revision: current.secret_revision, providers: original.llm.providers });
     const restored = await settings();
     await put('/api/notify', { expected_revision: restored.revision, config: { llm: Object.fromEntries(roles.map(role => [role,
-      original.config.llm[role] ?? (role === 'reply_routes' ? null : role === 'planner_routes' ? [] : '')])) } });
+      original.config.llm[role] ?? (role === 'reply_routes' ? [] : '')])) } });
     assert.ok((await fetch(`${base}/mock/notify-mode?mode=ok`)).ok);
   }
 }

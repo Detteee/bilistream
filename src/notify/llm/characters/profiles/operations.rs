@@ -1,9 +1,8 @@
 use super::*;
-use learning::{
-    Audience, EntryVersion, Error, Kind, OperationKey, OperationReceipt, OperationResult, Status,
+use crate::notify::assistant_operations::{
+    EntryVersion, OperationKey, OperationReceipt, OperationResult,
 };
-use rusqlite::{params, Transaction};
-use super::super::Association;
+use rusqlite::Transaction;
 use std::cell::{Cell, RefCell};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -16,14 +15,12 @@ pub(crate) struct SaveRequest {
     #[serde(default)]
     pub impact_hash: Option<String>,
 }
-
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Target {
     pub id: String,
     pub expected_revision: u64,
 }
-
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct DeleteRequest {
@@ -32,86 +29,12 @@ pub(crate) struct DeleteRequest {
     pub impact_hash: String,
     pub operation: OperationKey,
 }
-
 #[derive(Debug, Serialize)]
 pub(crate) struct Impact {
     pub id: String,
     pub expected_revision: u64,
     pub impact_hash: String,
     pub references: Vec<serde_json::Value>,
-}
-
-fn material(
-    profile: &Profile,
-    enabled: bool,
-    operation: &OperationKey,
-) -> Result<(learning::Value, Vec<learning::Evidence>), Error> {
-    profile.validate()?;
-    let at = crate::storage::now();
-    let value = learning::Value {
-        kind: Kind::CharacterProfile,
-        topic: profile.id.clone(),
-        predicate: "character_profile".into(),
-        text: serde_json::to_string(profile).map_err(|_| Error::Invalid("character_profile"))?,
-        context: String::new(),
-        audience: Audience::Global,
-        status: if enabled {
-            Status::UserConfirmed
-        } else {
-            Status::Disabled
-        },
-        evidence_ids: vec!["operator".into()],
-        valid_from: None,
-        expires_at: None,
-    };
-    let evidence = vec![learning::Evidence {
-        id: "operator".into(),
-        source: learning::Source::Administrator {
-            principal: "webui_operator".into(),
-            operation_id: operation.id.clone(),
-        },
-        audience: Audience::Global,
-        public_topic: false,
-        observed_at: at,
-        occurred_at: Some(at),
-        excerpt: "管理员保存角色资料".into(),
-    }];
-    Ok((value, evidence))
-}
-
-fn versions(entries: Vec<learning::Entry>) -> OperationResult {
-    OperationResult::Entries {
-        entries: entries
-            .into_iter()
-            .map(|entry| EntryVersion {
-                id: entry.id,
-                revision: entry.revision,
-            })
-            .collect(),
-    }
-}
-
-fn replay(
-    store: &Store,
-    operation: &OperationKey,
-    kind: &str,
-    request: &impl Serialize,
-    current: &dyn Fn() -> bool,
-) -> Result<Option<OperationReceipt>, Error> {
-    if !current() {
-        return Err(Error::Revoked);
-    }
-    match learning::operation_receipt(store, operation) {
-        Ok(receipt)
-            if receipt.operation_kind == kind
-                && receipt.request_digest == learning::hash_json(&(kind, request)) =>
-        {
-            Ok(Some(receipt))
-        }
-        Ok(_) => Err(Error::OperationReused),
-        Err(Error::NotFound) => Ok(None),
-        Err(problem) => Err(problem),
-    }
 }
 
 pub(crate) fn edit_guarded<Output>(
@@ -148,80 +71,84 @@ pub(crate) fn edit_guarded<Output>(
     }
 }
 
-pub(crate) fn implicit_persona_in(conn: &Connection) -> Result<Option<String>, Error> {
-    let persona = crate::notify::store::BUILTIN_CARD_ID;
-    let identity = format!(
-        "le_{}",
-        learning::hash_json(&(
-            Kind::CharacterAssociation,
-            persona,
-            "persona_identity",
-            Audience::Global
-        ))
-    );
-    let exists: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM learning_records WHERE (kind='entry' AND json_extract(body,'$.value.data.value.kind')='character_association' AND topic=?1 AND json_extract(body,'$.value.data.value.predicate')='persona_identity' AND audience=?2) OR (kind='retired' AND target=?3))", params![persona,serde_json::to_string(&Audience::Global).map_err(|_| Error::Invalid("audience"))?,identity], |row| row.get(0))?;
-    Ok((!exists).then(|| persona.to_string()))
+fn replay(
+    store: &Store,
+    key: &OperationKey,
+    kind: &str,
+    request: &impl Serialize,
+    current: &dyn Fn() -> bool,
+) -> Result<Option<OperationReceipt>, Error> {
+    if !current() {
+        return Err(Error::Revoked);
+    }
+    match receipts::operation_receipt(store, key) {
+        Ok(receipt)
+            if receipt.operation_kind == kind
+                && receipt.request_digest == receipts::hash_json(&(kind, request)) =>
+        {
+            Ok(Some(receipt))
+        }
+        Ok(_) => Err(Error::OperationReused),
+        Err(Error::NotFound) => Ok(None),
+        Err(problem) => Err(problem),
+    }
+}
+fn versions(record: &StoredProfile) -> OperationResult {
+    OperationResult::Entries {
+        entries: vec![EntryVersion {
+            id: record.entry_id.clone(),
+            revision: record.revision,
+        }],
+    }
 }
 
-pub(crate) fn initialize_in(
+/// Concrete typed write used by the character editor and plugin owner within
+/// their own mutation transaction. It never writes learner content/history.
+pub(crate) fn save_profile_in(
     tx: &Transaction<'_>,
+    profile: &Profile,
+    expected: u64,
+    enabled: bool,
     operation: &OperationKey,
-) -> Result<OperationReceipt, Error> {
-    if let Some(receipt) =
-        learning::operation_begin_in(tx, operation, "character_initialize", operation)?
+) -> Result<StoredProfile, Error> {
+    profile.validate()?;
+    if storage::state_in(tx)?.is_none() {
+        return Err(Error::Invalid("characters_not_initialized"));
+    }
+    if storage::denied_in(tx, &entry_id(&profile.id))? {
+        return Err(Error::Revoked);
+    }
+    let before = storage::profile_in(tx, &profile.id)?;
+    if before
+        .as_ref()
+        .is_some_and(|record| record.status == Status::Retracted)
     {
-        return Ok(receipt);
+        return Err(Error::Revoked);
     }
-    let state = learning::lifecycle_state_in(tx)?.ok_or(Error::LifecycleInactive)?;
-    if state.characters_initialized {
-        return learning::operation_finish_in(
-            tx,
-            operation,
-            "character_initialize",
-            operation,
-            versions(Vec::new()),
-        );
+    let revision = before.as_ref().map_or(0, |record| record.revision);
+    if revision != expected {
+        return Err(Error::Conflict(revision));
     }
-    let implicit = implicit_persona_in(tx)?;
-    learning::initialize_characters_in(tx)?;
-    let mut entries = Vec::new();
-    for profile in seeds() {
-        let (value, evidence) = material(&profile, true, operation)?;
-        entries.push(learning::update_typed_in(
-            tx, 0, value, evidence, operation,
-        )?);
-    }
-    if let Some(persona_id) = implicit {
-        let association = Association::Persona {
-            persona_id: persona_id.clone(),
-            character_id: "deepseek.whale".into(),
-        };
-        let (_, evidence) = material(&seeds()[0], true, operation)?;
-        let value = learning::Value {
-            kind: Kind::CharacterAssociation,
-            topic: persona_id,
-            predicate: "persona_identity".into(),
-            text: serde_json::to_string(&association)
-                .map_err(|_| Error::Invalid("character_association"))?,
-            context: "保留原内置人格的角色身份".into(),
-            audience: Audience::Global,
-            status: Status::UserConfirmed,
-            evidence_ids: vec!["operator".into()],
-            valid_from: None,
-            expires_at: None,
-        };
-        entries.push(learning::update_typed_in(
-            tx, 0, value, evidence, operation,
-        )?);
-    }
+    let at = crate::storage::now();
+    let record = StoredProfile {
+        profile: profile.clone(),
+        entry_id: entry_id(&profile.id),
+        revision: storage::advance(revision)?,
+        status: if enabled {
+            Status::UserConfirmed
+        } else {
+            Status::Disabled
+        },
+        created_at: before.as_ref().map_or(at, |record| record.created_at),
+        updated_at: at,
+        author: Authorship {
+            principal: "webui_operator".into(),
+            operation_id: operation.id.clone(),
+        },
+    };
+    storage::write_profile_in(tx, &record)?;
     validate_inventory_in(tx)?;
-    learning::operation_finish_in(
-        tx,
-        operation,
-        "character_initialize",
-        operation,
-        versions(entries),
-    )
+    Ok(record)
 }
 
 pub(crate) fn save_guarded(
@@ -239,32 +166,17 @@ pub(crate) fn save_guarded(
     )? {
         return Ok(receipt);
     }
-    learning::ensure_operation_capacity(store, &request.operation, current)?;
+    receipts::ensure_operation_capacity(store, &request.operation, current)?;
     edit_guarded(store, current, |tx| {
         if let Some(receipt) =
-            learning::operation_begin_in(tx, &request.operation, "character_profile_save", request)?
+            receipts::operation_begin_in(tx, &request.operation, "character_profile_save", request)?
         {
             return Ok(receipt);
         }
-        if !learning::lifecycle_state_in(tx)?.is_some_and(|state| state.characters_initialized) {
-            return Err(Error::Invalid("characters_not_initialized"));
-        }
-        let id = entry_id(&request.profile.id);
-        let retired: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM learning_records WHERE kind='retired' AND target=?1)",
-            [&id],
-            |row| row.get(0),
-        )?;
-        if retired {
-            return Err(Error::Revoked);
-        }
-        let before = learning::entry_in(tx, &id)?;
-        if before
-            .as_ref()
-            .is_some_and(|entry| entry.value.status.usable())
-            && !request.enabled
-        {
+        let before = storage::profile_in(tx, &request.profile.id)?;
+        if before.as_ref().is_some_and(|record| record.status.usable()) && !request.enabled {
             let impact = impact_in(
+                store,
                 tx,
                 &Target {
                     id: request.profile.id.clone(),
@@ -275,69 +187,85 @@ pub(crate) fn save_guarded(
                 return Err(Error::ImpactChanged);
             }
         }
-        let effective = crate::notify::assistant_plugins::effective_character_enabled_in(tx, &request.profile.id, request.enabled)?;
-        let (value, evidence) = material(&request.profile, effective, &request.operation)?;
-        let entry = learning::update_typed_in(
+        let effective = crate::notify::assistant_plugins::effective_character_enabled_in(
             tx,
+            &request.profile.id,
+            request.enabled,
+        )?;
+        let record = save_profile_in(
+            tx,
+            &request.profile,
             request.expected_revision,
-            value,
-            evidence,
+            effective,
             &request.operation,
         )?;
-        if effective
-            && !learning::entry_eligible_in(store, tx, &entry, crate::storage::now())?
-        {
-            return Err(Error::Revoked);
-        }
-        validate_inventory_in(tx)?;
-        learning::operation_finish_in(
+        receipts::operation_finish_in(
             tx,
             &request.operation,
             "character_profile_save",
             request,
-            versions(vec![entry]),
+            versions(&record),
         )
     })
 }
 
-fn impact_in(conn: &Connection, target: &Target) -> Result<Impact, Error> {
+fn impact_in(store: &Store, conn: &Connection, target: &Target) -> Result<Impact, Error> {
     if !valid_id(&target.id) {
         return Err(Error::Invalid("character_id"));
     }
-    let entry = learning::entry_in(conn, &entry_id(&target.id))?.ok_or(Error::NotFound)?;
-    if entry.value.kind != Kind::CharacterProfile {
-        return Err(Error::Invalid("character_profile"));
+    let record = storage::profile_in(conn, &target.id)?.ok_or(Error::NotFound)?;
+    if record.revision != target.expected_revision {
+        return Err(Error::Conflict(record.revision));
     }
-    if entry.revision != target.expected_revision {
-        return Err(Error::Conflict(entry.revision));
-    }
-    let mut statement = conn.prepare("SELECT json_extract(body,'$.value.data') FROM learning_records WHERE kind='entry' AND json_extract(body,'$.value.data.value.kind')='character_association' AND status!='\"retracted\"' ORDER BY id LIMIT 4097")?;
-    let mut references = Vec::new();
-    let mut read = 0;
-    for row in statement.query_map([], |row| row.get::<_, String>(0))? {
-        read += 1;
-        if read > learning::MAX_ENTRIES {
-            return Err(Error::Capacity("character_associations"));
-        }
-        let entry: learning::Entry =
-            serde_json::from_str(&row?).map_err(|_| Error::Invalid("character_association"))?;
-        let association: Association = serde_json::from_str(&entry.value.text)
-            .map_err(|_| Error::Invalid("character_association"))?;
-        if association.character_ids().contains(&target.id.as_str()) {
-            references.push(json!({"entry_id":entry.id,"revision":entry.revision,"status":entry.value.status,"association":association}));
-        }
-    }
-    references.extend(crate::notify::assistant_plugins::character_dependencies_in(conn, &target.id)?);
+    let mut references=storage::associations_in(conn)?.into_iter().filter(|record|record.status!=Status::Retracted && record.association.character_ids().contains(&target.id.as_str()))
+        .map(|record|json!({"entry_id":record.id,"revision":record.revision,"status":record.status,"association":record.association})).collect::<Vec<_>>();
+    let (personas, revision) =
+        crate::notify::store::load_personas(store).map_err(|_| Error::Revoked)?;
+    references.extend(personas.cards.iter().filter(|card|card.depiction.as_ref().is_some_and(|depiction|depiction.character_id==target.id)).map(|card|json!({"kind":"persona","persona_id":card.id,"persona_revision":revision,"enabled":card.depiction.as_ref().is_some_and(|depiction|depiction.enabled)})));
+    references.extend(crate::notify::assistant_plugins::character_dependencies_in(
+        conn, &target.id,
+    )?);
     Ok(Impact {
         id: target.id.clone(),
         expected_revision: target.expected_revision,
-        impact_hash: learning::hash_json(&(target, &references)),
+        impact_hash: receipts::hash_json(&(target, &references)),
         references,
     })
 }
 
 pub(crate) fn delete_preview(store: &Store, target: &Target) -> Result<Impact, Error> {
-    impact_in(&knowledge::open(store)?, target)
+    impact_in(store, &knowledge::open(store)?, target)
+}
+
+pub(crate) fn retire_profile_in(
+    tx: &Transaction<'_>,
+    mut record: StoredProfile,
+    operation: &OperationKey,
+) -> Result<StoredProfile, Error> {
+    if record.status == Status::Retracted {
+        return Err(Error::Revoked);
+    }
+    let held = storage::profile_in(tx, &record.profile.id)?.ok_or(Error::NotFound)?;
+    if held != record {
+        return Err(Error::Conflict(held.revision));
+    }
+    record.status = Status::Retracted;
+    record.revision = storage::advance(record.revision)?;
+    record.updated_at = crate::storage::now();
+    record.author = Authorship {
+        principal: "webui_operator".into(),
+        operation_id: operation.id.clone(),
+    };
+    storage::write_profile_in(tx, &record)?;
+    storage::write_denial_in(
+        tx,
+        &storage::Denial {
+            entry_id: record.entry_id.clone(),
+            revision: record.revision,
+            at: record.updated_at,
+        },
+    )?;
+    Ok(record)
 }
 
 pub(crate) fn delete_guarded(
@@ -354,9 +282,9 @@ pub(crate) fn delete_guarded(
     )? {
         return Ok(receipt);
     }
-    learning::ensure_operation_capacity(store, &request.operation, current)?;
+    receipts::ensure_operation_capacity(store, &request.operation, current)?;
     edit_guarded(store, current, |tx| {
-        if let Some(receipt) = learning::operation_begin_in(
+        if let Some(receipt) = receipts::operation_begin_in(
             tx,
             &request.operation,
             "character_profile_delete",
@@ -365,6 +293,7 @@ pub(crate) fn delete_guarded(
             return Ok(receipt);
         }
         let impact = impact_in(
+            store,
             tx,
             &Target {
                 id: request.id.clone(),
@@ -374,18 +303,33 @@ pub(crate) fn delete_guarded(
         if impact.impact_hash != request.impact_hash {
             return Err(Error::ImpactChanged);
         }
-        let entry = learning::entry_in(tx, &entry_id(&request.id))?.ok_or(Error::NotFound)?;
-        if entry.value.status == Status::Retracted {
+        let mut record = storage::profile_in(tx, &request.id)?.ok_or(Error::NotFound)?;
+        if record.status == Status::Retracted {
             return Err(Error::Revoked);
         }
-        let after = learning::retire_character_in(tx, entry, &request.operation)?;
+        record.status = Status::Retracted;
+        record.revision = storage::advance(record.revision)?;
+        record.updated_at = crate::storage::now();
+        record.author = Authorship {
+            principal: "webui_operator".into(),
+            operation_id: request.operation.id.clone(),
+        };
+        storage::write_profile_in(tx, &record)?;
+        storage::write_denial_in(
+            tx,
+            &storage::Denial {
+                entry_id: record.entry_id.clone(),
+                revision: record.revision,
+                at: record.updated_at,
+            },
+        )?;
         crate::notify::assistant_plugins::character_deleted_in(tx, &request.id)?;
-        learning::operation_finish_in(
+        receipts::operation_finish_in(
             tx,
             &request.operation,
             "character_profile_delete",
             request,
-            versions(vec![after]),
+            versions(&record),
         )
     })
 }

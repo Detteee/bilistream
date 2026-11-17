@@ -1,7 +1,9 @@
 use axum::{http::StatusCode, response::Response};
 use serde_json::{json, Value};
 
-use crate::notify::llm::{knowledge, learning};
+use crate::notify::llm::knowledge;
+use crate::notify::assistant_error::Error;
+use crate::notify::assistant_operations as operations;
 use crate::notify::{assistant_plugins as plugins, bot_profile};
 use crate::storage::Store;
 
@@ -19,8 +21,8 @@ pub(crate) use protocol::{Read, Write};
 pub(crate) use reads::read;
 pub(crate) use writes::write;
 
-fn learning_error(problem: learning::Error) -> Response {
-    super::notify_learning_manage::error(problem)
+fn domain_error(problem: Error) -> Response {
+    super::notify_domain::error(problem)
 }
 
 fn source_error(problem: plugins::source::Error) -> Response {
@@ -40,7 +42,7 @@ fn source_error(problem: plugins::source::Error) -> Response {
     )
 }
 
-fn current_publication(store: &Store) -> Result<&'static str, learning::Error> {
+fn current_publication(store: &Store) -> Result<&'static str, Error> {
     Ok(
         if bot_profile::load(store)
             .map_err(knowledge::Error::Sync)?
@@ -57,11 +59,11 @@ fn descriptor(
     store: &Store,
     plugin_id: &str,
     source_id: &str,
-) -> Result<plugins::source::SourceDescriptor, learning::Error> {
+) -> Result<plugins::source::SourceDescriptor, Error> {
     let source = plugins::source_in(&knowledge::open(store)?, plugin_id, "")?
-        .ok_or(learning::Error::NotFound)?;
+        .ok_or(Error::NotFound)?;
     if !source_id.is_empty() && source.descriptor.id != source_id {
-        return Err(learning::Error::Invalid("plugin_source_identity"));
+        return Err(Error::Invalid("plugin_source_identity"));
     }
     Ok(source.descriptor)
 }

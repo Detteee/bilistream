@@ -1,54 +1,65 @@
+use crate::notify::assistant_operations as operations;
 use std::collections::BTreeSet;
 
 use rusqlite::Connection;
 
 use super::*;
-use crate::notify::llm::{characters::profiles, knowledge, learning};
+use crate::notify::assistant_error::Error;
+use crate::notify::llm::{characters::profiles, knowledge};
+use crate::notify::scope::Audience;
 use crate::storage::Store;
 
 use knowledge::replication::valid_receipt as digest;
-pub(crate) use learning::{plugin_record_in as record_in, save_plugin_in as save_in};
-pub(super) use learning::{
-    plugin_sources_in as sources_in, remove_plugin_sources_in as remove_sources_in,
+
+mod records;
+mod replication;
+use records::enforce_caps;
+pub(crate) use records::{
+    initialize, record_in, records_in, restore_in, retain_staged_in, save_in,
 };
+pub(super) use records::{metadata, remove_sources_in, sources_in};
+pub(crate) use replication::{adopt_pristine_in, baseline_in, pristine_in, validate_transition_in};
 
-pub(crate) fn records_in(
-    conn: &Connection,
-    kind: &str,
-    limit: usize,
-) -> Result<Vec<PluginRecord>, learning::Error> {
-    if !matches!(
-        kind,
-        "plugin_registry"
-            | "plugin_source"
-            | "plugin_artwork"
-            | "character_design"
-            | "design_default"
-    ) {
-        return Err(learning::Error::Invalid("plugin_record_kind"));
+pub(super) fn initial_registry(at: u64, enabled: bool, settings: ImageSettings) -> PluginRegistry {
+    PluginRegistry {
+        revision: 1,
+        updated_at: at,
+        plugins: std::collections::BTreeMap::from([(
+            IMAGE_PLUGIN.into(),
+            super::operations::registry::system_image(enabled, settings),
+        )]),
     }
-    learning::plugin_records_in(conn, kind, limit.min(8193))
 }
 
-pub(crate) fn registry_in(conn: &Connection) -> Result<Option<PluginRegistry>, learning::Error> {
-    let initialized =
-        learning::lifecycle_state_in(conn)?.is_some_and(|state| state.plugins_initialized);
+pub(crate) fn initialize_fresh_in(tx: &rusqlite::Transaction<'_>) -> Result<(), Error> {
+    if record_in(tx, "plugin_registry")?.is_some() {
+        return Err(Error::Invalid("plugin_registry_occupied"));
+    }
+    save_in(
+        tx,
+        PluginRecord::Registry(initial_registry(0, false, ImageSettings::default())),
+    )
+}
+
+pub(crate) fn registry_in(conn: &Connection) -> Result<Option<PluginRegistry>, Error> {
+    let predecessor_exists: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='learning_records')",
+        [],
+        |row| row.get(0),
+    )?;
+    let legacy: bool = predecessor_exists && conn.query_row("SELECT EXISTS(SELECT 1 FROM learning_records WHERE kind IN ('plugin_registry','plugin_source','plugin_artwork','character_design','design_default'))", [], |row| row.get(0))?;
+    if legacy {
+        return Err(Error::Invalid("plugin_transition_required"));
+    }
     match record_in(conn, "plugin_registry")? {
-        Some(PluginRecord::Registry(registry)) if initialized => Ok(Some(registry)),
-        None if !initialized => Ok(None),
-        _ => Err(learning::Error::Invalid("plugin_registry_missing")),
+        Some(PluginRecord::Registry(registry)) => Ok(Some(registry)),
+        None => Ok(None),
+        _ => Err(Error::Invalid("plugin_registry_missing")),
     }
 }
 
-pub(crate) fn registry(store: &Store) -> Result<Option<PluginRegistry>, learning::Error> {
-    let registry = registry_in(&knowledge::open(store)?)?;
-    if registry.is_none()
-        && crate::notify::bot_profile::published_schema(store).map_err(knowledge::Error::Sync)?
-            >= crate::notify::bot_profile::PLUGIN_SCHEMA
-    {
-        return Err(learning::Error::Invalid("plugin_registry_missing"));
-    }
-    Ok(registry)
+pub(crate) fn registry(store: &Store) -> Result<Option<PluginRegistry>, Error> {
+    registry_in(&knowledge::open(store)?)
 }
 
 fn text(value: &str, maximum: usize, empty: bool) -> bool {
@@ -79,7 +90,7 @@ fn owner(value: &Option<String>) -> bool {
 
 fn handle(handle: &crate::notify::llm::characters::assets::Handle) -> bool {
     profiles::valid_id(&handle.entry_id)
-        && handle.audience == learning::Audience::Global
+        && handle.audience == Audience::Global
         && positive(handle.revision)
         && digest(&handle.sha256)
         && !handle.characters.is_empty()
@@ -87,7 +98,7 @@ fn handle(handle: &crate::notify::llm::characters::assets::Handle) -> bool {
         && handle.characters.iter().all(|id| profiles::valid_id(id))
 }
 
-pub(crate) fn validate_record(record: &PluginRecord) -> Result<(), learning::Error> {
+pub(crate) fn validate_record(record: &PluginRecord) -> Result<(), Error> {
     let maximum = if matches!(record, PluginRecord::Registry(_)) {
         MAX_REGISTRY_BYTES - 512
     } else {
@@ -96,11 +107,11 @@ pub(crate) fn validate_record(record: &PluginRecord) -> Result<(), learning::Err
     if !positive(record.revision())
         || record.at() > i64::MAX as u64
         || serde_json::to_vec(record)
-            .map_err(|_| learning::Error::Invalid("plugin_record"))?
+            .map_err(|_| Error::Invalid("plugin_record"))?
             .len()
             > maximum
     {
-        return Err(learning::Error::Invalid("plugin_record"));
+        return Err(Error::Invalid("plugin_record"));
     }
     let valid = match record {
         PluginRecord::Registry(registry) => {
@@ -158,11 +169,11 @@ pub(crate) fn validate_record(record: &PluginRecord) -> Result<(), learning::Err
                     Some(profile) => {
                         profile.id == source.character_id
                             && profile.validate().is_ok()
-                            && source.digest == learning::hash_json(profile)
+                            && source.digest == operations::hash_json(profile)
                     }
                     None => {
                         source.character_id.is_empty()
-                            && source.digest == learning::hash_json(&source.descriptor)
+                            && source.digest == operations::hash_json(&source.descriptor)
                     }
                 }
         }
@@ -245,19 +256,15 @@ pub(crate) fn validate_record(record: &PluginRecord) -> Result<(), learning::Err
     if valid {
         Ok(())
     } else {
-        Err(learning::Error::Invalid("plugin_record"))
+        Err(Error::Invalid("plugin_record"))
     }
 }
 
-pub(crate) fn validate_inventory_in(conn: &Connection) -> Result<(), learning::Error> {
+pub(crate) fn validate_inventory_in(conn: &Connection) -> Result<(), Error> {
+    enforce_caps(conn)?;
     let registry = registry_in(conn)?;
-    let count: u64 = conn.query_row("SELECT COUNT(*) FROM learning_records WHERE kind IN ('plugin_source','plugin_artwork','character_design','design_default')", [], |row| row.get(0))?;
     let Some(registry) = registry else {
-        return if count == 0 {
-            Ok(())
-        } else {
-            Err(learning::Error::Invalid("plugin_registry_missing"))
-        };
+        return Err(Error::Invalid("plugin_registry_missing"));
     };
     validate_record(&PluginRecord::Registry(registry.clone()))?;
     let mut characters = BTreeSet::new();
@@ -265,33 +272,32 @@ pub(crate) fn validate_inventory_in(conn: &Connection) -> Result<(), learning::E
         if plugin.installed && plugin.kind == "characters" {
             let source_key = source_key(&plugin.id, "");
             let Some(PluginRecord::Source(source)) = record_in(conn, &source_key)? else {
-                return Err(learning::Error::Invalid("plugin_source_missing"));
+                return Err(Error::Invalid("plugin_source_missing"));
             };
             for mapping in &source.descriptor.character_mappings {
                 let profile_key = super::source_key(&plugin.id, &mapping.character_id);
                 let Some(PluginRecord::Source(profile)) = record_in(conn, &profile_key)? else {
-                    return Err(learning::Error::Invalid("plugin_source_profile_missing"));
+                    return Err(Error::Invalid("plugin_source_profile_missing"));
                 };
                 if profile.profile.is_none() || profile.descriptor != source.descriptor {
-                    return Err(learning::Error::Invalid("plugin_source_profile_mismatch"));
+                    return Err(Error::Invalid("plugin_source_profile_mismatch"));
                 }
             }
         }
         for member in plugin.characters.values().filter(|member| !member.deleted) {
             if !plugin.installed || !characters.insert(&member.character_id) {
-                return Err(learning::Error::Invalid("plugin_character_owner"));
+                return Err(Error::Invalid("plugin_character_owner"));
             }
-            let entry = learning::entry_in(conn, &profiles::entry_id(&member.character_id))?
-                .ok_or(learning::Error::Invalid("plugin_character_missing"))?;
+            let entry =
+                crate::notify::llm::characters::storage::profile_in(conn, &member.character_id)?
+                    .ok_or(Error::Invalid("plugin_character_missing"))?;
             let expected = if plugin.enabled && member.enabled {
-                learning::Status::UserConfirmed
+                crate::notify::llm::characters::Status::UserConfirmed
             } else {
-                learning::Status::Disabled
+                crate::notify::llm::characters::Status::Disabled
             };
-            if entry.value.kind != learning::Kind::CharacterProfile
-                || entry.value.status != expected
-            {
-                return Err(learning::Error::Invalid("plugin_character_status"));
+            if entry.status != expected {
+                return Err(Error::Invalid("plugin_character_status"));
             }
         }
     }
@@ -315,14 +321,17 @@ pub(crate) fn validate_inventory_in(conn: &Connection) -> Result<(), learning::E
                     .get(id)
                     .is_none_or(|plugin| !plugin.installed)
             }) {
-                return Err(learning::Error::Invalid("plugin_owner_missing"));
+                return Err(Error::Invalid("plugin_owner_missing"));
             }
             if let PluginRecord::Design(design) = &record {
                 if !design.deleted {
-                    if learning::entry_in(conn, &profiles::entry_id(&design.character_id))?
-                        .is_none()
+                    if crate::notify::llm::characters::storage::profile_in(
+                        conn,
+                        &design.character_id,
+                    )?
+                    .is_none()
                     {
-                        return Err(learning::Error::Invalid("design_character_missing"));
+                        return Err(Error::Invalid("design_character_missing"));
                     }
                     for binding in &design.reference_bindings {
                         if let DesignReferenceSource::Artwork {
@@ -333,7 +342,7 @@ pub(crate) fn validate_inventory_in(conn: &Connection) -> Result<(), learning::E
                             let Some(PluginRecord::Artwork(artwork)) =
                                 record_in(conn, &super::artwork_key(artwork_id))?
                             else {
-                                return Err(learning::Error::Invalid("design_artwork_missing"));
+                                return Err(Error::Invalid("design_artwork_missing"));
                             };
                             if *expected_revision > artwork.revision
                                 || !artwork
@@ -341,7 +350,7 @@ pub(crate) fn validate_inventory_in(conn: &Connection) -> Result<(), learning::E
                                     .iter()
                                     .any(|role| role.character_id == design.character_id)
                             {
-                                return Err(learning::Error::Invalid("design_artwork_identity"));
+                                return Err(Error::Invalid("design_artwork_identity"));
                             }
                         }
                     }
@@ -351,80 +360,28 @@ pub(crate) fn validate_inventory_in(conn: &Connection) -> Result<(), learning::E
                 if let Some(id) = &default.design_id {
                     let Some(PluginRecord::Design(design)) = record_in(conn, &design_key(id))?
                     else {
-                        return Err(learning::Error::Invalid("default_design_missing"));
+                        return Err(Error::Invalid("default_design_missing"));
                     };
                     if design.character_id != default.character_id
                         || design.deleted
                         || !design.enabled
-                        || learning::entry_in(conn, &profiles::entry_id(&default.character_id))?
-                            .is_none_or(|entry| entry.value.status == learning::Status::Retracted)
+                        || crate::notify::llm::characters::storage::profile_in(
+                            conn,
+                            &default.character_id,
+                        )?
+                        .is_none_or(|entry| {
+                            entry.status == crate::notify::llm::characters::Status::Retracted
+                        })
                     {
-                        return Err(learning::Error::Invalid("default_design_unavailable"));
+                        return Err(Error::Invalid("default_design_unavailable"));
                     }
                 }
             }
         }
     }
-    let oversized: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM learning_records WHERE kind='plugin_source' GROUP BY json_extract(body,'$.value.data.value.plugin_id') HAVING SUM(bytes)>524288)", [], |row| row.get(0))?;
+    let oversized: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM plugin_sources GROUP BY json_extract(body,'$.value.plugin_id') HAVING SUM(bytes)>524288)", [], |row| row.get(0))?;
     if oversized {
-        return Err(learning::Error::Capacity("plugin_source_bytes"));
-    }
-    Ok(())
-}
-
-pub(crate) fn transition_in(
-    conn: &Connection,
-    previous: &[PluginRecord],
-) -> Result<(), learning::Error> {
-    for old in previous {
-        if matches!(old, PluginRecord::Source(_)) {
-            continue;
-        }
-        let current = record_in(conn, &old.key())?
-            .ok_or(learning::Error::Invalid("plugin_record_removed"))?;
-        if current.revision() < old.revision()
-            || current.revision() == old.revision() && current != *old
-        {
-            return Err(learning::Error::Invalid("plugin_record_downgrade"));
-        }
-        match (old, &current) {
-            (PluginRecord::Registry(old), PluginRecord::Registry(current)) => {
-                for (id, plugin) in &old.plugins {
-                    let next = current
-                        .plugins
-                        .get(id)
-                        .ok_or(learning::Error::Invalid("plugin_tombstone_missing"))?;
-                    if next.revision < plugin.revision
-                        || next.generation < plugin.generation
-                        || next.revision == plugin.revision && next != plugin
-                        || next != plugin && next.generation == plugin.generation
-                    {
-                        return Err(learning::Error::Invalid("plugin_revision_downgrade"));
-                    }
-                }
-            }
-            (PluginRecord::Artwork(old), PluginRecord::Artwork(current))
-                if current.generation < old.generation
-                    || current != old && current.generation == old.generation
-                    || old.deleted && !current.deleted =>
-            {
-                return Err(learning::Error::Invalid("artwork_downgrade"))
-            }
-            (PluginRecord::Design(old), PluginRecord::Design(current))
-                if current.generation < old.generation
-                    || current != old && current.generation == old.generation
-                    || old.deleted && !current.deleted =>
-            {
-                return Err(learning::Error::Invalid("design_downgrade"))
-            }
-            (PluginRecord::Default(old), PluginRecord::Default(current))
-                if current.generation < old.generation
-                    || current != old && current.generation == old.generation =>
-            {
-                return Err(learning::Error::Invalid("design_default_downgrade"))
-            }
-            _ => {}
-        }
+        return Err(Error::Capacity("plugin_source_bytes"));
     }
     Ok(())
 }
@@ -433,58 +390,49 @@ pub(crate) fn source_in(
     conn: &Connection,
     plugin: &str,
     character: &str,
-) -> Result<Option<PluginSource>, learning::Error> {
+) -> Result<Option<PluginSource>, Error> {
     match record_in(conn, &source_key(plugin, character))? {
         Some(PluginRecord::Source(source)) => Ok(Some(source)),
         None => Ok(None),
-        _ => Err(learning::Error::Invalid("plugin_source")),
+        _ => Err(Error::Invalid("plugin_source")),
     }
 }
 
-pub(crate) fn artwork_in(
-    conn: &Connection,
-    id: &str,
-) -> Result<Option<AdoptedArtwork>, learning::Error> {
+pub(crate) fn artwork_in(conn: &Connection, id: &str) -> Result<Option<AdoptedArtwork>, Error> {
     match record_in(conn, &artwork_key(id))? {
         Some(PluginRecord::Artwork(value)) => Ok(Some(*value)),
         None => Ok(None),
-        _ => Err(learning::Error::Invalid("plugin_artwork")),
+        _ => Err(Error::Invalid("plugin_artwork")),
     }
 }
 
-pub(super) fn design_in(
-    conn: &Connection,
-    id: &str,
-) -> Result<Option<CharacterDesign>, learning::Error> {
+pub(super) fn design_in(conn: &Connection, id: &str) -> Result<Option<CharacterDesign>, Error> {
     match record_in(conn, &design_key(id))? {
         Some(PluginRecord::Design(value)) => Ok(Some(value)),
         None => Ok(None),
-        _ => Err(learning::Error::Invalid("character_design")),
+        _ => Err(Error::Invalid("character_design")),
     }
 }
 
-pub(super) fn default_in(
-    conn: &Connection,
-    id: &str,
-) -> Result<Option<DesignDefault>, learning::Error> {
+pub(super) fn default_in(conn: &Connection, id: &str) -> Result<Option<DesignDefault>, Error> {
     match record_in(conn, &default_key(id))? {
         Some(PluginRecord::Default(value)) => Ok(Some(value)),
         None => Ok(None),
-        _ => Err(learning::Error::Invalid("design_default")),
+        _ => Err(Error::Invalid("design_default")),
     }
 }
 
-pub(super) fn advance(value: u64) -> Result<u64, learning::Error> {
+pub(super) fn advance(value: u64) -> Result<u64, Error> {
     value
         .checked_add(1)
         .filter(|value| *value <= i64::MAX as u64)
-        .ok_or(learning::Error::Capacity("plugin_revision"))
+        .ok_or(Error::Capacity("plugin_revision"))
 }
 
-pub(super) fn check_revision(actual: u64, expected: u64) -> Result<(), learning::Error> {
+pub(super) fn check_revision(actual: u64, expected: u64) -> Result<(), Error> {
     if actual == expected {
         Ok(())
     } else {
-        Err(learning::Error::Conflict(actual))
+        Err(Error::Conflict(actual))
     }
 }

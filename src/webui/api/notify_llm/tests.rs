@@ -5,6 +5,5 @@ use crate::notify::test_support::TestStore;
 include!("tests/readback.rs");
 include!("tests/decide.rs");
 include!("tests/stickers.rs");
-include!("tests/personas.rs");
 include!("tests/providers.rs");
 include!("tests/memory.rs");

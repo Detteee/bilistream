@@ -1,0 +1,186 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {controllerDocument,deferred} from './helpers/controller-dom.mjs';
+globalThis.document ??= {addEventListener(){}};
+const {createLearnedBrowser,createKnowledgeHub}=await import('../src/js/notify-learned.js');
+const {learnedItem,learnedQuery,learnedMarkdown}=await import('../src/js/notify-learned-model.js');
+const binding={writer:'ny',namespace:'a'.repeat(64)};
+const shared_edit={version:1,writable:true,writer:'ny',binding};
+const ok=data=>({success:true,data:{...data,shared_edit},shared_edit});
+const fact={id:'fact1',revision:2,kind:'fact',content:{subject:'示例话题',statement:'仅在周末安排活动。',qualifiers:['依据本周公告'],retrieval_phrases:['活动何时举办']},audience:{kind:'global'},state:'pending',seen_at:null,evidence:[{source:{kind:'web',label:'公开公告'},observed_at:1,excerpt:'本周活动在周末安排。'}]};
+const page=(items=[fact])=>({available:true,operation_epoch:3,items,total:items.length,next_cursor:null,scopes:[{label:'相关公共话题',audience:{kind:'global'}}]});
+const receiptFor=(payload,id=payload.id||fact.id,revision=3)=>({epoch:payload.operation.epoch,
+  operation_id:payload.operation.id,result:{kind:'entries',entries:[{id,revision}]}});
+function harness({read,write,hub=false}={}){
+  const doc=controllerDocument();const descendants=node=>node.children.flatMap(child=>[child,...descendants(child)]);
+  for(const id of ['panel','scope','state','query','refresh','new','copy','summary','message','recover','end-wait','list','empty','prev','next','detail']){const node=doc.node(`notify-learned-${id}`);doc.body.append(node);}
+  const original=doc.getElementById;doc.getElementById=id=>original(id)||descendants(doc.body).find(node=>node.id===id)||null;
+  let view={shared_edit};const calls=[];const copies=[];
+  const controller=(hub?createKnowledgeHub:createLearnedBrowser)({doc,getView:()=>view,canWrite:()=>true,confirm:()=>true,copy:async text=>copies.push(text),
+    read:async(operation,payload,bound)=>{calls.push({read:operation,payload,bound});return read?read(operation,payload,bound):ok(operation==='learned_item'?{...page(),item:fact}:page());},
+    write:async(operation,payload,bound)=>{calls.push({write:operation,payload,bound});return write?write(operation,payload,bound):ok({receipt:receiptFor(payload)});}});
+  controller.wire();return {controller,doc,calls,copies,find:text=>descendants(doc.getElementById('notify-learned-detail')).find(node=>node.tagName==='BUTTON'&&node.textContent===text),move:()=>{view={shared_edit:{...shared_edit,writer:'jp',binding:{writer:'jp',namespace:'b'.repeat(64)}}};}};
+}
+
+test('typed items reject generic Entry/profile JSON and preserve fact qualifiers in Markdown',()=>{
+  assert.equal(learnedItem(fact),fact);assert.equal(learnedItem({id:'old',revision:1,value:{kind:'knowledge',text:'old'}}),null);
+  assert.equal(learnedItem({...fact,kind:'character_profile'}),null);
+  assert.match(learnedMarkdown([fact]),/仅在周末.*\n依据本周公告/);assert.match(learnedMarkdown([fact]),/> 本周活动/);
+  assert.deepEqual(learnedQuery({kind:'term',q:'  术语 ',state:'pending',audience:fact.audience},'next'),{kind:'term',q:'术语',state:'pending',audience:{kind:'global'},cursor:'next',limit:25});
+});
+
+test('catalogue uses bounded server query and renders content/source without JSON',async()=>{
+  const env=harness();await env.controller.refresh();env.controller.open('fact1');
+  assert.deepEqual(env.calls[0].payload,{kind:'fact',q:'',limit:25});
+  const text=env.doc.getElementById('notify-learned-detail').textContent;
+  assert.match(text,/仅在周末/);assert.match(text,/本周公告/);assert.match(text,/公开公告/);assert.equal(text.includes('retrieval_phrases'),false);
+});
+
+test('accept and seen actions send exact current revision separately without widening audience',async()=>{
+  const env=harness();await env.controller.refresh();env.controller.open('fact1');await env.controller.command('accept');
+  let call=env.calls.find(call=>call.write);assert.equal(call.write,'learned_command');assert.equal(call.payload.expected_revision,2);
+  assert.equal(call.payload.action,'accept');assert.equal(Object.hasOwn(call.payload,'audience'),false);assert.deepEqual(call.bound,binding);
+  env.controller.open('fact1');await env.controller.command('mark_seen');call=env.calls.filter(call=>call.write).at(-1);assert.equal(call.payload.action,'mark_seen');
+});
+
+test('manual create requires a chosen authoritative scope and never invents source evidence',async()=>{
+  const env=harness();await env.controller.refresh();env.controller.create();
+  env.controller.state.draft.content={subject:'手写',statement:'人工保存的内容',qualifiers:[],retrieval_phrases:[]};await env.controller.save();assert.equal(env.calls.some(call=>call.write),false);
+  env.controller.state.draft.audience={kind:'global'};await env.controller.save();const call=env.calls.find(call=>call.write);assert.equal(call.write,'learned_create');assert.deepEqual(call.payload.audience,{kind:'global'});assert.equal('evidence' in call.payload,false);
+});
+
+test('editing retains exact ID and revision, while accepted response alone confirms mutation',async()=>{
+  const env=harness();await env.controller.refresh();env.controller.open('fact1');await env.find('编辑').dispatch('click');
+  const draft=env.controller.state.draft;draft.content.statement='人工修正';draft.dirty=true;await env.controller.save();
+  const call=env.calls.find(call=>call.write);assert.equal(call.payload.action,'edit');assert.equal(call.payload.id,'fact1');assert.equal(call.payload.expected_revision,2);assert.equal(call.payload.content.statement,'人工修正');assert.equal('evidence' in call.payload,false);
+});
+
+test('late catalogue and failed refresh cannot replace a newer accepted page',async()=>{
+  const held=deferred();let mode='normal';const env=harness({read:async()=>mode==='slow'?held.promise:mode==='fail'?Promise.reject(new Error('offline')):ok(page())});
+  await env.controller.refresh();mode='slow';const slow=env.controller.refresh();mode='normal';env.controller.state.filters.q='new';await env.controller.refresh();held.resolve(ok(page([])));await slow;assert.equal(env.controller.state.items.length,1);
+  mode='fail';await env.controller.refresh();assert.equal(env.controller.state.items.length,1);assert.equal(env.controller.state.stale,true);
+});
+
+test('equal-number writer change keeps draft and refuses mutation',async()=>{
+  const env=harness();await env.controller.refresh();env.controller.open('fact1');await env.find('编辑').dispatch('click');env.controller.state.draft.content.statement='原草稿';env.controller.state.draft.dirty=true;
+  env.move();env.controller.availabilityChanged();await env.controller.save();assert.equal(env.calls.some(call=>call.write),false);assert.equal(env.controller.state.draft.content.statement,'原草稿');assert.equal(env.controller.state.draft.binding.writer,'ny');
+});
+
+test('unknown write blocks replay and reads original receipt only',async()=>{
+  let receipt;const env=harness({write:async(_,payload)=>{receipt=receiptFor(payload);throw Object.assign(new Error('lost'),{status:503});},read:async(operation)=>ok(operation==='learned_operation'?{receipt}:page())});
+  await env.controller.refresh();env.controller.open('fact1');await env.controller.command('accept');const pending=env.controller.state.pending;assert.ok(pending);
+  await env.controller.command('accept');assert.equal(env.calls.filter(call=>call.write).length,1);
+  await env.controller.recover();const call=env.calls.find(call=>call.read==='learned_operation');assert.deepEqual(call.payload,pending.operation);assert.deepEqual(call.bound,binding);assert.equal(env.controller.state.pending,null);
+});
+
+test('missing or expired receipt remains unknown and never retries',async()=>{
+  const env=harness({write:async()=>{throw new Error('lost');},read:async(operation)=>operation==='learned_operation'?Promise.reject(Object.assign(new Error('expired'),{status:404})):ok(page())});
+  await env.controller.refresh();env.controller.open('fact1');await env.controller.command('accept');await env.controller.recover();assert.ok(env.controller.state.pending);assert.equal(env.controller.state.pending.checked,true);assert.equal(env.calls.filter(call=>call.write).length,1);
+});
+
+test('availability false is distinct from empty and cannot enable creation',async()=>{
+  const env=harness({read:async()=>ok({available:false})});await env.controller.refresh();assert.equal(env.controller.state.available,false);assert.match(env.doc.getElementById('notify-learned-empty').textContent,/不可读取/);env.controller.create();assert.equal(env.controller.state.draft,null);
+});
+
+test('exact-ID read opens content outside the current page and uses its own revision for edits',async()=>{
+  const env=harness();await env.controller.refresh();const remote={...fact,id:'fact_outside_page',revision:7,content:{...fact.content,subject:'另一页的事实'}};
+  assert.equal(env.controller.showReference(ok({...page(),item:remote})),true);assert.match(env.doc.getElementById('notify-learned-detail').textContent,/另一页的事实/);
+  await env.find('编辑').dispatch('click');env.controller.state.draft.content.statement='明确修改';await env.controller.save();const call=env.calls.find(call=>call.write);assert.equal(call.payload.id,'fact_outside_page');assert.equal(call.payload.expected_revision,7);
+});
+
+test('opening a referenced item cannot replace a draft while its write outcome is unknown',async()=>{
+  const env=harness({write:async()=>{throw new Error('lost');}});await env.controller.refresh();env.controller.open('fact1');await env.find('编辑').dispatch('click');env.controller.state.draft.content.statement='待核对原草稿';env.controller.state.draft.dirty=true;await env.controller.save();
+  assert.ok(env.controller.state.pending);assert.equal(env.controller.showReference(ok({...page(),item:{...fact,id:'other'}})),false);assert.equal(env.controller.state.draft.content.statement,'待核对原草稿');
+});
+
+test('an in-flight write locks draft replacement until a receipt proves the outcome',async()=>{
+  const held=deferred();let payload;const env=harness({write:async(_,body)=>{payload=body;return held.promise;}});await env.controller.refresh();env.controller.open('fact1');await env.find('编辑').dispatch('click');env.controller.state.draft.content.statement='正在保存的草稿';env.controller.state.draft.dirty=true;
+  const saving=env.controller.save();const original=env.controller.state.draft;env.controller.close();env.controller.open('different');assert.equal(env.controller.setKind('term'),false);assert.equal(env.controller.showReference(ok({...page(),item:{...fact,id:'other'}})),false);assert.equal(env.controller.state.draft,original);
+  held.resolve(ok({receipt:receiptFor(payload)}));await saving;assert.equal(env.controller.state.draft,null);
+});
+
+test('replacement acceptance and lost-response recovery adopt the actual target revision without replay',async()=>{
+  for(const lost of [false,true]){
+    const original={...fact,id:'li_original',state:'enabled'};
+    const proposal={...fact,id:'li_correction',revision:1,replaces:{id:original.id,revision:original.revision},
+      content:{...fact.content,statement:'活动改为周日下午。'}};
+    const accepted={...proposal,id:original.id,revision:3,state:'enabled',replaces:null,
+      prior:[{revision:2,updated_at:10,content:{kind:'fact',content:original.content},evidence:original.evidence}]};
+    let committed=false;let receipt;
+    const env=harness({
+      read:async(operation,payload)=>{
+        if(operation==='learned_operation')return ok({receipt,item:accepted});
+        if(operation==='learned_item'){
+          const item=(committed?[accepted]:[original,proposal]).find(item=>item.id===payload.id);
+          if(!item)throw Object.assign(new Error('missing old proposal'),{status:404});
+          return ok({...page(),item});
+        }
+        return ok(page(committed?[accepted]:[proposal]));
+      },
+      write:async(_,payload)=>{
+        receipt=receiptFor(payload,accepted.id,accepted.revision);committed=true;
+        if(lost)throw new Error('lost response');
+        return ok({receipt,item:accepted});
+      },
+    });
+    await env.controller.refresh();await env.controller.open(proposal.id);
+    const before=env.doc.getElementById('notify-learned-detail').textContent;
+    assert.match(before,/原内容 · 修订 2/);assert.match(before,/仅在周末/);assert.match(before,/活动改为周日下午/);
+    await env.controller.command('accept');
+    if(lost){assert.ok(env.controller.state.pending);await env.controller.recover();}
+    assert.equal(env.calls.filter(call=>call.write).length,1);
+    assert.equal(env.controller.state.selected,accepted.id);
+    assert.equal(env.controller.state.reference.revision,3);
+    assert.equal(env.controller.state.stale,false);
+    assert.equal(env.doc.getElementById('notify-learned-new').disabled,false);
+    assert.equal(env.calls.some(call=>call.read==='learned_item'&&call.payload.id===proposal.id),false);
+    assert.match(env.doc.getElementById('notify-learned-detail').textContent,/历史修订（1）.*仅在周末/s);
+  }
+});
+
+test('replacement comparison refuses stale targets and ignores late reads after selecting another item',async()=>{
+  const proposal={...fact,id:'li_correction',replaces:{id:'li_original',revision:2}};
+  const held=deferred();let delayed=false;
+  const env=harness({read:async(operation)=>operation==='learned_item'
+    ? delayed?held.promise:ok({...page(),item:{...fact,id:'li_original',revision:3}})
+    :ok(page([proposal,fact]))});
+  await env.controller.refresh();await env.controller.open(proposal.id);
+  assert.match(env.doc.getElementById('notify-learned-detail').textContent,/原修订已变化/);
+  assert.equal(env.find('确认并使用').disabled,true);
+  await env.controller.command('accept');assert.equal(env.calls.some(call=>call.write),false);
+  delayed=true;const opening=env.controller.open(proposal.id);
+  await env.controller.open(fact.id);await env.find('编辑').dispatch('click');
+  const draft=env.controller.state.draft;draft.content.statement='保留正在编辑的内容';draft.dirty=true;
+  held.resolve(ok({...page(),item:{...fact,id:'li_original',revision:2}}));await opening;
+  assert.equal(env.controller.state.selected,fact.id);assert.equal(env.controller.state.draft,draft);
+  assert.equal(draft.content.statement,'保留正在编辑的内容');assert.equal(env.controller.state.replacement,null);
+});
+
+test('confirmed save preserves a failed readback message instead of displaying a generic success',async()=>{
+  let committed=false;
+  const env=harness({read:async()=>{if(committed)throw new Error('Readback is unavailable');return ok(page());},
+    write:async(_,payload)=>{committed=true;return ok({receipt:receiptFor(payload)});}});
+  await env.controller.refresh();await env.controller.open(fact.id);await env.controller.command('accept');
+  assert.equal(env.controller.state.pending,null);assert.equal(env.controller.state.stale,true);
+  assert.equal(env.doc.getElementById('notify-learned-message').textContent,'Readback is unavailable');
+});
+
+test('detail entry and dismissal keep keyboard navigation near the selected content',async()=>{
+  const env=harness();await env.controller.refresh();
+  env.doc.getElementById(`notify-learned-item-${fact.id}`).focus();await env.controller.open(fact.id);
+  assert.equal(env.doc.activeElement.id,'notify-learned-detail-heading');
+  await env.find('编辑').dispatch('click');assert.equal(env.doc.activeElement.id,'notify-learned-field-subject');
+  env.controller.close();assert.equal(env.doc.activeElement.id,`notify-learned-item-${fact.id}`);
+  env.controller.create();assert.equal(env.doc.activeElement.id,'notify-learned-field-subject');
+  env.controller.close();assert.equal(env.doc.activeElement.id,'notify-learned-new');
+});
+
+test('pending shortcut reconciles the visible filter with the requested catalogue',async()=>{
+  const env=harness({hub:true});await env.controller.refresh();
+  const select=env.doc.getElementById('notify-learned-state');select.value='enabled';
+  await select.dispatch('change');assert.equal(env.controller.state.filters.state,'enabled');
+  env.doc.dispatch('bilistream:open-learned',{detail:{state:'pending'}});
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(select.value,'pending');
+  assert.equal(env.calls.filter(call=>call.read==='learned_catalogue').at(-1).payload.state,'pending');
+});

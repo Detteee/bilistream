@@ -1,7 +1,7 @@
-pub(crate) mod commands;
-pub(crate) mod warning;
 #[cfg(test)]
 pub(crate) mod command_tests;
+pub(crate) mod commands;
+pub(crate) mod warning;
 
 use self::warning::{warning_tracker, BroadcastSource, WarningReleaseReason};
 use super::twitch::get_twitch_status;
@@ -1649,7 +1649,7 @@ mod tests {
         use crate::plugins::warning_exempt::{ExemptChannel, ReasonId};
 
         let tracker = Arc::new(WarningTracker::default());
-        let source = BroadcastSource::new("YT", "星海频道", "UC1", Some("live-1"));
+        let source = BroadcastSource::new("YT", "示例甲频道", "UC1", Some("live-1"));
         let _owner = tracker.own_source(7, source.clone());
         let mut event = tracker.capture_event();
         event.set_reason_ids([ReasonId::IdleRecording].into_iter().collect());
@@ -1657,7 +1657,7 @@ mod tests {
         let warning = tracker.snapshot();
 
         let mut cfg = crate::test_support::config("local", 0);
-        cfg.warning_hold_exempt = vec![ExemptChannel::new("YT", "UC1", "星海频道").unwrap()];
+        cfg.warning_hold_exempt = vec![ExemptChannel::new("YT", "UC1", "示例甲频道").unwrap()];
         cfg.warning_hold_exempt_reasons = vec!["idle_recording".into()];
         assert_eq!(
             exempt_hold_release(&cfg, &warning, &source),
@@ -1678,7 +1678,7 @@ mod tests {
         let mut event = tracker.capture_event();
         tracker.mark_event(&mut event, None).unwrap();
         let unknown = tracker.snapshot();
-        cfg.warning_hold_exempt = vec![ExemptChannel::new("YT", "UC1", "星海频道").unwrap()];
+        cfg.warning_hold_exempt = vec![ExemptChannel::new("YT", "UC1", "示例甲频道").unwrap()];
         cfg.warning_hold_exempt_reasons = vec!["idle_recording".into()];
         assert_eq!(exempt_hold_release(&cfg, &unknown, &source), None);
         cfg.warning_hold_exempt_reasons = vec!["unrecognized".into()];

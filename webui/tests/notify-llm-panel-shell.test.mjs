@@ -130,7 +130,6 @@ function notifyData(llm = {}, view = {}) {
 test('每个开关画进它那一页的容器', () => {
   const homes = Object.fromEntries(LLM_SWITCHES.map(item => [item.key, item.home]));
   assert.deepEqual(homes, {
-    episodic: 'memory',
     members: 'memory',
     auto: 'gate',
     direct: 'overview',
@@ -143,7 +142,6 @@ test('每个开关画进它那一页的容器', () => {
   assert.deepEqual(ids(els.switches).filter(id => id.startsWith('notify-llm-switch-') && !id.includes('help')), ['notify-llm-switch-direct']);
   assert.ok(ids(els.switchesGate).includes('notify-llm-switch-auto'));
   assert.ok(ids(els.switchesPersona).includes('notify-llm-switch-stickers'));
-  assert.ok(ids(els.switchesMemory).includes('notify-llm-switch-episodic'));
   assert.ok(ids(els.switchesMemory).includes('notify-llm-switch-members'));
   assert.ok(ids(els.switchesKnowledge).includes('notify-llm-switch-knowledge'));
 });
@@ -155,7 +153,7 @@ test('缺少某页容器时开关落回总表，一个都不丢', () => {
   els.switchesMemory = null;
   renderLlmInto(doc, els, llmView(notifyData()), { busy: false });
   const inMain = ids(els.switches);
-  for (const key of ['direct', 'auto', 'episodic', 'members']) assert.ok(inMain.includes(`notify-llm-switch-${key}`), key);
+  for (const key of ['direct', 'auto', 'members']) assert.ok(inMain.includes(`notify-llm-switch-${key}`), key);
 });
 
 test('就绪清单：缺密钥是警告，关着是灰的，配好是对勾', () => {
@@ -170,6 +168,7 @@ test('就绪清单：缺密钥是警告，关着是灰的，配好是对勾', ()
     ready: true,
     switches: { auto: true },
     providers: [{ id: 'p1', set: true, base_url: 'https://example.com/v1', models: [{ id: 'm' }] }],
+    replyRoutes: [{ provider_id: 'p1', model_id: 'm' }],
     decide: { enabled: true, key_set: true },
     search: { enabled: true, providers: [{ enabled: true, kind: 'bing', key_set: false }] },
   });

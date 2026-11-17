@@ -76,7 +76,7 @@ impl<S: Send + Sync> FromRequestParts<S> for ResourceReadPermit {
 
 #[cfg(test)]
 #[derive(Clone)]
-pub(super) struct ReadSlots(pub Arc<Semaphore>);
+pub(crate) struct ReadSlots(pub Arc<Semaphore>);
 
 pub(crate) struct ResourceBusy;
 

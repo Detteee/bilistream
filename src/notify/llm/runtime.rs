@@ -1,6 +1,6 @@
 use std::{sync::Arc, time::Duration};
 
-use super::{learning, live};
+use super::live;
 use crate::{config::Config, notify::runtime_facts, storage::Store};
 
 pub(crate) struct Runtime {
@@ -37,29 +37,10 @@ impl Runtime {
         runtime_facts::Selection::from_config(&self.config, &nodes)
     }
 
-    pub(crate) fn relevant(&self, query: &str) -> bool {
-        let query = query.to_lowercase();
-        [
-            "节点", "故障", "失联", "转播", "推流", "接任", "心跳", "断流",
-        ]
-        .iter()
-        .any(|term| query.contains(term))
-            || std::iter::once(self.config.cluster.node_id.as_str())
-                .chain(
-                    self.config
-                        .cluster
-                        .peers
-                        .iter()
-                        .map(|peer| peer.node_id.as_str()),
-                )
-                .filter(|node| node.len() >= 2)
-                .any(|node| mentions_node(&query, node))
-    }
-
     pub(crate) async fn read(
         &self,
         query: &str,
-    ) -> Result<(String, live::Guard, Vec<learning::Evidence>), &'static str> {
+    ) -> Result<(String, live::Guard), &'static str> {
         let selection = self.selection(query)?;
         let facts = runtime_facts::snapshot(&self.config, &selection)?;
         let adopted = facts.adopt();
@@ -74,26 +55,6 @@ impl Runtime {
                 .is_some_and(|config| adopted.is_current(&config, &captured))
         });
         let now = crate::storage::now();
-        let mut evidence = Vec::new();
-        for node in &facts.nodes {
-            let excerpt = format!("读取于{now}；节点{}状态{}，原因{}，新鲜{}；转播节点{}，助手节点{}，实际推流{}。当前快照不证明历史连续性或硬件根因。",
-                node.node,node.state,node.reason,node.fresh,facts.active.as_deref().unwrap_or("未知"),facts.holder.as_deref().unwrap_or("未知"),facts.restream.join("、"));
-            evidence.push(learning::Evidence {
-                id: format!(
-                    "runtime_{}",
-                    learning::hash_json(&(node.node.as_str(), now))
-                ),
-                source: learning::Source::Runtime {
-                    reference: format!("snapshot_{now}"),
-                    subject: node.node.clone(),
-                },
-                audience: learning::Audience::Global,
-                public_topic: true,
-                observed_at: now,
-                occurred_at: node.observed_at,
-                excerpt: crate::notify::format::clip(&excerpt, 400),
-            });
-        }
         let mut projection = serde_json::json!({"current":serde_json::from_str::<serde_json::Value>(&facts.json()).unwrap_or_default(),
             "meaning":"active=选定推流节点，holder=助手节点，restream=实际推流节点；发送记录才证明通知发送者；聊天夸张不能作为硬件根因。",
             "history":null,"partial":false});
@@ -114,49 +75,6 @@ impl Runtime {
             .await
             {
                 Ok(history) => {
-                    for row in &history.rows {
-                        let subject =
-                            row.fact
-                                .subject
-                                .as_ref()
-                                .or_else(|| {
-                                    match &row.fact.payload {
-                                crate::history::runtime::RuntimePayload::NotificationDelivery {
-                                    sender,
-                                    ..
-                                } => Some(sender),
-                                crate::history::runtime::RuntimePayload::OwnerChanged {
-                                    from,
-                                    to,
-                                    ..
-                                } => to.as_ref().or(from.as_ref()),
-                                _ => None,
-                            }
-                                });
-                        let Some(subject) = subject else { continue };
-                        let body = serde_json::to_string(&row.fact.payload).unwrap_or_default();
-                        evidence.push(learning::Evidence {
-                            id: format!(
-                                "runtime_{}",
-                                learning::hash_json(&(&row.source, &row.fact.eid))
-                            ),
-                            source: learning::Source::Runtime {
-                                reference: learning::hash_json(&(&row.source, &row.fact.eid)),
-                                subject: subject.clone(),
-                            },
-                            audience: learning::Audience::Global,
-                            public_topic: true,
-                            observed_at: now,
-                            occurred_at: u64::try_from(row.fact.at).ok(),
-                            excerpt: crate::notify::format::clip(
-                                &format!(
-                                    "历史来源{}；时间{}；{}；历史不代表当前。",
-                                    row.source, row.fact.at, body
-                                ),
-                                400,
-                            ),
-                        });
-                    }
                     projection["history"] =
                         serde_json::from_str(&history.json()).unwrap_or_default();
                 }
@@ -169,8 +87,7 @@ impl Runtime {
         if !current() {
             return Err("运行来源在读取期间已改变");
         }
-        evidence.truncate(8);
-        Ok((bounded(projection), current, evidence))
+        Ok((bounded(projection), current))
     }
 }
 

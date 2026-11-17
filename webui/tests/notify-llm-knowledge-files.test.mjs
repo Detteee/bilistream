@@ -5,46 +5,19 @@ import { knowledgeSourceRules, knowledgeSourceRows, sourceUsage, knowledgeDraft,
   knowledgeDownloadPath } from '../src/js/notify-llm-knowledge-view.js';
 import { llmView, llmPatch, llmPatchMatches } from '../src/js/notify-llm-view.js';
 
-test('old pack/doc preferences become independent per-source reply and caption rules',()=>{
-  const view={packs:[{id:'p1',title:'包一'},{id:'p2',title:'包二'}],knowledge:[{id:'uploaded',source_pack:'',kind:'document'},{id:'imported',source_pack:'p2',kind:'document'}],
-    knowledgeSources:null,knowledgePreferPacks:['p1','missing-pack'],knowledgePreferDocs:['uploaded'],captionPreferPacks:['p2'],captionPreferDocs:['missing-doc']};
-  const rules=knowledgeSourceRules(view);
-  assert.deepEqual(rules['pack:p1'],{reply:'always',caption:false});
-  assert.deepEqual(rules['pack:p2'],{reply:'off',caption:true});
-  assert.deepEqual(rules.uploaded,{reply:'always',caption:false});
-  assert.deepEqual(sourceUsage(rules,'imported','p2'),{reply:'off',caption:true});
-  assert.equal(rules['pack:missing-pack'].reply,'always');assert.equal(rules['missing-doc'].caption,true);
-});
-
-test('current stored preferences remain readable and save through the source editor', () => {
-  const config = { knowledge_prefer_packs: [' p1 ', 'p1'], caption_prefer_packs: ['p2'],
-    knowledge_prefer_docs: ['uploaded'], caption_prefer_docs: ['missing-doc'], knowledge_sources: null };
-  const view = llmView({ revision: 7, config: { llm: config }, llm: {
-    packs: { packs: [{ id: 'p1' }, { id: 'p2' }] }, knowledge: [
-      { id: 'uploaded', filename: '说明.md' }, { id: 'imported', source_pack: 'p2' },
-    ],
-  } });
-  assert.deepEqual(view.knowledgePreferPacks, ['p1']);
-  const rules = knowledgeSourceRules(view);
-  const patch = llmPatch({ knowledgeSources: rules });
-  const saved = { ...patch, knowledge_prefer_packs: [], caption_prefer_packs: [],
-    knowledge_prefer_docs: [], caption_prefer_docs: [] };
-  assert.equal(llmPatchMatches(patch, saved), true);
-  for (const field of Object.keys(config).filter(key => key.endsWith('_packs') || key.endsWith('_docs'))) {
-    assert.equal(Object.hasOwn(patch, field), false);
-    assert.deepEqual(saved[field], []);
-  }
-  assert.deepEqual(sourceUsage(rules, 'imported', 'p2'), { reply: 'off', caption: true });
-  const reloaded = llmView({ revision: 8, config: { llm: saved } });
-  assert.deepEqual(knowledgeSourceRules(reloaded), rules);
-  assert.deepEqual(knowledgeSourceRules({ ...view, knowledgeSources: {} }), {});
-  const changed = { ...rules, uploaded: { reply: 'off', caption: true } };
-  assert.equal(llmPatchMatches(llmPatch({ knowledgeSources: changed }), saved), false);
+test('explicit current source modes round trip without old preference synthesis',()=>{
+  const rules={'pack:p1':{reply:'priority_excerpt',caption:true},doc:{reply:'off',caption:false}};
+  const view=llmView({revision:7,config:{llm:{knowledge_sources:rules}}});
+  assert.deepEqual(knowledgeSourceRules(view),rules);
+  const patch=llmPatch({knowledgeSources:rules});assert.equal(llmPatchMatches(patch,{...patch}),true);
+  assert.deepEqual(knowledgeSourceRules({knowledgeSources:null,knowledgePreferPacks:['old']}),{});
+  assert.deepEqual(sourceUsage(rules,'imported','p1'),{reply:'priority_excerpt',caption:true});
+  assert.deepEqual(knowledgeSourceRules({...view,knowledgeSources:{}}),{});
 });
 
 test('source rows distinguish a pack rule, inherited file and explicit file override',()=>{
   const view={packs:[{id:'p1',title:'常用说明'}],knowledge:[{id:'d1',title:'FAQ',filename:'faq.md',source_pack:'p1',kind:'document',scope_summary:'全部助手群'},{id:'d2',filename:'梗词.md',source_pack:'',kind:'glossary'}]};
-  let rules={'pack:p1':{reply:'always',caption:true},d2:{reply:'search',caption:false}};
+  let rules={'pack:p1':{reply:'priority_excerpt',caption:true},d2:{reply:'on_demand',caption:false}};
   const rows=knowledgeSourceRows(view,rules);
   assert.equal(rows.find(row=>row.key==='d1').inherited,true);
   assert.equal(rows.find(row=>row.key==='d1').usage.caption,true);
@@ -56,12 +29,12 @@ test('source rows distinguish a pack rule, inherited file and explicit file over
 
 test('missing sources remain visible until explicitly removed and recover when their content returns',()=>{
   const view={packs:[],knowledge:[]};
-  const rules={removed:{reply:'off',caption:false},'pack:waiting':{reply:'always',caption:true}};
+  const rules={removed:{reply:'off',caption:false},'pack:waiting':{reply:'priority_excerpt',caption:true}};
   const rows=knowledgeSourceRows(view,rules);
   assert.deepEqual(rows.map(row=>row.key),['removed','pack:waiting']);
   assert.ok(rows.every(row=>row.missing));
   assert.deepEqual(rows[0].usage,{reply:'off',caption:false});
-  assert.deepEqual(rows[1].usage,{reply:'always',caption:true});
+  assert.deepEqual(rows[1].usage,{reply:'priority_excerpt',caption:true});
   view.packs=[{id:'waiting',title:'同步完成的知识包'}];
   view.knowledge=[{id:'removed',title:'同步完成的文档',kind:'document'}];
   const recovered=knowledgeSourceRows(view,rules);

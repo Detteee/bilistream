@@ -47,9 +47,9 @@ const FORWARD_REFUSALS = {
 };
 export const WATCH_MODES = ['watch', 'watch-empty', 'watch-missing', 'watch-other-node'];
 export const WATCH_CHANNELS = [
-  { name: '星海频道', platforms: ['youtube', 'twitch', 'niconico'] },
+  { name: '示例甲频道', platforms: ['youtube', 'twitch', 'niconico'] },
   { name: '周末深夜一起听音乐和聊游戏的很长很长的频道名称', platforms: ['youtube', 'twitch'] },
-  { name: '晚风 & Friends', platforms: ['youtube'] },
+  { name: '示例 & Friends', platforms: ['youtube'] },
   ...Array.from({ length: 21 }, (_, i) => ({ name: `频道 ${String(i + 4).padStart(2, '0')}`, platforms: i % 2 ? ['youtube'] : ['youtube', 'twitch'] })),
 ];
 export const NOTIFY_MODES = ['ok', 'low', 'pending-after-alert', 'unknown', 'bot-takeover', 'bot-pending', 'bot-not-owner', 'bot-no-writer', 'bot-publication-pending', ...NY_MODES, ...PUSH_MODES, ...CRED_MODES, ...WATCH_MODES];
@@ -103,12 +103,9 @@ export function createNotifyState(now = () => Math.floor(Date.now() / 1000)) {
     emoji: { id: 'openmoji', label: 'OpenMoji（标题符号）', size: 1_475_052, installed: true, active: true, installed_bytes: 1_475_052 },
   });
   // Populated panel and memory actions for compiled browser checks.
-  let memoryFacts = [
-    { id: '1111111111111111', local_id: 1, group: '示例群 001', text: '周五约好一起看联动，提前十分钟在群里提醒。', at: now() - 600, importance: 4, expires_at: now() + 86400 * 7 },
-    { id: '2222222222222222', local_id: 2, group: '示例群 002', text: '周末的观战活动结束后，大家会留下来聊一会儿。', at: now() - 3600, importance: 3, expires_at: 0 },
-  ];
+  let memoryRevision=1, memoryGeneration=1;
   let memberNotes = [
-    { key: 'ab'.repeat(32), local_id: 1, group: '示例群 001', label: '阿茶', facts: '喜欢喝茶，经常参加群里的联动观战。', at: now() - 900 },
+    {key:'ab'.repeat(8),local_id:1,group:'示例群 001',label:'测试成员甲',notes:[{id:'member_note_demo',revision:1,text:'人工确认的偏好：喜欢喝茶。',enabled:true,principal:'webui_operator',at:now()-900}],origin:{kind:'qq_group',local_id:1,binding:'a'.repeat(64)},domain:{kind:'qq_group',local_id:1,binding:'a'.repeat(64)},selection:{domain:{kind:'qq_group',local_id:1,binding:'a'.repeat(64)},origin:{kind:'qq_group',local_id:1,binding:'a'.repeat(64)}},memory_revision:1,memory_generation:1,at:now()-900},
   ];
   let administratorBinding='a'.repeat(64);
   let administratorUnknown=false;
@@ -123,8 +120,8 @@ export function createNotifyState(now = () => Math.floor(Date.now() / 1000)) {
     {id:`ag_${'3'.repeat(64)}`,label:'旧范围管理员',resolved:false,scope:null},
   ];
   let memeEntries = [
-    { id: 'm1', term: 'OTBN', meaning: '群里用来接这个梗的缩写', how_to_reply: '顺着当前话题接一句', scope: { all_assistant_groups: true }, scope_summary: '全部助手群', enabled: true, updated_at: now() - 3600, hit_count: 7, last_hit_at: now() - 300 },
-    { id: 'm2', term: '破防', meaning: '心态崩了', how_to_reply: '看对方语气，安慰一句', scope: { local_ids: [1] }, scope_summary: '1 个群', enabled: true, updated_at: now() - 7200, hit_count: 2, last_hit_at: now() - 600 },
+    { id: 'm1', term: 'OTBN', meaning: '群里用来接这个梗的缩写', how_to_reply: '顺着当前话题接一句', scope: { all_assistant_groups: true }, scope_summary: '全部助手群', enabled: true, updated_at: now() - 3600 },
+    { id: 'm2', term: '破防', meaning: '心态崩了', how_to_reply: '看对方语气，安慰一句', scope: { local_ids: [1] }, scope_summary: '1 个群', enabled: true, updated_at: now() - 7200 },
   ];
   let knowledgeDocuments = [
     { id: 'k-guide', title: '群聊使用说明', filename: '群聊说明.md', kind: 'document', body: '# 群聊使用说明\n\n观战活动的通知在群公告里。', scope: { all_assistant_groups: true }, revision: 1, created_at: now() - 7200 },
@@ -137,19 +134,17 @@ export function createNotifyState(now = () => Math.floor(Date.now() / 1000)) {
     const cfg = llmConfig();
     const sources = cfg.knowledge_sources;
     const pack = document.source_pack || '';
-    const selected = (cfg.knowledge_prefer_docs || []).includes(document.id) || Boolean(pack && (cfg.knowledge_prefer_packs || []).includes(pack));
-    const preferred = (cfg.knowledge_prefer_docs || []).length || (cfg.knowledge_prefer_packs || []).length;
-    const usage = sources ? sources[document.id] || sources[`pack:${pack}`] || { reply: 'search', caption: false }
-      : { reply: document.kind === 'glossary' ? cfg.tools?.meme_glossary_enabled === false ? 'off' : 'search' : preferred ? selected ? 'always' : 'off' : 'search', caption: (cfg.caption_prefer_docs || []).includes(document.id) || Boolean(pack && (cfg.caption_prefer_packs || []).includes(pack)) };
+    const usage = sources ? sources[document.id] || sources[`pack:${pack}`] || { reply: 'on_demand', caption: false }
+      : { reply: document.kind === 'glossary' && cfg.tools?.meme_glossary_enabled === false ? 'off' : 'on_demand', caption: false };
     return { ...meta, bytes: Buffer.byteLength(body), chunk_count: Math.ceil([...body].length / 800), scope_summary: document.scope?.local_ids ? `${document.scope.local_ids.length} 个群` : '全部助手群', usage };
   };
   const personas = {
     revision: 3,
     default_id: 'persona-1',
-    builtin: { name: '内置卡：大肥鱼', content: '你是直播间群里的助手，说话短、接得住梗，不端着。' },
+    available: true,
     cards: [
-      { id: 'persona-1', name: '群友', content: '像群友一样接话，别像客服。', updated_at: now() - 3600 },
-      { id: 'persona-2', name: '深夜电台', content: '语速慢一点，适合深夜。', updated_at: now() - 7200 },
+      { id: 'persona-1', name: '示例人格 001', content: '像群友一样接话，简短、自然。', aliases: ['小助手'], depiction: null, updated_at: now() - 3600 },
+      { id: 'persona-2', name: '示例人格 002', content: '语速慢一点，适合深夜。', aliases: ['电台'], depiction: null, updated_at: now() - 7200 },
     ],
   };
   const llmPersonas = () => JSON.parse(JSON.stringify(personas));
@@ -160,7 +155,6 @@ export function createNotifyState(now = () => Math.floor(Date.now() / 1000)) {
   };
   const llmConfig = () => ({
     enabled: true,
-    episodic: true,
     knowledge: true,
     members: true,
     auto: true,
@@ -169,11 +163,7 @@ export function createNotifyState(now = () => Math.floor(Date.now() / 1000)) {
     post_bot_judge_secs: 120,
     direct: true,
     stickers: true,
-    model: '',
-    model_provider: '',
-    reply_routes: null,
-    planner_routes: [],
-    image_generation: { enabled: false, provider_id: '', model_id: '', per_group_hourly: 3 },
+    reply_routes: [{ provider_id: 'p1', model_id: 'deepseek-flash' }],
     vision_provider: '',
     vision_model: '',
     collect_images: false,
@@ -198,17 +188,14 @@ export function createNotifyState(now = () => Math.floor(Date.now() / 1000)) {
   let decideSettings = { enabled: true, endpoint: 'https://api.example.com/v1', model: 'jev-latest', confidence_permille: 700, per_hour: 60, hourly_limit_enabled: true, style: 'chat', key_set: true };
   const llmReadback = () => ({
     providers: llmProviders,
-    route_groups: { active: llmConfig().reply_routes !== null, supported_profile: 6,
-      active_profile: llmConfig().reply_routes !== null ? 6 : 5, all_members_ready: true,
-      members: [{ node: 'mock', supported_profile: 6, active_profile: 6, bili_protocol: 6, ready: true }] },
-    memory: memoryFacts,
-    members: memberNotes,
+    memory: [],
+    memory_stamp:{memory_revision:memoryRevision,memory_generation:memoryGeneration},
+    members: memberNotes.map(row=>({...row,memory_revision:memoryRevision,memory_generation:memoryGeneration})),
     knowledge: knowledgeDocuments.map(knowledgeMetadata),
     knowledge_sources: llmConfig().knowledge_sources ?? null,
     memes: memeEntries,
     stickers: stickerFixture.view(),
     packs: { packs: knowledgePacks, errors: [] },
-    selection: llmConfig().model,
     personas: llmPersonas(),
     search: searchSettings,
     decide: decideSettings,
@@ -362,7 +349,7 @@ export function createNotifyState(now = () => Math.floor(Date.now() / 1000)) {
         const populated = ['watch', 'watch-other-node'].includes(next);
         config.watch = { enabled: false, channels: populated ? [
           { kind: 'configured', name: WATCH_CHANNELS[0].name },
-          { kind: 'manual', name: '电台夜话', platforms: { youtube: 'UCmanualradio', twitch: 'manualradio' } },
+          { kind: 'manual', name: '示例手动频道', platforms: { youtube: 'UCmanualradio', twitch: 'manualradio' } },
         ] : next === 'watch-missing' ? [{ kind: 'configured', name: '已移除的频道', unresolved: true }] : [] };
       }
       mode = next;
@@ -372,9 +359,9 @@ export function createNotifyState(now = () => Math.floor(Date.now() / 1000)) {
     route(method, path, body = {}, query = new URLSearchParams()) {
       if(path==='/mock/qq-memory'){
         const count=body.names_only?6:200;
-        memoryFacts=[];
+        memoryRevision++; memoryGeneration++;
         memberNotes=Array.from({length:count},(_,index)=>({key:`member-${index+1}`,local_id:1,group:'示例群 001',label:`示例成员 ${String(index+1).padStart(3,'0')}`,
-          facts:body.names_only?'':`第 ${index+1} 位成员的示例备注，保留完整内容以供核对。`,at:now()-index,
+          notes:body.names_only?[]:[{id:`note_${index}`,revision:1,text:`第 ${index+1} 位成员的人工备注。`,enabled:true,principal:'operator',at:now()-index}],memory_revision:1,memory_generation:1,selection:{domain:null,origin:null},at:now()-index,
           names:{revision:1,observed:{value:`示例成员 ${String(index+1).padStart(3,'0')}`,source:'qq_card'}}}));
         return [200,{success:true,data:{count}}];
       }
@@ -390,7 +377,7 @@ export function createNotifyState(now = () => Math.floor(Date.now() / 1000)) {
         return [409, { success: false, message: '请在当前可写节点保存', data: mode === 'bot-no-writer'
           ? { code: 'no_writer' } : { code: 'not_owner', owner: 'example-primary' } }];
       }
-      if(path==='/api/notify/llm/learning/administrators'){
+      if(path==='/api/notify/llm/administrators'){
         if(method==='GET')return [200,{success:true,data:{revision,scopes:administratorScopes(),grants:structuredClone(administratorGrants),implicit_broadcaster:true}}];
         if(body.expected_revision!==revision)return [409,{success:false,message:'管理员设置已变化',data:{code:'revision_conflict'}}];
         if(method==='DELETE'){
@@ -411,16 +398,17 @@ export function createNotifyState(now = () => Math.floor(Date.now() / 1000)) {
         const member=memberNotes.find(member=>member.local_id===body.local_id&&member.key===body.key);
         if(!member||body.expected_revision!==(member.names?.revision||0))return [409,{success:false,message:'称呼已变化'}];
         member.names={...member.names,revision:body.expected_revision+1,preferred:body.name?{value:body.name}:null};
+        memoryRevision++;
         return [200,{success:true,data:{revision:member.names.revision}}];
       }
       if(path.startsWith('/api/notify/llm/stickers'))return stickerFixture.route(method,path,body,query);
       if(path==='/api/notify/llm/personas'&&method==='PUT'){
         if(body.expected_revision!==personas.revision)return [409,{success:false,message:'人格卡已变化',data:{code:'revision_conflict'}}];
         personas.cards=(body.cards||[]).map((card,index)=>({...card,id:card.id||`persona-new-${index+1}`,updated_at:now()}));
-        if(body.builtin)personas.builtin={...personas.builtin,...body.builtin};
+        if(!body.cards?.some(card=>card.id===body.default_id))return [400,{success:false,message:'请选择保留的人格',data:{code:'invalid_field'}}];
         if(Object.hasOwn(body,'default_id'))personas.default_id=body.default_id;
         personas.revision++;
-        return [200,{success:true,data:{personas:llmPersonas()}}];
+        return [200,{success:true,data:llmPersonas()}];
       }
       if(path==='/api/notify/llm/packs/import'&&method==='POST'){
         const pack=knowledgePacks.find(item=>item.id===body.pack_id);
@@ -514,7 +502,7 @@ export function createNotifyState(now = () => Math.floor(Date.now() / 1000)) {
         } }];
       }
       if (path === '/api/notify/llm/personas/presets/install' && method === 'POST') {
-        const card = { id: `persona-${personas.cards.length + 1}`, name: '文文', content: '【系统】\n你是文文，一位仿生猫娘女仆。', updated_at: now() };
+        const card = { id: `persona-${personas.cards.length + 1}`, aliases: [], depiction: null, name: '文文', content: '【系统】\n你是文文，一位仿生猫娘女仆。', updated_at: now() };
         personas.cards.push(card);
         personas.revision += 1;
         return [200, { success: true, data: {
@@ -574,17 +562,10 @@ export function createNotifyState(now = () => Math.floor(Date.now() / 1000)) {
           return [200, { success: true, data: { document: knowledgeMetadata(document) } }];
         }
       }
-      if (path === '/api/notify/llm/preview' && method === 'POST') {
-        const visible = knowledgeDocuments.filter(doc => (!doc.scope.local_ids || doc.scope.local_ids.includes(body.local_id)) && knowledgeMetadata(doc).usage.reply !== 'off');
-        const memes = visible.filter(doc => doc.kind === 'glossary').flatMap(doc => doc.body.split('\n').filter(line => line.trim() && !line.trim().startsWith('#') && line.includes('=')).filter(line => String(body.text).toLowerCase().includes(line.split('=')[0].trim().toLowerCase())));
-        const ordinary = visible.filter(doc => doc.kind !== 'glossary').filter(doc => doc.body.includes(body.text) || knowledgeMetadata(doc).usage.reply === 'always').map(doc => `[${doc.title}] ${doc.body}`);
-        const sections = [['knowledge', '知识参考', ordinary], ['memes', '梗词释义', memes], ['memory', '相关记忆', []]].map(([key,label,lines]) => ({ key,label,lines,items:lines.length,chars:lines.join('').length }));
-        return [200, { success: true, data: { sections, model_called: false } }];
-      }
       if (path === '/api/notify/llm/meme' && method === 'POST') {
         if (!body.term?.trim() || !body.meaning?.trim()) return [200, { success: false, message: '梗词和意思都要填写' }];
         const scope = !body.scope || body.scope === 'all' ? { all_assistant_groups: true } : { local_ids: String(body.scope).split(',').map(Number) };
-        const meme = { ...body, id: `m${memeEntries.length + 1}`, scope, updated_at: now(), hit_count: 0, last_hit_at: 0 };
+        const meme = { ...body, id: `m${memeEntries.length + 1}`, scope, updated_at: now() };
         memeEntries.push(meme);
         return [200, { success: true, data: { meme } }];
       }
@@ -616,24 +597,27 @@ export function createNotifyState(now = () => Math.floor(Date.now() / 1000)) {
           const [meaning, how_to_reply = ''] = line.slice(equal + 1).split('|');
           const existing = memeEntries.find(entry => entry.term.toLowerCase() === term.toLowerCase() && JSON.stringify(entry.scope) === JSON.stringify(scope));
           if (existing) { Object.assign(existing, { term, meaning, how_to_reply, enabled: true, updated_at: now() }); report.updated++; }
-          else { memeEntries.push({ id: `m${memeEntries.length + 1}`, term, meaning, how_to_reply, scope, enabled: true, updated_at: now(), hit_count: 0, last_hit_at: 0 }); report.created++; }
+          else { memeEntries.push({ id: `m${memeEntries.length + 1}`, term, meaning, how_to_reply, scope, enabled: true, updated_at: now() }); report.created++; }
         });
         return [200, { success: true, data: report }];
       }
       if (method === 'DELETE' && ['/api/notify/llm/memory', '/api/notify/llm/members'].includes(path)) {
         const localId = query.has('local_id') ? Number(query.get('local_id')) : null;
+        if(Number(query.get('expected_revision'))!==memoryRevision)return [409,{success:false,message:'成员资料版本已变化'}];
         if (path.endsWith('/members')) {
-          memberNotes = memberNotes.filter(row => row.local_id !== localId || row.key !== query.get('key'));
-        } else if (query.get('all') === 'true') {
-          memoryFacts = memoryFacts.filter(row => localId !== null && row.local_id !== localId);
-          memberNotes = memberNotes.filter(row => localId !== null && row.local_id !== localId);
-        } else if (query.has('id')) {
-          memoryFacts = memoryFacts.filter(row => row.local_id !== localId || row.id !== query.get('id'));
+          if(Number(query.get('expected_generation'))!==memoryGeneration)return [409,{success:false,message:'成员资料版本已变化'}];
+          let selection;try{selection=JSON.parse(query.get('selection'));}catch{return [400,{success:false,message:'缺少成员范围'}];}
+          if(!selection||!Object.hasOwn(selection,'domain')||!Object.hasOwn(selection,'origin'))return [400,{success:false,message:'缺少成员范围'}];
+          const before=memberNotes.length;
+          memberNotes=memberNotes.filter(row=>row.local_id!==localId||row.key!==query.get('key')
+            ||JSON.stringify(row.selection?.domain)!==JSON.stringify(selection.domain)||JSON.stringify(row.selection?.origin)!==JSON.stringify(selection.origin));
+          if(memberNotes.length===before)return [404,{success:false,message:'成员资料已不存在'}];
         } else {
-          memoryFacts = memoryFacts.filter(row => localId !== null && row.local_id !== localId);
+          if(query.get('all')!=='true'||[...query.keys()].some(key=>!['local_id','all','expected_revision'].includes(key)))return [400,{success:false,message:'清空成员资料范围无效'}];
+          memberNotes = memberNotes.filter(row => localId !== null && row.local_id !== localId);
         }
-        revision++;
-        return [200, { success: true, data: { revision } }];
+        memoryRevision++;memoryGeneration++;
+        return [200, { success: true, data: { revision:memoryRevision } }];
       }
       if (path === '/api/notify/status' && method === 'GET') {
         const push = activePush();

@@ -1,5 +1,5 @@
-use super::*;
 use super::super::tests::{copy, fixture, put};
+use super::*;
 use std::sync::Arc;
 
 #[test]
@@ -8,7 +8,7 @@ fn paid_reservations_survive_periodic_checkpoint_config_edit_and_duplicate() {
     let mut meta: bot_profile::Meta =
         serde_json::from_value(fixture.1.read(bot_profile::RECORD).unwrap().unwrap().value)
             .unwrap();
-    meta.schema = bot_profile::ROUTE_GROUP_SCHEMA;
+    meta.schema = bot_profile::SCHEMA;
     fixture
         .1
         .write(bot_profile::RECORD, serde_json::to_value(&meta).unwrap())
@@ -104,7 +104,7 @@ fn paid_reservations_survive_periodic_checkpoint_config_edit_and_duplicate() {
 fn old_capability_and_takeover_cannot_start_with_empty_paid_budget() {
     let initial = copy("a", 1000, 1);
     assert!(image_checkpoint("a", Some(&initial), 5, 1010).is_none());
-    let legacy = image_checkpoint("a", Some(&initial), 6, 1010).unwrap();
+    let legacy = image_checkpoint("a", Some(&initial), bot_profile::SCHEMA, 1010).unwrap();
     assert_eq!(legacy.unknown_until, 4600);
     let mut known = initial;
     known.images = Some(ImageControl {
@@ -117,13 +117,13 @@ fn old_capability_and_takeover_cannot_start_with_empty_paid_budget() {
             }],
         )]),
     });
-    let takeover = image_checkpoint("b", Some(&known), 6, 1010).unwrap();
+    let takeover = image_checkpoint("b", Some(&known), bot_profile::SCHEMA, 1010).unwrap();
     assert_eq!(takeover.unknown_until, 4610);
     assert_eq!(takeover.groups[&1].len(), 1);
     let mut second = copy("b", 1010, 1);
     second.images = Some(takeover.clone());
     assert_eq!(
-        image_checkpoint("b", Some(&second), 6, 1020).unwrap(),
+        image_checkpoint("b", Some(&second), bot_profile::SCHEMA, 1020).unwrap(),
         takeover
     );
 }
@@ -134,7 +134,7 @@ fn revoked_reservation_performs_no_debit() {
     let mut meta: bot_profile::Meta =
         serde_json::from_value(fixture.1.read(bot_profile::RECORD).unwrap().unwrap().value)
             .unwrap();
-    meta.schema = bot_profile::ROUTE_GROUP_SCHEMA;
+    meta.schema = bot_profile::SCHEMA;
     fixture
         .1
         .write(bot_profile::RECORD, serde_json::to_value(meta).unwrap())
@@ -161,10 +161,7 @@ fn revoked_reservation_performs_no_debit() {
 
 #[test]
 fn proven_first_activation_seeds_empty_budget_while_missing_v6_remains_unknown() {
-    for prior_schema in [
-        bot_profile::CHARACTER_SCHEMA,
-        bot_profile::ROUTE_GROUP_SCHEMA,
-    ] {
+    for prior_schema in [7, bot_profile::SCHEMA] {
         let fixture = fixture();
         let mut previous: bot_profile::Meta =
             serde_json::from_value(fixture.1.read(bot_profile::RECORD).unwrap().unwrap().value)
@@ -180,7 +177,7 @@ fn proven_first_activation_seeds_empty_budget_while_missing_v6_remains_unknown()
         let initial = copy("a", 1000, 1);
         assert!(put(&fixture.1, &initial, 1000).unwrap());
         let mut next = previous.clone();
-        next.schema = bot_profile::ROUTE_GROUP_SCHEMA;
+        next.schema = bot_profile::SCHEMA;
         next.send_revision += 1;
         fixture
             .1
@@ -192,8 +189,8 @@ fn proven_first_activation_seeds_empty_budget_while_missing_v6_remains_unknown()
             .unwrap();
         let activated = export(&fixture.1).unwrap().unwrap();
         let same_writer =
-            image_checkpoint("a", Some(&activated), bot_profile::ROUTE_GROUP_SCHEMA, 1010).unwrap();
-        if prior_schema < bot_profile::ROUTE_GROUP_SCHEMA {
+            image_checkpoint("a", Some(&activated), bot_profile::SCHEMA, 1010).unwrap();
+        if prior_schema < bot_profile::SCHEMA {
             assert_eq!(same_writer.unknown_until, 0);
             assert_eq!(
                 reserve_image(
@@ -224,8 +221,7 @@ fn proven_first_activation_seeds_empty_budget_while_missing_v6_remains_unknown()
                 ImageAdmission::Unknown
             );
         }
-        let takeover =
-            image_checkpoint("b", Some(&activated), bot_profile::ROUTE_GROUP_SCHEMA, 1010).unwrap();
+        let takeover = image_checkpoint("b", Some(&activated), bot_profile::SCHEMA, 1010).unwrap();
         assert_eq!(takeover.unknown_until, 4610);
     }
 }

@@ -13,13 +13,7 @@ use serde_json::{json, Value};
 use std::{io, sync::Arc};
 
 fn error(error: io::Error) -> Response {
-    if crate::notify::llm::memory::cleanup::is_pending(&error) {
-        return reply(
-            StatusCode::SERVICE_UNAVAILABLE,
-            Some(json!({"code":"memory_cleanup_pending","outcome":"committed"})),
-            "记忆已清除，关联知识清理待完成，请重新读取核对",
-        );
-    }
+
     let (status, code) = match error.kind() {
         io::ErrorKind::WouldBlock => (StatusCode::CONFLICT, "bili_state_changed"),
         io::ErrorKind::PermissionDenied => (StatusCode::FORBIDDEN, "bili_not_writer"),
@@ -75,7 +69,9 @@ pub(crate) async fn get() -> Response {
         };
         let ai = crate::notify::local_bot_owner();
         let mut assistant = crate::notify::bilibili::status();
-        if ai.as_ref().and_then(|owner| owner.selected.as_deref()) != Some(cfg.cluster.node_id.as_str()) {
+        if ai.as_ref().and_then(|owner| owner.selected.as_deref())
+            != Some(cfg.cluster.node_id.as_str())
+        {
             assistant["view"] = json!({"enabled":policy.live_view,"ready":false,
                 "state":"unavailable","reason":"remote_holder","frames":0,"last_sample_age_secs":null});
         } else {

@@ -384,11 +384,11 @@ test('bulk paste preserves original line numbers and reports partial import resu
   assert.match(memeBulkResultText({ created: 2, updated: 1, errors: [{ line: 3, message: '缺等号' }] }), /新增 2 条 · 更新 1 条 · 1 行未导入\n第 3 行：缺等号/);
 });
 
-test('meme rows expose actual inject counts and last-hit time', () => {
+test('glossary rows show content, scope and enabled state without inventing usage counts', () => {
   const doc = { createElement: tag => new FakeElement(tag) };
   const els = makeMemeEls();
-  const entry = normalizeMeme({ id: 'm1', term: 'OTBN', meaning: '短释义', hit_count: 7, last_hit_at: 100 });
+  const entry = normalizeMeme({ id: 'm1', term: 'OTBN', meaning: '短释义', how_to_reply:'依据当前语境', scope:{local_ids:[2]}, enabled:false });
   renderMemesInto(doc, els, { ready: true, memes: [entry] });
-  assert.match(els.memeList.textContent, /命中 7 次 · 最近/);
-  assert.equal(normalizeMeme({ id: 'old' }).hit_count, 0);
+  assert.match(els.memeList.textContent, /OTBN.*短释义.*1 个群.*依据当前语境.*停用/);
+  assert.doesNotMatch(els.memeList.textContent, /命中|使用次数|尚未命中/);
 });

@@ -7,7 +7,7 @@ const policy = () => ({ enabled:false, live_view:false, talk:50, task_limit:null
 const memoryDomain = { kind: 'qq_group', local_id: 1, binding: 'group-binding' };
 const memoryOrigin = { kind: 'bili_room', room_id: 777, binding: 'room-binding' };
 const memoryMember = (index, facts = '') => ({ key: `member-${index}`, label: `观众 ${index}`, display_name: `观众 ${index}`,
-  facts, names: { revision: 2, observed: { value: `平台昵称 ${index}` }, aliases: [{ value: `旧称呼 ${index}` }] }, origin: memoryOrigin });
+  facts, notes:facts?[{id:`note-${index}`,revision:1,text:facts,enabled:true,principal:'operator',at:1}]:[], names: { revision: 2, observed: { value: `平台昵称 ${index}` }, aliases: [{ value: `旧称呼 ${index}` }] }, origin: memoryOrigin });
 const memoryData = members => ({ domain: memoryDomain, origin: memoryOrigin, room_id: 777, link_generation: 1, shared_with_qq: true,
   revision: 6, episodes: [], members, learned: [] });
 
@@ -21,31 +21,10 @@ test('nickname-only records are not counted or rendered as substantive notes', (
   assert.equal(biliMemoryRows(memoryData([memoryMember(3)]), '旧称呼 3').length, 1);
 });
 
-test('notes merge only under proven domain, origin binding and member identity', () => {
-  const exact = memoryMember(1, '原有备注');
-  const legacy = { ...memoryMember(2), origin: undefined, room_id: 777 };
-  const note = (id, audience, text, status = 'observed') => ({ id, updated_at: 20, value: { kind: 'member_note', audience, text, status } });
-  const memory = { ...memoryData([exact, legacy]), learned: [
-    note('exact', { kind: 'member', domain: memoryDomain, origin: memoryOrigin, key: exact.key }, '新学到的备注'),
-    note('candidate', { kind: 'member', domain: memoryDomain, origin: memoryOrigin, key: exact.key }, '尚待核对的备注', 'candidate'),
-    note('other-origin', { kind: 'member', domain: memoryDomain, origin: { ...memoryOrigin, binding: 'other' }, key: exact.key }, '另一个来源'),
-    note('legacy', { kind: 'member', domain: memoryDomain, origin: memoryOrigin, key: legacy.key }, '不可推测旧身份'),
-    note('foreign-domain', { kind: 'member', domain: { ...memoryDomain, binding: 'other' }, origin: memoryOrigin, key: exact.key }, '不合并另一域'),
-    note('retracted', { kind: 'member', domain: memoryDomain, origin: memoryOrigin, key: exact.key }, '已撤回', 'retracted'),
-  ] };
-  const rows = biliMemoryRows(memory);
-  assert.equal(rows.length, 5);
-  assert.equal(rows.find(row => row.member === exact).notes.length, 3);
-  assert.equal(rows.find(row => row.member === legacy).notes.length, 0);
-  assert.equal(rows.filter(row => !row.member).length, 3);
-  assert.equal(rows.filter(row => !row.member).some(row => row.title === exact.display_name), false);
-  assert.match(rows.find(row => row.member === exact).text, /待核对/);
-  assert.equal(biliMemoryRows(memory, '已撤回').length, 0);
-  const incompleteDomain = { kind: 'qq_group', local_id: 1 };
-  const unproven = biliMemoryRows({ ...memoryData([exact]), domain: incompleteDomain,
-    learned: [note('incomplete', { kind: 'member', domain: incompleteDomain, origin: memoryOrigin, key: exact.key }, '来源待核对')] });
-  assert.equal(unproven.length, 2);
-  assert.equal(unproven[1].member, undefined);
+test('member notes use the explicit scoped notes array and ignore retired automatic entries',()=>{
+  const member=memoryMember(1,'人工备注');const other={...memoryMember(2),facts:'旧自动生成内容'};
+  const data={...memoryData([member,other]),learned:[{id:'retired',value:{kind:'member_note',text:'不能显示的自动内容'}}],episodes:[{text:'不能显示的旧事件'}]};
+  const rows=biliMemoryRows(data);assert.equal(rows.length,2);assert.equal(rows[0].notes.length,1);assert.equal(rows[1].notes.length,0);assert.equal(biliMemoryRows(data,'不能显示').length,0);assert.equal(biliMemoryRows(data,'旧自动').length,0);
 });
 
 test('memory paging remains bounded with 225 identities and searches the entire loaded snapshot', () => {
@@ -99,12 +78,12 @@ test('unknown length stays unconfirmed and grants never expand to every QQ sourc
   assert.equal(lengthLine({units:80,confirmed:true}), '每条最多 80 单位');
   assert.equal(lengthLine({units:40,confirmed:true}),'每条最多 40 单位');
   const docs=[{id:'a',title:'VSPO'},{id:'b',title:'QQ private'}];
-  assert.deepEqual(sourceRows(docs,{a:{reply:'search',caption:false}}).map(r=>r.reply),['search','off']);
+  assert.deepEqual(sourceRows(docs,{a:{reply:'on_demand',caption:false}}).map(r=>r.reply),['on_demand','off']);
 });
 
 
 test('restricted QQ sources stay disabled and readiness does not infer visibility', () => {
-  const rows=sourceRows([{id:'public',scope:{all_assistant_groups:true}},{id:'private',scope:{local_ids:[1]}}],{private:{reply:'always'}});
+  const rows=sourceRows([{id:'public',scope:{all_assistant_groups:true}},{id:'private',scope:{local_ids:[1]}}],{private:{reply:'priority_excerpt'}});
   assert.equal(rows[0].eligible,true);
   assert.equal(rows[1].eligible,false);
   assert.match(deliveryLine({state:'api_accepted'}),/回显待确认/);
@@ -339,7 +318,8 @@ test('memory directory keeps a single editor and drafts through query, paging an
   view.control({ memories: { ...memoryData(Array.from({ length: 225 }, (_, index) => memoryMember(index))), names_limited: true } });
   await view.controller.refresh();
   await view.get('memory-refresh').click();
-  assert.match(view.get('memory-summary').textContent, /称呼记录 225 份.*成员备注 0 条.*事件 0 条/);
+  assert.match(view.get('memory-summary').textContent, /称呼记录 225 份.*成员备注 0 条/);
+  assert.equal(view.get('memory-clear').textContent, '清空关联群成员资料');
   assert.equal(view.get('memory-list').children.length, 0);
   assert.match(view.get('memory-hint').textContent, /并非完整观众名单/);
   assert.equal(view.get('memory-show-all').hidden, false);
@@ -367,6 +347,41 @@ test('memory directory keeps a single editor and drafts through query, paging an
   const saved = view.stats().name_saves.at(-1);
   assert.deepEqual(saved, { key: 'member-25', expected_revision: 2, expected_domain: memoryDomain, expected_link_generation: 1, name: '称呼草稿' });
   assert.equal(view.get('memory-detail').querySelectorAll('input').length, 1);
+  view.controller.destroy();
+});
+
+test('note-only Bili records keep explicit note content and dates without a name editor or name count', async () => {
+  const view=fixture();
+  const noteOnly={...memoryMember(2,'无称呼的人工备注'),name_editable:false,names:{},notes:[{id:'note-only',revision:1,text:'无称呼的人工备注',enabled:false,at:1700000000,valid_from:1700000000,expires_at:1700100000}]};
+  view.control({memories:memoryData([memoryMember(1),noteOnly])});
+  await view.controller.refresh();await view.get('memory-refresh').click();
+  assert.match(view.get('memory-summary').textContent,/称呼记录 1 份.*成员备注 1 条/);
+  await view.get('memory-list').children[0].children[0].click();
+  assert.match(view.get('memory-detail').textContent,/人工备注 · 已停用.*11-15 06:13.*11-16 10:00 到期/);
+  assert.doesNotMatch(view.get('memory-detail').textContent,/1700000000|1700100000/);
+  assert.match(view.get('memory-detail').textContent,/尚无可确认关联的称呼记录/);
+  assert.equal(view.get('memory-detail').querySelectorAll('input').length,0);
+  assert.equal(view.stats().name_saves.length,0);
+  view.controller.destroy();
+});
+
+test('unknown Bili clear uses current fields and cannot replay after a read until explicitly accepted', async () => {
+  const view=fixture();
+  view.control({memories:memoryData([memoryMember(1,'保留备注')]),next_clear_unknown:true});
+  await view.controller.refresh();await view.get('memory-refresh').click();view.confirm(true);
+  await view.get('memory-clear').click();
+  assert.deepEqual(view.stats().clear_requests[0],{expected_revision:6,expected_domain:memoryDomain,expected_link_generation:1});
+  assert.equal(view.get('memory-clear').disabled,true);
+  await view.get('memory-clear').dispatch('click');
+  assert.equal(view.stats().memory_clear,1);
+  const recovery=()=>view.get('memory-panel').querySelectorAll('button').find(button=>button.id==='notify-bili-memory-recovery');
+  assert.equal(recovery().disabled,true);
+  await view.get('memory-refresh').click();
+  assert.equal(view.get('memory-clear').disabled,true);
+  assert.equal(recovery().disabled,false);
+  await recovery().click();
+  assert.equal(view.get('memory-clear').disabled,false);
+  assert.equal(view.stats().memory_clear,1);
   view.controller.destroy();
 });
 
@@ -622,20 +637,20 @@ test('controller refreshes sources explicitly, updates pristine grants and keeps
   await view.controller.refresh();
   assert.equal(view.get('sources').querySelectorAll('select')[0], first);
   assert.equal(view.doc.activeElement, first);
-  view.control({ policy: { knowledge_docs: { vspo: { reply: 'always', caption: false } } } });
+  view.control({ policy: { knowledge_docs: { vspo: { reply: 'priority_excerpt', caption: false } } } });
   await view.controller.refresh();
-  assert.equal(first.value, 'always');
+  assert.equal(first.value, 'priority_excerpt');
   const count = view.stats().sources;
   view.control({ documents: [{ id: 'new', title: '示例来源 002', scope: { all_assistant_groups: true } }] });
   await view.get('refresh').click();
   assert.equal(view.stats().sources, count + 1);
   assert.match(view.get('sources').textContent, /示例来源 002/);
   const selected = view.get('sources').querySelectorAll('select')[0];
-  selected.value = 'search';
+  selected.value = 'on_demand';
   await selected.dispatch('change');
   await view.get('save').click();
   const payload = view.requests.findLast(row => row.method === 'PUT').body.policy;
-  assert.deepEqual(payload.knowledge_docs.new, { reply: 'search', caption: false });
+  assert.deepEqual(payload.knowledge_docs.new, { reply: 'on_demand', caption: false });
   view.controller.destroy();
 });
 
@@ -690,29 +705,12 @@ test('an expanded Bili panel in a hidden workspace does not read or poll', async
   view.controller.destroy();
 });
 
-test('Bili preview labels captured input and returned room without inventing source hits', async () => {
-  let release;
-  let previews=0;
-  const view=fixture({respond:(method,path)=>method==='POST'&&path.endsWith('/preview')
-    ? ++previews===1 ? new Promise(resolve=>{release=resolve;}) : [503,{success:false,message:'预览读取失败'}] : null});
-  await view.controller.refresh();
-  await view.input('preview-input','之前的问题');
-  const pending=view.get('preview').click();
-  await new Promise(resolve=>setImmediate(resolve));
-  await view.input('preview-input','更新的问题');
-  release([200,{success:true,data:{room_id:777,hits:['参考正文'],sources:[{title:'目录资料',eligible:false}],memory:[]}}]);
-  await pending;
-  assert.equal(view.requests.find(row=>row.path.endsWith('/preview')).body.text,'之前的问题');
-  const output=view.get('preview-output').textContent;
-  assert.match(output,/预览请求：之前的问题/);
-  assert.match(output,/返回房间：777/);
-  assert.match(output,/输入已修改/);
-  assert.match(output,/资料目录.*不代表本次命中/);
-  assert.match(output,/目录资料 · 不适用于本房间/);
-  await view.get('preview').click();
-  assert.match(view.get('preview-output').textContent,/上次成功预览/);
-  assert.match(view.get('preview-output').textContent,/参考正文/);
-  view.controller.destroy();
+test('Bili preview discards changed input and shows current attribution and omission reasons',async()=>{
+  let release;let previews=0;const data={room_id:777,preview:{selected:[{source_key:'doc',revision:2,attribution:'参考文档',text:'完整参考正文'}],omitted:[{source_key:'other',reason:'budget'}],query_limited:false},sources:[{id:'other',title:'其他文档'}]};
+  const view=fixture({respond:(method,path)=>method==='POST'&&path.endsWith('/preview')?++previews===1?new Promise(resolve=>{release=resolve;}):previews===2?[200,{success:true,data}]:[503,{success:false,message:'预览读取失败'}]:null});
+  await view.controller.refresh();await view.input('preview-input','之前的问题');const pending=view.get('preview').click();await new Promise(resolve=>setImmediate(resolve));await view.input('preview-input','更新的问题');release([200,{success:true,data}]);await pending;assert.equal(view.get('preview-output').textContent,'');
+  await view.get('preview').click();assert.match(view.get('preview-output').textContent,/参考文档.*修订 2/);assert.match(view.get('preview-output').textContent,/完整参考正文/);assert.match(view.get('preview-output').textContent,/其他文档：超出本轮参考容量/);
+  await view.get('preview').click();assert.match(view.get('preview-output').textContent,/上次成功预览/);view.controller.destroy();
 });
 
 test('live view uses current controller draft, conflict rebase and ownership gates', async () => {

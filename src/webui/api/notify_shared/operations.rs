@@ -6,14 +6,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use super::{Binding, Mutation};
-use crate::notify::llm::{knowledge::publication, learning, packs};
 use crate::notify::llm::characters::profiles;
-use crate::webui::api::notify_learning::profiles as character_api;
+use crate::notify::llm::{knowledge::publication, learned, packs};
 use crate::webui::api::notify::llm_api as llm;
+use crate::webui::api::notify_character_profiles as character_api;
+use crate::webui::api::notify_learned;
 use crate::webui::api::notify_resources::{ResourcePermit, ResourceReadPermit};
-use crate::webui::api::{
-    notify, notify_knowledge, notify_learning, notify_learning_manage, notify_publication,
-};
+use crate::webui::api::{notify, notify_assistant, notify_knowledge, notify_publication};
 
 #[derive(Serialize)]
 pub(crate) struct Request {
@@ -67,27 +66,31 @@ pub(crate) enum Operation {
     Settings(Empty),
     KnowledgeList(Empty),
     KnowledgeDocument(Identifier),
+    KnowledgePreview(notify_knowledge::PreviewBody),
     MemeList(Empty),
     Packs(Empty),
-    LearningList(Empty),
-    LearningDetail(Identifier),
-    LearningDebug(notify_learning::debug::Read),
-    LearningExport(Empty),
-    LearningCatalogue(learning::CatalogueQuery),
-    LearningEntry(notify_learning_manage::EntryRead),
-    LearningHistory(learning::HistoryQuery),
-    #[serde(rename = "learning_operation")]
-    LearningReceipt(learning::OperationKey),
-    LearningHistoryPreview(Empty),
-    LearningDeletePreview(notify_learning_manage::Targets),
-    LearningLifecycle(Empty),
+    Rules(Empty),
+    #[serde(rename = "rule_operation")]
+    RuleReceipt(crate::notify::assistant_operations::OperationKey),
+    RuleSave(crate::notify::assistant_rules::SaveRequest),
+    RuleDelete(crate::notify::assistant_rules::DeleteRequest),
+    LearnedCatalogue(learned::Query),
+    LearnedItem(notify_learned::Identifier),
+    #[serde(rename = "learned_operation")]
+    LearnedReceipt(crate::notify::assistant_operations::OperationKey),
+    LearnedCreate(learned::Create),
+    LearnedCommand(learned::Command),
+    LearningRuns(crate::notify::llm::learner::storage::Query),
     PublicationPrepare(publication::PrepareRequest),
+    #[serde(rename = "publication_operation")]
+    PublicationReceipt(crate::notify::assistant_operations::OperationKey),
     PublicationPreview(publication::PreviewRequest),
     Administrators(Empty),
     Characters(Empty),
+    #[serde(rename = "character_operation")]
+    CharacterReceipt(crate::notify::assistant_operations::OperationKey),
     CharacterCatalogue(profiles::CatalogueQuery),
     CharacterDetail(character_api::Identifier),
-    CharacterInitializePreview(Empty),
     CharacterProfileDeletePreview(profiles::Target),
     PersonaPresets(Empty),
     PersonaPreview(llm::PresetPreviewBody),
@@ -114,23 +117,11 @@ pub(crate) enum Operation {
     MemeSave(MemeSave),
     MemeDelete(Identifier),
     PackImport(llm::ImportPackBody),
-    LearningReview(Identifier),
-    LearningRevert(Revert),
-    LearningEdit(EntryEdit),
-    LearningHistoryClear(learning::ClearRequest),
-    LearningEntryDelete(notify_learning_manage::EntryDelete),
-    LearningEntryEdit(notify_learning_manage::EntryEdit),
-    LearningEntryMerge(notify_learning_manage::EntryMerge),
-    LearningChangeRevert(notify_learning_manage::ChangeRevert),
-    LearningChangeReview(learning::ReviewRequest),
-    LearningDebugDiscard(notify_learning::debug::Discard),
-    LearningActivate(Empty),
     PublicationCommit(publication::CommitRequest),
     PublicationExport(packs::export::Request),
-    AdministratorSave(notify_learning::AdministratorBody),
-    AdministratorDelete(notify_learning::RemoveAdministratorBody),
-    CharacterSave(Box<notify_learning::CharacterBody>),
-    CharacterInitialize(character_api::Initialize),
+    AdministratorSave(notify_assistant::AdministratorBody),
+    AdministratorDelete(notify_assistant::RemoveAdministratorBody),
+    CharacterSave(Box<notify_assistant::CharacterBody>),
     CharacterProfileSave(Box<profiles::SaveRequest>),
     CharacterProfileDelete(profiles::DeleteRequest),
     CharacterReferenceUpload(character_api::ReferenceUpload),
@@ -143,26 +134,23 @@ impl Operation {
             Self::Settings(_)
                 | Self::KnowledgeList(_)
                 | Self::KnowledgeDocument(_)
+                | Self::KnowledgePreview(_)
                 | Self::MemeList(_)
                 | Self::Packs(_)
-                | Self::LearningList(_)
-                | Self::LearningDetail(_)
-                | Self::LearningDebug(_)
-                | Self::LearningExport(_)
-                | Self::LearningCatalogue(_)
-                | Self::LearningEntry(_)
-                | Self::LearningHistory(_)
-                | Self::LearningReceipt(_)
-                | Self::LearningHistoryPreview(_)
-                | Self::LearningDeletePreview(_)
-                | Self::LearningLifecycle(_)
+                | Self::Rules(_)
+                | Self::RuleReceipt(_)
+                | Self::LearnedCatalogue(_)
+                | Self::LearnedItem(_)
+                | Self::LearnedReceipt(_)
+                | Self::LearningRuns(_)
                 | Self::PublicationPrepare(_)
+                | Self::PublicationReceipt(_)
                 | Self::PublicationPreview(_)
                 | Self::Administrators(_)
                 | Self::Characters(_)
+                | Self::CharacterReceipt(_)
                 | Self::CharacterCatalogue(_)
                 | Self::CharacterDetail(_)
-                | Self::CharacterInitializePreview(_)
                 | Self::CharacterProfileDeletePreview(_)
                 | Self::PersonaPresets(_)
                 | Self::PersonaPreview(_)
@@ -224,20 +212,6 @@ pub(crate) struct MemeSave {
     body: llm::MemeBody,
 }
 
-#[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct Revert {
-    id: String,
-    body: notify_learning::RevertBody,
-}
-
-#[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct EntryEdit {
-    id: String,
-    body: notify_learning::EditBody,
-}
-
 pub(super) enum Permit {
     Read(ResourceReadPermit),
     Write(ResourcePermit),
@@ -269,31 +243,27 @@ pub(super) async fn execute(auth: Mutation, operation: Operation, permit: Permit
         }).await,
         (Operation::KnowledgeList(_), Permit::Read(permit)) => llm::list_llm_knowledge(permit, read_auth).await,
         (Operation::KnowledgeDocument(body), Permit::Read(permit)) => notify_knowledge::get_document(permit, read_auth, Path(body.id)).await,
+        (Operation::KnowledgePreview(body), Permit::Read(permit)) => notify_knowledge::shared_preview(permit, auth, body).await,
         (Operation::MemeList(_), Permit::Read(permit)) => llm::list_llm_meme(permit, read_auth).await,
         (Operation::Packs(_), Permit::Read(permit)) => llm::list_llm_packs(permit, read_auth).await,
-        (Operation::LearningList(_), Permit::Read(permit)) => notify_learning::list(permit, read_auth).await,
-        (Operation::LearningDetail(body), Permit::Read(permit)) => notify_learning::detail(permit, read_auth, Path(body.id)).await,
-        (Operation::LearningDebug(body), Permit::Read(permit)) => notify_learning::debug::read(permit, auth, body).await,
-        (Operation::LearningCatalogue(body), Permit::Read(permit)) => notify_learning_manage::catalogue(permit, auth, body).await,
-        (Operation::LearningEntry(body), Permit::Read(permit)) => notify_learning_manage::entry(permit, auth, body).await,
-        (Operation::LearningHistory(body), Permit::Read(permit)) => notify_learning_manage::history(permit, auth, body).await,
-        (Operation::LearningReceipt(body), Permit::Read(permit)) => notify_learning_manage::operation(permit, auth, body).await,
-        (Operation::LearningHistoryPreview(_), Permit::Read(permit)) => notify_learning_manage::clear_preview(permit, auth).await,
-        (Operation::LearningDeletePreview(body), Permit::Read(permit)) => notify_learning_manage::delete_preview(permit, auth, body).await,
-        (Operation::LearningLifecycle(_), Permit::Read(permit)) => notify_learning_manage::lifecycle(permit, auth).await,
+        (Operation::Rules(_), Permit::Read(permit)) => crate::webui::api::notify_rules::list(permit,auth).await,
+        (Operation::RuleReceipt(body), Permit::Read(permit)) => crate::webui::api::notify_rules::operation(permit,auth,body).await,
+        (Operation::RuleSave(body), Permit::Write(permit)) => crate::webui::api::notify_rules::save(permit,auth,body).await,
+        (Operation::RuleDelete(body), Permit::Write(permit)) => crate::webui::api::notify_rules::delete(permit,auth,body).await,
+        (Operation::LearnedCatalogue(body), Permit::Read(permit)) => notify_learned::catalogue(permit,auth,body).await,
+        (Operation::LearnedItem(body), Permit::Read(permit)) => notify_learned::item(permit,auth,body).await,
+        (Operation::LearnedReceipt(body), Permit::Read(permit)) => notify_learned::operation(permit,auth,body).await,
+        (Operation::LearnedCreate(body), Permit::Write(permit)) => notify_learned::create(permit,auth,body).await,
+        (Operation::LearnedCommand(body), Permit::Write(permit)) => notify_learned::command(permit,auth,body).await,
+        (Operation::LearningRuns(body), Permit::Read(permit)) => crate::webui::api::notify_learning_runs::catalogue(permit,auth,body).await,
         (Operation::PublicationPrepare(body), Permit::Read(permit)) => notify_publication::prepare(permit, read_auth, Json(body)).await,
+        (Operation::PublicationReceipt(body), Permit::Read(permit)) => notify_publication::operation(permit, auth, body).await,
         (Operation::PublicationPreview(body), Permit::Read(permit)) => notify_publication::preview(permit, read_auth, Json(body)).await,
-        (Operation::LearningExport(_), Permit::Read(permit)) => permit.reply(move || {
-            match crate::notify::llm::learning::export_public(&store) {
-                Ok(text) => notify::reply(StatusCode::OK, Some(json!({"text":text})), ""),
-                Err(_) => notify::reply(StatusCode::INTERNAL_SERVER_ERROR, None, "学习记录导出未完成"),
-            }
-        }).await,
-        (Operation::Administrators(_), Permit::Read(permit)) => notify_learning::list_administrators(permit, read_auth).await,
-        (Operation::Characters(_), Permit::Read(permit)) => notify_learning::characters(permit, read_auth).await,
+        (Operation::Administrators(_), Permit::Read(permit)) => notify_assistant::list_administrators(permit, read_auth).await,
+        (Operation::CharacterReceipt(body), Permit::Read(permit)) => character_api::operation(permit,auth,body).await,
+        (Operation::Characters(_), Permit::Read(permit)) => notify_assistant::characters(permit, read_auth).await,
         (Operation::CharacterCatalogue(body), Permit::Read(permit)) => character_api::catalogue(permit,auth,body).await,
         (Operation::CharacterDetail(body), Permit::Read(permit)) => character_api::detail(permit,auth,body).await,
-        (Operation::CharacterInitializePreview(_), Permit::Read(permit)) => character_api::initialize_preview(permit,auth).await,
         (Operation::CharacterProfileDeletePreview(body), Permit::Read(permit)) => character_api::delete_preview(permit,auth,body).await,
         (Operation::CharacterReferenceUploadStatus(body), Permit::Read(permit)) => character_api::reference_upload_status(permit,auth,body).await,
         (Operation::CharacterReferenceRead(body), Permit::Read(permit)) => character_api::reference_read(permit,auth,body).await,
@@ -348,23 +318,11 @@ pub(super) async fn execute(auth: Mutation, operation: Operation, permit: Permit
         (Operation::MemeSave(body), Permit::Write(permit)) => llm::meme_save_authorized(permit, auth, body.id, body.body).await,
         (Operation::MemeDelete(body), Permit::Write(permit)) => llm::meme_delete_authorized(permit, auth, body.id).await,
         (Operation::PackImport(body), Permit::Write(permit)) => llm::pack_import_authorized(permit, auth, body).await,
-        (Operation::LearningReview(body), Permit::Write(permit)) => notify_learning::review_authorized(permit, auth, body.id).await,
-        (Operation::LearningRevert(body), Permit::Write(permit)) => notify_learning::revert_authorized(permit, auth, body.id, body.body).await,
-        (Operation::LearningEdit(body), Permit::Write(permit)) => notify_learning::edit_authorized(permit, auth, body.id, body.body).await,
-        (Operation::LearningHistoryClear(body), Permit::Write(permit)) => notify_learning_manage::clear(permit, auth, body).await,
-        (Operation::LearningEntryDelete(body), Permit::Write(permit)) => notify_learning_manage::delete(permit, auth, body).await,
-        (Operation::LearningEntryEdit(body), Permit::Write(permit)) => notify_learning_manage::edit(permit, auth, body).await,
-        (Operation::LearningEntryMerge(body), Permit::Write(permit)) => notify_learning_manage::merge(permit, auth, body).await,
-        (Operation::LearningChangeRevert(body), Permit::Write(permit)) => notify_learning_manage::revert(permit, auth, body).await,
-        (Operation::LearningChangeReview(body), Permit::Write(permit)) => notify_learning_manage::review(permit, auth, body).await,
-        (Operation::LearningDebugDiscard(body), Permit::Write(permit)) => notify_learning::debug::discard(permit, auth, body).await,
-        (Operation::LearningActivate(_), Permit::Write(permit)) => notify_learning_manage::activate(permit, auth).await,
         (Operation::PublicationCommit(body), Permit::Write(permit)) => notify_publication::commit_authorized(permit, auth, body).await,
         (Operation::PublicationExport(body), Permit::Write(permit)) => notify_publication::export_shared_authorized(permit, auth, body).await,
-        (Operation::AdministratorSave(body), Permit::Write(permit)) => notify_learning::administrators_authorized(permit, auth, body).await,
-        (Operation::AdministratorDelete(body), Permit::Write(permit)) => notify_learning::remove_administrator_authorized(permit, auth, body).await,
-        (Operation::CharacterSave(body), Permit::Write(permit)) => notify_learning::save_character_authorized(permit, auth, *body).await,
-        (Operation::CharacterInitialize(body), Permit::Write(permit)) => character_api::initialize(permit,auth,body).await,
+        (Operation::AdministratorSave(body), Permit::Write(permit)) => notify_assistant::administrators_authorized(permit, auth, body).await,
+        (Operation::AdministratorDelete(body), Permit::Write(permit)) => notify_assistant::remove_administrator_authorized(permit, auth, body).await,
+        (Operation::CharacterSave(body), Permit::Write(permit)) => notify_assistant::save_character_authorized(permit, auth, *body).await,
         (Operation::CharacterProfileSave(body), Permit::Write(permit)) => character_api::save(permit,auth,*body).await,
         (Operation::CharacterProfileDelete(body), Permit::Write(permit)) => character_api::delete(permit,auth,body).await,
         _ => notify::reply(StatusCode::BAD_REQUEST, None, "共用设置操作类型不匹配"),

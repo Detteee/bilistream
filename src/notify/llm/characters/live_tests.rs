@@ -1,6 +1,8 @@
 use super::*;
 use crate::notify::config::{LlmConfig, LlmModel, Provider};
-use crate::notify::llm::{complete, decide, generation, knowledge, room, ReplyPlan, Route, Trigger};
+use crate::notify::llm::{
+    complete, decide, generation, knowledge, room, ReplyPlan, Route, Trigger,
+};
 use crate::notify::test_support::TestStore;
 use axum::extract::{Path as RoutePath, State};
 use axum::http::{header, HeaderValue, StatusCode};
@@ -245,16 +247,7 @@ async fn execute(
         .build()
         .unwrap();
     let temp = TestStore::new("character-profile-live");
-    let lifecycle = crate::notify::bot_profile::activate_lifecycle(&temp.1, &|| true).unwrap();
-    crate::notify::bot_profile::initialize_characters(
-        &temp.1,
-        &learning::OperationKey {
-            epoch: lifecycle.operation_epoch,
-            id: "role-live-initialize".into(),
-        },
-        &|| true,
-    )
-    .unwrap();
+    let epoch = operations::epoch_in(&knowledge::open(&temp.1).unwrap()).unwrap();
     let reference = fixtures
         .assets
         .iter()
@@ -275,10 +268,10 @@ async fn execute(
             source: reference.source.clone(),
             reference: true,
         },
-        learning::Audience::Global,
+        Audience::Global,
         0,
-        &learning::OperationKey {
-            epoch: lifecycle.operation_epoch,
+        &operations::OperationKey {
+            epoch,
             id: "role-live-reference".into(),
         },
         true,
@@ -341,7 +334,6 @@ async fn execute(
             image_url: image_url.as_deref(),
             group_image: None,
             pins: &[],
-            episodic: false,
             sources: &sources,
             transcript: &transcript,
             quote: None,

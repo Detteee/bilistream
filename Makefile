@@ -25,5 +25,6 @@ test-learning:
 	npm --prefix webui run test:learning
 	cargo test --locked -p bilistream --lib -- \
 		notify::llm::learner:: \
-		notify::llm::learning:: \
-		webui::api::notify_learning
+		notify::llm::learned:: \
+		webui::api::notify_learned \
+		webui::api::notify_learning_runs

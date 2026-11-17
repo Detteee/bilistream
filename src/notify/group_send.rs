@@ -110,7 +110,19 @@ impl LiveNotice {
 /// A group opening notice. The switch command is only there when a viewer
 /// could press 「切换」 on the public page. No `发送节点` footer: this is
 /// audience-facing, not cluster ops.
+#[cfg(test)]
 pub fn live_text(notice: &LiveNotice, command: Option<&str>) -> String {
+    live_text_capture(notice, command).0
+}
+
+fn live_text_capture(
+    notice: &LiveNotice,
+    command: Option<&str>,
+) -> (
+    String,
+    Option<super::llm::knowledge::reference_usage::Capture>,
+    Option<super::assistant_transition::activity::Activity>,
+) {
     let mut text = format!(
         "🟢 {} {}",
         delink(&notice.name),
@@ -135,20 +147,29 @@ pub fn live_text(notice: &LiveNotice, command: Option<&str>) -> String {
         text.push('\n');
         text.push_str(command);
     }
-    // The caption is the last thing said about this stream, and it is already
-    // one line: the notice body stays a notice, the reaction reads as a reply.
+    let mut references = None;
+    let mut activity = None;
     if let Some(comment) = notice
         .comment
         .as_ref()
         .filter(|comment| (comment.current)())
-        .map(|comment| delink(&comment.text))
     {
-        if !comment.trim().is_empty() {
-            text.push_str("\n\n");
-            text.push_str(comment.trim());
+        let line = delink(&comment.text);
+        let admitted = comment
+            .references
+            .as_ref()
+            .map(|references| references.activity())
+            .transpose();
+        if let Ok(admitted) = admitted {
+            if !line.trim().is_empty() {
+                text.push_str("\n\n");
+                text.push_str(line.trim());
+                references = comment.references.clone();
+                activity = admitted;
+            }
         }
     }
-    text
+    (text, references, activity)
 }
 
 fn now_secs() -> u64 {
@@ -346,10 +367,16 @@ enum GroupBody<'a> {
 }
 
 impl GroupBody<'_> {
-    fn render(&self) -> String {
+    fn render(
+        &self,
+    ) -> (
+        String,
+        Option<super::llm::knowledge::reference_usage::Capture>,
+        Option<super::assistant_transition::activity::Activity>,
+    ) {
         match self {
-            Self::Text(text) => (*text).to_owned(),
-            Self::Live(notice, command) => live_text(notice, *command),
+            Self::Text(text) => ((*text).to_owned(), None, None),
+            Self::Live(notice, command) => live_text_capture(notice, *command),
         }
     }
 }
@@ -467,7 +494,7 @@ async fn deliver_group(
             if !sender.is_current() {
                 return (api::ApiResult::not_sent(), String::new());
             }
-            let text = body.render();
+            let (text, references, _activity) = body.render();
             let message = GroupMessage {
                 content: &text,
                 msg_id: None,
@@ -483,6 +510,9 @@ async fn deliver_group(
             )
             .await;
             if result.ok {
+                if let Some(references) = references {
+                    references.delivered(&format!("qq:{openid}"));
+                }
                 return (result, text);
             }
         }
@@ -490,7 +520,7 @@ async fn deliver_group(
     if !sender.is_current() {
         return (api::ApiResult::not_sent(), String::new());
     }
-    let text = body.render();
+    let (text, references, _activity) = body.render();
     let message = GroupMessage {
         content: &text,
         msg_id: None,
@@ -498,6 +528,11 @@ async fn deliver_group(
     };
     let result =
         api::send_group_text(&sender.http, &sender.api_base, token, openid, &message).await;
+    if result.ok {
+        if let Some(references) = references {
+            references.delivered(&format!("qq:{openid}"));
+        }
+    }
     (result, text)
 }
 
@@ -1576,6 +1611,7 @@ mod tests {
     fn the_assistants_line_rides_after_the_notice_and_markup_never_survives() {
         let mut with_comment = notice(&["youtube"]);
         with_comment.comment = Some(crate::notify::sink::GuardedCaption {
+            references: None,
             text: "这标题一看就是要做黑暗料理".into(),
             current: Arc::new(|| true),
         });
@@ -1586,6 +1622,7 @@ mod tests {
         // The same renderer feeds every group, so a URL a model slipped in is
         // defused here rather than left for QQ to unfurl.
         with_comment.comment = Some(crate::notify::sink::GuardedCaption {
+            references: None,
             text: "看这个 https://example.test 收工".into(),
             current: Arc::new(|| true),
         });
@@ -1596,6 +1633,7 @@ mod tests {
         // A failed caption leaves the notice exactly as it was.
         let mut blank = notice(&["youtube"]);
         blank.comment = Some(crate::notify::sink::GuardedCaption {
+            references: None,
             text: "   ".into(),
             current: Arc::new(|| true),
         });
@@ -1752,6 +1790,7 @@ mod tests {
         let capture = Arc::clone(&current);
         let mut opening = notice(&["youtube"]);
         opening.comment = Some(crate::notify::sink::GuardedCaption {
+            references: None,
             text: "已撤回的附句".into(),
             current: Arc::new(move || capture.load(Ordering::Acquire)),
         });

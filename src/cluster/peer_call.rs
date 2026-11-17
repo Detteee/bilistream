@@ -8,12 +8,9 @@ use super::peer_auth::{
     MAX_BODY_BYTES, NOTIFY_CREDENTIALS_PATH, NOTIFY_OPENID_PATH, OPERATION_BODY_BYTES,
     PAIRING_BODY_BYTES,
 };
-// Only `unsigned_test_send` marks the watch-sync pull, so the import exists in
-// test builds alone.
+// The loopback test transport sends the same current protocol capability.
 #[cfg(test)]
-use super::peer_auth::{
-    NOTIFY_BOT_PROFILE_SYNC_HEADER, NOTIFY_GROUP_WATCH_SYNC_HEADER, NOTIFY_WATCH_SYNC_HEADER,
-};
+use super::peer_auth::NOTIFY_BOT_PROFILE_SYNC_HEADER;
 use super::types::PeerApiResponse;
 use crate::config::Config;
 use serde::{de::DeserializeOwned, Serialize};
@@ -172,6 +169,12 @@ pub(crate) mod routes {
         crate::webui::api::notify_shared::REQUEST_BYTES,
         crate::webui::api::notify_shared::RESPONSE_BYTES,
     );
+    pub(crate) const ASSISTANT_TRANSITION: RoutePolicy = route(
+        "POST",
+        "/api/cluster/v1/notify/transition",
+        crate::notify::assistant_transition::cluster::REQUEST_BYTES,
+        crate::notify::assistant_transition::cluster::RESPONSE_BYTES,
+    );
     pub(crate) const DANMAKU_BOT_HEAD: RoutePolicy =
         route("GET", "/api/cluster/v1/danmaku-bot", 0, 4096);
     pub(crate) const DANMAKU_BOT_PULL: RoutePolicy = route(
@@ -235,6 +238,7 @@ const TABLE: &[(RoutePolicy, RouteClass)] = &[
     (routes::YT_INDEX, RouteClass::PeerOnly),
     (routes::HISTORY, RouteClass::PeerOnly),
     (routes::NOTIFY_SHARED, RouteClass::PeerOnly),
+    (routes::ASSISTANT_TRANSITION, RouteClass::PeerOnly),
     (routes::HISTORY_CLEAN, RouteClass::PeerOnly),
     (routes::APPLY_NODE_MODE, RouteClass::PeerOnly),
     (routes::SYNC_CONFIG, RouteClass::PeerOnly),
@@ -479,11 +483,11 @@ async fn unsigned_test_send(
             .header(reqwest::header::CONTENT_TYPE, "application/json")
             .body(body)
     };
-    if route.method == "GET" && route.path == routes::NOTIFY_OPENID_PULL.path {
-        request = request
-            .header(NOTIFY_WATCH_SYNC_HEADER, "1")
-            .header(NOTIFY_GROUP_WATCH_SYNC_HEADER, "1")
-            .header(NOTIFY_BOT_PROFILE_SYNC_HEADER, "1");
+    if matches!(route.path, NOTIFY_OPENID_PATH | NOTIFY_CREDENTIALS_PATH) {
+        request = request.header(
+            NOTIFY_BOT_PROFILE_SYNC_HEADER,
+            crate::notify::bot_profile::SUPPORTED_SCHEMA.to_string(),
+        );
     }
     let response = request.timeout(timeout).send().await.map_err(|e| {
         io::Error::new(

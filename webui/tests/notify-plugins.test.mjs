@@ -142,16 +142,25 @@ test('卸载明确保留/删除及逐项处理，不把系统代码卸载',async
   assert.equal(env.manager.state.plugins.some(plugin=>plugin.id==='bluedafeiyu-characters'),false);
 }));
 
-test('初次插件管理使用兼容预览与原操作，市场读取保持真实未配置状态',async()=>withManager(async env=>{
-  env.fixture.control({initialized:false,members:[{node:'ny',ready:false}]});await env.manager.refresh();
-  assert.equal(env.element('initialize').hidden,false);assert.equal(env.element('initialize').disabled,true);
-  await env.element('initialize').dispatch('click');assert.equal(env.writes().length,0);
-  env.fixture.control({members:[{node:'ny',ready:true}]});await env.manager.refresh();
-  assert.equal(env.element('initialize').disabled,false);await env.element('initialize').dispatch('click');
-  assert.equal(env.element('initialize').hidden,true);
-  assert.equal(env.writes().length,1);assert.equal(env.writes()[0].payload.action,'activate');assert.equal(env.writes()[0].payload.expected_config_revision,51);
+test('插件目录直接可用，市场未配置和只读权限保持真实状态',async()=>withManager(async env=>{
+  assert.equal(env.manager.state.loaded,true);
+  assert.equal(env.element('initialize'),null);
+  assert.equal(env.writes().length,0);
+  assert.ok(env.calls.every(call=>!['initialize_preview','activate','initialize'].includes(call.payload.action)));
   await env.element('tab-market').dispatch('click');await settle();assert.match(env.element('market-health').textContent,/尚未配置外部市场/);
   env.readonly();await env.manager.openDetail('image-generation');assert.equal(env.element('image-save').disabled,true);assert.equal(env.find('detail-actions','启用插件').disabled,true);
+}));
+
+test('未物化的插件目录被拒绝，保留上次内容且禁止写入',async()=>withManager(async env=>{
+  const plugins=structuredClone(env.manager.state.plugins);
+  env.onRead((action,payload,expected,next)=>payload.action==='overview'?{data:{plugins:[],revision:99,initialized:false,operation_epoch:1,shared_edit:metadata}}:next());
+  await env.manager.refresh();
+  assert.equal(env.manager.state.stale,true);
+  assert.deepEqual(env.manager.state.plugins,plugins);
+  assert.equal(env.manager.state.revision,3);
+  assert.match(env.element('message').textContent,/响应不完整/);
+  assert.equal(env.element('install-submit').disabled,true);
+  assert.equal(env.writes().length,0);
 }));
 
 test('外部市场的版本更新保留真实安装状态并提交原索引摘要',async()=>withManager(async env=>{

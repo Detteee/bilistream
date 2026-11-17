@@ -80,6 +80,7 @@ pub(crate) fn resolve(input: OwnerInput<'_>, recovery: &mut Recovery) -> Resolut
                 && !d.local_draining
                 && !d.local_fault_latched
                 && input.generation >= latest_generation
+                && input.profile.schema == Some(crate::notify::bot_profile::SCHEMA)
                 && input.profile.profile_current
                 && input.profile.revision > 0
                 && profile_key(input.profile) == latest_profile;
@@ -90,7 +91,8 @@ pub(crate) fn resolve(input: OwnerInput<'_>, recovery: &mut Recovery) -> Resolut
                 && node.notify_capable
                 && credentials_current(node, latest_generation)
                 && node.bot_profile.as_ref().is_some_and(|profile| {
-                    profile.profile_current
+                    profile.schema == Some(crate::notify::bot_profile::SCHEMA)
+                        && profile.profile_current
                         && profile.revision > 0
                         && profile_key(profile) == latest_profile
                 })
@@ -243,36 +245,29 @@ pub(crate) fn resolve(input: OwnerInput<'_>, recovery: &mut Recovery) -> Resolut
         .chain(std::iter::once(profile_key(input.profile)))
         .max()
         .unwrap_or_default();
-    let no_profile_known = latest_known_profile.0 == 0;
     let pinned = d.notify_node.trim();
-    let pinned_profile = if pinned == d.local {
+    let source = latest_known_profile.1;
+    let source_profile = if source == d.local {
         Some(input.profile)
     } else {
-        d.node(pinned).and_then(|node| node.bot_profile.as_ref())
+        d.node(source).and_then(|node| node.bot_profile.as_ref())
     };
-    let canonical_pin = pinned_profile.is_some_and(|profile| {
-        profile.revision > 0
-            && profile.writer == pinned
+    let canonical_source = source_profile.is_some_and(|profile| {
+        profile.schema == Some(crate::notify::bot_profile::SCHEMA)
+            && profile.revision > 0
+            && profile.writer == source
             && profile_key(profile) == latest_known_profile
     });
-    // Before profiles existed, an explicit QQ node was the canonical local
-    // assistant installation. Restart loses its old gateway heartbeat. Let
-    // that configured node publish its first profile instead of selecting a
-    // different stream owner which may still run the old binary/local defaults.
-    // A positive credential generation distinguishes this migration from an
-    // entirely blank first setup, whose existing repair path remains below.
-    // After seeding, retain that exact canonical source as repair writer even
-    // if notification enablement/keys/binding still need operator repair.
-    if holder.is_none()
-        && (no_profile_known || canonical_pin)
-        && latest_generation > 0
-        && !pinned.is_empty()
-    {
-        let candidate = (d.members.is_empty() || d.members.iter().any(|id| id == pinned))
-            && if pinned == d.local {
+    // Repair belongs to the current canonical source, even when the preferred
+    // node has an older profile. Missing/predecessor metadata uses the explicit
+    // transition authority and cannot seed this ordinary runtime path.
+    if holder.is_none() && latest_generation > 0 && !pinned.is_empty() {
+        let candidate = canonical_source
+            && (d.members.is_empty() || d.members.iter().any(|id| id == source))
+            && if source == d.local {
                 input.generation >= latest_generation && !d.local_draining && !d.local_fault_latched
             } else {
-                d.node(pinned).is_some_and(|node| {
+                d.node(source).is_some_and(|node| {
                     member(node)
                         && !node.draining
                         && node
@@ -280,33 +275,33 @@ pub(crate) fn resolve(input: OwnerInput<'_>, recovery: &mut Recovery) -> Resolut
                             .is_some_and(|generation| generation >= latest_generation)
                 })
             };
-        // An unready/missing pinned source must wait. Falling through to an
+        // An unready/missing canonical source must wait. Falling through to an
         // empty stream owner would permit two seeds under lagging heartbeats.
         // Writer-only: notification enablement, missing QQ keys and binding
         // are precisely the settings this node must remain able to repair.
         // Do not advertise a runtime owner hint or open a gateway before the
         // canonical profile actually commits.
         return Resolution {
-            writer: candidate.then(|| pinned.to_owned()),
+            writer: candidate.then(|| source.to_owned()),
             reason: Some("profile_pending"),
             ..Default::default()
         };
     }
     let writer = holder.or_else(|| {
-            d.owner
-                .as_ref()
-                .filter(|id| {
-                    if *id == &d.local {
-                        execution_primary(d, input.membership_blocked)
-                            && !d.local_draining
-                            && !d.local_fault_latched
-                    } else {
-                        d.node(id)
-                            .is_some_and(|node| member(node) && !node.draining)
-                    }
-                })
-                .cloned()
-        });
+        d.owner
+            .as_ref()
+            .filter(|id| {
+                if *id == &d.local {
+                    execution_primary(d, input.membership_blocked)
+                        && !d.local_draining
+                        && !d.local_fault_latched
+                } else {
+                    d.node(id)
+                        .is_some_and(|node| member(node) && !node.draining)
+                }
+            })
+            .cloned()
+    });
     let reason = if writer.is_some() {
         Some("profile_pending")
     } else {
@@ -355,6 +350,7 @@ mod tests {
 
     fn profile() -> Status {
         Status {
+            schema: Some(crate::notify::bot_profile::SCHEMA),
             revision: 1,
             writer: "a".into(),
             send_revision: 1,
@@ -532,7 +528,12 @@ mod tests {
         }
     }
 
-    fn before_profile_rollout(local: &str) -> ClusterDigest {
+    fn unavailable_current_profile(local: &str) -> ClusterDigest {
+        let mut canonical = profile();
+        canonical.schema = Some(crate::notify::bot_profile::SCHEMA);
+        canonical.writer = "ny".into();
+        canonical.credentials_generation = 7;
+        canonical.profile_current = false;
         let nodes = ["ny", "ca", "jp"]
             .into_iter()
             .map(|id| NodeSlot {
@@ -541,6 +542,7 @@ mod tests {
                 notify_capable: true,
                 credentials_generation: Some(7),
                 gateway_held: Some(false),
+                bot_profile: (id == "ny").then(|| canonical.clone()),
                 ..Default::default()
             })
             .collect();
@@ -584,15 +586,15 @@ mod tests {
     }
 
     #[test]
-    fn a_restarted_legacy_qq_pin_alone_repairs_before_runtime_admission() {
+    fn a_current_canonical_pin_repairs_before_runtime_admission() {
         for local in ["ny", "ca", "jp"] {
-            let digest = before_profile_rollout(local);
+            let digest = unavailable_current_profile(local);
             let repair = resolve_rollout(&digest, false, true);
             assert_eq!(repair.writer.as_deref(), Some("ny"), "{local}");
             assert!(repair.selected.is_none() && repair.view.selected.is_none());
             assert!(!repair.send && !repair.gateway && !repair.assistant);
         }
-        let mut seeded = before_profile_rollout("ny");
+        let mut seeded = unavailable_current_profile("ny");
         let mut published = profile();
         published.writer = "ny".into();
         published.credentials_generation = 7;
@@ -604,9 +606,9 @@ mod tests {
 
     #[test]
     fn rollout_repair_does_not_claim_a_holder_or_let_a_lagging_observer_seed_elsewhere() {
-        let ny = before_profile_rollout("ny");
+        let ny = unavailable_current_profile("ny");
         let initial = resolve_rollout(&ny, false, true);
-        let mut ca = before_profile_rollout("ca");
+        let mut ca = unavailable_current_profile("ca");
         ca.nodes[0].notify_capable = false; // Older heartbeat has not caught up.
         ca.nodes[0].bot_owner = Some(initial.view.clone());
         let observer = resolve_rollout(&ca, false, true);
@@ -638,7 +640,7 @@ mod tests {
             "credentials",
             "removed",
         ] {
-            let mut digest = before_profile_rollout("ny");
+            let mut digest = unavailable_current_profile("ny");
             match condition {
                 "quorum" => digest.quorum = false,
                 "handoff" => digest.handoff_pending = true,
@@ -664,7 +666,7 @@ mod tests {
             "unknown_credentials",
             "missing",
         ] {
-            let mut digest = before_profile_rollout("ca");
+            let mut digest = unavailable_current_profile("ca");
             match condition {
                 "offline" => digest.nodes[0].fresh = false,
                 "stale" => digest.nodes[0].stale = true,
@@ -685,7 +687,7 @@ mod tests {
 
     #[test]
     fn rollout_repair_does_not_override_a_holder_or_known_canonical_profile() {
-        let mut held = before_profile_rollout("ny");
+        let mut held = unavailable_current_profile("ny");
         held.nodes[1].gateway_held = Some(true);
         held.nodes[1].notify_authority = true;
         assert_eq!(
@@ -693,7 +695,7 @@ mod tests {
             Some("ca")
         );
 
-        let mut known = before_profile_rollout("ny");
+        let mut known = unavailable_current_profile("ny");
         let mut canonical = profile();
         canonical.revision = 9;
         canonical.writer = "ca".into();
@@ -707,7 +709,7 @@ mod tests {
 
     #[test]
     fn existing_pinned_credentials_can_be_repaired_without_notification_or_binding_readiness() {
-        let mut digest = before_profile_rollout("ny");
+        let mut digest = unavailable_current_profile("ny");
         for node in &mut digest.nodes {
             node.notify_capable = false;
             node.appid_set = Some(false);
@@ -751,7 +753,7 @@ mod tests {
         for (revision, writer, expected_pin) in
             [(9, "jp", false), (1, "ny", false), (1, "ca", true)]
         {
-            let mut digest = before_profile_rollout("ca");
+            let mut digest = unavailable_current_profile("ca");
             digest.notify_node = "ca".into();
             digest.owner = Some("jp".into());
             for node in &mut digest.nodes {

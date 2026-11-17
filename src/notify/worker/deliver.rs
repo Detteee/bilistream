@@ -94,6 +94,7 @@ impl Worker {
             minimal: line.to_string(),
             markdown: None,
             caption: None,
+            references: follow.pending.references(),
             cover: None,
             critical: false,
             undelivered_included: false,
@@ -472,6 +473,7 @@ impl Worker {
                         rendered.caption = Some(super::super::sink::GuardedCaption {
                             text: line,
                             current: pending.current_guard(),
+                            references: pending.references(),
                         });
                     }
                     Err(Miss::Late) => late = Some(caption::FollowUp::new(pending, now, grace)),
@@ -720,6 +722,7 @@ impl Worker {
             minimal: format::minimal(batch, &ctx),
             markdown,
             caption: None,
+            references: None,
             cover: None,
             // Only critical alerts may spend a 唤醒推送 (info/warning never).
             critical: batch.iter().any(|item| {
@@ -999,6 +1002,7 @@ impl Worker {
                     super::super::sink::GuardedCaption {
                         text,
                         current: pending.current_guard(),
+                        references: pending.references(),
                     }
                 });
                 group_send::wait_group_gap(index).await;
@@ -1034,12 +1038,24 @@ impl Worker {
                 let comment_sender = sender
                     .clone()
                     .with_current(Arc::new(move || original.is_current() && current()));
+                let references = slot.references();
+                let _activity = match references
+                    .as_ref()
+                    .map(|capture| capture.activity())
+                    .transpose()
+                {
+                    Ok(activity) => activity,
+                    Err(_) => continue,
+                };
                 group_send::send_comment(
                     &comment_sender,
                     &targets,
                     &name,
                     &line,
                     |target, text| {
+                        if let Some(references) = references.as_ref() {
+                            references.delivered(&format!("qq:{}", target.openid));
+                        }
                         record(target, text, &notice_id);
                     },
                 )

@@ -1,6 +1,5 @@
 use super::*;
 use base64::Engine;
-use learning::{Error, Status};
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -25,59 +24,7 @@ struct Cursor {
 }
 
 pub(super) fn retired_names(conn: &Connection) -> Result<Vec<Name>, Error> {
-    let mut statement = conn.prepare("SELECT topic,target,digest,json_extract(body,'$.value.data.revision'),
-        json_extract(json_extract(body,'$.value.data.value.text'),'$.name'),
-        json_extract(json_extract(body,'$.value.data.value.text'),'$.aliases'),
-        json_extract(json_extract(body,'$.value.data.value.text'),'$.context_aliases'),
-        substr(json_extract(json_extract(body,'$.value.data.value.text'),'$.description'),1,120),
-        json_array_length(json_extract(body,'$.value.data.value.text'),'$.sources'),
-        json_array_length(json_extract(body,'$.value.data.value.text'),'$.variants')
-        FROM learning_records WHERE kind='entry' AND json_extract(body,'$.value.data.value.kind')='character_profile' AND status='\"retracted\"' ORDER BY id LIMIT 4096")?;
-    let rows = statement.query_map([], |row| {
-        Ok((
-            row.get::<_, String>(0)?,
-            row.get::<_, String>(1)?,
-            row.get::<_, String>(2)?,
-            row.get::<_, u64>(3)?,
-            row.get::<_, String>(4)?,
-            row.get::<_, String>(5)?,
-            row.get::<_, String>(6)?,
-            row.get::<_, String>(7)?,
-            row.get::<_, usize>(8)?,
-            row.get::<_, usize>(9)?,
-        ))
-    })?;
-    rows.map(|row| {
-        let (
-            id,
-            entry_id,
-            digest,
-            revision,
-            name,
-            aliases,
-            context_aliases,
-            summary,
-            source_count,
-            variant_count,
-        ) = row?;
-        Ok(Name {
-            id,
-            entry_id,
-            digest,
-            revision,
-            name,
-            summary,
-            source_count,
-            variant_count,
-            status: Status::Retracted,
-            reference_hashes: Vec::new(),
-            aliases: serde_json::from_str(&aliases)
-                .map_err(|_| Error::Invalid("character_names"))?,
-            context_aliases: serde_json::from_str(&context_aliases)
-                .map_err(|_| Error::Invalid("character_names"))?,
-        })
-    })
-    .collect()
+    names_in(conn, true)
 }
 
 pub(crate) fn catalogue(
@@ -97,7 +44,7 @@ pub(crate) fn catalogue(
         return Err(Error::Invalid("character_query"));
     }
     let names = names_snapshot(store)?;
-    let digest = learning::hash_json(&(&query.query, filter, limit));
+    let digest = receipts::hash_json(&(&query.query, filter, limit));
     let offset = match &query.cursor {
         None => 0,
         Some(cursor) => {
@@ -172,8 +119,7 @@ pub(crate) fn catalogue(
     } else {
         None
     };
-    let operation_epoch =
-        learning::lifecycle_state_in(&tx)?.map_or(0, |state| state.operation_epoch);
+    let operation_epoch = crate::notify::assistant_operations::epoch_in(&tx)?;
     Ok(
         json!({"initialized":names.initialized,"items":page,"total":total,"next_cursor":next_cursor,"stamp":names.stamp,"operation_epoch":operation_epoch}),
     )

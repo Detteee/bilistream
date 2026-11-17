@@ -1,26 +1,27 @@
 use std::sync::Arc;
 
-use axum::{Json, extract::Extension, http::StatusCode, response::Response};
+use axum::{extract::Extension, http::StatusCode, response::Response, Json};
 use base64::Engine;
 use serde_json::json;
 
 use super::notify::{forbidden_origin, reply};
 use super::notify_resources::{ResourcePermit, ResourceReadPermit};
 use super::notify_shared::Mutation;
-use crate::notify::llm::{knowledge::publication, learning, packs};
+use crate::notify::assistant_error::Error;
+use crate::notify::llm::{knowledge::publication, packs};
 use crate::webui::listen::AuthState;
 
-fn error(error: learning::Error) -> Response {
-    if let learning::Error::Knowledge(error) = error {
+fn error(error: Error) -> Response {
+    if let Error::Knowledge(error) = error {
         return super::notify_knowledge::error_reply(error);
     }
     let status = match error {
-        learning::Error::Conflict(_)
-        | learning::Error::Revoked
-        | learning::Error::OperationReused
-        | learning::Error::OperationEpochChanged => StatusCode::CONFLICT,
-        learning::Error::NotFound => StatusCode::NOT_FOUND,
-        learning::Error::Capacity(_) => StatusCode::SERVICE_UNAVAILABLE,
+        Error::Conflict(_)
+        | Error::Revoked
+        | Error::OperationReused
+        | Error::OperationEpochChanged => StatusCode::CONFLICT,
+        Error::NotFound => StatusCode::NOT_FOUND,
+        Error::Capacity(_) => StatusCode::SERVICE_UNAVAILABLE,
         _ => StatusCode::BAD_REQUEST,
     };
     reply(
@@ -28,6 +29,29 @@ fn error(error: learning::Error) -> Response {
         Some(json!({"code":error.code()})),
         error.to_string(),
     )
+}
+
+pub(crate) async fn operation(
+    permit: ResourceReadPermit,
+    auth: Mutation,
+    key: crate::notify::assistant_operations::OperationKey,
+) -> Response {
+    permit
+        .reply(move || {
+            if !auth.current() {
+                return forbidden_origin();
+            }
+            match crate::notify::assistant_operations::operation_receipt(&auth.store(), &key) {
+                Ok(receipt)
+                    if auth.current() && receipt.operation_kind == "knowledge_publication" =>
+                {
+                    reply(StatusCode::OK, Some(json!({"receipt":receipt})), "")
+                }
+                Ok(_) => error(Error::OperationReused),
+                Err(problem) => super::notify_learned::error(problem),
+            }
+        })
+        .await
 }
 
 pub(crate) async fn prepare(

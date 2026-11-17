@@ -41,9 +41,9 @@ fn related_lookup_survives_more_than_one_thousand_same_scope_entries() {
         .any(|entry| entry.term == "月桥"));
     let hits = local_lookup(&temp.1, "月桥", Some(7)).unwrap();
     assert_eq!(hits.len(), 1);
-    assert_eq!(hits[0].meaning, "本场景中的夜间协作计划");
+    assert!(hits[0].contains("本场景中的夜间协作计划"));
     assert_eq!(terms_in(&temp.1, "月桥开始了吗", Some(7)), ["月桥"]);
-    assert_eq!(inject_hits(&temp.1, "月桥开始了吗", Some(7)), hits);
+    assert_eq!(reply_lines(&temp.1, "月桥开始了吗", Some(7)), hits);
     assert!(local_lookup(&temp.1, "月桥", Some(8)).unwrap().is_empty());
 }
 
@@ -85,9 +85,9 @@ fn foreign_disabled_and_off_rows_do_not_fill_the_lookup_window() {
         ..Default::default()
     };
     let sources = knowledge::SourcePlan::of(&config);
-    let hits = local_lookup_with_sources(&temp.1, "星河", Some(7), &sources).unwrap();
+    let hits = sources.term_lookup(&temp.1, "星河", Some(7)).unwrap();
     assert_eq!(hits.len(), 1);
-    assert_eq!(hits[0].meaning, "允许的社区含义");
+    assert!(hits[0].contains("允许的社区含义"));
     assert_eq!(
         terms_in_with_sources(&temp.1, "星河异域1 星河关闭1 星河停用1", Some(7), &sources),
         ["星河"]
@@ -99,7 +99,7 @@ fn foreign_disabled_and_off_rows_do_not_fill_the_lookup_window() {
 }
 
 #[test]
-fn scoped_definitions_override_global_names_and_keep_distinct_meanings_and_counts() {
+fn scoped_definitions_override_global_names_and_keep_distinct_meanings() {
     let temp = TempStore::new();
     let first = document(
         &temp.1,
@@ -121,44 +121,30 @@ fn scoped_definitions_override_global_names_and_keep_distinct_meanings_and_count
     );
     let hits = local_lookup(&temp.1, "哈基米", Some(7)).unwrap();
     assert_eq!(hits.len(), 2);
-    assert!(hits.iter().all(|hit| !hit.meaning.contains("蜂蜜")));
-    let matched = match_window(
+    assert!(hits.iter().all(|hit| !hit.contains("蜂蜜")));
+    let selected = knowledge::SourcePlan::default().reply_measured(
         &temp.1,
-        &super::super::super::context::Asked {
-            line: "这里说哈基米指谁".into(),
-            ..Default::default()
-        },
-        &super::super::super::room::Transcript::default(),
+        "这里说哈基米指谁",
         Some(7),
+        vec![],
     );
-    assert_eq!(matched.hits.len(), 2);
-    assert!(matched
-        .hits
-        .iter()
-        .any(|hit| hit.meaning.contains("Gemini")));
-    assert!(matched.hits.iter().any(|hit| hit.meaning.contains("宠物")));
+    assert_eq!(selected.lines.len(), 2);
+    assert!(selected.lines.iter().any(|line| line.contains("Gemini")));
+    assert!(selected.lines.iter().any(|line| line.contains("宠物")));
     assert_eq!(
-        matched
-            .ids
+        selected
+            .document_uses
             .iter()
-            .cloned()
+            .map(|reference| reference.document_id.clone())
             .collect::<std::collections::BTreeSet<_>>(),
-        [
-            entry_id(&first.id, "哈基米"),
-            entry_id(&second.id, "哈基米")
-        ]
-        .into_iter()
-        .collect()
+        [first.id, second.id].into_iter().collect()
     );
-    note_injected(&temp.1, &matched, 2, 500).unwrap();
-    for selected_id in &matched.ids {
-        let entry = by_id(&temp.1, selected_id).unwrap();
-        assert_eq!(entry.hit_count, 1);
-        assert_eq!(entry.last_hit_at, 500);
-    }
+    assert!(knowledge::reference_usage::snapshot(&temp.1)
+        .unwrap()
+        .is_empty());
     let other_scope = local_lookup(&temp.1, "哈基米", Some(8)).unwrap();
     assert_eq!(other_scope.len(), 1);
-    assert!(other_scope[0].meaning.contains("蜂蜜"));
+    assert!(other_scope[0].contains("蜂蜜"));
     assert_eq!(terms_in(&temp.1, "哈基米", Some(7)), ["哈基米"]);
 }
 
@@ -179,11 +165,10 @@ fn bilibili_glossary_needs_explicit_public_grant_even_with_a_group_context() {
     );
     let config = LlmConfig::default();
     let no_grants = knowledge::SourcePlan::for_bilibili(&config, BTreeMap::new());
-    assert!(
-        local_lookup_with_sources(&temp.1, "月桥", Some(7), &no_grants)
-            .unwrap()
-            .is_empty()
-    );
+    assert!(no_grants
+        .term_lookup(&temp.1, "月桥", Some(7))
+        .unwrap()
+        .is_empty());
     let granted = knowledge::SourcePlan::for_bilibili(
         &config,
         BTreeMap::from([
@@ -192,20 +177,17 @@ fn bilibili_glossary_needs_explicit_public_grant_even_with_a_group_context() {
         ]),
     );
     assert_eq!(
-        local_lookup_with_sources(&temp.1, "月桥", Some(7), &granted)
-            .unwrap()
-            .len(),
+        granted.term_lookup(&temp.1, "月桥", Some(7)).unwrap().len(),
         1
     );
-    assert!(
-        local_lookup_with_sources(&temp.1, "星河", Some(7), &granted)
-            .unwrap()
-            .is_empty()
-    );
+    assert!(granted
+        .term_lookup(&temp.1, "星河", Some(7))
+        .unwrap()
+        .is_empty());
 }
 
 #[test]
-fn current_term_precedes_always_supplements_and_counts_only_injected_entries() {
+fn current_term_and_priority_complete_units_share_one_selection_without_counting_preview() {
     let temp = TempStore::new();
     let current = document(
         &temp.1,
@@ -213,56 +195,55 @@ fn current_term_precedes_always_supplements_and_counts_only_injected_entries() {
         "月桥 = 夜间计划\n".into(),
         Scope::local_ids(vec![7]),
     );
-    let always = document(
+    let always = knowledge::create_document(
         &temp.1,
-        "常驻解释",
-        "甲词 = 常驻甲\n乙词 = 常驻乙\n丙词 = 常驻丙\n丁词 = 常驻丁\n".into(),
-        Scope::all(),
-    );
+        knowledge::DocDraft {
+            title: "常驻解释".into(),
+            filename: "standing-guidance.md".into(),
+            body: "活动安排以已确认的日程为准。".into(),
+            scope: Scope::all(),
+            kind: knowledge::DocKind::Document,
+        },
+    )
+    .unwrap();
     let sources = knowledge::SourcePlan::of(&LlmConfig {
         knowledge_sources: Some(BTreeMap::from([(
-            always.id,
+            always.id.clone(),
             KnowledgeSource {
-                reply: KnowledgeReply::Always,
+                reply: KnowledgeReply::PriorityExcerpt,
                 caption: false,
             },
         )])),
         ..Default::default()
     });
-    let matched = match_window_with_sources(
-        &temp.1,
-        &super::super::super::context::Asked {
-            line: "月桥开始了".into(),
-            ..Default::default()
-        },
-        &super::super::super::room::Transcript::default(),
-        Some(7),
-        &sources,
-    );
-    assert_eq!(matched.hits[0].term, "月桥");
-    assert_eq!(matched.hits.len(), INJECT_MAX_HITS);
+    let selected = sources.reply_measured(&temp.1, "月桥开始了", Some(7), vec![]);
+    assert!(selected
+        .lines
+        .iter()
+        .any(|line| line.contains("月桥：夜间计划")));
+    assert!(selected
+        .lines
+        .iter()
+        .any(|line| line.contains("活动安排以已确认的日程为准。")));
+    assert!(selected
+        .document_uses
+        .iter()
+        .any(|reference| reference.document_id == current.id));
+    assert!(selected
+        .document_uses
+        .iter()
+        .any(|reference| reference.document_id == always.id));
     assert!(
-        render_inject_lines(&matched.hits)
+        selected
+            .lines
             .iter()
-            .map(|line| line.chars().count() + 3)
+            .map(|line| line.chars().count())
             .sum::<usize>()
-            <= INJECT_MAX_CHARS
+            <= 1600
     );
-    note_injected(&temp.1, &matched, 1, 600).unwrap();
-    assert_eq!(
-        by_id(&temp.1, &entry_id(&current.id, "月桥"))
-            .unwrap()
-            .hit_count,
-        1
-    );
-    assert_eq!(
-        list(&temp.1)
-            .unwrap()
-            .iter()
-            .filter(|entry| entry.hit_count != 0)
-            .count(),
-        1
-    );
+    assert!(knowledge::reference_usage::snapshot(&temp.1)
+        .unwrap()
+        .is_empty());
 }
 
 #[test]
@@ -271,12 +252,10 @@ fn tool_partial_matches_keep_ascii_boundaries() {
     document(&temp.1, "短词", "ok = 同意\n".into(), Scope::all());
     assert!(local_lookup(&temp.1, "book", Some(7)).unwrap().is_empty());
     assert!(local_lookup(&temp.1, "ok_", Some(7)).unwrap().is_empty());
-    assert_eq!(
-        local_lookup(&temp.1, "is ok", Some(7)).unwrap()[0].term,
-        "ok"
-    );
+    assert!(local_lookup(&temp.1, "ok-", Some(7)).unwrap().is_empty());
+    assert!(local_lookup(&temp.1, "_ok", Some(7)).unwrap().is_empty());
+    assert!(local_lookup(&temp.1, "is ok", Some(7)).unwrap()[0].contains("ok：同意"));
 }
-
 
 fn marked(store: &Store, name: &str, body: &str, scope: Scope) -> knowledge::DocMeta {
     document(
@@ -297,8 +276,8 @@ fn marked_alias_shares_canonical_identity_and_survives_noise() {
     let alias = local_lookup(&temp.1, "赢", Some(7)).unwrap();
     assert_eq!(canonical.len(), 1);
     assert_eq!(alias, canonical);
-    assert_eq!(alias[0].term, "YYDS");
-    assert_eq!(alias[0].meaning, "永远的神");
+    assert!(alias[0].contains("YYDS"));
+    assert!(alias[0].contains("永远的神"));
     let stored = by_id(&temp.1, &entry_id(&meta.id, &normalize_term("YYDS"))).unwrap();
     assert_eq!(stored.term, "YYDS");
     let mut aliases = stored.aliases.clone();
@@ -307,7 +286,7 @@ fn marked_alias_shares_canonical_identity_and_survives_noise() {
     expected.sort();
     assert_eq!(aliases, expected);
     assert_eq!(terms_in(&temp.1, "永远的神简称是什么梗", Some(7)), ["YYDS"]);
-    let hits = inject_hits(&temp.1, "永远的神简称是什么梗", Some(7));
+    let hits = reply_lines(&temp.1, "永远的神简称是什么梗", Some(7));
     assert_eq!(hits, alias);
     assert!(local_lookup(&temp.1, "赢", Some(8)).unwrap().is_empty());
 }
@@ -321,11 +300,10 @@ fn short_alias_does_not_inherit_canonical_length() {
         "supercalifragilistic（别名 zz） = 长词释义\nzzzz = 四字母释义\n",
         Scope::all(),
     );
-    let hits = inject_hits(&temp.1, "zz zzzz", Some(1));
-    assert_eq!(
-        hits.iter().map(|hit| hit.term.as_str()).collect::<Vec<_>>(),
-        ["zzzz", "supercalifragilistic"]
-    );
+    let hits = reply_lines(&temp.1, "zz zzzz", Some(1));
+    assert_eq!(hits.len(), 2);
+    assert!(hits[0].contains("zzzz：四字母释义"));
+    assert!(hits[1].contains("supercalifragilistic"));
     assert!(local_lookup(&temp.1, "book", Some(1)).unwrap().is_empty());
     marked(
         &temp.1,
@@ -335,9 +313,9 @@ fn short_alias_does_not_inherit_canonical_length() {
     );
     assert!(local_lookup(&temp.1, "book", Some(1)).unwrap().is_empty());
     assert!(local_lookup(&temp.1, "ok_", Some(1)).unwrap().is_empty());
-    assert_eq!(local_lookup(&temp.1, "is ok", Some(1)).unwrap()[0].term, "同意语");
+    assert!(local_lookup(&temp.1, "is ok", Some(1)).unwrap()[0].contains("同意语"));
     assert!(local_lookup(&temp.1, "cook", Some(1)).unwrap().is_empty());
-    assert_eq!(local_lookup(&temp.1, "Book is OK", Some(1)).unwrap()[0].term, "同意语");
+    assert!(local_lookup(&temp.1, "Book is OK", Some(1)).unwrap()[0].contains("同意语"));
 }
 
 #[test]
@@ -363,10 +341,10 @@ fn disabled_local_suppresses_global_but_not_other_rooms_or_disabled_all() {
     );
     assert!(local_lookup(&temp.1, "月桥", Some(7)).unwrap().is_empty());
     assert!(local_lookup(&temp.1, "夜桥", Some(7)).unwrap().is_empty());
-    assert!(inject_hits(&temp.1, "月桥开始了吗", Some(7)).is_empty());
+    assert!(reply_lines(&temp.1, "月桥开始了吗", Some(7)).is_empty());
     let other = local_lookup(&temp.1, "月桥", Some(8)).unwrap();
     assert_eq!(other.len(), 1);
-    assert!(other[0].meaning.contains("公共词典"));
+    assert!(other[0].contains("公共词典"));
     document(
         &temp.1,
         "全局停用",
@@ -381,7 +359,7 @@ fn disabled_local_suppresses_global_but_not_other_rooms_or_disabled_all() {
     );
     let kept = local_lookup(&temp.1, "星河", Some(7)).unwrap();
     assert_eq!(kept.len(), 1);
-    assert!(kept[0].meaning.contains("仍然可见"));
+    assert!(kept[0].contains("仍然可见"));
     document(
         &temp.1,
         "外群停用",
@@ -396,7 +374,7 @@ fn disabled_local_suppresses_global_but_not_other_rooms_or_disabled_all() {
     );
     let visible = local_lookup(&temp.1, "哈基米", Some(7)).unwrap();
     assert_eq!(visible.len(), 1);
-    assert!(visible[0].meaning.contains("对7群仍可见"));
+    assert!(visible[0].contains("对7群仍可见"));
 }
 
 #[test]
@@ -421,9 +399,9 @@ fn foreign_disabled_alias_noise_does_not_fill_or_suppress() {
         ..Default::default()
     };
     let sources = knowledge::SourcePlan::of(&config);
-    let hits = local_lookup_with_sources(&temp.1, "星河", Some(7), &sources).unwrap();
+    let hits = sources.term_lookup(&temp.1, "星河", Some(7)).unwrap();
     assert_eq!(hits.len(), 1);
-    assert_eq!(hits[0].meaning, "允许的社区含义");
+    assert!(hits[0].contains("允许的社区含义"));
 }
 
 #[test]
@@ -453,15 +431,20 @@ fn update_keeps_marked_aliases_and_ordinary_create_does_not_mark() {
     .unwrap();
     assert_eq!(updated.aliases, vec!["赢".to_string()]);
     assert_eq!(updated.meaning, "永远的神（更新）");
-    assert_eq!(local_lookup(&temp.1, "赢", Some(1)).unwrap()[0].meaning, "永远的神（更新）");
+    assert!(local_lookup(&temp.1, "赢", Some(1)).unwrap()[0].contains("永远的神（更新）"));
     let plain = TempStore::new();
-    create(&plain.1, "FOO（别名 BAR）", "字面词", "", Scope::all(), true).unwrap();
-    let body = knowledge::get_document(
+    create(
         &plain.1,
-        &list(&plain.1).unwrap()[0].doc_id,
+        "FOO（别名 BAR）",
+        "字面词",
+        "",
+        Scope::all(),
+        true,
     )
-    .unwrap()
-    .body;
+    .unwrap();
+    let body = knowledge::get_document(&plain.1, &list(&plain.1).unwrap()[0].doc_id)
+        .unwrap()
+        .body;
     assert!(!aliases_format(&body));
     assert_eq!(list(&plain.1).unwrap()[0].term, "FOO（别名 BAR）");
     assert!(list(&plain.1).unwrap()[0].aliases.is_empty());
@@ -502,10 +485,11 @@ fn ungranted_or_off_disabled_local_is_not_a_tombstone() {
         &config,
         BTreeMap::from([(public.id, KnowledgeSource::default())]),
     );
-    let hits = local_lookup_with_sources(&temp.1, "月桥", Some(7), &granted).unwrap();
+    let hits = granted.term_lookup(&temp.1, "月桥", Some(7)).unwrap();
     assert_eq!(hits.len(), 1);
-    assert!(hits[0].meaning.contains("公开"));
-    assert!(local_lookup_with_sources(&temp.1, "夜桥", Some(7), &granted)
+    assert!(hits[0].contains("公开"));
+    assert!(granted
+        .term_lookup(&temp.1, "夜桥", Some(7))
         .unwrap()
         .is_empty());
 }
@@ -533,13 +517,13 @@ fn attach_aliases_loads_a_batch_not_one_query_per_entry() {
         "aliases should stay attached and ordered by alias_norm"
     );
     assert_eq!(with_aliases[0].aliases.len(), 2);
-    assert_eq!(queries, 1, "list should issue one alias batch query, got {queries}");
-    super::super::alias_sql::start();
-    let hits = inject_hits(&temp.1, "别名07 是什么", Some(1));
-    let window_queries = super::super::alias_sql::stop();
-    assert_eq!(hits[0].term, "词条07");
-    assert!(
-        (1..40).contains(&window_queries),
-        "window alias load must not be one query per entry, got {window_queries}"
+    assert_eq!(
+        queries, 1,
+        "list should issue one alias batch query, got {queries}"
     );
+    super::super::alias_sql::start();
+    let hints = terms_in(&temp.1, "别名07 是什么", Some(1));
+    let queries = super::super::alias_sql::stop();
+    assert_eq!(hints, ["词条07"]);
+    assert!((1..40).contains(&queries));
 }

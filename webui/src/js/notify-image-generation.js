@@ -30,39 +30,13 @@ export function imageGenerationIssues(value) {
   return issues;
 }
 
-export function imageGenerationMatches(expected, saved) {
-  return Boolean(saved && typeof saved === 'object'
-    && ['enabled', 'provider_id', 'model_id', 'per_group_hourly'].every(field => expected[field] === saved[field]));
-}
-
 export function imageGenerationStatus(config, providers, plannerReady) {
   if (!config.enabled) return '图片生成已关闭。';
   const provider = providers.find(item => item.id === config.provider_id);
   if (!provider) return '所选图片提供商不可用，请保存或重新选择提供商。';
-  if (!provider.set) return '图片提供商尚未配置密钥，请在下方提供商目录中保存。';
-  if (!provider.base_url?.trim()) return '图片提供商地址尚未填写，请在下方提供商目录中保存。';
+  if (!provider.set) return '图片提供商尚未配置密钥，请在共用提供商目录中保存。';
+  if (!provider.base_url?.trim()) return '图片提供商地址尚未填写，请在共用提供商目录中保存。';
   if (!config.model_id.trim()) return '请填写图片生成服务支持的型号。';
-  if (!plannerReady) return '请先配置上方生图规划路由组；普通回话不受影响。';
+  if (!plannerReady) return '请先配置生图规划线路。';
   return '已配置图片服务和生图规划线路，仅在群内明确请求时生成。';
-}
-
-export function renderImageGeneration(doc, els, config, providers, plannerReady, disabled) {
-  if (els.imageEnabled) { els.imageEnabled.checked = config.enabled; els.imageEnabled.disabled = disabled; }
-  if (els.imageProvider) {
-    const choices = [['', '选择已保存的提供商'], ...providers.filter(item => item.id && item.id !== '__new__')
-      .map(item => [item.id, `${item.name || item.id}${item.set ? '' : '（未配置密钥）'}`])];
-    if (config.provider_id && !choices.some(([value]) => value === config.provider_id)) {
-      choices.push([config.provider_id, `${config.provider_id}（提供商已移除）`]);
-    }
-    els.imageProvider.replaceChildren(...choices.map(([value, label]) => {
-      const option = doc.createElement('option');
-      option.value = value; option.textContent = label; option.selected = value === config.provider_id;
-      return option;
-    }));
-    els.imageProvider.value = config.provider_id;
-    els.imageProvider.disabled = disabled;
-  }
-  if (els.imageModel) { els.imageModel.value = config.model_id; els.imageModel.disabled = disabled; }
-  if (els.imageHourly) { els.imageHourly.value = String(config.per_group_hourly); els.imageHourly.disabled = disabled; }
-  if (els.imageStatus) els.imageStatus.textContent = imageGenerationStatus(config, providers, plannerReady);
 }

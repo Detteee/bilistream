@@ -128,18 +128,18 @@ mod tests {
     fn the_owner_lines_are_used_verbatim() {
         let idle = ids(&[ReasonId::IdleRecording]);
         assert_eq!(
-            text(&idle, false, "星海频道"),
-            "🚫挂机判定，暂停转播 星海频道，请换台。"
+            text(&idle, false, "示例甲频道"),
+            "🚫挂机判定，暂停转播 示例甲频道，请换台。"
         );
-        assert_eq!(text(&idle, true, "星海频道"), "🚫挂机判定，稍后自动恢复。");
+        assert_eq!(text(&idle, true, "示例甲频道"), "🚫挂机判定，稍后自动恢复。");
 
         let mode = ids(&[ReasonId::GameModeOff]);
         assert_eq!(
-            text(&mode, false, "星海频道"),
-            "🚫未开启主播模式判定，暂停转播 星海频道，请换台。"
+            text(&mode, false, "示例甲频道"),
+            "🚫未开启主播模式判定，暂停转播 示例甲频道，请换台。"
         );
         assert_eq!(
-            text(&mode, true, "星海频道"),
+            text(&mode, true, "示例甲频道"),
             "🚫未开启主播模式判定，稍后自动恢复。"
         );
 
@@ -149,14 +149,14 @@ mod tests {
             ids(&[]),
         ] {
             assert_eq!(
-                text(&high, false, "星海频道"),
-                "🚫 警告/切断状态，暂停转播 星海频道，请换台。"
+                text(&high, false, "示例甲频道"),
+                "🚫 警告/切断状态，暂停转播 示例甲频道，请换台。"
             );
         }
         // Only a selectable high-tag reason reaches this row's continues line;
         // an unknown reason never continues.
         assert_eq!(
-            text(&ids(&[ReasonId::ContentUnsuitable]), true, "星海频道"),
+            text(&ids(&[ReasonId::ContentUnsuitable]), true, "示例甲频道"),
             "🚫 警告/切断状态，稍后自动恢复。"
         );
     }
@@ -164,10 +164,10 @@ mod tests {
     #[test]
     fn every_line_fits_the_cap() {
         let rows = [
-            (ids(&[ReasonId::IdleRecording]), "星海频道"),
-            (ids(&[ReasonId::GameModeOff]), "星海频道"),
-            (ids(&[ReasonId::GameInfoViolation]), "星海频道"),
-            (BTreeSet::new(), "星海频道"),
+            (ids(&[ReasonId::IdleRecording]), "示例甲频道"),
+            (ids(&[ReasonId::GameModeOff]), "示例甲频道"),
+            (ids(&[ReasonId::GameInfoViolation]), "示例甲频道"),
+            (BTreeSet::new(), "示例甲频道"),
         ];
         for (ids, name) in rows {
             for released in [false, true] {
@@ -243,7 +243,7 @@ mod tests {
         ];
         for ids in rows {
             for released in [false, true] {
-                let line = text(&ids, released, "星海频道");
+                let line = text(&ids, released, "示例甲频道");
                 for never in ["违规信息", "不适宜", "违规原因"] {
                     assert!(!line.contains(never), "{never} leaked into: {line}");
                 }

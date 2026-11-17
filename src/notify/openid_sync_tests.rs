@@ -8,10 +8,15 @@ use super::*;
 #[test]
 fn relayed_control_source_may_be_this_installation_but_not_a_removed_member() {
     let node = crate::notify::test_support::TestStore::new("control-origin");
-    let members: Vec<serde_json::Value> = ["a", "b"].into_iter().map(|id| serde_json::json!({
-        "member_id":id,"public_key":"synthetic-public-key","node_id":id,"name":id,
-        "api_url":"https://fixture.invalid","priority":0,
-    })).collect();
+    let members: Vec<serde_json::Value> = ["a", "b"]
+        .into_iter()
+        .map(|id| {
+            serde_json::json!({
+                "member_id":id,"public_key":"synthetic-public-key","node_id":id,"name":id,
+                "api_url":"https://fixture.invalid","priority":0,
+            })
+        })
+        .collect();
     node.1.write(crate::cluster::membership::MANIFEST_RECORD, serde_json::json!({
         "version":1,"cluster_id":"synthetic-cluster","revision":4,"digest":"synthetic-digest",
         "members":members,"public_member_id":null,
@@ -28,7 +33,8 @@ fn relayed_control_source_may_be_this_installation_but_not_a_removed_member() {
 async fn profile_text_catchup_resumes_and_applies_scope_memory_and_deletion_together() {
     use crate::notify::{
         bot_profile, groups,
-        llm::{knowledge, memory},
+        llm::{knowledge, memory, memory_binding},
+        scope::Audience,
     };
     use std::sync::atomic::{AtomicBool, Ordering};
     struct TextPeer {
@@ -37,6 +43,9 @@ async fn profile_text_catchup_resumes_and_applies_scope_memory_and_deletion_toge
     }
     #[async_trait]
     impl PeerLink for TextPeer {
+        fn current_protocol(&self, _: &str) -> bool {
+            true
+        }
         fn members(&self) -> io::Result<(u64, Vec<String>)> {
             Ok((7, vec!["source".into()]))
         }
@@ -59,6 +68,7 @@ async fn profile_text_catchup_resumes_and_applies_scope_memory_and_deletion_toge
     }
     let source = crate::notify::test_support::TestStore::new("profile-text-source");
     let target = crate::notify::test_support::TestStore::new("profile-text-target");
+    crate::notify::test_support::transfer_text(&source.1, &target.1);
     groups::discovered(&source.1, "SOURCE_TEXT_GROUP", 1, "source").unwrap();
     groups::discovered(&target.1, "OTHER_TEXT_GROUP", 1, "target").unwrap();
     knowledge::upload(
@@ -77,29 +87,69 @@ async fn profile_text_catchup_resumes_and_applies_scope_memory_and_deletion_toge
         knowledge::Scope::local_ids(vec![1]),
     )
     .unwrap();
-    let salt = "23".repeat(32);
-    let mut memory_value = memory::empty_copy();
-    for (field, content) in serde_json::json!({"revision":4,"updated_at":10,"salt":salt,
-        "episodes":[{"local_id":1,"text":"群友本周会看联动","at":7,"importance":3,"expires_at":12345}],
-        "members":[{"local_id":1,"key":"1111222233334444","label":"群友","facts":"喜欢联动","at":8,"names":{}}]}).as_object().unwrap() {
-        memory_value[field] = content.clone();
-    }
-    let saved_memory = memory_value.clone();
-    bot_profile::mutate(&source.1, move |tx| tx.write(memory::MEMORY_RECORD, saved_memory)).unwrap();
     let mut cfg = store::load_config(&source.1).unwrap().0;
+    cfg.enabled = true;
+    cfg.qq.app_id = "123456789".into();
+    cfg.llm.enabled = true;
     cfg.llm.aliases = vec!["群助手".into()];
     store::save_config(&source.1, &cfg, None).unwrap();
+    store::save_config(&target.1, &cfg, None).unwrap();
+    let roster = groups::load(&source.1).unwrap();
+    groups::save_changes(
+        &source.1,
+        roster.revision,
+        groups::RosterEdit {
+            enabled: &[(1, true)],
+            assistant: &[(1, true)],
+            ..Default::default()
+        },
+        "source",
+        7,
+    )
+    .unwrap();
+    memory::observe_member_from(
+        &source.1,
+        1,
+        memory::Scope::Group(1),
+        "SOURCE_TEXT_MEMBER",
+        memory::ObservedName::new("群友", memory::names::NameSource::QqCard, 8).unwrap(),
+        Arc::new(|| true),
+    )
+    .unwrap();
+    let mut memory_value = source.1.read(memory::MEMORY_RECORD).unwrap().unwrap().value;
+    let note = memory::curated::Note {
+        id: "member-note".into(),
+        revision: 1,
+        audience: Audience::Member {
+            domain: memory_binding::snapshot(&source.1, memory::Scope::Group(1), (0, 0, 0, 0))
+                .unwrap()
+                .domain,
+            origin: memory_binding::origin_for_scope(&source.1, memory::Scope::Group(1)).unwrap(),
+            key: memory_value["members"][0]["key"].as_str().unwrap().into(),
+        },
+        text: "管理员备注：偏好联动话题。".into(),
+        principal: "operator".into(),
+        operation_id: "member-note-save".into(),
+        at: 10,
+        enabled: true,
+        valid_from: None,
+        expires_at: None,
+    };
+    memory_value["notes"] = serde_json::json!([note.clone()]);
+    memory_value["revision"] = serde_json::json!(2);
+    memory_value["updated_at"] = serde_json::json!(10);
+    let saved_memory = memory_value.clone();
+    bot_profile::mutate(&source.1, move |tx| {
+        tx.write(memory::MEMORY_RECORD, saved_memory)
+    })
+    .unwrap();
     let canonical_memory = source.1.read(memory::MEMORY_RECORD).unwrap().unwrap().value;
     memory::validate_copy(&canonical_memory).unwrap();
-    for field in ["salt", "episodes", "revision", "updated_at"] {
-        assert_eq!(canonical_memory[field], memory_value[field], "{field}");
-    }
-    for field in ["local_id", "key", "label", "facts", "at"] {
-        assert_eq!(
-            canonical_memory["members"][0][field], memory_value["members"][0][field],
-            "{field}"
-        );
-    }
+    assert_eq!(canonical_memory, memory_value);
+    assert_eq!(
+        canonical_memory["members"][0]["names"]["observed"]["value"],
+        "群友"
+    );
     let peer = TextPeer {
         source: Arc::clone(&source.1),
         fail_body: AtomicBool::new(true),
@@ -112,6 +162,9 @@ async fn profile_text_catchup_resumes_and_applies_scope_memory_and_deletion_toge
     );
     assert_eq!(knowledge::list(&target.1).unwrap()[0].filename, "old.md");
     assert!(target.1.read(memory::MEMORY_RECORD).unwrap().is_none());
+    assert!(memory::curated::notes(&target.1, &note.audience)
+        .unwrap()
+        .is_empty());
     assert!(pull_all(&target.1, &peer).await.unwrap());
     assert!(bot_profile::pending(&target.1).unwrap().is_none());
     assert_eq!(
@@ -123,6 +176,17 @@ async fn profile_text_catchup_resumes_and_applies_scope_memory_and_deletion_toge
         target.1.read(memory::MEMORY_RECORD).unwrap().unwrap().value,
         canonical_memory
     );
+    assert_eq!(
+        memory::curated::notes(&target.1, &note.audience).unwrap(),
+        std::slice::from_ref(&note)
+    );
+    let sources = knowledge::SourcePlan::default();
+    assert!(!sources
+        .reply(&target.1, "字幕组", Some(1), Vec::new())
+        .is_empty());
+    assert!(sources
+        .reply(&target.1, "字幕组", Some(2), Vec::new())
+        .is_empty());
     assert!(bot_profile::status(&target.1).unwrap().text_data_current);
     knowledge::delete(&source.1, &doc.id).unwrap();
     assert!(pull_all(&target.1, &peer).await.unwrap());
@@ -368,7 +432,7 @@ async fn a_removed_member_can_neither_push_nor_pull_and_loses_its_copy() {
         Err(ServeRefusal::NotMember)
     );
     assert_eq!(
-        serve_pull(&b.1, "x", &members, true, true, true, true).map(|_| ()),
+        serve_pull(&b.1, "x", &members, true).map(|_| ()),
         Err(ServeRefusal::NotMember)
     );
     assert_eq!(
@@ -653,9 +717,7 @@ async fn committed_member_pull_completes_and_preserves_profile_capabilities() {
     const CHILD_ENV: &str = "BILISTREAM_OPENID_PULL_REGRESSION_CHILD";
     if std::env::var_os(CHILD_ENV).is_some() {
         use crate::cluster::membership::{Membership, SetupRequest};
-        use crate::cluster::peer_auth::{
-            NOTIFY_BOT_PROFILE_SYNC_HEADER, NOTIFY_GROUP_WATCH_SYNC_HEADER, NOTIFY_WATCH_SYNC_HEADER,
-        };
+        use crate::cluster::peer_auth::NOTIFY_BOT_PROFILE_SYNC_HEADER;
         use crate::notify::{bot_control, bot_profile, config::NotifyConfig};
 
         let store = crate::storage::global().unwrap();
@@ -673,6 +735,23 @@ async fn committed_member_pull_completes_and_preserves_profile_capabilities() {
                 serde_json::to_value(notify_config).unwrap(),
             )
             .unwrap();
+        for list in [
+            super::super::watch_sync::List::Private,
+            super::super::watch_sync::List::Group,
+        ] {
+            super::super::watch_sync::apply_save(
+                list,
+                &store,
+                &super::super::watch_sync::WatchSave {
+                    base_revision: Some(0),
+                    enabled: true,
+                    channels: Vec::new(),
+                },
+                "a",
+                crate::storage::now(),
+            )
+            .unwrap();
+        }
         assert!(bot_profile::seed(&store).unwrap());
         let membership = Membership::new(Arc::clone(&store));
         membership
@@ -692,6 +771,7 @@ async fn committed_member_pull_completes_and_preserves_profile_capabilities() {
             .unwrap();
         let member_id = membership.identity().unwrap().public().member_id.clone();
         let mut meta = bot_profile::load(&store).unwrap().unwrap();
+        assert_eq!(meta.schema, bot_profile::SCHEMA);
         let control = bot_control::Snapshot::new(
             "a",
             crate::storage::now(),
@@ -701,23 +781,24 @@ async fn committed_member_pull_completes_and_preserves_profile_capabilities() {
         store
             .write(bot_control::RECORD, serde_json::to_value(control).unwrap())
             .unwrap();
-        for (schema, pending, version, sends_profile, sends_control) in [
-            (3, false, None, false, false),
-            (3, false, Some("3"), true, true),
-            (3, false, Some("4"), true, true),
-            (4, false, Some("3"), false, false),
-            (4, false, Some("4"), true, true),
-            (4, true, Some("3"), false, false),
-            (4, true, Some("4"), false, true),
+        let current_version = bot_profile::SCHEMA.to_string();
+        let newer_version = (bot_profile::SCHEMA + 1).to_string();
+        for (pending, version, sends_profile, sends_control) in [
+            (false, None, false, false),
+            (false, Some("3"), false, false),
+            (false, Some("4"), false, false),
+            (false, Some("7"), false, false),
+            (false, Some("invalid"), false, false),
+            (false, Some(current_version.as_str()), true, true),
+            (false, Some(newer_version.as_str()), true, true),
+            (true, Some("7"), false, false),
+            (true, Some(current_version.as_str()), false, true),
         ] {
-            meta.schema = schema;
             meta.text_pending = pending;
             store
                 .write(bot_profile::RECORD, serde_json::to_value(&meta).unwrap())
                 .unwrap();
             let mut headers = axum::http::HeaderMap::new();
-            headers.insert(NOTIFY_WATCH_SYNC_HEADER, "1".parse().unwrap());
-            headers.insert(NOTIFY_GROUP_WATCH_SYNC_HEADER, "1".parse().unwrap());
             if let Some(version) = version {
                 headers.insert(NOTIFY_BOT_PROFILE_SYNC_HEADER, version.parse().unwrap());
             }
@@ -728,6 +809,10 @@ async fn committed_member_pull_completes_and_preserves_profile_capabilities() {
                 },
             ));
             let response = crate::webui::api::notify::peer_openid_pull(peer, headers).await;
+            if !sends_control {
+                assert_eq!(response.status(), axum::http::StatusCode::CONFLICT);
+                continue;
+            }
             assert_eq!(response.status(), axum::http::StatusCode::OK);
             let body = axum::body::to_bytes(response.into_body(), bot_profile::WIRE_LIMIT)
                 .await
@@ -736,15 +821,15 @@ async fn committed_member_pull_completes_and_preserves_profile_capabilities() {
             assert_eq!(
                 copy.bot_profile.is_some(),
                 sends_profile,
-                "schema={schema}, pending={pending}, version={version:?}"
+                "pending={pending}, peer_version={version:?}"
             );
             assert_eq!(
                 copy.bot_control.is_some(),
                 sends_control,
-                "schema={schema}, pending={pending}, version={version:?}"
+                "pending={pending}, peer_version={version:?}"
             );
             if let Some(profile) = &copy.bot_profile {
-                assert_eq!(profile.meta.schema, schema);
+                assert_eq!(profile.meta.schema, bot_profile::SCHEMA);
             }
             assert_eq!(copy.watch.as_ref().unwrap().revision, 1);
             assert_eq!(copy.group_watch.as_ref().unwrap().revision, 1);
@@ -1187,6 +1272,9 @@ struct MovingRevision(AtomicUsize);
 
 #[async_trait]
 impl PeerLink for MovingRevision {
+    fn current_protocol(&self, _: &str) -> bool {
+        true
+    }
     fn members(&self) -> io::Result<(u64, Vec<String>)> {
         Ok((7, vec!["a".into(), "b".into(), "c".into()]))
     }

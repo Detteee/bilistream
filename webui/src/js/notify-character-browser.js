@@ -1,5 +1,5 @@
 import { sharedBinding, sameSharedBinding, sharedOutcomeUnknown } from './notify-shared.js';
-import { operationKey, receiptMatches } from './notify-content-state.js';
+import { operationKey, receiptMatches } from './notify-assistant-common.js';
 import { publishNotifyScope } from './notify-scope-status.js';
 import { characterStatus, characterUrl, emptyCharacterProfile, validateCharacterProfile, renderCharacterProfileForm } from './notify-character-profile.js';
 
@@ -13,7 +13,7 @@ export function createCharacterBrowser({doc,getView,getPublication=()=>null,canW
   const make = (tag,text,className) => { const node = doc.createElement(tag); if (text != null) node.textContent = text; if (className) node.className = className; return node; };
   const button = (text,action,kind='btn-secondary') => { const node = make('button',text,kind); node.type = 'button'; node.addEventListener('click',action); return node; };
   const message = text => { if (element('browser-message')) element('browser-message').textContent = text; };
-  const state = {open:false,items:[],total:null,page:0,cursors:[null],next:null,query:'',status:'usable',binding:null,epoch:0,initialized:false,
+  const state = {open:false,items:[],total:null,page:0,cursors:[null],next:null,query:'',status:'usable',binding:null,epoch:0,catalogueReady:false,
     loading:false,busy:false,readVersion:0,detailVersion:0,selectedId:null,detail:null,intent:null,drafts:new Map(),editing:null,pending:null,confirmation:null,
     publication:null,publicationBinding:null};
   let opener = null;
@@ -21,9 +21,9 @@ export function createCharacterBrowser({doc,getView,getPublication=()=>null,canW
   let observedBinding = null;
   let publicationSnapshot = null;
   const publicationPending = () => state.publication === 'pending' && sameSharedBinding(state.publicationBinding,getView());
-  const writable = binding => canWrite() && sameSharedBinding(binding,getView()) && !state.busy && !state.pending && !publicationPending();
+  const writable = binding => canWrite() && state.catalogueReady && sameSharedBinding(binding,getView()) && !state.loading && !state.busy && !state.pending && !publicationPending();
   const draft = () => state.drafts.get(state.editing);
-  const validDraft = item => Boolean(item && writable(item.binding) && !item.conflict && state.initialized);
+  const validDraft = item => Boolean(item && writable(item.binding) && !item.conflict);
   const dataOf = async promise => { const result = await promise; if (!result?.data) throw new Error('角色资料响应不完整。'); return result.data; };
 
   function receivePublication(value) {
@@ -45,13 +45,12 @@ export function createCharacterBrowser({doc,getView,getPublication=()=>null,canW
       element('choose').hidden = !state.intent;
       element('choose').disabled = state.loading || !state.detail?.usable || !writable(state.intent?.binding) || !sameSharedBinding(state.detail,state.intent?.binding)
         || !characterIntentCurrent(state.intent,currentTarget(state.intent.rowKey));
-      element('choose').textContent = state.intent?.type === 'asset' ? '添加到图中人物' : '选择为此人格角色';
+      element('choose').textContent = '添加到图中人物';
     }
-    if (element('new')) element('new').disabled = !state.initialized || !writable(state.binding);
-    if (element('initialize')) element('initialize').hidden = state.initialized;
+    if (element('new')) element('new').disabled = !writable(state.binding);
     if (element('profile-save')) element('profile-save').disabled = !validDraft(draft());
     for (const node of element('profile-form')?.querySelectorAll('input,textarea,select,button') || []) node.disabled = !validDraft(draft()) || node.dataset.limit === 'true';
-    for (const node of element('detail-actions')?.querySelectorAll('button') || []) node.disabled = !state.initialized || !writable(state.detail);
+    for (const node of element('detail-actions')?.querySelectorAll('button') || []) node.disabled = !writable(state.detail);
     if (element('recover')) { element('recover').hidden = !state.pending; element('recover').disabled = state.busy; }
     if (element('profile-end-wait')) element('profile-end-wait').hidden = !state.pending?.checked;
     if (element('confirmation')) element('confirmation').hidden = !state.confirmation;
@@ -88,12 +87,13 @@ export function createCharacterBrowser({doc,getView,getPublication=()=>null,canW
     try {
       const data = await dataOf(read('character_catalogue',query,page ? state.binding : null));
       if (!state.open || version !== state.readVersion || authority && !sameSharedBinding(authority,getView())) return;
-      if (!Array.isArray(data.items) || data.items.length > 50 || !Number.isSafeInteger(data.total)) throw new Error('目录响应不完整，请重新读取。');
+      if (data.initialized !== true || !Array.isArray(data.items) || data.items.length > 50 || !Number.isSafeInteger(data.total)
+        || !Number.isSafeInteger(data.operation_epoch) || !sameSharedBinding(data,getView())) throw new Error('目录响应不完整，请重新读取。');
       state.items = data.items; state.total = data.total; state.page = page; state.next = data.next_cursor || null;
       state.cursors[page+1] = state.next; state.cursors.length = page+2; state.binding = sharedBinding(data);
-      state.epoch = data.operation_epoch; state.initialized = data.initialized === true;
+      state.epoch = data.operation_epoch; state.catalogueReady = true;
       if (element('browse-count')) element('browse-count').textContent = state.query || state.status !== 'usable' ? '' : ` · ${data.total}`;
-    } catch (error) { if (version === state.readVersion) message(error.status === 409 ? '目录或保存节点已变化，请从第一页重新读取。草稿保留。' : error.message); }
+    } catch (error) { if (version === state.readVersion) { state.catalogueReady = false; message(error.status === 409 ? '目录或保存节点已变化，请从第一页重新读取。草稿保留。' : error.message); } }
     finally { if (version === state.readVersion) { state.loading = false; paintList(); } }
   }
 
@@ -112,7 +112,7 @@ export function createCharacterBrowser({doc,getView,getPublication=()=>null,canW
     if (!state.detail) { if (state.selectedId && state.selectedId !== '__new') host.append(make('p','资料正在读取，或暂不可读取。')); availabilityChanged(); return; }
     const detail = state.detail; const profile = detail.profile;
     const title = make('h3',profile.name); title.tabIndex = -1;
-    host.append(title,make('p',`${profile.id} · ${characterStatus(detail)}${detail.initialized ? ` · 修订 ${detail.revision}` : ' · 内置资料，只读'}`,'settings-help-text'),
+    host.append(title,make('p',`${profile.id} · ${characterStatus(detail)} · 修订 ${detail.revision}`,'settings-help-text'),
       make('p',profile.description,'notify-character-description'));
     if (profile.aliases.length) host.append(make('p',`别名：${profile.aliases.join(' / ')}`));
     if (profile.context_aliases.length) host.append(make('p',`需要角色语境：${profile.context_aliases.join(' / ')}`));
@@ -150,7 +150,7 @@ export function createCharacterBrowser({doc,getView,getPublication=()=>null,canW
     try {
       const detail = await dataOf(read('character_detail',{id},state.binding));
       if (!state.open || version !== state.detailVersion || id !== state.selectedId || authority && !sameSharedBinding(authority,getView())) return;
-      if (!detail.profile || detail.profile.id !== id) throw new Error('角色详情不完整。');
+      if (detail.initialized !== true || !detail.profile || detail.profile.id !== id) throw new Error('角色详情不完整。');
       state.detail = detail; receivePublication(detail);
       const held = state.drafts.get(id); if (held) held.conflict = held.revision !== detail.revision || !sameSharedBinding(held.binding,detail);
       paintDetail(); element('detail-body')?.querySelector('h3')?.focus?.({preventScroll:true});
@@ -167,7 +167,7 @@ export function createCharacterBrowser({doc,getView,getPublication=()=>null,canW
   }
 
   function editProfile(detail) {
-    if (!writable(detail) || !state.initialized) return;
+    if (!writable(detail)) return;
     const id = detail.profile.id; state.editing = id;
     if (!state.drafts.has(id)) state.drafts.set(id,{profile:structuredClone(detail.profile),revision:detail.revision,binding:sharedBinding(detail),epoch:detail.operation_epoch || state.epoch,
       enabled:detail.status !== 'disabled',dirty:false,conflict:false});
@@ -175,7 +175,7 @@ export function createCharacterBrowser({doc,getView,getPublication=()=>null,canW
   }
 
   function newProfile() {
-    if (!writable(state.binding) || !state.initialized) return;
+    if (!writable(state.binding)) return;
     state.selectedId = '__new'; state.detail = null; state.editing = '__new'; state.detailVersion++; state.confirmation = null;
     if (!state.drafts.has('__new')) state.drafts.set('__new',{profile:emptyCharacterProfile(),revision:0,binding:state.binding,epoch:state.epoch,enabled:true,dirty:true,conflict:false});
     paintDetail(); paintEditor(); element('profile-form')?.querySelector('input')?.focus?.();
@@ -224,28 +224,6 @@ export function createCharacterBrowser({doc,getView,getPublication=()=>null,canW
     await commit(kind === 'delete' ? 'character_profile_delete' : 'character_profile_save',payload,binding,null,detail.profile.id);
   }
 
-  async function initializePreview() {
-    const version = ++state.detailVersion; message('正在读取初始化预览…');
-    try {
-      const preview = await dataOf(read('character_initialize_preview',{},state.binding));
-      if (!state.open || version !== state.detailVersion || !sameSharedBinding(preview,getView())) return;
-      state.confirmation = {kind:'initialize',binding:sharedBinding(preview),preview};
-      const host = element('confirmation'); host.replaceChildren(make('h3','初始化可维护角色资料'),
-        make('p',preview.initialized ? '角色资料已初始化；不会重新加入已删除的资料。' : `将原有 ${preview.profiles.length} 条资料保存为可维护资料。来源、版本与参考图校验值保持原样。`));
-      const list = make('ul'); for (const profile of preview.profiles) list.append(make('li',`${profile.name} · ${profile.id}`)); host.append(list);
-      if (preview.implicit_persona_id) host.append(make('p','内置人格当前默认身份将转换为等价的明确关联；已有自定义或停用关联保留。'));
-      if (!preview.lifecycle_active) host.append(make('p','请先在当前内容管理中启用管理格式，再读取此预览。'));
-      else if (!preview.all_members_ready) host.append(make('p','当前节点尚未全部支持角色资料，请完成升级与同步后重新读取。'));
-      if (!preview.initialized && preview.all_members_ready && preview.lifecycle_active) {
-        const confirm = button('确认初始化角色资料',() => {
-          if (state.confirmation?.preview !== preview || !writable(preview)) return;
-          commit('character_initialize',{operation:operationKey(preview.operation_epoch)},sharedBinding(preview),null,null);
-        },'btn-primary'); confirm.dataset.characterConfirm = ''; host.append(confirm);
-      }
-      host.append(button('关闭预览',() => { state.confirmation = null; availabilityChanged(); },'btn-ghost')); message(''); availabilityChanged();
-    } catch (error) { if (version === state.detailVersion) message(error.message); }
-  }
-
   async function completed(operation) {
     if (operation.editing) state.drafts.delete(operation.editing);
     state.pending = null; state.confirmation = null; state.editing = null;
@@ -266,7 +244,7 @@ export function createCharacterBrowser({doc,getView,getPublication=()=>null,canW
     let committed = false;
     try {
       const data = await dataOf(write(action,payload,binding));
-      if (!receiptMatches(data.receipt,payload.operation)) throw new Error('原操作回执缺失，结果待核对。');
+      if (!receiptMatches(data.receipt,payload.operation) || !data.receipt.operation_kind?.startsWith('character_')) throw new Error('原操作回执缺失，结果待核对。');
       committed = true;
       if (!sameSharedBinding(binding,getView())) throw new Error('保存节点已变化，请核对原操作回执。');
       const publication = await dataOf(read('characters',{},binding));
@@ -284,8 +262,8 @@ export function createCharacterBrowser({doc,getView,getPublication=()=>null,canW
     const pending = state.pending; if (!pending || state.busy) return;
     state.busy = true; availabilityChanged();
     try {
-      const receipt = await dataOf(read('learning_operation',pending.operation,pending.binding));
-      if (!receiptMatches(receipt,pending.operation)) throw new Error('原操作回执尚未确认。');
+      const {receipt} = await dataOf(read('character_operation',pending.operation,pending.binding));
+      if (!receiptMatches(receipt,pending.operation) || !receipt.operation_kind?.startsWith('character_')) throw new Error('原操作回执尚未确认。');
       const publication = await dataOf(read('characters',{},pending.binding));
       receivePublication(publication);
       if (publication.publication !== 'current') throw new Error('已保存，仍待发布。');
@@ -304,7 +282,7 @@ export function createCharacterBrowser({doc,getView,getPublication=()=>null,canW
     if (!element('browser')) return;
     opener = from; state.open = true; state.intent = intent ? {...intent,binding:sharedBinding(intent.binding)} : null;
     state.detailVersion++; state.selectedId = null; state.detail = null; state.editing = null; paintDetail();
-    element('browser-title').textContent = intent ? `${intent.type === 'asset' ? '图中人物' : '人格角色'} · ${intent.label}` : '浏览角色资料';
+    element('browser-title').textContent = intent ? `图中人物 · ${intent.label}` : '浏览角色资料';
     element('browse')?.setAttribute('aria-expanded','true');
     if (!element('browser').open) element('browser').showModal();
     element('query')?.focus?.(); return refresh();
@@ -335,7 +313,7 @@ export function createCharacterBrowser({doc,getView,getPublication=()=>null,canW
       state.drafts.delete(state.editing); state.editing = null;
       if (state.detail) editProfile(state.detail); else { element('profile-editor').hidden = true; availabilityChanged(); }
     });
-    element('initialize')?.addEventListener('click',initializePreview); element('recover')?.addEventListener('click',recover);
+    element('recover')?.addEventListener('click',recover);
     element('profile-end-wait')?.addEventListener('click',() => {
       if (state.busy || !state.pending?.checked || !window.confirm('结束原操作等待？结果仍未证明，原草稿保留；重新读取比较后才能保存。')) return;
       const held = state.drafts.get(state.pending.editing); if (held) held.conflict = true;

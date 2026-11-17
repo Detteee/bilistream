@@ -65,7 +65,7 @@ fn explicit_bili_grant_retrieves_middle_document_but_keeps_qq_local_private() {
     let empty = knowledge::SourcePlan::for_bilibili(&cfg, BTreeMap::new());
     assert!(empty.reply(&tmp.1, "OreApo", None, vec![]).is_empty());
     let usage = KnowledgeSource {
-        reply: KnowledgeReply::Search,
+        reply: KnowledgeReply::OnDemand,
         caption: true,
     };
     let plan = knowledge::SourcePlan::for_bilibili(
@@ -112,7 +112,7 @@ fn operator_vspo_corpus_retrieves_granted_relations_and_late_sections() {
         BTreeMap::from([(
             doc.id.clone(),
             KnowledgeSource {
-                reply: KnowledgeReply::Search,
+                reply: KnowledgeReply::OnDemand,
                 caption: true,
             },
         )]),
@@ -201,6 +201,15 @@ async fn shared_generation_sends_bili_scene_history_and_granted_knowledge_to_rea
     crate::install_crypto_provider();
     let _stats = llm::tools::STATS_TEST_LOCK.lock().await;
     let tmp = TestStore::new("bili-core");
+    let mut config = crate::test_support::config("bili-core", 1);
+    config.cluster.enabled = false;
+    config.bililive.room = 42;
+    tmp.1
+        .write("config.json", serde_json::to_value(config).unwrap())
+        .unwrap();
+    let binding = llm::memory_binding::snapshot(&tmp.1, Scope::Bilibili(42), (0, 0, 0, 0))
+        .expect("the fixture must use the configured Bilibili room");
+    assert!(binding.is_current(&tmp.1, binding.source_binding));
     let document = knowledge::upload(
         &tmp.1,
         "vspo.md",
@@ -218,7 +227,7 @@ async fn shared_generation_sends_bili_scene_history_and_granted_knowledge_to_rea
         BTreeMap::from([(
             document.id,
             KnowledgeSource {
-                reply: KnowledgeReply::Search,
+                reply: KnowledgeReply::OnDemand,
                 caption: false,
             },
         )]),
@@ -277,7 +286,6 @@ async fn shared_generation_sends_bili_scene_history_and_granted_knowledge_to_rea
         image_url: None,
         group_image: None,
         pins: &[],
-        episodic: false,
         sources: &sources,
         transcript: &transcript,
         quote: None,
@@ -325,7 +333,12 @@ async fn shared_generation_sends_bili_scene_history_and_granted_knowledge_to_rea
             "{messages}"
         );
         assert!(!messages.contains("不发图片或表情包标记"), "{messages}");
-        assert!(captured[0]["tools"].is_null());
+        let tools = captured[0]["tools"].as_array().unwrap();
+        let names = tools
+            .iter()
+            .map(|tool| tool["function"]["name"].as_str().unwrap())
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(names, ["live_status", "runtime_status"].into());
     }
     let video_question = "总结这个视频 https://www.bilibili.com/video/BV1bK411W797";
     let request = llm::generation::Request {
@@ -351,16 +364,27 @@ async fn shared_generation_sends_bili_scene_history_and_granted_knowledge_to_rea
     let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let observed = Arc::clone(&reads);
     let live = llm::live::Handle::new(move || {
-        observed.fetch_add(1,std::sync::atomic::Ordering::Relaxed);
+        observed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         None
     });
     let mut visual = plan.clone();
     visual.reply[0].model.vision = true;
-    let request = llm::generation::Request {plan:&visual,live:Some(live),user_text:"晚上好",..request};
-    let ordinary = llm::generation::run(&request,||true).await.unwrap();
+    let request = llm::generation::Request {
+        plan: &visual,
+        live: Some(live),
+        user_text: "晚上好",
+        ..request
+    };
+    let ordinary = llm::generation::run(&request, || true).await.unwrap();
     assert!(ordinary.live_guard.is_none());
-    assert_eq!(reads.load(std::sync::atomic::Ordering::Relaxed),0,"ordinary answer never reads live frames");
-    assert!(!seen.lock().unwrap().last().unwrap()["messages"].to_string().contains("relay-cache"));
+    assert_eq!(
+        reads.load(std::sync::atomic::Ordering::Relaxed),
+        0,
+        "ordinary answer never reads live frames"
+    );
+    assert!(!seen.lock().unwrap().last().unwrap()["messages"]
+        .to_string()
+        .contains("relay-cache"));
     server.abort();
 }
 

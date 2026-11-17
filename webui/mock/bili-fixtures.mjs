@@ -4,9 +4,9 @@ export function createBiliState() {
   const data={account:{revision:1,generation:0,configured:false,identity:null,health:'unknown',room_id:777,broadcaster_uid:111,effective_sender:'main',ai_account_ready:false,sync_ready:true,writer_local:true,takeover_ready:true},policy,policy_revision:1,memory_link:{candidates:[{group_local_id:1,group_binding:'a'.repeat(64),name:'示例共享群',available:true,memory_ready:true}]},mechanical_node:'jp',ai_owner:{selected:'ny'},transport:{length:{units:40,confirmed:true},last_send:{state:'api_accepted'}},assistant:{ready:false,holder_ready:true}};
   let current=null; let sequence=0; let conflict=false;
   let sourceFailure=false;
-  let cleanupPending=false;
+  let clearResponseUnknown=false;
   let documents=[{id:'vspo',title:'VSPO relationships',filename:'vspo-relationships.md',scope:{all_assistant_groups:true}},{id:'qqprivate',title:'QQ 私有知识',scope:{local_ids:[1]}}];
-  let memories={episodes:[{text:'本直播间聊过 OreApo'}],members:[],revision:1,knowledge_receipt:'c'.repeat(64),domain:{kind:'bili_room',room_id:777},link_generation:0,shared_with_qq:false};
+  let memories={episodes:[],members:[],revision:1,domain:{kind:'bili_room',room_id:777},link_generation:0,shared_with_qq:false};
   const counts={get:0,poll:0,begin:0,commit:0,cancel:0,sources:0,save:0,preview:0,memory_read:0,memory_clear:0,name_saves:[],clear_requests:[]};
   const ok=value=>[200,{success:true,data:structuredClone(value)}];
   const refused=()=>[409,{success:false,message:'状态已变化，请刷新后重试',data:{code:'bili_state_changed'}}];
@@ -20,10 +20,9 @@ export function createBiliState() {
       if(Object.hasOwn(body,'mechanical_node'))data.mechanical_node=body.mechanical_node;
       if(Object.hasOwn(body,'source_failure'))sourceFailure=body.source_failure;
       if(body.documents)documents=structuredClone(body.documents);
-      if(body.memories)memories={knowledge_receipt:'c'.repeat(64),...structuredClone(body.memories)};
+      if(body.memories)memories={...structuredClone(body.memories)};
       if(body.memory_link)Object.assign(data.memory_link,structuredClone(body.memory_link));
-      if(Object.hasOwn(body,'cleanup_pending')){cleanupPending=body.cleanup_pending;memories.cleanup_pending=body.cleanup_pending;}
-      if(body.next_clear_pending)cleanupPending=true;
+      if(body.next_clear_unknown)clearResponseUnknown=true;
       if(body.policy){data.policy={...data.policy,...structuredClone(body.policy)};data.policy_revision++;}
       return ok(data);
     }
@@ -33,17 +32,18 @@ export function createBiliState() {
     if(method==='POST'&&path.endsWith('/memory/member-name')){
       counts.name_saves.push(structuredClone(body));
       const member=memories.members.find(member=>member.key===body.key);
-      if(!data.assistant.holder_ready||!member||body.expected_revision!==(member.names?.revision||0)||JSON.stringify(body.expected_domain)!==JSON.stringify(memories.domain)||body.expected_link_generation!==memories.link_generation)return refused();
+      if(!data.assistant.holder_ready||!member||member.name_editable===false||body.expected_revision!==(member.names?.revision||0)||JSON.stringify(body.expected_domain)!==JSON.stringify(memories.domain)||body.expected_link_generation!==memories.link_generation)return refused();
       member.names={...member.names,revision:body.expected_revision+1,preferred:body.name?{value:body.name,source:'manual',at:200}:null};member.display_name=body.name||member.label;return ok({revision:member.names.revision});
     }
     if(method==='DELETE'&&path.endsWith('/memory')){
       counts.memory_clear++;counts.clear_requests.push(structuredClone(body));
-      if(!data.assistant.holder_ready||body.expected_revision!==memories.revision||body.expected_knowledge_receipt!==memories.knowledge_receipt||JSON.stringify(body.expected_domain)!==JSON.stringify(memories.domain)||body.expected_link_generation!==memories.link_generation)return refused();
+      if(Object.keys(body).some(key=>!['expected_revision','expected_domain','expected_link_generation','origin'].includes(key)))return [400,{success:false,message:'未知成员清理字段'}];
+      if(!data.assistant.holder_ready||body.expected_revision!==memories.revision||JSON.stringify(body.expected_domain)!==JSON.stringify(memories.domain)||body.expected_link_generation!==memories.link_generation)return refused();
       if(body.origin){
         if(JSON.stringify(body.origin)!==JSON.stringify(memories.origin))return refused();
         memories={...memories,members:memories.members.filter(member=>JSON.stringify(member.origin)!==JSON.stringify(body.origin)),revision:memories.revision+1};
       }else memories={...memories,episodes:[],members:[],learned:[],revision:memories.revision+1};
-      if(cleanupPending){memories.cleanup_pending=true;return [503,{success:false,message:'记忆已清除，关联知识清理待完成',data:{code:'memory_cleanup_pending',outcome:'committed'}}];}
+      if(clearResponseUnknown){clearResponseUnknown=false;return [503,{success:false,message:'清理请求结果待核对',data:{outcome:'unknown'}}];}
       return ok(memories);
     }
     if(method==='GET'&&path.endsWith('/sources')){counts.sources++;return sourceFailure?[503,{success:false,message:'知识来源读取失败'}]:ok({documents});}
@@ -76,7 +76,7 @@ export function createBiliState() {
       if(body.expected_revision!==data.account.revision)return refused();
       Object.assign(data.account,{revision:data.account.revision+1,configured:false,identity:null,health:'unknown',effective_sender:'main',ai_account_ready:false});return ok(data);
     }
-    if(method==='POST'&&path.endsWith('/preview')){counts.preview++;return ok({hits:['OreApo：胡桃のあ与橘ひなの的组合资料'],memory:[],rendered:['YT 与 TW 的话题'],model_called:false});}
+    if(method==='POST'&&path.endsWith('/preview')){counts.preview++;return ok({room_id:777,preview:{selected:[{source_key:'vspo',revision:1,attribution:'示例文档',text:'示例活动本周在周六举行。'}],omitted:[],query_limited:false},sources:[]});}
     return [404,{success:false,message:'unknown Bili test route'}];
   }};
 }

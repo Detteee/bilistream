@@ -7,7 +7,7 @@ import { historyRoute, HISTORY_MODES } from './history-fixtures.mjs';
 import { createNotifyState } from './notify-fixtures.mjs';
 import { createBiliState } from './bili-fixtures.mjs';
 import { createBiliEmoteFixture } from './bili-emote-fixtures.mjs';
-import { createLearningFixture } from './learning-fixtures.mjs';
+import { createCharacterAssociationFixture } from './character-association-fixtures.mjs';
 import { createSharedFixture } from './shared-fixtures.mjs';
 
 const root = resolve(fileURLToPath(new URL('../dist/', import.meta.url)));
@@ -46,7 +46,7 @@ function streamActionFixtures(legacy) {
 
 export function createMockServer({ publicPage = false } = {}) {
   const staticRoot = publicPage ? resolve(fileURLToPath(new URL('../public-dist/', import.meta.url))) : root;
-  const learning = createLearningFixture();
+  const learning = createCharacterAssociationFixture();
   let needsSetup = false;
   let panelPassword = null, panelGeneration = 1, remoteListener = false, setupResponseLoss = false;
   let passwordAttempts = 0, setupAttempts = 0;
@@ -236,12 +236,12 @@ export function createMockServer({ publicPage = false } = {}) {
         if(result?.lost){res.writeHead(200,{'Content-Type':'application/json'});res.end('{"success":');return;}
         return send(result[1],result[0]);
       }
-      if (path.startsWith('/api/notify/llm/learning') || path.startsWith('/mock/learning-') || path.startsWith('/mock/qq-')) {
+      if (['/api/notify/llm/administrators','/api/notify/llm/characters'].includes(path) || path.startsWith('/mock/learning-') || path.startsWith('/mock/qq-')) {
         let text='';for await(const chunk of req)text+=chunk;
         const patch=JSON.parse(text||'{}');
-        const action=path==='/api/notify/llm/learning/administrators'||path.startsWith('/mock/qq-')
+        const action=path==='/api/notify/llm/administrators'||path.startsWith('/mock/qq-')
           ?notify.route(req.method,path,patch):learning.route(req.method,path,patch);
-        if(path==='/api/notify/llm/learning/administrators'&&req.method!=='GET')writes.push({path,method:req.method,patch});
+        if(path==='/api/notify/llm/administrators'&&req.method!=='GET')writes.push({path,method:req.method,patch});
         return action?send(action[1],action[0]):send({success:false},404);
       }
       if (path.startsWith('/api/notify/llm/stickers/bilibili') || path.startsWith('/mock/bili-emotes/')) {

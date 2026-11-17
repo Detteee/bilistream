@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 pub(super) fn selection(
     store: &Store,
     selected: &Selection,
-) -> Result<plugins::AdoptedArtwork, learning::Error> {
+) -> Result<plugins::AdoptedArtwork, Error> {
     let descriptor = descriptor(store, &selected.plugin_id, &selected.source_id)?;
     let work = plugins::source::cached_work(
         store,
@@ -14,7 +14,7 @@ pub(super) fn selection(
         &selected.catalogue_stamp,
         &selected.work_digest,
     )
-    .map_err(|_| learning::Error::CatalogueChanged)?;
+    .map_err(|_| Error::CatalogueChanged)?;
     let roles = if selected.roles.is_empty() {
         work.character_ids
             .iter()
@@ -30,7 +30,7 @@ pub(super) fn selection(
         .iter()
         .any(|role| !work.character_ids.contains(&role.character_id))
     {
-        return Err(learning::Error::Invalid("plugin_selection_character"));
+        return Err(Error::Invalid("plugin_selection_character"));
     }
     Ok(plugins::AdoptedArtwork {
         id: plugins::artwork_id(&descriptor.id, &work.id),
@@ -96,11 +96,11 @@ pub(super) fn https_url(raw: &str) -> bool {
         })
 }
 
-fn parse_market(bytes: &[u8]) -> Result<Vec<Value>, learning::Error> {
+fn parse_market(bytes: &[u8]) -> Result<Vec<Value>, Error> {
     let index: MarketIndex = serde_json::from_slice(bytes)
-        .map_err(|_| learning::Error::Invalid("plugin_market_format"))?;
+        .map_err(|_| Error::Invalid("plugin_market_format"))?;
     if index.version != 1 || index.plugins.len() > 256 {
-        return Err(learning::Error::Invalid(
+        return Err(Error::Invalid(
             "plugin_market_version_or_capacity",
         ));
     }
@@ -123,10 +123,10 @@ fn parse_market(bytes: &[u8]) -> Result<Vec<Value>, learning::Error> {
                 || plugin.sha256.len() != 64
                 || !plugin.sha256.bytes().all(|byte| byte.is_ascii_hexdigit())
             {
-                return Err(learning::Error::Invalid("plugin_market_entry"));
+                return Err(Error::Invalid("plugin_market_entry"));
             }
             let mut value = serde_json::to_value(plugin)
-                .map_err(|_| learning::Error::Invalid("plugin_market_entry"))?;
+                .map_err(|_| Error::Invalid("plugin_market_entry"))?;
             value["kind"] = json!("characters");
             value["origin"] = json!("external");
             value["installed"] = json!(false);
@@ -137,11 +137,11 @@ fn parse_market(bytes: &[u8]) -> Result<Vec<Value>, learning::Error> {
 
 pub(super) async fn market(permit: ResourceReadPermit, auth: Mutation, url: String) -> Response {
     if !https_url(&url) {
-        return learning_error(learning::Error::Invalid("plugin_market_url"));
+        return domain_error(Error::Invalid("plugin_market_url"));
     }
     let client = match crate::plugins::http::public_media_client() {
         Ok(client) => client,
-        Err(_) => return learning_error(learning::Error::Invalid("plugin_market_network")),
+        Err(_) => return domain_error(Error::Invalid("plugin_market_network")),
     };
     let result = async {
         let response = client.get(url).send().await.map_err(|_| ())?;
@@ -154,11 +154,11 @@ pub(super) async fn market(permit: ResourceReadPermit, auth: Mutation, url: Stri
     }
     .await;
     permit.reply(move || {
-        if !auth.current() { return learning_error(learning::Error::Revoked); }
+        if !auth.current() { return domain_error(Error::Revoked); }
         match result {
             Ok(bytes) => match parse_market(&bytes) {
                 Ok(market) => reply(StatusCode::OK, Some(json!({"market":market,"source_health":{"configured":true,"ok":true,"note":"已读取来源索引；安装前仍会校验插件包。"}})), ""),
-                Err(problem) => learning_error(problem),
+                Err(problem) => domain_error(problem),
             },
             Err(()) => reply(StatusCode::BAD_GATEWAY, Some(json!({"code":"plugin_market_unavailable","outcome":"not_sent","source_health":{"configured":true,"ok":false}})), "无法读取插件索引；已安装插件与现有设置仍可管理"),
         }

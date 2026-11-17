@@ -3,6 +3,7 @@ use std::collections::BTreeMap;
 use super::*;
 use crate::notify::config::{KnowledgeReply, KnowledgeSource, LlmConfig};
 use crate::notify::llm::knowledge::{self, DocDraft, Scope};
+use sha2::{Digest, Sha256};
 
 fn document(store: &Store, body: &str, scope: Scope) -> DocMeta {
     knowledge::create_document(
@@ -22,7 +23,7 @@ fn allowed(id: &str) -> BTreeMap<String, KnowledgeSource> {
     BTreeMap::from([(
         id.into(),
         KnowledgeSource {
-            reply: KnowledgeReply::Always,
+            reply: KnowledgeReply::PriorityExcerpt,
             caption: false,
         },
     )])
@@ -71,8 +72,8 @@ fn noninitial_profile_and_covered_affiliation_are_selected_with_source_limits() 
         );
         let reply = plan.reply(&temp.1, query, None, Vec::new());
         assert!(reply.join("\n").contains("Shinomin"));
-        assert!(reply.len() <= 3);
-        assert!(reply.iter().map(|line| line.chars().count()).sum::<usize>() <= 1024);
+        assert!(reply.len() <= 6);
+        assert!(reply.iter().map(|line| line.chars().count()).sum::<usize>() <= 1600);
     }
     let selected = plan.comparison(&temp.1, "紫宮るな", None).unwrap();
     assert!(selected
@@ -103,8 +104,6 @@ fn original_scope_and_explicit_bili_grants_control_reads() {
         .iter()
         .any(|fragment| fragment.doc_id == private.id));
     let unrelated = qq.comparison(&temp.1, "Private Person", Some(8)).unwrap();
-    assert_eq!(unrelated.documents_read, 1);
-    assert_eq!(unrelated.bytes_read, public.bytes as usize);
     assert!(unrelated
         .fragments
         .iter()
@@ -142,12 +141,11 @@ fn original_scope_and_explicit_bili_grants_control_reads() {
         .fragments
         .is_empty());
     bili.enabled = false;
-    assert_eq!(
-        bili.comparison(&temp.1, "Public Person", None)
-            .unwrap()
-            .documents_read,
-        0
-    );
+    assert!(bili
+        .comparison(&temp.1, "Public Person", None)
+        .unwrap()
+        .fragments
+        .is_empty());
 }
 
 #[test]
@@ -170,15 +168,17 @@ fn short_alias_ambiguity_retains_both_people_and_never_matches_numeric_substring
         .fragments
         .iter()
         .all(|fragment| fragment.text.contains("语境：")));
-    assert_eq!(label_score("67", "167是谁", true), 0);
-    assert_eq!(label_score("runa", "runaway", true), 0);
+    assert!(!super::super::retrieval::matches("167是谁", "67"));
+    assert!(!super::super::retrieval::matches("runaway", "runa"));
 }
 
 #[test]
 fn document_limits_and_fingerprint_are_bounded_and_deterministic() {
     let temp = crate::notify::test_support::TestStore::new("comparison-bounds");
     let mut grants = BTreeMap::new();
-    for index in 0..6 {
+    // Seven complete units exceed the common six-unit packing budget. Indexed
+    // selection reads no document bodies, regardless of document count.
+    for index in 0..7 {
         let doc = document(
             &temp.1,
             &format!("### Subject {index}\n检索别名：short{index}。\n原有事实。"),
@@ -191,8 +191,6 @@ fn document_limits_and_fingerprint_are_bounded_and_deterministic() {
     assert_eq!(plan.fingerprint(), identical.fingerprint());
     let selected = plan.comparison(&temp.1, "Subject", None).unwrap();
     assert!(selected.limited);
-    assert_eq!(selected.documents_read, DOCUMENT_LIMIT);
-    assert!(selected.bytes_read <= DOCUMENT_LIMIT * MAX_DOC_BYTES);
     assert!(selected.fragments.len() <= FRAGMENT_LIMIT);
     for usage in grants.values_mut() {
         usage.caption = true;
@@ -219,7 +217,7 @@ fn ordinary_text_fallback_and_live_document_revision_keep_their_contract() {
     let plan = SourcePlan::default();
     let selected = plan.comparison(&temp.1, "OrdinaryTopic", None).unwrap();
     assert_eq!(selected.fragments.len(), 1);
-    let old_digest = selected.fragments[0].digest.clone();
+    let old_text = selected.fragments[0].text.clone();
     let before = knowledge::replication::documents_stamp(&temp.1).unwrap();
     let changed = knowledge::save_document(
         &temp.1,
@@ -236,7 +234,7 @@ fn ordinary_text_fallback_and_live_document_revision_keep_their_contract() {
     .unwrap();
     let selected = plan.comparison(&temp.1, "OrdinaryTopic", None).unwrap();
     assert_eq!(selected.fragments[0].doc_id, changed.id);
-    assert_ne!(selected.fragments[0].digest, old_digest);
+    assert_ne!(selected.fragments[0].text, old_text);
     assert!(selected.fragments[0].text.contains("新资料"));
     assert!(!selected.fragments[0].text.contains("没有结构化标题"));
     let mut conn = knowledge::open(&temp.1).unwrap();
@@ -283,7 +281,6 @@ fn long_queries_keep_exact_aliases_without_promoting_unbounded_tail_terms() {
         .fragments
         .iter()
         .any(|fragment| fragment.doc_id == person.id && fragment.text.contains("Shinomin")));
-    assert!(selected.bytes_read <= MAX_DOC_BYTES * DOCUMENT_LIMIT);
 }
 
 #[test]
@@ -601,8 +598,6 @@ fn actual_relationship_corpus_preserves_facts_and_authorized_retrieval() {
                 .fragments
                 .iter()
                 .all(|fragment| fragment.doc_id == doc.id));
-            assert_eq!(selected.documents_read, 1);
-            assert_eq!(selected.bytes_read, body.len());
             assert!(
                 selected
                     .fragments
@@ -647,12 +642,12 @@ fn actual_relationship_corpus_preserves_facts_and_authorized_retrieval() {
                     result
                         .fragments
                         .iter()
-                        .map(|fragment| &fragment.digest)
+                        .map(|fragment| &fragment.text)
                         .collect::<Vec<_>>(),
                     selected
                         .fragments
                         .iter()
-                        .map(|fragment| &fragment.digest)
+                        .map(|fragment| &fragment.text)
                         .collect::<Vec<_>>()
                 );
                 let start = std::time::Instant::now();
@@ -665,13 +660,12 @@ fn actual_relationship_corpus_preserves_facts_and_authorized_retrieval() {
                 "{}",
                 serde_json::json!({"corpus":label,"query":query,"expected":expected,
                 "baseline_first_us":baseline_first,"baseline_median_us":baseline_timings[6],"baseline_covered":baseline.join("\n").contains(expected),
-                "first_us":first,"median_us":timings[6],"max_us":timings[11],"documents":selected.documents_read,"bytes":selected.bytes_read,
+                "first_us":first,"median_us":timings[6],"max_us":timings[11],
                 "fragments":selected.fragments.len(),"chars":joined.chars().count(),"limited":selected.limited,"texts":selected.fragments.iter().map(|fragment| &fragment.text).collect::<Vec<_>>() })
             );
         }
         let disabled = SourcePlan::for_bilibili(&LlmConfig::default(), BTreeMap::new());
         let selected = disabled.comparison(&temp.1, "紫宮るな", None).unwrap();
-        assert_eq!(selected.documents_read, 0);
         assert!(selected.fragments.is_empty());
     }
 }

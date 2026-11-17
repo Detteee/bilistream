@@ -653,21 +653,14 @@ fn unique_dir_id(root: &Path, desired: &str) -> Result<String, Error> {
 ///
 /// Conflict default: new directory suffix (never silent overwrite). Pass
 /// `overwrite=true` only after Owner confirms replacing an existing id.
-pub fn install_zip(
-    store: &Store,
-    bytes: &[u8],
-    overwrite: bool,
-) -> Result<PackSummary, Error> {
+pub fn install_zip(store: &Store, bytes: &[u8], overwrite: bool) -> Result<PackSummary, Error> {
     archive::install(store, bytes, overwrite, archive::Limits::DEFAULT)
 }
 
 /// Download a bounded HTTPS ZIP; callers install it on an admitted blocking worker.
 pub async fn download_archive(url: &str) -> Result<Vec<u8>, Error> {
     let parsed = reqwest::Url::parse(url).map_err(|_| Error::BadPath)?;
-    if parsed.scheme() != "https"
-        || !parsed.username().is_empty()
-        || parsed.password().is_some()
-    {
+    if parsed.scheme() != "https" || !parsed.username().is_empty() || parsed.password().is_some() {
         return Err(Error::BadPath);
     }
     let client = reqwest::Client::builder()
@@ -824,7 +817,14 @@ mod tests {
     fn committed_pack_import_with_failed_publication_is_not_reported_as_skipped() {
         let temp = TempStore::new();
         write_vspo_like(temp.1.data_dir());
-        knowledge::upload(&temp.1, "baseline.md", "baseline", b"baseline context", Scope::all()).unwrap();
+        knowledge::upload(
+            &temp.1,
+            "baseline.md",
+            "baseline",
+            b"baseline context",
+            Scope::all(),
+        )
+        .unwrap();
         let fault = rusqlite::Connection::open(temp.1.data_dir().join("bilistream.db")).unwrap();
         fault.execute_batch("CREATE TABLE pack_publication_fault (writes INTEGER NOT NULL);
             INSERT INTO pack_publication_fault VALUES (0);
@@ -836,16 +836,34 @@ mod tests {
         let result = import_paths(
             &temp.1,
             "vspo-custom-knowledge",
-            &["vspo-relationships.md".into(), "members/Aizawa_Ema.md".into()],
+            &[
+                "vspo-relationships.md".into(),
+                "members/Aizawa_Ema.md".into(),
+            ],
             Scope::all(),
-        ).unwrap();
-        assert_eq!(result.publication_pending.as_deref(), Some("vspo-relationships.md"));
+        )
+        .unwrap();
+        assert_eq!(
+            result.publication_pending.as_deref(),
+            Some("vspo-relationships.md")
+        );
         assert!(result.skipped.is_empty());
         let docs = knowledge::list(&temp.1).unwrap();
-        assert!(docs.iter().any(|doc| doc.source_path == "vspo-relationships.md"));
-        assert!(!docs.iter().any(|doc| doc.source_path == "members/Aizawa_Ema.md"));
-        assert!(crate::notify::bot_profile::load(&temp.1).unwrap().unwrap().text_pending);
-        fault.execute_batch("DROP TRIGGER fail_pack_publication; DROP TABLE pack_publication_fault;").unwrap();
+        assert!(docs
+            .iter()
+            .any(|doc| doc.source_path == "vspo-relationships.md"));
+        assert!(!docs
+            .iter()
+            .any(|doc| doc.source_path == "members/Aizawa_Ema.md"));
+        assert!(
+            crate::notify::bot_profile::load(&temp.1)
+                .unwrap()
+                .unwrap()
+                .text_pending
+        );
+        fault
+            .execute_batch("DROP TRIGGER fail_pack_publication; DROP TABLE pack_publication_fault;")
+            .unwrap();
     }
 
     #[test]
@@ -895,13 +913,11 @@ mod tests {
         assert_eq!(result.imported.len(), 1);
         assert!(result.skipped.iter().any(|s| s.path == "too-big.md"));
         assert!(result.skipped.iter().any(|s| s.path == "sources.jsonl"));
-        let hits = knowledge::retrieve(
+        let hits = knowledge::SourcePlan::default().reply(
             store,
             "vspo-unique-marker-alpha",
             Some(1),
             Vec::new(),
-            &[],
-            &[],
         );
         assert!(
             hits.iter().any(|h| h.contains("vspo-unique-marker-alpha")),
@@ -938,29 +954,24 @@ mod tests {
             })
             .collect();
         assert_eq!(same_path.len(), 1, "reimport must replace, not copy");
-        let hits = knowledge::retrieve(
+        let hits = knowledge::SourcePlan::default().reply(
             store,
             "vspo-unique-marker-beta",
             Some(1),
             Vec::new(),
-            &[],
-            &[],
         );
         assert!(hits.iter().any(|h| h.contains("vspo-unique-marker-beta")));
-        let old = knowledge::retrieve(
+        let old = knowledge::SourcePlan::default().reply(
             store,
             "vspo-unique-marker-alpha",
             Some(1),
             Vec::new(),
-            &[],
-            &[],
         );
         assert!(
             !old.iter().any(|h| h.contains("vspo-unique-marker-alpha")),
             "old body should be gone after replace"
         );
     }
-
 
     fn make_pack_zip(id: &str, body: &str) -> Vec<u8> {
         use std::io::Cursor;
@@ -1002,13 +1013,11 @@ mod tests {
         assert!(packs_root(store).join("demo-pack/manifest.json").is_file());
         assert!(packs_root(store).join("demo-pack/note.md").is_file());
         // Install ≠ enable: FTS must not see the marker yet.
-        let hits = knowledge::retrieve(
+        let hits = knowledge::SourcePlan::default().reply(
             store,
             "hello-pack-marker-alpha",
             Some(1),
             Vec::new(),
-            &[],
-            &[],
         );
         assert!(
             !hits.iter().any(|h| h.contains("hello-pack-marker-alpha")),
@@ -1022,21 +1031,13 @@ mod tests {
         assert!(packs_root(store).join("demo-pack-2/note.md").is_file());
 
         // Enable path still works via import_paths.
-        let imported = import_paths(
-            store,
-            "demo-pack",
-            &["note.md".into()],
-            Scope::all(),
-        )
-        .unwrap();
+        let imported = import_paths(store, "demo-pack", &["note.md".into()], Scope::all()).unwrap();
         assert_eq!(imported.imported.len(), 1);
-        let hits = knowledge::retrieve(
+        let hits = knowledge::SourcePlan::default().reply(
             store,
             "hello-pack-marker-alpha",
             Some(1),
             Vec::new(),
-            &[],
-            &[],
         );
         assert!(hits.iter().any(|h| h.contains("hello-pack-marker-alpha")));
     }

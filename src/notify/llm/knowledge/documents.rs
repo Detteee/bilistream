@@ -1,4 +1,5 @@
 //! Complete-text document editing and indexes committed in one transaction.
+#[cfg(test)]
 use std::collections::BTreeMap;
 
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
@@ -17,6 +18,13 @@ pub enum DocKind {
     Document,
     Glossary,
     Learning,
+    Plugin,
+    Operation,
+    Rule,
+    Learned,
+    LearningRun,
+    Character,
+    Publication,
 }
 
 impl DocKind {
@@ -24,6 +32,13 @@ impl DocKind {
         match raw {
             "glossary" => Self::Glossary,
             "learning" => Self::Learning,
+            "plugin" => Self::Plugin,
+            "operation" => Self::Operation,
+            "rule" => Self::Rule,
+            "learned" => Self::Learned,
+            "learning_run" => Self::LearningRun,
+            "character" => Self::Character,
+            "publication" => Self::Publication,
             _ => Self::Document,
         }
     }
@@ -32,6 +47,13 @@ impl DocKind {
             Self::Document => "document",
             Self::Glossary => "glossary",
             Self::Learning => "learning",
+            Self::Plugin => "plugin",
+            Self::Operation => "operation",
+            Self::Rule => "rule",
+            Self::Learned => "learned",
+            Self::LearningRun => "learning_run",
+            Self::Character => "character",
+            Self::Publication => "publication",
         }
     }
 }
@@ -57,8 +79,7 @@ pub(super) fn initialize(conn: &Connection) -> Result<(), Error> {
          CREATE TABLE IF NOT EXISTS glossary_entries (
            id TEXT PRIMARY KEY, doc_id TEXT NOT NULL REFERENCES docs(id) ON DELETE CASCADE,
            source_line INTEGER NOT NULL, term TEXT NOT NULL, term_norm TEXT NOT NULL,
-           meaning TEXT NOT NULL, how_to_reply TEXT NOT NULL DEFAULT '', enabled INTEGER NOT NULL DEFAULT 1,
-           hit_count INTEGER NOT NULL DEFAULT 0, last_hit_at INTEGER NOT NULL DEFAULT 0
+           meaning TEXT NOT NULL, how_to_reply TEXT NOT NULL DEFAULT '', enabled INTEGER NOT NULL DEFAULT 1
          );
          CREATE INDEX IF NOT EXISTS glossary_term_norm ON glossary_entries(term_norm);
          CREATE TABLE IF NOT EXISTS glossary_aliases (
@@ -69,11 +90,22 @@ pub(super) fn initialize(conn: &Connection) -> Result<(), Error> {
          );
          CREATE INDEX IF NOT EXISTS glossary_alias_norm ON glossary_aliases(alias_norm);"
     ).map_err(Error::Db)?;
+    super::retrieval::initialize_schema(conn)?;
     replication::initialize_schema(conn)
 }
 
 fn validate(draft: &DocDraft) -> Result<Vec<meme::ParsedEntry>, Error> {
-    if draft.kind == DocKind::Learning {
+    if matches!(
+        draft.kind,
+        DocKind::Learning
+            | DocKind::Plugin
+            | DocKind::Operation
+            | DocKind::Rule
+            | DocKind::Learned
+            | DocKind::LearningRun
+            | DocKind::Character
+            | DocKind::Publication
+    ) {
         return Err(Error::BadScope);
     }
     if !extension_ok(&draft.filename) {
@@ -123,7 +155,11 @@ pub fn create_document(store: &Store, draft: DocDraft) -> Result<DocMeta, Error>
     create_document_guarded(store, draft, &|| true)
 }
 
-pub(crate) fn create_document_guarded(store: &Store, draft: DocDraft, current: &dyn Fn() -> bool) -> Result<DocMeta, Error> {
+pub(crate) fn create_document_guarded(
+    store: &Store,
+    draft: DocDraft,
+    current: &dyn Fn() -> bool,
+) -> Result<DocMeta, Error> {
     validate(&draft)?;
     replication::edit_with_guarded(store, current, |tx| {
         write(tx, &new_id(), None, &draft, &PackMeta::default())
@@ -222,22 +258,13 @@ pub(super) fn upload_guarded(
 fn indexed(
     draft: &DocDraft,
     publication: Option<&lineage::DocumentPublication>,
-) -> Result<(Vec<meme::ParsedEntry>, Vec<lineage::IndexedChunk>), Error> {
+) -> Result<(Vec<meme::ParsedEntry>, Vec<super::retrieval::IndexedUnit>), Error> {
     let entries = validate(draft)?;
     if publication.is_some() && draft.kind != DocKind::Document {
         return Err(Error::Publication("publication_kind_invalid"));
     }
-    let indexed_text = if draft.kind == DocKind::Glossary {
-        entries
-            .iter()
-            .filter(|entry| entry.enabled)
-            .map(|entry| format!("{}：{} {}", entry.term, entry.meaning, entry.how_to_reply))
-            .collect::<Vec<_>>()
-            .join("\n")
-    } else {
-        draft.body.clone()
-    };
-    Ok((entries, lineage::chunks(&indexed_text, publication)?))
+    let units = super::retrieval::index(&draft.body, draft.kind, &entries, publication)?;
+    Ok((entries, units))
 }
 
 pub(crate) fn import_published_guarded(
@@ -249,8 +276,8 @@ pub(crate) fn import_published_guarded(
 ) -> Result<DocMeta, Error> {
     validate(&draft)?;
     replication::edit_with_guarded(store, current, |tx| {
-        crate::notify::llm::learning::lifecycle_state_in(tx)
-            .map_err(lineage::learning_error)?
+        crate::notify::assistant_operations::state_in(tx)
+            .map_err(lineage::domain_error)?
             .ok_or(Error::Publication("publication_inactive"))?;
         let old_id: Option<String> = tx.query_row("SELECT id FROM docs WHERE source_pack=?1 AND source_path=?2 ORDER BY created_at DESC LIMIT 1", params![provenance.source_pack, provenance.source_path], |row| row.get(0)).optional().map_err(Error::Db)?;
         let old = old_id
@@ -375,8 +402,7 @@ pub(super) fn write_published(
         if publication.document_id != meta.id || publication.document_revision != meta.revision {
             return Err(Error::Publication("publication_revision_mismatch"));
         }
-        crate::notify::llm::learning::save_publication_in(tx, publication)
-            .map_err(lineage::learning_error)?;
+        super::publication::save_in(tx, publication).map_err(lineage::domain_error)?;
     } else if old.is_some_and(|document| document.meta.publication.is_some()) {
         return Err(Error::Publication("publication_binding_missing"));
     }
@@ -385,7 +411,8 @@ pub(super) fn write_published(
 }
 
 /// Reuse the editor parser/index builder while retaining the source identity,
-/// timestamps and revision. Derived chunk counts must agree before publication.
+/// timestamps and revision. Chunk count is descriptive source metadata; this
+/// version derives its own complete units from the exact authoritative body.
 pub(super) fn restore(tx: &Transaction<'_>, meta: &DocMeta, body: &str) -> Result<(), Error> {
     let draft = DocDraft {
         title: meta.title.clone(),
@@ -396,7 +423,7 @@ pub(super) fn restore(tx: &Transaction<'_>, meta: &DocMeta, body: &str) -> Resul
     };
     let publication = lineage::load_for_doc(tx, meta, body)?;
     let (entries, chunks) = indexed(&draft, publication.as_ref())?;
-    if meta.bytes != body.len() as u64 || meta.chunk_count as usize != chunks.len() {
+    if meta.bytes != body.len() as u64 {
         return Err(Error::Sync(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             "knowledge_copy_index_mismatch",
@@ -410,20 +437,9 @@ fn write_indexed(
     meta: &DocMeta,
     body: &str,
     entries: Vec<meme::ParsedEntry>,
-    chunks: Vec<lineage::IndexedChunk>,
+    chunks: Vec<super::retrieval::IndexedUnit>,
 ) -> Result<(), Error> {
     let id = &meta.id;
-    let counts: BTreeMap<String, (i64, i64)> = {
-        let mut stmt = tx
-            .prepare("SELECT term_norm,hit_count,last_hit_at FROM glossary_entries WHERE doc_id=?1")
-            .map_err(Error::Db)?;
-        let rows = stmt
-            .query_map(params![id], |row| {
-                Ok((row.get(0)?, (row.get(1)?, row.get(2)?)))
-            })
-            .map_err(Error::Db)?;
-        rows.collect::<Result<_, _>>().map_err(Error::Db)?
-    };
     tx.execute("DELETE FROM chunks_fts WHERE doc_id=?1", params![id])
         .map_err(Error::Db)?;
     tx.execute("DELETE FROM chunks WHERE doc_id=?1", params![id])
@@ -441,28 +457,15 @@ fn write_indexed(
          ON CONFLICT(id) DO UPDATE SET title=excluded.title,filename=excluded.filename,created_at=excluded.created_at,bytes=excluded.bytes,chunk_count=excluded.chunk_count,body=excluded.body,scope_json=excluded.scope_json,source_pack=excluded.source_pack,source_path=excluded.source_path,pack_version=excluded.pack_version,kind=excluded.kind,revision=excluded.revision,updated_at=excluded.updated_at,publication_ref=excluded.publication_ref",
         params![id,meta.title,meta.filename,meta.created_at.min(i64::MAX as u64) as i64,meta.bytes as i64,meta.chunk_count as i64,body,serde_json::to_string(&meta.scope).map_err(|_| Error::BadScope)?,meta.source_pack,meta.source_path,meta.pack_version,meta.kind.as_str(),meta.revision.min(i64::MAX as u64) as i64,meta.updated_at.min(i64::MAX as u64) as i64,meta.publication]
     ).map_err(Error::Db)?;
-    for (ordinal, chunk) in chunks.iter().enumerate() {
-        tx.execute(
-            "INSERT INTO chunks (doc_id,ordinal,text,block_id) VALUES (?1,?2,?3,?4)",
-            params![id, ordinal as i64, chunk.text, chunk.block_id],
-        )
-        .map_err(Error::Db)?;
-        let rowid = tx.last_insert_rowid();
-        tx.execute(
-            "INSERT INTO chunks_fts(rowid,text,doc_id) VALUES (?1,?2,?3)",
-            params![rowid, chunk.text, id],
-        )
-        .map_err(Error::Db)?;
-    }
+    super::retrieval::store_units(tx, id, &chunks)?;
     let mut seen = std::collections::HashSet::new();
     for entry in entries {
         let norm = meme::normalize_term(&entry.term);
         if !seen.insert(norm.clone()) {
             continue;
         }
-        let (hits, last_hit) = counts.get(&norm).copied().unwrap_or_default();
         let entry_id = meme::entry_id(id, &norm);
-        tx.execute("INSERT INTO glossary_entries (id,doc_id,source_line,term,term_norm,meaning,how_to_reply,enabled,hit_count,last_hit_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)", params![entry_id,id,entry.line as i64,entry.term,norm,entry.meaning,entry.how_to_reply,i64::from(entry.enabled),hits,last_hit]).map_err(Error::Db)?;
+        tx.execute("INSERT INTO glossary_entries (id,doc_id,source_line,term,term_norm,meaning,how_to_reply,enabled) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)", params![entry_id,id,entry.line as i64,entry.term,norm,entry.meaning,entry.how_to_reply,i64::from(entry.enabled)]).map_err(Error::Db)?;
         for alias in &entry.aliases {
             let alias_norm = meme::normalize_term(alias);
             if alias_norm.is_empty() || alias_norm == norm {
@@ -478,7 +481,12 @@ fn write_indexed(
     replication::record_document(tx, meta, body)
 }
 
-pub(crate) fn edit_glossary_guarded<F>(store: &Store, scope: &Scope, current: &dyn Fn() -> bool, edit: F) -> Result<DocMeta, Error>
+pub(crate) fn edit_glossary_guarded<F>(
+    store: &Store,
+    scope: &Scope,
+    current: &dyn Fn() -> bool,
+    edit: F,
+) -> Result<DocMeta, Error>
 where
     F: FnOnce(&mut String) -> Result<(), Error>,
 {
@@ -546,22 +554,15 @@ pub(crate) fn edit_glossary_entry_guarded(
     current: &dyn Fn() -> bool,
 ) -> Result<Option<DocMeta>, Error> {
     replication::edit_with_guarded(store, current, |tx| {
-        let row: Option<(String, usize, i64, i64)> = tx
+        let row: Option<(String, usize)> = tx
             .query_row(
-                "SELECT doc_id,source_line,hit_count,last_hit_at FROM glossary_entries WHERE id=?1",
+                "SELECT doc_id,source_line FROM glossary_entries WHERE id=?1",
                 params![id],
-                |row| {
-                    Ok((
-                        row.get(0)?,
-                        row.get::<_, i64>(1)?.max(1) as usize,
-                        row.get(2)?,
-                        row.get(3)?,
-                    ))
-                },
+                |row| Ok((row.get(0)?, row.get::<_, i64>(1)?.max(1) as usize)),
             )
             .optional()
             .map_err(Error::Db)?;
-        let Some((source_id, line, hits, last)) = row else {
+        let Some((source_id, line)) = row else {
             return Ok(None);
         };
         let source = read(tx, &source_id)?.ok_or(Error::NotFound)?;
@@ -672,7 +673,6 @@ pub(crate) fn edit_glossary_entry_guarded(
                     .unwrap_or_default();
                 meta = write(tx, &target_id, target.as_ref(), &draft, &provenance)?;
             }
-            tx.execute("UPDATE glossary_entries SET hit_count=MAX(hit_count,?1),last_hit_at=MAX(last_hit_at,?2) WHERE id=?3",params![hits,last,meme::entry_id(&meta.id,&meme::normalize_term(&entry.term))]).map_err(Error::Db)?;
         }
         Ok(Some(meta))
     })
@@ -733,16 +733,11 @@ mod tests {
             Ok(())
         })
         .unwrap();
-        let matches = meme::local_lookup_with_sources(
-            &temporary.1,
-            "月桥",
-            None,
-            &super::super::SourcePlan::default(),
-        )
-        .unwrap();
+        let matches = super::super::SourcePlan::default()
+            .term_lookup(&temporary.1, "月桥", None)
+            .unwrap();
         assert_eq!(matches.len(), 1);
-        assert_eq!(matches[0].term, "月桥");
-        assert_eq!(matches[0].meaning, "夜间协作计划");
+        assert!(matches[0].contains("月桥：夜间协作计划"));
     }
 
     #[test]

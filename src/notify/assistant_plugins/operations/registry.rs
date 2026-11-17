@@ -1,7 +1,7 @@
 use super::*;
+use crate::notify::assistant_operations as operations;
 
-pub(in super::super) fn system_image(legacy: &crate::notify::config::LlmConfig) -> InstalledPlugin {
-    let config = ImageConfiguration::from_legacy(legacy);
+pub(in super::super) fn system_image(enabled: bool, settings: ImageSettings) -> InstalledPlugin {
     InstalledPlugin {
         id: IMAGE_PLUGIN.into(),
         name: "图片生成".into(),
@@ -12,11 +12,11 @@ pub(in super::super) fn system_image(legacy: &crate::notify::config::LlmConfig) 
         author: "Bilistream".into(),
         homepage: String::new(),
         installed: true,
-        enabled: config.enabled,
+        enabled,
         revision: 1,
         generation: 1,
-        digest: learning::hash_json(&(IMAGE_PLUGIN, env!("CARGO_PKG_VERSION"))),
-        settings: Some(config.settings),
+        digest: operations::hash_json(&(IMAGE_PLUGIN, env!("CARGO_PKG_VERSION"))),
+        settings: Some(settings),
         characters: BTreeMap::new(),
     }
 }
@@ -25,7 +25,7 @@ pub(super) fn install(
     edit: &Edit<'_, '_>,
     registry: &mut PluginRegistry,
     package: &package::InstallPackage,
-) -> Result<Change, learning::Error> {
+) -> Result<Change, Error> {
     let tx = edit.tx;
     let at = edit.at;
     check_revision(registry.revision, edit.expected_revision)?;
@@ -38,7 +38,7 @@ pub(super) fn install(
         return Ok((package.manifest.id.clone(), plugin.generation, 0));
     }
     if previous.is_none() && registry.plugins.len() >= MAX_PLUGINS {
-        return Err(learning::Error::Capacity("plugins"));
+        return Err(Error::Capacity("plugins"));
     }
     let plugin = InstalledPlugin {
         id: package.manifest.id.clone(),
@@ -68,8 +68,10 @@ pub(super) fn install(
             updated_at: at,
             descriptor: package.source.clone(),
             profile: profile.cloned(),
-            digest: profile
-                .map_or_else(|| learning::hash_json(&package.source), learning::hash_json),
+            digest: profile.map_or_else(
+                || operations::hash_json(&package.source),
+                operations::hash_json,
+            ),
         };
         save_in(tx, PluginRecord::Source(source))?;
     }
@@ -88,37 +90,34 @@ pub(super) fn toggle(
     plugin_id: &str,
     enabled: bool,
     impact_hash: &Option<String>,
-) -> Result<Change, learning::Error> {
+) -> Result<Change, Error> {
     let store = edit.store;
     let tx = edit.tx;
     let before = registry
         .plugins
         .get(plugin_id)
         .filter(|plugin| plugin.installed)
-        .ok_or(learning::Error::NotFound)?;
+        .ok_or(Error::NotFound)?;
     check_revision(before.revision, edit.expected_revision)?;
     if before.enabled
         && !enabled
         && impact_hash.as_deref() != impact_in(store, tx, plugin_id)?["impact_hash"].as_str()
     {
-        return Err(learning::Error::ImpactChanged);
+        return Err(Error::ImpactChanged);
     }
     if enabled && before.kind == "image_generation" {
         let settings = before
             .settings
             .as_ref()
-            .ok_or(learning::Error::Invalid("plugin_image_settings"))?;
+            .ok_or(Error::Invalid("plugin_image_settings"))?;
         if settings.provider_id.is_empty()
             || settings.model_id.is_empty()
             || settings.planner_routes.is_empty()
         {
-            return Err(learning::Error::Invalid("plugin_image_unconfigured"));
+            return Err(Error::Invalid("plugin_image_unconfigured"));
         }
     }
-    let plugin = registry
-        .plugins
-        .get_mut(plugin_id)
-        .ok_or(learning::Error::NotFound)?;
+    let plugin = registry.plugins.get_mut(plugin_id).ok_or(Error::NotFound)?;
     plugin.enabled = enabled;
     plugin.revision = advance(plugin.revision)?;
     plugin.generation = advance(plugin.generation)?;
@@ -139,19 +138,19 @@ pub(super) fn image_settings(
     edit: &Edit<'_, '_>,
     registry: &mut PluginRegistry,
     settings: &ImageSettings,
-) -> Result<Change, learning::Error> {
+) -> Result<Change, Error> {
     settings.validate()?;
     let plugin = registry
         .plugins
         .get_mut(IMAGE_PLUGIN)
-        .ok_or(learning::Error::NotFound)?;
+        .ok_or(Error::NotFound)?;
     check_revision(plugin.revision, edit.expected_revision)?;
     if plugin.enabled
         && (settings.planner_routes.is_empty()
             || settings.provider_id.is_empty()
             || settings.model_id.is_empty())
     {
-        return Err(learning::Error::Invalid("plugin_image_unconfigured"));
+        return Err(Error::Invalid("plugin_image_unconfigured"));
     }
     plugin.settings = Some(settings.clone());
     plugin.revision = advance(plugin.revision)?;
@@ -162,11 +161,11 @@ pub(super) fn image_settings(
 pub(super) fn reset_image_settings(
     edit: &Edit<'_, '_>,
     registry: &mut PluginRegistry,
-) -> Result<Change, learning::Error> {
+) -> Result<Change, Error> {
     let plugin = registry
         .plugins
         .get_mut(IMAGE_PLUGIN)
-        .ok_or(learning::Error::NotFound)?;
+        .ok_or(Error::NotFound)?;
     check_revision(plugin.revision, edit.expected_revision)?;
     plugin.enabled = false;
     plugin.settings = Some(ImageSettings::default());
@@ -180,19 +179,19 @@ pub(super) fn adopt(
     registry: &mut PluginRegistry,
     plugin_id: &str,
     characters: &[CharacterAdoption],
-) -> Result<Change, learning::Error> {
+) -> Result<Change, Error> {
     let tx = edit.tx;
-    if !learning::lifecycle_state_in(tx)?.is_some_and(|state| state.characters_initialized) {
-        return Err(learning::Error::Invalid("characters_not_initialized"));
+    if crate::notify::llm::characters::storage::state_in(tx)?.is_none() {
+        return Err(Error::Invalid("characters_not_initialized"));
     }
     let before = registry
         .plugins
         .get(plugin_id)
         .filter(|plugin| plugin.installed && plugin.kind == "characters")
-        .ok_or(learning::Error::NotFound)?;
+        .ok_or(Error::NotFound)?;
     check_revision(before.revision, edit.expected_revision)?;
     if characters.is_empty() || characters.len() > 50 {
-        return Err(learning::Error::Invalid("plugin_character_selection"));
+        return Err(Error::Invalid("plugin_character_selection"));
     }
     let mut seen = BTreeSet::new();
     for choice in characters {
@@ -205,27 +204,25 @@ pub(super) fn adopt(
                         .is_some_and(|member| !member.deleted)
             })
         {
-            return Err(learning::Error::Invalid("plugin_character_owner"));
+            return Err(Error::Invalid("plugin_character_owner"));
         }
         let source = source_in(tx, plugin_id, &choice.character_id)?
             .and_then(|source| source.profile)
-            .ok_or(learning::Error::NotFound)?;
+            .ok_or(Error::NotFound)?;
         let profile = choice.profile.as_ref().unwrap_or(&source);
         if profile.id != choice.character_id {
-            return Err(learning::Error::Invalid("plugin_character_id"));
+            return Err(Error::Invalid("plugin_character_id"));
         }
-        let old = learning::entry_in(tx, &profiles::entry_id(&choice.character_id))?;
+        let old = crate::notify::llm::characters::storage::profile_in(tx, &choice.character_id)?;
         check_revision(
             old.as_ref().map_or(0, |entry| entry.revision),
             choice.expected_revision,
         )?;
         if old.is_some() && !choice.adopt_existing {
-            return Err(learning::Error::Invalid(
-                "plugin_character_adoption_required",
-            ));
+            return Err(Error::Invalid("plugin_character_adoption_required"));
         }
         if retired(tx, &choice.character_id)? {
-            return Err(learning::Error::Revoked);
+            return Err(Error::Revoked);
         }
         let effective = registry.plugins[plugin_id].enabled && choice.enabled;
         save_character(
@@ -238,7 +235,7 @@ pub(super) fn adopt(
         registry
             .plugins
             .get_mut(plugin_id)
-            .ok_or(learning::Error::NotFound)?
+            .ok_or(Error::NotFound)?
             .characters
             .insert(
                 choice.character_id.to_owned(),
@@ -246,17 +243,14 @@ pub(super) fn adopt(
                     character_id: choice.character_id.to_owned(),
                     enabled: choice.enabled,
                     deleted: false,
-                    imported_digest: learning::hash_json(
+                    imported_digest: operations::hash_json(
                         &serde_json::to_string(profile)
-                            .map_err(|_| learning::Error::Invalid("character_profile"))?,
+                            .map_err(|_| Error::Invalid("character_profile"))?,
                     ),
                 },
             );
     }
-    let plugin = registry
-        .plugins
-        .get_mut(plugin_id)
-        .ok_or(learning::Error::NotFound)?;
+    let plugin = registry.plugins.get_mut(plugin_id).ok_or(Error::NotFound)?;
     plugin.revision = advance(plugin.revision)?;
     plugin.generation = advance(plugin.generation)?;
     profiles::validate_inventory_in(tx)?;
@@ -267,12 +261,12 @@ pub(super) fn adopt(
     ))
 }
 
-pub(super) fn retired(conn: &Connection, id: &str) -> Result<bool, learning::Error> {
-    Ok(conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM learning_records WHERE kind='retired' AND target=?1)",
-        [profiles::entry_id(id)],
-        |row| row.get(0),
-    )?)
+pub(super) fn retired(conn: &Connection, id: &str) -> Result<bool, Error> {
+    Ok(
+        crate::notify::llm::characters::storage::profile_in(conn, id)?.is_some_and(|record| {
+            record.status == crate::notify::llm::characters::Status::Retracted
+        }),
+    )
 }
 
 fn save_character(
@@ -280,61 +274,29 @@ fn save_character(
     profile: &profiles::Profile,
     expected: u64,
     enabled: bool,
-    operation: &learning::OperationKey,
-) -> Result<learning::Entry, learning::Error> {
-    profile.validate()?;
-    let value = learning::Value {
-        kind: learning::Kind::CharacterProfile,
-        topic: profile.id.clone(),
-        predicate: "character_profile".into(),
-        text: serde_json::to_string(profile)
-            .map_err(|_| learning::Error::Invalid("character_profile"))?,
-        context: String::new(),
-        audience: learning::Audience::Global,
-        status: if enabled {
-            learning::Status::UserConfirmed
-        } else {
-            learning::Status::Disabled
-        },
-        evidence_ids: vec!["operator".into()],
-        valid_from: None,
-        expires_at: None,
-    };
-    let at = crate::storage::now();
-    let evidence = vec![learning::Evidence {
-        id: "operator".into(),
-        source: learning::Source::Administrator {
-            principal: "webui_operator".into(),
-            operation_id: operation.id.clone(),
-        },
-        audience: learning::Audience::Global,
-        public_topic: false,
-        observed_at: at,
-        occurred_at: Some(at),
-        excerpt: "管理员管理插件角色资料".into(),
-    }];
-    learning::update_typed_in(tx, expected, value, evidence, operation)
+    operation: &operations::OperationKey,
+) -> Result<profiles::StoredProfile, Error> {
+    profiles::save_profile_in(tx, profile, expected, enabled, operation)
 }
 
 pub(super) fn set_character_status(
     tx: &Transaction<'_>,
     id: &str,
     enabled: bool,
-    operation: &learning::OperationKey,
-) -> Result<(), learning::Error> {
+    operation: &operations::OperationKey,
+) -> Result<(), Error> {
     let entry =
-        learning::entry_in(tx, &profiles::entry_id(id))?.ok_or(learning::Error::NotFound)?;
-    if entry.value.status == learning::Status::Retracted || retired(tx, id)? {
-        return Err(learning::Error::Revoked);
+        crate::notify::llm::characters::storage::profile_in(tx, id)?.ok_or(Error::NotFound)?;
+    if entry.status == crate::notify::llm::characters::Status::Retracted || retired(tx, id)? {
+        return Err(Error::Revoked);
     }
     let desired = if enabled {
-        learning::Status::UserConfirmed
+        crate::notify::llm::characters::Status::UserConfirmed
     } else {
-        learning::Status::Disabled
+        crate::notify::llm::characters::Status::Disabled
     };
-    if entry.value.status != desired {
-        let profile: profiles::Profile = serde_json::from_str(&entry.value.text)
-            .map_err(|_| learning::Error::Invalid("character_profile"))?;
+    if entry.status != desired {
+        let profile = entry.profile;
         save_character(tx, &profile, entry.revision, enabled, operation)?;
     }
     Ok(())
@@ -344,7 +306,7 @@ pub(crate) fn effective_character_enabled_in(
     tx: &Transaction<'_>,
     character: &str,
     intent: bool,
-) -> Result<bool, learning::Error> {
+) -> Result<bool, Error> {
     let Some(mut registry) = registry_in(tx)? else {
         return Ok(intent);
     };
@@ -361,14 +323,11 @@ pub(crate) fn effective_character_enabled_in(
     let Some(owner) = owner else {
         return Ok(intent);
     };
-    let plugin = registry
-        .plugins
-        .get_mut(&owner)
-        .ok_or(learning::Error::Revoked)?;
+    let plugin = registry.plugins.get_mut(&owner).ok_or(Error::Revoked)?;
     plugin
         .characters
         .get_mut(character)
-        .ok_or(learning::Error::Revoked)?
+        .ok_or(Error::Revoked)?
         .enabled = intent;
     plugin.revision = advance(plugin.revision)?;
     plugin.generation = advance(plugin.generation)?;
@@ -379,10 +338,7 @@ pub(crate) fn effective_character_enabled_in(
     Ok(effective)
 }
 
-pub(crate) fn character_deleted_in(
-    tx: &Transaction<'_>,
-    character: &str,
-) -> Result<(), learning::Error> {
+pub(crate) fn character_deleted_in(tx: &Transaction<'_>, character: &str) -> Result<(), Error> {
     let Some(mut registry) = registry_in(tx)? else {
         return Ok(());
     };
@@ -412,7 +368,7 @@ pub(crate) fn character_deleted_in(
 pub(crate) fn character_dependencies_in(
     conn: &Connection,
     character: &str,
-) -> Result<Vec<Value>, learning::Error> {
+) -> Result<Vec<Value>, Error> {
     let mut references = Vec::new();
     for kind in ["plugin_artwork", "character_design"] {
         for record in records_in(conn, kind, 4097)? {

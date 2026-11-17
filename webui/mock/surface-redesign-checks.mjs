@@ -2,7 +2,6 @@ import assert from 'node:assert/strict';
 import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { openNotifyPage } from './notify-navigation-tools.mjs';
-import { LEARNING_USAGE_FIXTURE_ID } from './learning-fixtures.mjs';
 
 function installSurfaceProbe() {
   const original = window.fetch;
@@ -25,8 +24,7 @@ function installSurfaceProbe() {
     const response = await original(...args);
     if (probe.delayStats && url.pathname === '/api/history/stats') await new Promise(resolve => setTimeout(resolve, 650));
     const retention = url.pathname === '/api/history/status';
-    const batches = probe.batchFixture && url.pathname === '/api/notify/shared/read' && requestBody?.operation === 'learning_list';
-    if ((!retention && !batches) || !response.ok || response.status === 304) return response;
+    if (!retention || !response.ok || response.status === 304) return response;
     const body = await response.json();
     if (retention) Object.assign(body.data, {
       space_pressure: true, compaction_deferred: true, db_bytes: 8.5 * 1048576, wal_bytes: .3 * 1048576,
@@ -34,16 +32,6 @@ function installSurfaceProbe() {
         ? { ...body.data.retention, raw_days: 7, rollup_days: 365, event_days: 730, max_mb: 512 }
         : { raw_days: null, rollup_days: null, event_days: null, tiers: [], max_mb: 512 },
     });
-    if (batches) {
-      const base = body.data.batches[0];
-      body.data.batches.push({ ...base, id: 'lb_surface_incomplete', usage_complete: true, results: [],
-        usage: { received: 20, retained: 20, processed: 0, lost: 0, model_attempts: 1, search_requests: 0, page_requests: 0, cache_hits: 0 } });
-      while (body.data.batches.length < 20) {
-        const index = body.data.batches.length;
-        body.data.batches.push({ ...base, id: `lb_surface_${index}`, at: base.at - index * 90,
-          results: [{ status: 'unchanged' }], usage: { ...base.usage, received: index, retained: index, processed: index } });
-      }
-    }
     return new Response(JSON.stringify(body), { status: response.status, headers: { 'Content-Type': 'application/json' } });
   };
 }
@@ -245,57 +233,20 @@ export async function checkSurfaceRedesign({ context, command, evaluate, waitFor
     assert.equal(await evaluate("document.getElementById('config-interval').value"), '47');
     await waitFor("!document.querySelector('#toast-region .notification')");
 
-    await openNotifyPage({ evaluate, waitFor }, 'assistants/learning');
-    await waitFor("document.querySelectorAll('.notify-learning-batch-row').length===20 && !document.getElementById('notify-learning-refresh').disabled");
-    await disclosure('.notify-learning-batch-details', true, true);
-    const batchTexts = await json("[...document.querySelectorAll('.notify-learning-batch-row')].map(row=>row.textContent)");
-    assert.match(batchTexts[0], /已完成\s*1/);
-    assert.match(batchTexts[0], /丢失\s*0/);
-    assert.match(batchTexts[2], /未知/);
-    assert.match(batchTexts[2], /用量尚未完成核对/);
-    assert.match(batchTexts[2], /此记录未关联 Token 统计/);
-    assert.match(batchTexts[3], /本次无新增/);
-    assert.match(batchTexts[4], /资料或授权已变化，剩余步骤已结束/);
-    assert.match(batchTexts[5], /整理未完成，没有有效结果/);
-    assert.equal(await evaluate("document.querySelectorAll('.notify-learning-batch-row')[2].querySelector('[data-learning-usage]')===null"), true);
-    await matrix('execution-history', '.notify-learning-batch-details', async (width, theme) => {
-      const region = await json(`(${regionMetrics})('.notify-learning-batch-list')`);
-      assert.ok(region.height < 800 && region.scrollHeight > region.clientHeight, `${width}/${theme} bounded batch list`);
-      assert.equal(region.tabIndex, 0);
-      assert.equal(region.role, 'region');
-      assert.ok(region.label);
-      const actions = await json("[...document.querySelectorAll('.notify-learning-batch-list [data-learning-usage]')].map(button=>({height:button.getBoundingClientRect().height,within:button.getBoundingClientRect().right<=innerWidth+1}))");
-      assert.ok(actions.every(action => action.height >= 44 && action.within));
-      const quietAction = await json("(()=>{const button=document.querySelector('.notify-learning-batch-list [data-learning-usage]'),style=getComputedStyle(button);return {background:style.backgroundColor,border:style.borderTopColor,shadow:style.boxShadow,color:style.color,surroundingColor:getComputedStyle(button.parentElement).color,label:button.textContent};})()");
-      assert.ok(['transparent', 'rgba(0, 0, 0, 0)'].includes(quietAction.background), 'Token action has no filled button background');
-      assert.ok(['transparent', 'rgba(0, 0, 0, 0)'].includes(quietAction.border), 'Token action has no visible box border');
-      assert.equal(quietAction.shadow, 'none');
-      assert.notEqual(quietAction.color, quietAction.surroundingColor, 'Token text keeps a visible action cue');
-      assert.match(quietAction.label, /查看.*Token.*用量/);
+    await openNotifyPage({evaluate,waitFor},'assistants/learning');
+    await waitFor("document.querySelectorAll('.notify-learning-run').length>0 && !document.getElementById('notify-learning-refresh').disabled");
+    await matrix('learning-activity','#notify-learning-panel',async(width,theme)=>{
+      assert.equal(await evaluate('document.documentElement.scrollWidth<=innerWidth+1'),true,`${width}/${theme} activity overflow`);
+      assert.equal(await evaluate("getComputedStyle(document.querySelector('.notify-learning-runs')).overflowY"),'visible');
     });
-    await evaluate("document.querySelector('.notify-learning-batch-list').focus()");
-    await key('\uE00F');
-    await waitFor("document.querySelector('.notify-learning-batch-list').scrollTop>0");
-    await evaluate("document.querySelector('.notify-learning-batch-row:last-child [data-learning-usage]').focus()");
-    const lastBatch = await evaluate('document.activeElement.dataset.learningBatch');
-    assert.equal(lastBatch, 'lb_surface_19');
-    const scrollBefore = await evaluate("document.querySelector('.notify-learning-batch-list').scrollTop");
-    await click('notify-learning-refresh');
-    await waitFor("!document.getElementById('notify-learning-refresh').disabled && document.querySelectorAll('.notify-learning-batch-row').length===20");
-    assert.ok(Math.abs(await evaluate("document.querySelector('.notify-learning-batch-list').scrollTop") - scrollBefore) < 2, 'batch refresh preserves scroll');
-    assert.equal(await evaluate('document.activeElement.dataset.learningBatch'), lastBatch, 'batch refresh preserves the focused action');
-    await evaluate("document.querySelector('[data-learning-batch=lb_surface_19]').click()");
-    await waitFor("document.getElementById('view-analytics').classList.contains('is-active') && document.getElementById('analytics-usage').getAttribute('aria-busy')==='false' && !document.getElementById('usage-refresh').disabled");
-    const usage = await json("window.__surfaceProbe.requests.filter(request=>request.path==='/api/history/ai-usage').at(-1)");
-    const query = new URLSearchParams(usage.query);
-    assert.equal(query.get('batch_id'), LEARNING_USAGE_FIXTURE_ID);
-    assert.ok(Number(query.get('to')) - Number(query.get('from')) <= 730 * 86400);
-    evidence.requests.push({ name: 'canonical batch navigation', batchId: query.get('batch_id'), from: query.get('from'), to: query.get('to') });
-    assert.equal(await evaluate("document.getElementById('config-interval').value"), '47');
+    await evaluate("document.querySelector('.notify-learning-run details').open=true");await click('notify-learning-refresh');
+    await waitFor("!document.getElementById('notify-learning-refresh').disabled");
+    assert.equal(await evaluate("document.querySelector('.notify-learning-run details').open"),true);
+    assert.equal(await evaluate("document.getElementById('config-interval').value"),'47');
     evidence.requests.push({ name: 'Cookie writes', methods: cookieWrites.map(request => request.method), revisionAdvanced: true });
     await writeFile(join(captureDir, 'surface-redesign.json'), JSON.stringify({ passed: true, ...evidence,
       initialFailureRecovery: true, cachedChartRetained: true, failedPaginationTruthful: true, retentionUnknown: true,
-      initialSessionsFailureVisible: true, batchFactsPreserved: true, batchScrollPreserved: true, calendarReturnPreserved: true, cookieDraftPreserved: true }, null, 2));
+      initialSessionsFailureVisible: true, activityCountersPreserved: true, activityDisclosurePreserved: true, calendarReturnPreserved: true, cookieDraftPreserved: true }, null, 2));
   } finally {
     await evaluate('window.fetch=window.__surfaceProbe.original');
   }

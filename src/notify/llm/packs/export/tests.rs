@@ -22,8 +22,6 @@ fn actual_zip_install_import_reexport_preserves_roots_and_rejects_retired_return
     let original = TestStore::new("publication-pack-origin");
     let other = TestStore::new("publication-pack-other");
     let source = fixture::source(&original.1, "pack_source");
-    fixture::activate(&original.1);
-    fixture::activate(&other.1);
     let id = fixture::publish(
         &original.1,
         fixture::request(&original.1, &source, "publish_pack"),
@@ -56,7 +54,7 @@ fn actual_zip_install_import_reexport_preserves_roots_and_rejects_retired_return
     assert_eq!(roots.len(), 1);
     assert_eq!(
         roots[0].publisher,
-        learning::publication_origin_in(&knowledge::open(&original.1).unwrap()).unwrap()
+        knowledge::publication::origin_in(&knowledge::open(&original.1).unwrap()).unwrap()
     );
     let return_pack = super::super::install_zip(&original.1, &exported_again, false).unwrap();
     let paths = return_pack
@@ -90,7 +88,6 @@ fn actual_zip_install_import_reexport_preserves_roots_and_rejects_retired_return
 fn installed_publication_rejects_missing_or_modified_sidecar_and_body() {
     let temp = TestStore::new("publication-pack-integrity");
     let source = fixture::source(&temp.1, "pack_integrity");
-    fixture::activate(&temp.1);
     let id = fixture::publish(&temp.1, fixture::request(&temp.1, &source, "integrity"));
     let bytes = build(&temp.1, &request(&id, 1, "integrity")).unwrap();
     super::super::install_zip(&temp.1, &bytes, false).unwrap();

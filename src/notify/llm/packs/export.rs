@@ -5,8 +5,8 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 use super::{Error, PackFile, PackManifest};
-use crate::notify::llm::knowledge::{self, DocKind, lineage};
-use crate::notify::llm::learning;
+use crate::notify::assistant_operations as operations;
+use crate::notify::llm::knowledge::{self, lineage, DocKind};
 use crate::storage::Store;
 
 const MAX_FILES: usize = 16;
@@ -99,7 +99,7 @@ fn root_hash(files: &[PackFile]) -> String {
         .map(|file| (&file.path, &file.content_sha256))
         .collect::<Vec<_>>();
     digests.sort_unstable();
-    learning::hash_json(&(1u8, digests))
+    operations::hash_json(&(1u8, digests))
 }
 
 fn read_file(directory: &Path, relative: &str, maximum: usize) -> Result<Vec<u8>, Error> {
@@ -260,7 +260,7 @@ pub(crate) fn build(store: &Store, request: &Request) -> Result<Vec<u8>, Error> 
         .transaction()
         .map_err(|error| bad(&error.to_string()))?;
     let publisher =
-        learning::publication_origin_in(&tx).map_err(|error| bad(&error.to_string()))?;
+        knowledge::publication::origin_in(&tx).map_err(|error| bad(&error.to_string()))?;
     let mut documents = Vec::new();
     let mut files = Vec::new();
     let mut published = Vec::new();

@@ -1,15 +1,13 @@
 use super::*;
-use serde_json::json;
-use crate::notify::llm::learning::{
-    self, Author, BatchDraft, Candidate, Domain, Evidence, Guard, Status, Usage, Value,
-};
+use crate::notify::llm::{learned, learner};
 use crate::notify::test_support::TestStore;
+use serde_json::json;
 
-pub(crate) fn source(store: &Store, seed: &str) -> Entry {
+pub(crate) fn source(store: &Store, seed: &str) -> Item {
     source_until(store, seed, None)
 }
 
-fn source_until(store: &Store, seed: &str, expires_at: Option<u64>) -> Entry {
+fn source_until(store: &Store, seed: &str, expires_at: Option<u64>) -> Item {
     source_value(
         store,
         seed,
@@ -25,102 +23,58 @@ fn source_value(
     topic: &str,
     text: &str,
     expires_at: Option<u64>,
-) -> Entry {
-    let domain = Domain::QqGroup {
-        local_id: 7,
-        binding: "a".repeat(64),
-    };
-    let origin = learning::Origin::QqGroup {
-        local_id: 7,
-        binding: "a".repeat(64),
-    };
-    let value = Value {
-        kind: Kind::Knowledge,
-        topic: topic.into(),
-        predicate: seed.into(),
-        text: text.into(),
-        context: "主播称呼，不表示真实动物。".into(),
+) -> Item {
+    let proposal = learned::Proposal {
+        content: Content::Fact {
+            subject: topic.into(),
+            statement: text.into(),
+            qualifiers: vec!["主播称呼，不表示真实动物。".into()],
+            retrieval_phrases: vec![],
+        },
         audience: Audience::Global,
-        status: Status::Observed,
-        evidence_ids: vec!["projection".into()],
-        valid_from: None,
+        evidence: vec![learned::Evidence {
+            source: learned::Source::Web {
+                url: format!("https://example.com/{seed}"),
+                provider: "fixture".into(),
+            },
+            audience: Audience::Global,
+            observed_at: super::super::now_secs(),
+            excerpt: text.into(),
+        }],
+        replaces: None,
         expires_at,
     };
-    let raw = Evidence {
-        id: "raw".into(),
-        source: Source::Message {
-            origin: origin.clone(),
-            generation: 1,
-            message_id: seed.into(),
-            speaker_key: Some("member_test".into()),
-        },
-        audience: Audience::Community {
-            domain: domain.clone(),
-        },
-        public_topic: false,
-        observed_at: super::super::now_secs(),
-        occurred_at: None,
-        excerpt: "主播公开昵称".into(),
-    };
-    let projection = Evidence {
-        id: "projection".into(),
-        source: Source::Projection {
-            reviewed: true,
-            sources: vec![raw.source_id()],
-            subject: value.topic.clone(),
-            category: "public_person".into(),
-            claim: learning::hash_json(&(
-                value.kind,
-                &value.topic,
-                &value.predicate,
-                &value.text,
-                &value.context,
-            )),
-        },
-        audience: Audience::Global,
-        public_topic: true,
-        observed_at: raw.observed_at,
-        occurred_at: None,
-        excerpt: value.text.clone(),
-    };
-    let frozen = learning::freeze(
+    let pending = super::super::replication::edit_with(store, |tx| {
+        learned::propose_in(tx, &proposal, super::super::now_secs())
+    })
+    .unwrap()
+    .unwrap();
+    let receipt = learned::command(
         store,
-        BatchDraft {
-            id: format!("lb_{seed}"),
-            usage_batch_id: None,
-            captured_at: raw.observed_at,
-            guard: Guard {
-                domain,
-                deletion_generation: 0,
-                memory_generation: 0,
-                source: origin,
-                link_generation: 0,
-                permission_generation: "permitted-v1".into(),
-                retirement_epoch: learning::retirement_epoch(store).unwrap(),
+        &learned::Command {
+            operation: OperationKey {
+                epoch: operations::epoch_in(&super::super::open(store).unwrap()).unwrap(),
+                id: format!("accept_{seed}"),
             },
-            cursor: 1,
-            evidence: vec![projection, raw],
-            candidates: vec![Candidate {
-                target_id: None,
-                expected_revision: 0,
-                before: None,
-                value: value.clone(),
-            }],
-            usage: Usage::default(),
+            id: pending.id,
+            expected_revision: pending.revision,
+            action: learned::Decision::Accept,
+            content: None,
         },
+        &|| true,
     )
     .unwrap();
-    let committed = learning::commit(store, &frozen.draft.id, &frozen.draft.guard).unwrap();
-    assert!(committed.complete(), "{committed:?}");
-    learning::entry(store, &value.identity()).unwrap()
+    learned::item_for_receipt(store, &receipt).unwrap().unwrap()
 }
 
-pub(crate) fn activate(store: &Store) {
-    super::super::replication::edit_with(store, |tx| learning::activate_in(tx).map(|_| ()))
-        .unwrap();
+fn statement(item: &Item) -> &str {
+    let Content::Fact { statement, .. } = &item.content else {
+        panic!("fact fixture")
+    };
+    statement
 }
 
-pub(crate) fn request(store: &Store, entry: &Entry, operation: &str) -> PreviewRequest {
+pub(crate) fn request(store: &Store, entry: &Item, operation: &str) -> PreviewRequest {
     let prepared = prepare(
         store,
         &PrepareRequest {
@@ -136,7 +90,6 @@ pub(crate) fn request(store: &Store, entry: &Entry, operation: &str) -> PreviewR
             epoch: prepared.operation_epoch,
             id: operation.into(),
         },
-        retirement_epoch: prepared.retirement_epoch,
         identity_digest: prepared.identity_digest,
         target: Target::New {
             title: "主播称呼".into(),
@@ -169,43 +122,26 @@ pub(crate) fn publish(store: &Store, request: PreviewRequest) -> String {
     id
 }
 
-pub(crate) fn disable(store: &Store, entry: &Entry) {
-    let mut value = entry.value.clone();
-    value.status = Status::Disabled;
-    let state = learning::lifecycle_state(store).unwrap().unwrap();
-    learning::update_managed_guarded(
-        store,
-        &entry.id,
-        entry.revision,
-        value,
-        learning::entry_detail(store, &entry.id).unwrap().evidence,
-        (
-            Author::Operator,
-            &OperationKey {
-                epoch: state.operation_epoch,
-                id: "disable_source".into(),
-            },
-        ),
-        &|| true,
-    )
-    .unwrap();
+pub(crate) fn disable(store: &Store, entry: &Item) {
+    decide(store, entry, learned::Decision::Disable, "disable_source");
 }
 
-pub(crate) fn retire(store: &Store, entry: &Entry) {
-    let targets = vec![learning::Target {
-        id: entry.id.clone(),
-        expected_revision: entry.revision,
-    }];
-    let preview = learning::delete_preview(store, &targets).unwrap();
-    learning::delete_entries(
+pub(crate) fn retire(store: &Store, entry: &Item) {
+    decide(store, entry, learned::Decision::Reject, "retire_source");
+}
+
+fn decide(store: &Store, entry: &Item, action: learned::Decision, id: &str) {
+    learned::command(
         store,
-        &learning::DeleteRequest {
+        &learned::Command {
             operation: OperationKey {
-                epoch: preview.operation_epoch,
-                id: "retire_source".into(),
+                epoch: operations::epoch_in(&super::super::open(store).unwrap()).unwrap(),
+                id: id.into(),
             },
-            targets,
-            impact_digest: preview.impact_digest,
+            id: entry.id.clone(),
+            expected_revision: entry.revision,
+            action,
+            content: None,
         },
         &|| true,
     )
@@ -216,8 +152,9 @@ pub(crate) fn retire(store: &Store, entry: &Entry) {
 fn publication_saves_atomic_block_and_receipt_without_learning_accounting() {
     let temp = TestStore::new("publication-receipt");
     let source = source(&temp.1, "publication_receipt");
-    activate(&temp.1);
-    let before = learning::batches(&temp.1, 64).unwrap();
+    let before =
+        serde_json::to_value(learner::storage::catalogue(&temp.1, &Default::default()).unwrap())
+            .unwrap();
     let request = request(&temp.1, &source, "save_publication");
     let preview = preview(&temp.1, &request).unwrap();
     assert!(!preview.model_called);
@@ -228,12 +165,16 @@ fn publication_saves_atomic_block_and_receipt_without_learning_accounting() {
     };
     let receipt = commit(&temp.1, &body, &|| true).unwrap();
     assert_eq!(commit(&temp.1, &body, &|| true).unwrap(), receipt);
-    assert_eq!(learning::batches(&temp.1, 64).unwrap(), before);
+    assert_eq!(
+        serde_json::to_value(learner::storage::catalogue(&temp.1, &Default::default()).unwrap())
+            .unwrap(),
+        before
+    );
     let mut changed = body.clone();
     changed.preview.edits[0].text.push_str("额外改写");
     assert!(matches!(
         commit(&temp.1, &changed, &|| true),
-        Err(learning::Error::OperationReused)
+        Err(DomainError::OperationReused)
     ));
     let conn = super::super::open(&temp.1).unwrap();
     lineage::validate_corpus(&conn).unwrap();
@@ -243,7 +184,6 @@ fn publication_saves_atomic_block_and_receipt_without_learning_accounting() {
 fn insertion_keeps_large_authored_document_bytes_and_stale_source_cannot_commit() {
     let temp = TestStore::new("publication-existing");
     let source = source(&temp.1, "publication_existing");
-    activate(&temp.1);
     let old = format!(
         "## 紡木こかげ\r\n人工别名：小猪 🐷\r\n\r\n## 其他主播\r\n{}",
         "人工资料保持。\r\n".repeat(6000)
@@ -296,13 +236,11 @@ fn replacing_unchanged_text_persists_the_new_source_binding() {
     let temp = TestStore::new("publication-same-text-new-source");
     let original = source(&temp.1, "original_binding");
     let replacement = source(&temp.1, "replacement_binding");
-    activate(&temp.1);
     let document_id = publish(&temp.1, request(&temp.1, &original, "initial_binding"));
     let before = super::super::get_document(&temp.1, &document_id).unwrap();
-    let old_publication =
-        learning::publication_in(&super::super::open(&temp.1).unwrap(), &document_id)
-            .unwrap()
-            .unwrap();
+    let old_publication = get_in(&super::super::open(&temp.1).unwrap(), &document_id)
+        .unwrap()
+        .unwrap();
     retire(&temp.1, &original);
     assert!(!lineage::block_current(
         &temp.1,
@@ -333,9 +271,7 @@ fn replacing_unchanged_text_persists_the_new_source_binding() {
     assert_eq!(after.body, before.body);
     assert_eq!(after.meta.revision, before.meta.revision + 1);
     let connection = super::super::open(&temp.1).unwrap();
-    let publication = learning::publication_in(&connection, &document_id)
-        .unwrap()
-        .unwrap();
+    let publication = get_in(&connection, &document_id).unwrap().unwrap();
     assert!(
         matches!(&publication.blocks[0].origin, Origin::Local { entries, .. } if entries == &vec![EntryRef { id: replacement.id, revision: replacement.revision }])
     );
@@ -356,7 +292,6 @@ fn replacing_unchanged_text_persists_the_new_source_binding() {
 fn source_retirement_filters_actual_reply_tool_caption_and_comparison() {
     let temp = TestStore::new("publication-consumers");
     let source = source(&temp.1, "publication_consumers");
-    activate(&temp.1);
     let id = publish(&temp.1, request(&temp.1, &source, "publish_consumers"));
     let mut cfg = crate::notify::config::LlmConfig {
         knowledge: true,
@@ -365,7 +300,7 @@ fn source_retirement_filters_actual_reply_tool_caption_and_comparison() {
     cfg.knowledge_sources = Some(BTreeMap::from([(
         id.clone(),
         crate::notify::config::KnowledgeSource {
-            reply: crate::notify::config::KnowledgeReply::Always,
+            reply: crate::notify::config::KnowledgeReply::PriorityExcerpt,
             caption: true,
         },
     )]));
@@ -378,7 +313,7 @@ fn source_retirement_filters_actual_reply_tool_caption_and_comparison() {
     assert!(plan
         .reply(&temp.1, "小猪", None, Vec::new())
         .iter()
-        .any(|line| line.contains(&source.value.text)));
+        .any(|line| line.contains(statement(&source))));
     let tool_plan = plan.with_community(None);
     let tool_hits = tool_plan.tool_search(&temp.1, "小猪指代", None).unwrap();
     assert!(
@@ -388,7 +323,7 @@ fn source_retirement_filters_actual_reply_tool_caption_and_comparison() {
     assert!(plan
         .caption(&temp.1, "小猪")
         .iter()
-        .any(|line| line.contains(&source.value.text)));
+        .any(|line| line.contains(statement(&source))));
     assert!(plan.tracker().current(&temp.1));
     retire(&temp.1, &source);
     assert!(!plan.tracker().current(&temp.1));
@@ -439,7 +374,6 @@ fn source_retirement_filters_actual_reply_tool_caption_and_comparison() {
 fn removing_disabled_block_preserves_authored_bytes_and_ordinary_edits_cannot_unbind() {
     let temp = TestStore::new("publication-remove");
     let source = source(&temp.1, "publication_remove");
-    activate(&temp.1);
     let id = publish(&temp.1, request(&temp.1, &source, "publish_remove"));
     let original = super::super::get_document(&temp.1, &id).unwrap();
     let draft = DocDraft {
@@ -456,7 +390,7 @@ fn removing_disabled_block_preserves_authored_bytes_and_ordinary_edits_cannot_un
         super::super::save_document(&temp.1, &id, meta.revision, unbound),
         Err(Error::Publication("publication_bound_edit"))
     ));
-    let held = learning::publication_in(&super::super::open(&temp.1).unwrap(), &id)
+    let held = get_in(&super::super::open(&temp.1).unwrap(), &id)
         .unwrap()
         .unwrap();
     let mut remove = request(&temp.1, &source, "remove_block");
@@ -483,20 +417,17 @@ fn removing_disabled_block_preserves_authored_bytes_and_ordinary_edits_cannot_un
         super::super::get_document(&temp.1, &id).unwrap().body,
         "人工资料\n### 紡木こかげ\n"
     );
-    assert!(
-        learning::publication_in(&super::super::open(&temp.1).unwrap(), &id)
-            .unwrap()
-            .unwrap()
-            .blocks
-            .is_empty()
-    );
+    assert!(get_in(&super::super::open(&temp.1).unwrap(), &id)
+        .unwrap()
+        .unwrap()
+        .blocks
+        .is_empty());
 }
 
 #[tokio::test]
 async fn held_caption_http_cannot_return_retired_published_fact() {
     let temp = TestStore::new("publication-held-caption");
     let source = source(&temp.1, "caption_source");
-    activate(&temp.1);
     let id = publish(&temp.1, request(&temp.1, &source, "caption_publish"));
     assert_held_caption_revoked(&temp, id, || retire(&temp.1, &source)).await;
 }
@@ -540,14 +471,20 @@ async fn held_caption_http_cannot_return_edited_or_deleted_authored_document() {
 }
 
 async fn assert_held_caption_revoked(temp: &TestStore, id: String, revoke: impl FnOnce()) {
-    use crate::notify::llm::{ReplyPlan, comment, complete};
-    use axum::{Json, Router, routing::post};
+    use crate::notify::llm::{comment, complete, ReplyPlan};
+    use axum::{routing::post, Json, Router};
     use std::sync::Arc;
     use std::time::Duration;
     crate::install_crypto_provider();
     let cfg = crate::notify::config::LlmConfig {
         knowledge: true,
-        caption_prefer_docs: vec![id],
+        knowledge_sources: Some(std::collections::BTreeMap::from([(
+            id,
+            crate::notify::config::KnowledgeSource {
+                reply: crate::notify::config::KnowledgeReply::OnDemand,
+                caption: true,
+            },
+        )])),
         ..Default::default()
     };
     let sources = super::super::SourcePlan::of(&cfg);
@@ -638,7 +575,6 @@ fn configured_alias_suggests_the_canonical_heading_without_a_saved_rule() {
         "小猪指代紡木こかげ。",
         None,
     );
-    activate(&temp.1);
     let document = super::super::create_document(
         &temp.1,
         DocDraft {
@@ -668,11 +604,9 @@ fn configured_alias_suggests_the_canonical_heading_without_a_saved_rule() {
         prepared.materials[0].subject_key,
         "canonical:twitch:kokage_test"
     );
-    assert!(
-        learning::publication_in(&super::super::open(&temp.1).unwrap(), &document.id)
-            .unwrap()
-            .is_none()
-    );
+    assert!(get_in(&super::super::open(&temp.1).unwrap(), &document.id)
+        .unwrap()
+        .is_none());
     temp.1
         .write(
             "channels.json",
@@ -720,7 +654,6 @@ fn new_document_groups_canonical_subjects_without_mixing_source_blocks() {
         "小猪指代紡木こかげ。",
         None,
     );
-    activate(&temp.1);
     let prepared = prepare(
         &temp.1,
         &PrepareRequest {
@@ -751,7 +684,7 @@ fn new_document_groups_canonical_subjects_without_mixing_source_blocks() {
         .push(prepared.materials[1].entry.clone());
     assert!(matches!(
         preview(&temp.1, &mixed),
-        Err(learning::Error::Knowledge(Error::Publication(
+        Err(DomainError::Knowledge(Error::Publication(
             "publication_subject_mismatch"
         )))
     ));
@@ -768,10 +701,10 @@ fn new_document_groups_canonical_subjects_without_mixing_source_blocks() {
         .find(|section| section.heading == "紡木こかげ")
         .unwrap();
     let body = &document.body[section.range.clone()];
-    assert!(body.contains(&kokage.value.text));
-    assert!(body.contains(&alias.value.text));
-    assert!(!body.contains(&kamito.value.text));
-    let publication = learning::publication_in(&super::super::open(&temp.1).unwrap(), &id)
+    assert!(body.contains(statement(&kokage)));
+    assert!(body.contains(statement(&alias)));
+    assert!(!body.contains(statement(&kamito)));
+    let publication = get_in(&super::super::open(&temp.1).unwrap(), &id)
         .unwrap()
         .unwrap();
     assert_eq!(publication.blocks.len(), 3);
@@ -794,7 +727,6 @@ fn new_document_groups_canonical_subjects_without_mixing_source_blocks() {
 fn exact_coverage_does_not_republish_and_saved_target_survives_own_insertion() {
     let temp = TestStore::new("publication-target-routing");
     let source = source(&temp.1, "publication_routing");
-    activate(&temp.1);
     let prepared = prepare(
         &temp.1,
         &PrepareRequest {
@@ -839,8 +771,8 @@ fn exact_coverage_does_not_republish_and_saved_target_survives_own_insertion() {
     first.edits[0].section = Some(suggestion.section.clone());
     first.routes.push(lineage::Route {
         subject_key: prepared.materials[0].subject_key.clone(),
-        claim_kind: source.value.kind,
-        predicate: source.value.predicate.clone(),
+        claim_kind: source.content.kind(),
+        predicate: predicate(&source).into(),
         heading: lineage::HeadingLocator {
             heading: suggestion.heading.clone(),
             occurrence: suggestion.occurrence,
@@ -894,10 +826,9 @@ fn expiry_is_checked_at_use_without_rebuilding_document_or_clearing_history() {
     let temp = TestStore::new("publication-expiry");
     let expires_at = super::super::now_secs() + 60;
     let source = source_until(&temp.1, "publication_expiry", Some(expires_at));
-    activate(&temp.1);
     let id = publish(&temp.1, request(&temp.1, &source, "publish_expiry"));
     let conn = super::super::open(&temp.1).unwrap();
-    let publication = learning::publication_in(&conn, &id).unwrap().unwrap();
+    let publication = get_in(&conn, &id).unwrap().unwrap();
     assert!(
         lineage::block_current(&temp.1, &conn, &publication.blocks[0], expires_at - 1).unwrap()
     );
@@ -909,5 +840,122 @@ fn expiry_is_checked_at_use_without_rebuilding_document_or_clearing_history() {
             .revision,
         1
     );
-    assert!(!learning::changes(&temp.1, 100).unwrap().is_empty());
+    assert_eq!(
+        learned::item_in(&conn, &source.id).unwrap().unwrap(),
+        source
+    );
+}
+
+#[test]
+fn publication_requires_enabled_fact_or_term_and_keeps_qualifiers() {
+    let temp = TestStore::new("publication-typed-eligibility");
+    let source = source_until(&temp.1, "qualified", Some(super::super::now_secs() + 60));
+    let mut request = request(&temp.1, &source, "qualified_publish");
+    assert!(request.edits[0].text.contains("语境："));
+    assert!(request.edits[0].text.contains("适用至："));
+    request.edits[0].text = "- 小猪指代紡木こかげ。".into();
+    assert!(matches!(
+        preview(&temp.1, &request),
+        Err(DomainError::Knowledge(Error::Publication(
+            "publication_qualifier_required"
+        )))
+    ));
+    let reference = EntryRef {
+        id: source.id,
+        revision: source.revision + 1,
+    };
+    assert!(matches!(
+        prepare(
+            &temp.1,
+            &PrepareRequest {
+                entries: vec![reference]
+            }
+        ),
+        Err(DomainError::Conflict(_))
+    ));
+    let receipt = learned::create(
+        &temp.1,
+        &learned::Create {
+            operation: OperationKey {
+                epoch: operations::epoch_in(&super::super::open(&temp.1).unwrap()).unwrap(),
+                id: "expression".into(),
+            },
+            content: Content::Expression {
+                cue: "晚上好".into(),
+                reply: "晚上好呀".into(),
+                scene: "开场招呼".into(),
+            },
+            audience: Audience::Global,
+        },
+        &|| true,
+    )
+    .unwrap();
+    let expression = learned::item_for_receipt(&temp.1, &receipt)
+        .unwrap()
+        .unwrap();
+    let reference = EntryRef {
+        id: expression.id,
+        revision: expression.revision,
+    };
+    assert!(matches!(
+        prepare(
+            &temp.1,
+            &PrepareRequest {
+                entries: vec![reference]
+            }
+        ),
+        Err(DomainError::Knowledge(Error::Publication(
+            "publication_source_ineligible"
+        )))
+    ));
+    let term = learned::Proposal {
+        content: Content::Term {
+            term: "小猪".into(),
+            aliases: vec![],
+            meaning: "紡木こかげ的昵称".into(),
+            context: "主播称呼".into(),
+        },
+        audience: Audience::Global,
+        evidence: source.evidence,
+        expires_at: None,
+        replaces: None,
+    };
+    let pending = super::super::replication::edit_with(&temp.1, |tx| {
+        learned::propose_in(tx, &term, super::super::now_secs())
+    })
+    .unwrap()
+    .unwrap();
+    let reference = EntryRef {
+        id: pending.id.clone(),
+        revision: pending.revision,
+    };
+    assert!(matches!(
+        prepare(
+            &temp.1,
+            &PrepareRequest {
+                entries: vec![reference]
+            }
+        ),
+        Err(DomainError::Knowledge(Error::Publication(
+            "publication_source_ineligible"
+        )))
+    ));
+    decide(&temp.1, &pending, learned::Decision::Accept, "accept_term");
+    let enabled = learned::item_in(&super::super::open(&temp.1).unwrap(), &pending.id)
+        .unwrap()
+        .unwrap();
+    let prepared = prepare(
+        &temp.1,
+        &PrepareRequest {
+            entries: vec![EntryRef {
+                id: enabled.id,
+                revision: enabled.revision,
+            }],
+        },
+    )
+    .unwrap();
+    assert_eq!(prepared.materials[0].kind, Kind::Term);
+    assert!(prepared.materials[0]
+        .draft
+        .starts_with("- 小猪：紡木こかげ的昵称"));
 }

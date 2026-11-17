@@ -46,3 +46,24 @@ test('迟到外观预览不能覆盖新正文，writer变更保留原草稿和�
   env.view.sharedEdit={...metadata,writer:'jp',binding:{writer:'jp',namespace:'b'.repeat(64)}};editor.availabilityChanged();
   assert.equal(editor.state.conflict,true);assert.equal(editor.state.draft.description,'更新后的左右描述');assert.deepEqual(editor.state.binding,binding);assert.equal(env.element('design-save').disabled,true);
 }));
+
+test('图库参考使用直接角色记录和原中立回执，不重发结果未知的关联保存',async()=>withManager(async env=>{
+  const editor=env.manager.designEditor;await editor.open('gemini.cat',binding);await env.element('design-new').dispatch('click');
+  let row=null,operation=null,kind='wrong_domain';const sha256='c'.repeat(64);
+  env.onRead((action,payload,expected,next)=>{
+    if(action==='characters')return {success:true,data:{initialized:true,publication:'current',operation_epoch:3,assets:[{file:'fixture.png',name:'示例参考',sha256}],associations:row?[row]:[],shared_edit:metadata},shared_edit:metadata};
+    if(action==='character_operation')return {success:true,data:{receipt:{epoch:operation.epoch,operation_id:operation.id,operation_kind:kind,result:{kind:'entries'}}}};
+    return next();
+  });
+  env.onWrite((action,payload,expected,next)=>{
+    if(action!=='character_save')return next();operation={epoch:payload.operation_epoch,id:payload.operation_id};
+    row={id:'character_reference_fixture',revision:payload.expected_revision+1,status:'user_confirmed',audience:{kind:'global'},file:payload.file,association:{...payload,sha256}};
+    throw new TypeError('response lost');
+  });
+  await env.element('design-gallery-load').dispatch('click');env.element('design-gallery').value='fixture.png';env.element('design-reference-source').value='人工上传参考';
+  await env.element('design-bind').dispatch('click');assert.ok(editor.state.referencePending);assert.equal(env.writes().length,1);assert.equal(env.writes()[0].payload.operation_epoch,3);
+  await env.element('design-bind').dispatch('click');await env.element('design-recover-reference').dispatch('click');assert.ok(editor.state.referencePending);assert.equal(env.writes().length,1);
+  kind='character_association';await env.element('design-recover-reference').dispatch('click');assert.equal(editor.state.referencePending,null);assert.equal(env.writes().length,1);
+  const handle=editor.state.draft.reference_bindings[0].source.handle;assert.deepEqual(handle,{entry_id:row.id,revision:1,sha256,audience:{kind:'global'},characters:['gemini.cat']});
+  assert.ok(env.calls.filter(call=>call.action==='character_operation').every(call=>call.payload.id===operation.id&&call.binding.namespace===binding.namespace));
+}));

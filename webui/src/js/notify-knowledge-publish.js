@@ -1,9 +1,9 @@
 import { sharedRead, sharedWrite, sharedBinding, sameSharedBinding, sharedOutcomeUnknown } from './notify-shared.js';
-import { operationKey, receiptMatches } from './notify-content-state.js';
-import { openContent } from './notify-content.js';
+import { operationKey, receiptMatches } from './notify-assistant-common.js';
+import { openLearned } from './notify-learned.js';
 import { activateNotifyPage } from './notify-navigation.js';
 import { publishNotifyScope } from './notify-scope-status.js';
-import { changeDiff } from './notify-llm-learning.js';
+import { changeDiff } from './notify-text-diff.js';
 
 export function publicationRequest(draft) {
   const prepared = draft.prepared;
@@ -27,7 +27,7 @@ export function publicationRequest(draft) {
         heading:{heading:suggestion.heading,occurrence:suggestion.occurrence,section_sha256:suggestion.section.sha256}});
     }
   }
-  return {operation:draft.operation,retirement_epoch:prepared.retirement_epoch,identity_digest:prepared.identity_digest,target,edits,routes:[...routes.values()]};
+  return {operation:draft.operation,identity_digest:prepared.identity_digest,target,edits,routes:[...routes.values()]};
 }
 
 export function publicationZip(data) {
@@ -150,7 +150,7 @@ export function createKnowledgePublication({doc = document, read = sharedRead, w
     const held = draft;busy = true;availabilityChanged();
     try {
       const entries = [];
-      for(const entry of held.entries) {const detail = await dataOf(read('learning_entry',{id:entry.id})); entries.push({id:detail.entry.id,revision:detail.entry.revision});}
+      for(const entry of held.entries) {const detail = await dataOf(read('learned_item',{id:entry.id},held.binding)); entries.push({id:detail.item.id,revision:detail.item.revision});}
       const prepared = await dataOf(read('publication_prepare',{entries}));
       const texts = new Map(held.prepared.materials.map((material,index) => [material.entry.id,held.texts[index]]));
       draft = {...held,prepared,entries,binding:sharedBinding(prepared),texts:prepared.materials.map(material => texts.get(material.entry.id) ?? material.draft),operation:operationKey(prepared.operation_epoch),target:'',suggestion:null,targetBody:'',rememberTarget:false};
@@ -188,7 +188,7 @@ export function createKnowledgePublication({doc = document, read = sharedRead, w
     busy = true;availabilityChanged();
     try {
       const result = await dataOf(write('publication_commit',{preview:captured.request,preview_digest:captured.result.preview_digest},captured.binding));
-      if(!receiptMatches(result.receipt,operation)) throw new Error('发布回执不完整，需要读取原操作核对。');
+      if(!receiptMatches(result.receipt,operation)||result.receipt.operation_kind!=='knowledge_publication') throw new Error('发布回执不完整，需要读取原操作核对。');
       completed(result.receipt);
     } catch(error) {
       if(sharedOutcomeUnknown(error)) pending = {...captured,operation,committed:error?.body?.data?.outcome === 'committed',checked:false};
@@ -204,7 +204,7 @@ export function createKnowledgePublication({doc = document, read = sharedRead, w
 
   async function recover() {
     if(!pending || busy) return;busy = true;availabilityChanged();
-    try {const receipt = await dataOf(read('learning_operation',pending.operation,pending.binding));if(!receiptMatches(receipt,pending.operation) || receipt.result.kind !== 'publication') throw new Error('原发布回执尚未核对');completed(receipt);}
+    try {const {receipt} = await dataOf(read('publication_operation',pending.operation,pending.binding));if(!receiptMatches(receipt,pending.operation) || receipt.operation_kind !== 'knowledge_publication' || receipt.result.kind !== 'publication') throw new Error('原发布回执尚未核对');completed(receipt);}
     catch(error) {pending.checked = true;message(`原发布结果仍未证明：${error.message}。草稿保留，不会重新提交。`,true);}
     finally {busy = false;availabilityChanged();}
   }
@@ -232,7 +232,7 @@ export function createKnowledgePublication({doc = document, read = sharedRead, w
 
   function wire() {
     if(!element('panel')) return;
-    element('select')?.addEventListener('click',() => openContent({status:'usable'},doc));
+    element('select')?.addEventListener('click',() => openLearned({state:'enabled',audience:{kind:'global'}},doc));
     element('recover')?.addEventListener('click',recover);
     element('end-wait')?.addEventListener('click',() => {if(pending?.checked && confirm('结束原发布等待？原结果仍未证明，草稿保留；再次编辑须重新核对材料，不会重放此操作。')) {pending = null;reviewed = null;if(draft) draft.operation = null;message('原操作未重放；请先重新核对材料。');availabilityChanged();}});
     element('documents')?.addEventListener('click',loadDocuments);element('download')?.addEventListener('click',download);element('public-confirmed')?.addEventListener('change',availabilityChanged);
@@ -249,7 +249,7 @@ export function createKnowledgePublication({doc = document, read = sharedRead, w
     for(const block of detail.publication.blocks) {
       const row = make('section');row.append(make('p',`${block.origin.kind === 'local' ? '由当前学习条目整理' : '外部出版快照'} · ${block.usable ? '来源仍可用' : '当前不可采用'}`));
       const bytes = new TextEncoder().encode(detail.body);row.append(make('pre',new TextDecoder().decode(bytes.slice(block.start,block.end)),'notify-content-document'));
-      for(const reference of block.origin.entries || [])row.append(button(`查看来源修订 ${reference.revision}`,()=>openContent({id:reference.id},doc),'btn-ghost'));
+      for(const reference of block.origin.entries || [])row.append(button(`查看来源修订 ${reference.revision}`,()=>openLearned({id:reference.id},doc),'btn-ghost'));
       if(block.origin.kind==='local'&&block.usable){
         row.append(button('编辑此资料段',async()=>{
           if(busy||pending||!canWrite()||draft&&!confirm('替换当前资料草稿为此资料段？原文档编辑器草稿保留。'))return;
@@ -267,7 +267,7 @@ export function createKnowledgePublication({doc = document, read = sharedRead, w
         if(busy || pending || !canWrite() || !sameSharedBinding(detail.binding,getView()) || !confirm('删除这一资料段？其他人工正文保留；不会删除原学习条目。'))return;
         if(draft && !confirm('替换当前资料草稿为这次删除审阅？人工文档草稿仍保留。'))return;
         const publication = detail.publication;
-        const request = {operation:operationKey(publication.operation_epoch),retirement_epoch:publication.retirement_epoch,identity_digest:publication.identity_digest,
+        const request = {operation:operationKey(publication.operation_epoch),identity_digest:publication.identity_digest,
           target:{kind:'existing',id:detail.id,revision:detail.document.revision,body_sha256:publication.body_sha256},edits:[],remove_blocks:[block.id],routes:[]};
         busy = true;availabilityChanged();
         try {const result = await dataOf(read('publication_preview',request,detail.binding));draft = null;reviewed = {request,result,binding:detail.binding};activateNotifyPage('resources/knowledge',{doc,target:'notify-publication-panel'});paintDraft();paintPreview();message('已准备删除差异，请核对后明确保存。');}

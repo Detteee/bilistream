@@ -180,14 +180,8 @@ pub struct MemCluster {
     pub clustered: Mutex<bool>,
     /// `members()` reads (any peer activity starts with one).
     pub member_reads: Mutex<u32>,
-    /// Addendum F: nodes on an older build (no `credentials_sync`); they
-    /// refuse a copy that carries the set, as `deny_unknown_fields` does.
-    pub legacy: Mutex<std::collections::HashSet<String>>,
-    /// Nodes that do not advertise `watch_sync`. A copy that still carries
-    /// the follow list is refused, the same way an old decoder would.
-    pub no_watch: Mutex<std::collections::HashSet<String>>,
-    /// Current QQ/watch protocol without the full assistant profile capability.
-    pub no_profile: Mutex<std::collections::HashSet<String>>,
+    /// Members that do not support the current complete-copy protocol.
+    pub unsupported: Mutex<std::collections::HashSet<String>>,
     /// Addendum F: the node that holds the QQ gateway.
     pub holder: Mutex<Option<String>>,
 }
@@ -209,9 +203,7 @@ impl MemCluster {
             change_on_push: Mutex::new(None),
             clustered: Mutex::new(true),
             member_reads: Mutex::new(0),
-            legacy: Mutex::new(Default::default()),
-            no_watch: Mutex::new(Default::default()),
-            no_profile: Mutex::new(Default::default()),
+            unsupported: Mutex::new(Default::default()),
             holder: Mutex::new(None),
         })
     }
@@ -331,28 +323,29 @@ impl PeerLink for MemLink {
             return Err(LinkError::Unreachable);
         }
         let members = self.cluster.members.lock().unwrap().clone();
-        if copy.credentials.is_some() && self.cluster.legacy.lock().unwrap().contains(node) {
-            return Err(LinkError::Refused);
-        }
-        if copy.watch.is_some() && self.cluster.no_watch.lock().unwrap().contains(node) {
+        if !self.current_protocol(node) || !self.current_protocol(&self.local) {
             return Err(LinkError::Refused);
         }
         let body = serde_json::to_vec(copy).unwrap();
-        super::openid_sync::serve_push(&self.cluster.store(node), &self.local, &members, &body)
-            .map_err(|_| LinkError::Refused)
+        let destination = self.cluster.store(node);
+        let accepted = super::openid_sync::serve_push(&destination, &self.local, &members, &body)
+            .map_err(|_| LinkError::Refused)?;
+        if let Some(profile) = &copy.bot_profile {
+            super::openid_sync::catch_up_text(
+                &destination,
+                &self.cluster.link(node),
+                revision,
+                &self.local,
+                profile,
+            )
+            .await
+            .map_err(|_| LinkError::Refused)?;
+        }
+        Ok(accepted)
     }
 
-    fn credentials_sync(&self, node: &str) -> bool {
-        !self.cluster.legacy.lock().unwrap().contains(node)
-    }
-
-    fn watch_sync(&self, node: &str) -> bool {
-        !self.cluster.no_watch.lock().unwrap().contains(node)
-    }
-
-    fn bot_profile_sync(&self, node: &str) -> bool {
-        !self.cluster.legacy.lock().unwrap().contains(node)
-            && !self.cluster.no_profile.lock().unwrap().contains(node)
+    fn current_protocol(&self, node: &str) -> bool {
+        !self.cluster.unsupported.lock().unwrap().contains(node)
     }
 
     async fn forward(
@@ -362,6 +355,9 @@ impl PeerLink for MemLink {
         save: &super::credentials::CredentialSave,
     ) -> Result<super::credentials::SaveOutcome, super::credentials::SaveError> {
         use super::credentials::{ForwardRefusal, SaveError};
+        if !self.current_protocol(node) || !self.current_protocol(&self.local) {
+            return Err(SaveError::ForwardRefused);
+        }
         if revision != *self.cluster.revision.lock().unwrap() || !self.cluster.reachable(node) {
             return Err(SaveError::HolderUnreachable);
         }
@@ -391,27 +387,59 @@ impl PeerLink for MemLink {
             return Err(LinkError::Unreachable);
         }
         let members = self.cluster.members.lock().unwrap().clone();
-        let supported = !self.cluster.legacy.lock().unwrap().contains(&self.local);
-        let watch = !self.cluster.no_watch.lock().unwrap().contains(&self.local);
+        if !self.current_protocol(node) {
+            return Err(LinkError::Refused);
+        }
         let copy = super::openid_sync::serve_pull(
             &self.cluster.store(node),
             &self.local,
             &members,
-            supported,
-            watch,
-            true,
-            supported
-                && !self
-                    .cluster
-                    .no_profile
-                    .lock()
-                    .unwrap()
-                    .contains(&self.local),
+            self.current_protocol(&self.local),
         )
         .map_err(|_| LinkError::Refused)?;
         // Through JSON, as on the wire.
         Ok(serde_json::from_slice(&serde_json::to_vec(&copy).unwrap()).unwrap())
     }
+
+    async fn text(
+        &self,
+        revision: u64,
+        node: &str,
+        request: &super::openid_sync::TextRequest,
+    ) -> Result<Vec<u8>, LinkError> {
+        if revision != *self.cluster.revision.lock().unwrap() {
+            return Err(LinkError::MembershipChanged);
+        }
+        if !self.cluster.reachable(node) {
+            return Err(LinkError::Unreachable);
+        }
+        let data = super::openid_sync::serve_text(&self.cluster.store(node), request)
+            .map_err(|_| LinkError::Refused)?;
+        serde_json::to_vec(&json!({"success":true,"data":data})).map_err(|_| LinkError::Refused)
+    }
+}
+
+pub(crate) fn transfer_text(source: &crate::storage::Store, destination: &crate::storage::Store) {
+    use super::llm::knowledge::replication;
+    let receipt = replication::receipt(source).unwrap();
+    replication::begin(destination, &receipt).unwrap();
+    let mut cursor = None;
+    loop {
+        let page = replication::manifest(source, &receipt, cursor.as_deref()).unwrap();
+        for id in replication::stage_manifest(destination, &page).unwrap() {
+            replication::stage_body(
+                destination,
+                &replication::body(source, &receipt, &id).unwrap(),
+            )
+            .unwrap();
+        }
+        if page.complete {
+            break;
+        }
+        cursor = page.entries.last().map(|entry| entry.meta.id.clone());
+    }
+    replication::apply(destination, &receipt).unwrap();
+    super::bot_profile::finish_pending(destination).unwrap();
 }
 
 /// Isolated data root plus `Store` for the notify test modules.
@@ -441,6 +469,26 @@ impl Drop for TestStore {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
     }
+}
+
+/// Create and explicitly select a saved identity through the same CAS boundary
+/// as the editor. Fixtures do not invent IDs or rely on an implicit selection.
+pub(crate) fn select_persona(store: &crate::storage::Store, name: &str, content: &str) -> String {
+    use crate::notify::persona;
+    let (mut cards, revision) = persona::load_personas(store).unwrap();
+    let aliases = cards.selected().unwrap().aliases.clone();
+    cards.cards.push(persona::PersonaCard {
+        name: name.into(),
+        content: content.into(),
+        aliases,
+        ..Default::default()
+    });
+    persona::save_personas(store, &cards, revision, "fixture", 1).unwrap();
+    let (mut cards, revision) = persona::load_personas(store).unwrap();
+    let id = cards.cards.last().unwrap().id.clone();
+    cards.default_id = Some(id.clone());
+    persona::save_personas(store, &cards, revision, "fixture", 2).unwrap();
+    id
 }
 
 /// Fast retry policy for tests. `attempts` stays a parameter because the modules

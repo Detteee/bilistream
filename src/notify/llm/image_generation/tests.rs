@@ -103,7 +103,7 @@ fn reference_receipt_freezes_server_profile_variant_and_association() {
                     entry_id: "association.fixture".into(),
                     revision: 4,
                     sha256: hash(&png()),
-                    audience: learning::Audience::Global,
+                    audience: crate::notify::scope::Audience::Global,
                     characters: vec!["role.fixture".into()],
                 },
             },
@@ -338,9 +338,11 @@ async fn http_error_preserves_reported_image_usage_without_retry() {
         )
     });
     bus.seal();
-    assert!(crate::events::with_test_bus(bus, relay.generate(Vec::new()))
-        .await
-        .is_err());
+    assert!(
+        crate::events::with_test_bus(bus, relay.generate(Vec::new()))
+            .await
+            .is_err()
+    );
     assert_eq!(relay.requests.lock().unwrap().len(), 1);
     let started = receiver.try_recv().unwrap();
     let finished = receiver.try_recv().unwrap();
@@ -353,7 +355,10 @@ async fn http_error_preserves_reported_image_usage_without_retry() {
     assert_eq!(finished.started, **started);
     assert_eq!(finished.outcome, crate::ai_usage::Outcome::HttpError);
     assert_eq!(finished.http_status, Some(502));
-    assert_eq!(finished.reported_model.as_deref(), Some("reported-image-model"));
+    assert_eq!(
+        finished.reported_model.as_deref(),
+        Some("reported-image-model")
+    );
     assert_eq!(finished.usage.input_tokens, Some(17));
     assert_eq!(finished.usage.output_tokens, Some(6));
     assert_eq!(finished.usage.total_tokens, Some(23));

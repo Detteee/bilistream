@@ -9,8 +9,10 @@ pub(super) fn configured(label: &str) -> TestStore {
         ..Default::default()
     };
     cfg.llm.enabled = true;
-    cfg.llm.model = "reply-model".into();
-    cfg.llm.model_provider = "p1".into();
+    cfg.llm.reply_routes = vec![config::ModelRoute {
+        provider_id: "p1".into(),
+        model_id: "reply-model".into(),
+    }];
     cfg.llm.providers.push(config::Provider {
         id: "p1".into(),
         name: "fixture".into(),
@@ -60,28 +62,10 @@ fn copies_whole_model_persona_and_group_flags_without_local_transport_or_qq_secr
         2,
     )
     .unwrap();
-    store::save_personas(
-        &source.1,
-        &store::Personas {
-            default_id: Some("card".into()),
-            cards: vec![store::PersonaCard {
-                id: "card".into(),
-                name: "测试人格".into(),
-                content: "慢慢说".into(),
-                updated_at: 0,
-            }],
-        },
-        None,
-        "source",
-        3,
-    )
-    .unwrap();
+    crate::notify::test_support::select_persona(&source.1, "测试人格", "慢慢说");
     let copy = store::export_copy(&source.1).unwrap();
-    assert!(
-        store::accept_copy_as(&receiver.1, &copy, None, 4)
-            .unwrap()
-            .applied
-    );
+    assert!(store::accept_copy(&receiver.1, &copy).unwrap().applied);
+    crate::notify::test_support::transfer_text(&source.1, &receiver.1);
     let cfg = store::load_config(&receiver.1).unwrap().0;
     assert_eq!(cfg.llm, store::load_config(&source.1).unwrap().0.llm);
     assert_eq!(cfg.qq.api_base, local.qq.api_base);
@@ -127,7 +111,7 @@ fn missing_text_keeps_live_records_and_rejects_local_edits_until_complete() {
         .unwrap();
     copy.meta.stamp.revision += 10;
     copy.meta.knowledge_receipt = "1".repeat(64);
-    copy.settings.llm.aliases = vec!["新名字".into()];
+    copy.personas.cards[0].aliases = vec!["新名字".into()];
     let staged = copy.clone();
     assert!(receiver
         .1
@@ -150,43 +134,32 @@ fn missing_text_keeps_live_records_and_rejects_local_edits_until_complete() {
 fn deleting_keys_cards_and_ticks_supersedes_an_offline_positive_copy() {
     let source = configured("profile-clears-source");
     let receiver = TestStore::new("profile-clears-target");
-    store::save_personas(
-        &source.1,
-        &store::Personas {
-            default_id: None,
-            cards: vec![store::PersonaCard {
-                id: "c1".into(),
-                name: "卡".into(),
-                content: "内容".into(),
-                updated_at: 0,
-            }],
-        },
-        None,
-        "source",
-        1,
-    )
-    .unwrap();
+    let deleted_id = crate::notify::test_support::select_persona(&source.1, "卡", "内容");
     let positive = store::export_copy(&source.1).unwrap();
-    store::accept_copy_as(&receiver.1, &positive, None, 2).unwrap();
+    store::accept_copy(&receiver.1, &positive).unwrap();
+    crate::notify::test_support::transfer_text(&source.1, &receiver.1);
     let mut cfg = store::load_config(&source.1).unwrap().0;
     cfg.llm.providers.clear();
     store::save_providers(&source.1, &cfg, None, vec![], None).unwrap();
-    store::save_personas(&source.1, &store::Personas::default(), None, "source", 3).unwrap();
+    let (mut personas, revision) = store::load_personas(&source.1).unwrap();
+    personas.cards.retain(|card| card.id != deleted_id);
+    personas.default_id = Some(store::BUILTIN_CARD_ID.into());
+    store::save_personas(&source.1, &personas, revision, "source", 3).unwrap();
     let clear = store::export_copy(&source.1).unwrap();
-    store::accept_copy_as(&receiver.1, &clear, None, 4).unwrap();
-    store::accept_copy_as(&receiver.1, &positive, None, 5).unwrap();
+    store::accept_copy(&receiver.1, &clear).unwrap();
+    crate::notify::test_support::transfer_text(&source.1, &receiver.1);
+    store::accept_copy(&receiver.1, &positive).unwrap();
     assert!(store::load_llm_providers(&receiver.1).unwrap().0.is_empty());
-    assert!(store::load_personas(&receiver.1)
-        .unwrap()
-        .0
-        .cards
-        .is_empty());
+    let personas = store::load_personas(&receiver.1).unwrap().0;
+    assert!(personas.card(&deleted_id).is_none());
+    assert_eq!(personas.default_id.as_deref(), Some(store::BUILTIN_CARD_ID));
     assert_eq!(load(&receiver.1).unwrap(), load(&source.1).unwrap());
 }
 
 #[test]
 fn content_refresh_preserves_send_generation_and_stale_profile_guard_rolls_back() {
     let fixture = configured("profile-content");
+    let persona_before = fixture.1.read(store::PERSONA_RECORD).unwrap().unwrap();
     let before = load(&fixture.1).unwrap().unwrap();
     let guard = WriteGuard::capture(&fixture.1).unwrap();
     mutate(&fixture.1, |tx| {
@@ -204,7 +177,9 @@ fn content_refresh_preserves_send_generation_and_stale_profile_guard_rolls_back(
         refusal(&result.unwrap_err()).unwrap().code(),
         "profile_conflict"
     );
-    assert!(fixture.1.read(store::PERSONA_RECORD).unwrap().is_none());
+    let persona_after = fixture.1.read(store::PERSONA_RECORD).unwrap().unwrap();
+    assert_eq!(persona_after.revision, persona_before.revision);
+    assert_eq!(persona_after.value, persona_before.value);
 }
 
 #[test]
@@ -223,12 +198,13 @@ fn canonical_id_replacement_does_not_relabel_local_resource_scope() {
         )
         .unwrap();
     }
-    let mut cfg = store::load_config(&source.1).unwrap().0;
-    cfg.llm.aliases = vec!["测试".into()];
-    store::save_config(&source.1, &cfg, None).unwrap();
+    let (mut personas, revision) = store::load_personas(&source.1).unwrap();
+    personas.cards[0].aliases = vec!["测试".into()];
+    store::save_personas(&source.1, &personas, revision, "source", 2).unwrap();
     let copy = store::export_copy(&source.1).unwrap();
     assert!(resources_allowed(&receiver.1));
-    store::accept_copy_as(&receiver.1, &copy, None, 2).unwrap();
+    store::accept_copy(&receiver.1, &copy).unwrap();
+    crate::notify::test_support::transfer_text(&source.1, &receiver.1);
     assert_eq!(
         groups::load(&receiver.1).unwrap().groups[0].openid,
         "SOURCE_GROUP"
@@ -263,23 +239,13 @@ fn canonical_id_replacement_does_not_relabel_local_resource_scope() {
 }
 
 #[test]
-fn unadvertised_peers_receive_legacy_shape_and_empty_install_cannot_seed() {
+fn unsupported_peers_are_refused_and_empty_install_cannot_seed() {
     let fixture = configured("profile-wire");
-    let copy = crate::notify::openid_sync::serve_pull(
-        &fixture.1,
-        "peer",
-        &["peer".into()],
-        true,
-        true,
-        true,
-        false,
-    )
-    .unwrap();
-    assert!(copy.bot_profile.is_none());
-    assert!(serde_json::to_value(copy)
-        .unwrap()
-        .get("bot_profile")
-        .is_none());
+    let copy = crate::notify::openid_sync::serve_pull(&fixture.1, "peer", &["peer".into()], false);
+    assert!(matches!(
+        copy,
+        Err(crate::notify::openid_sync::ServeRefusal::Protocol)
+    ));
     let blank = TestStore::new("profile-empty");
     assert!(!seed(&blank.1).unwrap());
     assert!(store::export_copy(&blank.1).unwrap().bot_profile.is_none());
@@ -368,7 +334,6 @@ fn lifecycle_upgrade_preserves_current_controls_without_cooldown_reset() {
     groups::discovered(&source.1, "group-a", 1, "local").unwrap();
     let now = crate::storage::now();
     let original = checkpoint(&source.1, now);
-    activate_lifecycle(&source.1, &|| true).unwrap();
     let saved = source.1.read(control::RECORD).unwrap().unwrap();
     assert_eq!(saved.value["version"], 2);
     let restored = control::export(&source.1).unwrap().unwrap();
@@ -381,7 +346,6 @@ fn lifecycle_upgrade_preserves_current_controls_without_cooldown_reset() {
     assert_eq!(restored.groups[&1].asked, original.groups[&1].asked);
     assert_eq!(restored.groups, original.groups);
     assert_eq!(restored.unknown, original.unknown);
-    activate_lifecycle(&source.1, &|| true).unwrap();
     assert_eq!(
         source.1.read(control::RECORD).unwrap().unwrap().revision,
         saved.revision
@@ -473,34 +437,32 @@ fn legacy_copies_are_refused_and_legacy_pull_cannot_receive_current_schema() {
     let old = copy.bot_profile.as_mut().unwrap();
     old.schema = 1;
     old.meta.schema = 1;
-    assert!(store::accept_copy_as(&target.1, &copy, None, 1).is_err());
+    assert!(store::accept_copy(&target.1, &copy).is_err());
     assert!(target.1.read(store::CONFIG_RECORD).unwrap().is_none());
     assert!(target.1.read(store::SECRETS_RECORD).unwrap().is_none());
     use crate::notify::openid_sync::pull_sends_bot_profile;
-    for version in [None, Some("1"), Some("2"), Some("true"), Some("garbage")] {
+    for version in [
+        None,
+        Some("1"),
+        Some("2"),
+        Some("3"),
+        Some("4"),
+        Some("5"),
+        Some("6"),
+        Some("7"),
+        Some("true"),
+        Some("garbage"),
+    ] {
         assert!(!pull_sends_bot_profile(false, version, SCHEMA));
     }
-    assert!(pull_sends_bot_profile(false, Some("3"), SCHEMA));
     assert!(pull_sends_bot_profile(true, None, SCHEMA));
-    assert!(!pull_sends_bot_profile(false, Some("3"), SUPPORTED_SCHEMA));
-    assert!(!pull_sends_bot_profile(false, Some("4"), SUPPORTED_SCHEMA));
-    assert!(pull_sends_bot_profile(false, Some("5"), CHARACTER_SCHEMA));
-    assert!(!pull_sends_bot_profile(false, Some("5"), SUPPORTED_SCHEMA));
-    assert!(pull_sends_bot_profile(false, Some("6"), ROUTE_GROUP_SCHEMA));
-    assert!(!pull_sends_bot_profile(false, Some("6"), PLUGIN_SCHEMA));
-    assert!(pull_sends_bot_profile(false, Some("7"), SUPPORTED_SCHEMA));
-    let legacy = crate::notify::openid_sync::serve_pull(
-        &source.1,
-        "peer",
-        &["peer".into()],
-        true,
-        true,
-        true,
-        false,
-    )
-    .unwrap();
-    let wire = serde_json::to_value(legacy).unwrap();
-    assert!(wire.get("bot_profile").is_none() && wire.get("bot_control").is_none());
+    assert!(pull_sends_bot_profile(false, Some("8"), SUPPORTED_SCHEMA));
+    let refused =
+        crate::notify::openid_sync::serve_pull(&source.1, "peer", &["peer".into()], false);
+    assert!(matches!(
+        refused,
+        Err(crate::notify::openid_sync::ServeRefusal::Protocol)
+    ));
 }
 
 #[test]
@@ -513,13 +475,10 @@ fn route_groups_promote_pending_copies_and_reject_downgrades_or_implicit_reply_r
         .take()
         .unwrap();
     let (mut config, revision) = store::load_config(&source.1).unwrap();
-    config.llm.reply_routes = Some(vec![config::ModelRoute {
+    config.llm.direct = !config.llm.direct;
+    config.llm.reply_routes = vec![config::ModelRoute {
         provider_id: "p1".into(),
         model_id: "reply-model".into(),
-    }]);
-    config.llm.planner_routes = vec![config::ModelRoute {
-        provider_id: "unavailable".into(),
-        model_id: "planner".into(),
     }];
     store::save_config(&source.1, &config, revision).unwrap();
     let copy = store::export_copy(&source.1)
@@ -527,29 +486,26 @@ fn route_groups_promote_pending_copies_and_reject_downgrades_or_implicit_reply_r
         .bot_profile
         .take()
         .unwrap();
-    assert_eq!(copy.schema, ROUTE_GROUP_SCHEMA);
+    assert_eq!(copy.schema, SCHEMA);
     let mut wrong_envelope = copy.clone();
-    wrong_envelope.schema = CHARACTER_SCHEMA;
-    wrong_envelope.meta.schema = CHARACTER_SCHEMA;
+    wrong_envelope.schema = 7;
+    wrong_envelope.meta.schema = 7;
     assert!(wrong_envelope.validate().is_err());
-    assert_eq!(published_schema(&target.1).unwrap(), SCHEMA);
+    assert_eq!(load(&target.1).unwrap().unwrap().schema, SCHEMA);
     assert!(target.1.transaction(move |tx| stage_tx(tx, &copy)).unwrap());
-    assert!(finish_pending(&target.1).unwrap());
+    crate::notify::test_support::transfer_text(&source.1, &target.1);
     assert_eq!(store::load_config(&target.1).unwrap().0.llm, config.llm);
     assert!(status(&target.1).unwrap().profile_current);
-    assert_eq!(published_schema(&target.1).unwrap(), ROUTE_GROUP_SCHEMA);
+    assert_eq!(load(&target.1).unwrap().unwrap().schema, SCHEMA);
 
     let before = store::load_config(&source.1).unwrap();
-    config.llm.reply_routes = None;
-    let error = store::save_config(&source.1, &config, None).unwrap_err();
-    assert_eq!(refusal(&error).unwrap().code(), "reply_routes_required");
-    assert_eq!(store::load_config(&source.1).unwrap(), before);
-    config.llm.reply_routes = Some(Vec::new());
-    config.llm.planner_routes.clear();
+    config.llm.reply_routes.clear();
     store::save_config(&source.1, &config, before.1).unwrap();
-    assert_eq!(published_schema(&source.1).unwrap(), ROUTE_GROUP_SCHEMA);
+    assert_eq!(load(&source.1).unwrap().unwrap().schema, SCHEMA);
     assert!(status(&source.1).unwrap().profile_current);
     let mut downgrade = old;
+    downgrade.schema = SCHEMA - 1;
+    downgrade.meta.schema = SCHEMA - 1;
     downgrade.meta.stamp.revision = load(&source.1).unwrap().unwrap().stamp.revision + 1;
     assert!(source
         .1
@@ -563,26 +519,22 @@ fn bounded_high_capacity_profile_fits_and_oversized_local_write_rolls_back() {
     for id in 1..=5 {
         groups::discovered(&source.1, &format!("GROUP{id}"), 1, "source").unwrap();
     }
-    let personas = store::Personas {
-        default_id: Some("c0".into()),
-        cards: (0..20)
-            .map(|id| store::PersonaCard {
-                id: format!("c{id}"),
-                name: "名".repeat(40),
-                content: "文".repeat(4096),
-                updated_at: 1,
-            })
-            .collect(),
-    };
-    store::save_personas(&source.1, &personas, None, "source", 1).unwrap();
-    let episodes: Vec<Value> = (0..1000).map(|id| json!({
-        "local_id":id / 200 + 1,"text":"情景".repeat(200),"at":1,"importance":3,"expires_at":0,
-    })).collect();
+    let (mut personas, revision) = store::load_personas(&source.1).unwrap();
+    personas.cards.extend((0..20).map(|_| store::PersonaCard {
+        name: "名".repeat(40),
+        content: "文".repeat(4096),
+        ..Default::default()
+    }));
+    store::save_personas(&source.1, &personas, revision, "source", 1).unwrap();
     let members: Vec<Value> = (0..1000).map(|id| json!({
-        "local_id":id / 200 + 1,"key":format!("{id:016x}"),"label":"称呼".repeat(12),"facts":"喜好".repeat(180),"at":1,"names":{},
+        "local_id":id / 200 + 1,"key":format!("{id:016x}"),"label":"称呼".repeat(12),"at":1,"names":{},
     })).collect();
     let mut value = memory::empty_copy();
-    for (field, content) in json!({"revision":1,"updated_at":1,"salt":"ab".repeat(32),"episodes":episodes,"members":members}).as_object().unwrap() {
+    for (field, content) in
+        json!({"revision":1,"updated_at":1,"salt":"ab".repeat(32),"members":members})
+            .as_object()
+            .unwrap()
+    {
         value[field] = content.clone();
     }
     mutate(&source.1, move |tx| tx.write(memory::MEMORY_RECORD, value)).unwrap();

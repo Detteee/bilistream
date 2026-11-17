@@ -1,9 +1,7 @@
-//! Background long-memory consolidation of the group's single RoomLog.
+//! Background proposals from the independent bounded observation buffer.
 
 use super::*;
-use crate::notify::llm::memory::{
-    self, ConsolidationCounts, ConsolidationOptions, ConsolidationWindow,
-};
+use crate::notify::llm::memory::{self, ConsolidationCounts, ConsolidationWindow};
 
 const MAX_CONSOLIDATING: usize = 2;
 
@@ -52,7 +50,18 @@ impl Worker {
             if !cfg.learning_enabled(local_id) {
                 continue;
             }
-            let Some(admission) = memory::Memory::begin_consolidation(&self.llm_memory) else { break; };
+            let Some(admission) = memory::Memory::begin_consolidation(&self.llm_memory) else {
+                break;
+            };
+            let learning_binding = super::super::llm::memory_binding::snapshot(
+                &self.store,
+                memory::Scope::Group(local_id),
+                (0, 0, 0, 0),
+            )
+            .ok()
+            .and_then(|binding| {
+                super::super::llm::learner::input::binding_key(&self.store, &binding)
+            });
             let window = {
                 let mut book = self
                     .participation
@@ -61,6 +70,7 @@ impl Worker {
                 if book.consolidating() >= MAX_CONSOLIDATING {
                     break;
                 }
+                book.bind_learning(&entry.openid, learning_binding, now);
                 book.take_consolidation(&entry.openid, now)
             };
             let Some(window) = window else {
@@ -72,20 +82,12 @@ impl Worker {
                 window: Some(window),
             };
             let store = Arc::clone(&self.store);
-            let learning_memory = Arc::clone(&self.llm_memory);
             let http = self.http.clone();
             let routes = super::super::llm::plan_routes(cfg, &self.llm_providers).reply;
-            let options = ConsolidationOptions {
-                episodes: cfg.episodic,
-                members: cfg.members,
-                #[cfg(test)]
-                policy: cfg.memory.sanitized(),
-            };
             let permit = permit.clone();
             let settings_reader = Arc::clone(&self.settings);
             let config = cfg.clone();
             let search = super::super::llm::search::Search::new(&cfg.search, &self.llm_search_keys);
-            let writer = super::super::local_node_id();
             tokio::spawn(async move {
                 let _admission = admission;
                 let Some(window) = flight.window.as_ref() else {
@@ -115,9 +117,6 @@ impl Worker {
                                                 && settings.config.0.llm.learning_enabled(local_id)
                                                 && settings.config.0.llm.learning
                                                     == expected.learning
-                                                && settings.config.0.llm.episodic
-                                                    == expected.episodic
-                                                && settings.config.0.llm.members == expected.members
                                                 && super::super::llm::knowledge::SourcePlan::of(
                                                     &settings.config.0.llm,
                                                 )
@@ -135,15 +134,13 @@ impl Worker {
                             let publication_current: super::super::llm::learner::Current =
                                 Arc::new(move || {
                                     permit.publication_current()
+                                        && permit.assistant_current_during_publication()
                                         && reader.load().is_ok_and(|settings| {
                                             settings.config.0.enabled
                                                 && settings.config.0.llm.enabled
                                                 && settings.config.0.llm.learning_enabled(local_id)
                                                 && settings.config.0.llm.learning
                                                     == expected.learning
-                                                && settings.config.0.llm.episodic
-                                                    == expected.episodic
-                                                && settings.config.0.llm.members == expected.members
                                                 && super::super::llm::knowledge::SourcePlan::of(
                                                     &settings.config.0.llm,
                                                 )
@@ -153,20 +150,16 @@ impl Worker {
                                 });
                             super::super::llm::learner::run(super::super::llm::learner::Request {
                                 store,
-                                memory: &learning_memory,
                                 http: &http,
                                 routes: &routes,
                                 search,
                                 config: &config,
                                 knowledge: super::super::llm::knowledge::SourcePlan::of(&config),
                                 binding,
-                                writer,
                                 current,
                                 publication_current,
                                 accounting_current,
                                 window,
-                                options: &options,
-                                related: Vec::new(),
                             })
                             .await
                         }
@@ -174,12 +167,9 @@ impl Worker {
                     }
                 };
                 match result {
-                    Ok(counts) => tracing::debug!(
-                        local_id,
-                        episodes = counts.episodes,
-                        members = counts.members,
-                        "群记忆整理已完成"
-                    ),
+                    Ok(counts) => {
+                        tracing::debug!(local_id, proposed = counts.proposed, "群记忆整理已完成")
+                    }
                     Err(reason) => {
                         tracing::debug!(local_id, reason, "群记忆整理未完成，十分钟后再试")
                     }

@@ -5,9 +5,9 @@ import { SHARED_METADATA } from './shared-settings-fixture.mjs';
 if (!globalThis.document) globalThis.document = { addEventListener() {} };
 
 const {
-  IDS, LLM_MEMORY_DEFAULTS, llmView, memoryRows, memoryDeletePath, memoryClearPath,
-  memoryKnobsPatch, memoryStatusLine, normalizeMemoryKnobs,
-  memoryDeletePrecondition, memoryPage, memoryRowKey,
+  IDS, LLM_MEMORY_DEFAULTS, llmView, memoryRows, memoryClearPath,
+  memoryKnobsPatch, normalizeMemoryKnobs,
+  memoryDeletePrecondition, memoryClearPrecondition, memoryPage, memoryRowKey,
 } = await import('../src/js/notify-llm-view.js');
 const { bindCards, createCardsState, renderMemoryKnobsInto } = await import('../src/js/notify-llm-cards.js');
 
@@ -26,7 +26,7 @@ const facts = [
   { id: '1111111111111111', local_id: 1, group: '茶馆', text: '周五看联动', at: 30 },
   { id: '2222222222222222', local_id: 2, group: '夜聊', text: '下周见', at: 10 },
 ];
-const members = [{ key: 'opaque-key', local_id: 1, group: '茶馆', label: '阿茶', facts: '喜欢喝茶', at: 20 }];
+const members = [{ key: 'opaque-key', local_id: 1, group: '茶馆', label: '测试成员甲', notes:[{id:'note',revision:1,text:'喜欢喝茶',enabled:true,at:20}],memory_revision:2,memory_generation:1,selection:{domain:null,origin:null},at:20 }];
 const memoryEditor = els => els.memoryDetail.children[0].children[0].children[3];
 
 test('old writer keys are ignored and real context values survive a partial patch', () => {
@@ -39,27 +39,24 @@ test('old writer keys are ignored and real context values survive a partial patc
   const patch = memoryKnobsPatch({ importance_default: 4 }, raw);
   assert.equal(patch.room_chars, 3000);
   assert.equal(patch.short_turns, 8);
-  assert.equal(patch.importance_default, 4);
+  assert.equal(patch.importance_default, undefined);
   const view = llmView({ config: { llm: { memory: raw } }, llm: { memory_summary_stats: { ok: 99 } } });
   assert.equal(view.memoryKnobs.room_lines, 22);
   assert.equal(view.memorySummaryStats, undefined);
 });
 
-test('one list filters both kinds by group, type, text and member nickname', () => {
-  assert.deepEqual(memoryRows(facts, members).map(row => row.kind), ['episode', 'member', 'episode']);
-  assert.equal(memoryRows(facts, members, { group: '1' }).length, 2);
-  assert.equal(memoryRows(facts, members, { kind: 'member' })[0].text, '喜欢喝茶');
-  assert.equal(memoryRows(facts, members, { query: '阿茶' })[0].kind, 'member');
-  assert.equal(memoryRows(facts, members, { query: ' 夜聊 ' })[0].local_id, 2);
-  assert.equal(memoryRows(facts, members, { group: '2', query: '茶' }).length, 0);
-  assert.equal(memoryRows(facts, members, { kind: 'episode', query: '联动' })[0].id, facts[0].id);
+test('member list filters explicit notes by group, text and observed names while ignoring retired events',()=>{
+  assert.deepEqual(memoryRows(members).map(row=>row.kind),['member']);assert.equal(memoryRows(members,{group:'1'}).length,1);assert.equal(memoryRows(members,{kind:'member'})[0].text,'喜欢喝茶');assert.equal(memoryRows(members,{query:'测试成员甲'})[0].kind,'member');assert.equal(memoryRows(members,{group:'2'}).length,0);
+  assert.equal(memoryRows([{local_id:1,key:'old',facts:'旧自动内容'}],{kind:'content'}).length,0);
 });
 
-test('row deletion and explicit full-memory clearing use distinct typed URLs', () => {
-  assert.equal(memoryDeletePath(1, facts[0].id), '/api/notify/llm/memory?local_id=1&id=1111111111111111');
-  assert.equal(memoryClearPath(1), '/api/notify/llm/memory?local_id=1&all=true');
-  assert.equal(memoryClearPath(null), '/api/notify/llm/memory?all=true');
-  assert.equal(memoryDeletePath(1), '/api/notify/llm/memory?local_id=1');
+test('member deletion requires captured revision/generation and uses only the selected origin',()=>{
+  const origin={kind:'bili_room',room_id:7,binding:'room'};const domain={kind:'qq_group',local_id:1,binding:'a'.repeat(64)};const row=memoryRows([{...members[0],domain,selection:{domain,origin,legacy:true,include_learned:true},origin}])[0];
+  const url=new URL(memoryDeletePrecondition('/api/notify/llm/members?local_id=1&key=member',row),'http://localhost');
+  assert.deepEqual(JSON.parse(url.searchParams.get('selection')),{domain,origin});assert.equal(url.searchParams.get('expected_revision'),'2');assert.equal(url.searchParams.get('expected_generation'),'1');assert.equal(url.searchParams.has('expected_knowledge_receipt'),false);assert.throws(()=>memoryDeletePrecondition('/api/notify/llm/members',{}),/重新读取/);
+  assert.deepEqual(Object.fromEntries(new URL(memoryClearPrecondition(memoryClearPath(1),{memory_revision:2}),'http://localhost').searchParams),{local_id:'1',all:'true',expected_revision:'2'});
+  assert.throws(()=>memoryClearPrecondition(memoryClearPath(null),{}),/重新读取/);
+  assert.equal(memoryClearPath(1),'/api/notify/llm/memory?local_id=1&all=true');assert.equal(memoryClearPath(null),'/api/notify/llm/memory?all=true');
 });
 
 test('filtered rendering keeps the shared list and delegates the correct row kind', () => {
@@ -70,14 +67,13 @@ test('filtered rendering keeps the shared list and delegates the correct row kin
   const els = elements();
   cards.renderMemoryInto(doc, els, { sharedEdit:SHARED_METADATA, memory: facts, memberProfiles: members, participation: { groups: [{ local_id: 1, label: '茶馆', memory: { outcome: 'ok', episodes: 1, members: 1 } }] } });
   assert.equal(els.memoryGroups.children.length, 1);
-  assert.match(els.memoryDetail.textContent, /群友备注茶馆 · 阿茶删除改称呼保存称呼喜欢喝茶/);
+  assert.match(els.memoryDetail.textContent, /人工备注茶馆 · 测试成员甲删除成员资料改称呼保存称呼喜欢喝茶/);
   assert.ok(!els.memoryGroups.textContent.includes('opaque-key'));
   assert.equal(els.memoryClear.textContent, '清空这个群');
-  assert.equal(els.memoryCount.textContent, '2 条内容');
+  assert.equal(els.memoryCount.textContent, '1 条备注');
   assert.equal(els.memoryPageLabel.textContent, '1 条匹配 · 第 1 / 1 页');
-  assert.match(els.memoryStatus.textContent, /已整理 1 条群里的事 · 1 份群友备注/);
   els.memoryDetail.children[0].children[0].children[2].listeners.get('click')();
-  assert.deepEqual(deleted, [[1, 'opaque-key', '阿茶', undefined, SHARED_METADATA.binding]]);
+  assert.equal(deleted[0][0],1);assert.deepEqual(deleted[0][3].selection,{domain:null,origin:null});assert.deepEqual(deleted[0][4],SHARED_METADATA.binding);
   state.memoryFilters.query = '不存在';
   cards.renderMemoryInto(doc, els, { memory: facts, memberProfiles: members });
   assert.equal(els.memoryEmpty.hidden, false);
@@ -92,9 +88,6 @@ test('short context controls render saved budgets and background status uses pla
   assert.equal(els.memoryRoomChars.value, '2800');
   assert.equal(els.memoryShortTurns.value, '4');
   assert.equal(els.memoryRoomLines.disabled, false);
-  assert.equal(memoryStatusLine({ outcome: 'running' }), '正在整理群聊');
-  assert.match(memoryStatusLine({ outcome: 'failed' }), /自动重试/);
-  assert.equal(memoryStatusLine({ pending: 6 }), '已积累 6 条新消息');
 });
 
 test('member name drafts keep their own CAS through filtering and later platform names', async () => {
@@ -163,45 +156,14 @@ test('member pending scopes retain distinct identities through filtering without
   }finally{if(originalConfirm===undefined)delete globalThis.confirm;else globalThis.confirm=originalConfirm;}
 });
 
-test('pending memory cleanup remains visible after settings readback without inventing a completed clear', () => {
-  const state=createCardsState();const cards=bindCards(state);const els=elements();
-  const view=llmView({config:{llm:{}},llm:{memory:[],members:[],memory_cleanup_pending:true}});
-  assert.equal(view.memoryCleanupPending,true);
-  cards.renderMemoryInto(doc,els,view);
-  assert.equal(els.memoryStatus.hidden,false);
-  assert.match(els.memoryStatus.textContent,/关联知识清理待完成/);
-});
-
-test('learned memory rows preserve typed deletion id and captured revision through normalization and filters', () => {
-  const learned={local_id:1,id:`le_${'a'.repeat(64)}`,text:'新学习事件',memory_revision:8,memory_generation:3,status:'candidate'};
-  const row=memoryRows([learned],[],{query:'新学习'})[0];
-  assert.equal(row.memory_revision,8);assert.equal(row.memory_generation,3);assert.equal(row.status,'candidate');
-  assert.equal(memoryDeletePrecondition(memoryDeletePath(1,row.id),row),`/api/notify/llm/memory?local_id=1&id=${learned.id}&expected_revision=8&expected_generation=3`);
-  const legacy=memoryRows([{local_id:1,id:'1111111111111111',text:'旧事件',memory_revision:null,memory_generation:null}],[])[0];
-  const repeated=memoryRows([legacy],[])[0];
-  assert.equal(repeated.memory_revision,null);assert.equal(repeated.memory_generation,null);
-  assert.equal(memoryDeletePrecondition(memoryDeletePath(1,repeated.id),repeated),'/api/notify/llm/memory?local_id=1&id=1111111111111111');
-  const selection={legacy:false,legacy_origin:null,audience:{kind:'member',domain:{kind:'qq_group',local_id:1,binding:'binding'},origin:{kind:'bili_room',room_id:7,binding:'room'},key:'same-key'},include_learned:true};
-  const selected=memoryRows([],[{local_id:1,key:'same-key',facts:'选中的备注',name_editable:false,memory_revision:9,memory_generation:4,knowledge_receipt:'c'.repeat(64),learned_ids:Array.from({length:4096},(_,index)=>`le_${String(index).padStart(64,'0')}`),selection}])[0];
-  const path=memoryDeletePrecondition('/api/notify/llm/members?local_id=1&key=same-key',selected);
-  assert.deepEqual(JSON.parse(new URL(path,'http://localhost').searchParams.get('selection')),selection);
-  assert.ok(path.length<1500);assert.ok(!path.includes('learned_ids'));
-  assert.equal(new URL(path,'http://localhost').searchParams.get('expected_knowledge_receipt'),'c'.repeat(64));
-  const view=llmView({config:{llm:{}},llm:{memory_stamp:{memory_revision:9,memory_generation:4,knowledge_receipt:'c'.repeat(64)}}});
-  assert.equal(new URL(memoryDeletePrecondition(memoryClearPath(null),view.memoryStamp),'http://localhost').searchParams.get('expected_knowledge_receipt'),'c'.repeat(64));
-  const cards=bindCards(createCardsState(),{});const els=elements();
-  cards.renderMemoryInto(doc,els,{memory:[],memberProfiles:[selected]});
-  assert.ok(!els.memoryDetail.textContent.includes('改称呼'));
-});
-
 test('nickname-only identities stay out of the default content list and remain discoverable', () => {
   const state=createCardsState();const cards=bindCards(state);const els=elements();
-  const profiles=Array.from({length:6},(_,index)=>({...members[0],key:`member-${index}`,label:`示例成员 ${index+1}`,facts:''}));
+  const profiles=Array.from({length:6},(_,index)=>({...members[0],key:`member-${index}`,label:`示例成员 ${index+1}`,facts:'',notes:[]}));
   const current={memory:[],memberProfiles:profiles};
   cards.renderMemoryInto(doc,els,current);
   assert.equal(els.memoryGroups.children.length,0);
-  assert.equal(els.memorySummary.textContent,'称呼记录 6 份 · 含备注 0 份 · 事件 0 条');
-  assert.equal(els.memoryCount.textContent,'0 条内容');
+  assert.equal(els.memorySummary.textContent,'称呼记录 6 份 · 人工备注 0 条');
+  assert.equal(els.memoryCount.textContent,'0 条备注');
   assert.equal(els.memoryShowAll.hidden,false);
   assert.match(els.memoryEmpty.textContent,/已有称呼记录/);
   assert.ok(!els.memoryGroups.textContent.includes('暂无备注'));
@@ -210,7 +172,7 @@ test('nickname-only identities stay out of the default content list and remain d
   assert.equal(els.memoryGroups.children.length,6);
   assert.equal(els.memoryDetail.children.length,1);
   assert.match(els.memoryDetail.textContent,/这里只记录了称呼/);
-  assert.equal(memoryRows([],profiles,{kind:'member'}).length,0);
+  assert.equal(memoryRows(profiles,{kind:'member'}).length,0);
 });
 
 test('200-member browsing is bounded, searchable and preserves the original selected name draft across pages', () => {
@@ -229,23 +191,16 @@ test('200-member browsing is bounded, searchable and preserves the original sele
   state.memoryPage=0;cards.renderMemoryInto(doc,els,current);
   assert.equal(memoryEditor(els).children[1].value,'保留的称呼草稿');
   assert.equal(state.memberNameDrafts.get('1:member-0').revision,7);
-  const page=memoryPage([],profiles,{query:'示例成员 200'},99);
+  const page=memoryPage(profiles,{query:'示例成员 200'},99);
   assert.equal(page.page,0);assert.equal(page.pages,1);assert.equal(page.rows[0].key,'member-199');
 });
 
-test('same-key source rows stay separate and deletion uses only the selected audience', () => {
-  const first={...members[0],facts:'QQ 来源备注',memory_revision:8,memory_generation:2,name_editable:false,
-    origin:{kind:'qq_group',local_id:1,binding:'first'},selection:{legacy:false,audience:{kind:'member',key:'opaque-key',origin:{kind:'qq_group',local_id:1,binding:'first'}}}};
-  const second={...first,facts:'Bili 来源备注',origin:{kind:'bili_room',room_id:10,binding:'second'},selection:{legacy:false,audience:{kind:'member',key:'opaque-key',origin:{kind:'bili_room',room_id:10,binding:'second'}}}};
-  const state=createCardsState();const deleted=[];const cards=bindCards(state,{deleteMember:(...args)=>deleted.push(args)});const els=elements();
-  const rows=memoryRows([],[first,second]);assert.notEqual(memoryRowKey(rows[0]),memoryRowKey(rows[1]));
-  cards.renderMemoryInto(doc,els,{memory:[],memberProfiles:[first,second]});
-  assert.equal(els.memoryGroups.children.length,2);
-  els.memoryGroups.children[1].listeners.get('click')();
-  assert.match(els.memoryDetail.textContent,/Bili 来源备注/);
-  els.memoryDetail.children[0].children[0].children[2].listeners.get('click')();
-  assert.deepEqual(deleted[0][3].selection,second.selection);
-  assert.equal(els.memorySummary.textContent,'称呼记录 0 份 · 含备注 2 份 · 事件 0 条');
+test('same-key source rows stay separate and deletion uses only the selected origin',()=>{
+  const first={...members[0],notes:[{text:'QQ 来源备注',enabled:true}],name_editable:false,origin:{kind:'qq_group',local_id:1,binding:'first'}};first.selection={domain:null,origin:first.origin};
+  const second={...first,notes:[{text:'Bili 来源备注',enabled:true}],origin:{kind:'bili_room',room_id:10,binding:'second'}};second.selection={domain:null,origin:second.origin};
+  const rows=memoryRows([first,second]);assert.notEqual(memoryRowKey(rows[0]),memoryRowKey(rows[1]));
+  const state=createCardsState();const deleted=[];const cards=bindCards(state,{deleteMember:(...args)=>deleted.push(args)});const els=elements();cards.renderMemoryInto(doc,els,{memberProfiles:[first,second]});
+  assert.equal(els.memoryGroups.children.length,2);els.memoryGroups.children[1].listeners.get('click')();assert.match(els.memoryDetail.textContent,/Bili 来源备注/);els.memoryDetail.children[0].children[0].children[2].listeners.get('click')();assert.deepEqual(deleted[0][3].selection,{domain:null,origin:second.origin});assert.equal(els.memorySummary.textContent,'称呼记录 0 份 · 人工备注 2 条');
 });
 
 test('a saving name locks only its own editor and cannot be changed by a stale input event', () => {
@@ -263,10 +218,33 @@ test('a saving name locks only its own editor and cannot be changed by a stale i
 test('a disappearing QQ group never silently widens the memory clear scope', () => {
   const state=createCardsState();const cards=bindCards(state);const els=elements();
   state.memoryFilters={group:'2',kind:'content',query:''};
-  cards.renderMemoryInto(doc,els,{memory:facts,memberProfiles:members});
+  cards.renderMemoryInto(doc,els,{memberProfiles:[...members,{...members[0],local_id:2}]});
   assert.equal(els.memoryClear.textContent,'清空这个群');assert.equal(els.memoryClear.disabled,false);
-  cards.renderMemoryInto(doc,els,{memory:facts.filter(row=>row.local_id===1),memberProfiles:members});
+  cards.renderMemoryInto(doc,els,{memberProfiles:members});
   assert.equal(state.memoryFilters.group,'2');assert.equal(els.memoryFilterGroup.value,'2');
   assert.equal(els.memoryClear.textContent,'清空这个群');assert.equal(els.memoryClear.disabled,true);
   assert.equal(els.memoryGroups.children.length,0);
+});
+
+test('missing member deletion scope is never reconstructed from display origin, and explicit null stays null',()=>{
+  const origin={kind:'qq_group',local_id:1,binding:'fixture'};
+  const [missing]=memoryRows([{...members[0],origin,selection:undefined}]);assert.equal(missing.selection,null);
+  for(const selection of [{origin:null},{domain:null},{},{domain:undefined,origin:null},{domain:null,origin:undefined}])assert.equal(memoryRows([{...members[0],selection}])[0].selection,null);
+  const [explicit]=memoryRows([{...members[0],origin,selection:{domain:null,origin:null}}]);assert.deepEqual(explicit.selection,{domain:null,origin:null});
+  const els=elements();const cards=bindCards(createCardsState());cards.renderMemoryInto(doc,els,{memberProfiles:[missing]});assert.equal(els.memoryDetail.children[0].children[0].children[2].disabled,true);
+});
+
+
+test('same member and origin in different QQ domains stay separate and delete only the selected full scope',()=>{
+  const origin={kind:'bili_room',room_id:10,binding:'room'};
+  const entry=(binding,text,current_domain)=>{const domain={kind:'qq_group',local_id:1,binding};return {...members[0],domain,origin,current_domain,name_editable:false,notes:[{text,enabled:true}],selection:{domain,origin}};};
+  const profiles=[entry('a'.repeat(64),'当前关联备注',true),entry('b'.repeat(64),'原关联备注',false)];
+  const rows=memoryRows(profiles);assert.notEqual(memoryRowKey(rows[0]),memoryRowKey(rows[1]));
+  const deleted=[];const els=elements();const cards=bindCards(createCardsState(),{deleteMember:(...args)=>deleted.push(args)});
+  cards.renderMemoryInto(doc,els,{sharedEdit:SHARED_METADATA,memberProfiles:profiles});
+  assert.equal(els.memoryGroups.children.length,2);els.memoryGroups.children[1].listeners.get('click')();
+  assert.match(els.memoryDetail.textContent,/原群关联.*原关联备注/);
+  els.memoryDetail.children[0].children[0].children[2].listeners.get('click')();
+  const url=new URL(memoryDeletePrecondition('/api/notify/llm/members?local_id=1&key=member',deleted[0][3]),'http://localhost');
+  assert.deepEqual(JSON.parse(url.searchParams.get('selection')),profiles[1].selection);
 });

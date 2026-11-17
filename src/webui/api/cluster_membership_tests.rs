@@ -287,13 +287,18 @@ async fn bili_sync_uses_authenticated_store_and_only_transfers_changed_domains()
         .write(
             crate::danmaku_bot::policy::RECORD,
             json!({
+                "schema":2,"memory_link_generation":0,
                 "stamp":{"sequence":1,"writer":"a"},
-                "policy":{"enabled":false,"talk":37}
+                "policy":{"enabled":false,"mode":"off","memory_link":null,"talk":37}
             }),
         )
         .unwrap();
     let membership = manifest(&a);
-    let member = membership.members.iter().find(|m| m.node_id == "a").unwrap();
+    let member = membership
+        .members
+        .iter()
+        .find(|m| m.node_id == "a")
+        .unwrap();
     let response = signed(
         &a,
         member,
@@ -309,7 +314,10 @@ async fn bili_sync_uses_authenticated_store_and_only_transfers_changed_domains()
     assert_eq!(head["version"], crate::danmaku_bot::PROTOCOL_VERSION);
     assert_eq!(
         head["revisions"][1],
-        a.store.revision(crate::danmaku_bot::policy::RECORD).unwrap().unwrap()
+        a.store
+            .revision(crate::danmaku_bot::policy::RECORD)
+            .unwrap()
+            .unwrap()
     );
     let full = signed(
         &a,
@@ -339,15 +347,11 @@ async fn bili_sync_uses_authenticated_store_and_only_transfers_changed_domains()
     assert!(unchanged["account"].is_null());
     assert!(unchanged["conversation"].is_null());
     assert!(unchanged["emotes"].is_null());
-    let (status, _) = browser(
-        &a,
-        &cookie,
-        "GET",
-        "/api/cluster/v1/danmaku-bot",
-        None,
-    )
-    .await;
-    assert_eq!(status, 401, "browser sessions cannot read credential copies");
+    let (status, _) = browser(&a, &cookie, "GET", "/api/cluster/v1/danmaku-bot", None).await;
+    assert_eq!(
+        status, 401,
+        "browser sessions cannot read credential copies"
+    );
 }
 
 #[tokio::test]
@@ -1870,6 +1874,7 @@ async fn tampered_or_unsigned_absence_answer_does_not_leave() {
 async fn a_forwarded_watch_save_is_signed_admitted_and_committed_end_to_end() {
     use crate::notify::credentials::{CredentialSave, SaveError};
     use crate::notify::openid_sync::{PeerLink, SignedLink};
+    let _state = crate::cluster::tests::ClusterStateGuard::new();
     let mut a = Node::new("nf-a", Some("pw-a")).await;
     let b = Node::new("nf-b", Some("pw-b")).await;
     let (ca, cb) = (login(&a, "pw-a").await, login(&b, "pw-b").await);
@@ -1880,6 +1885,13 @@ async fn a_forwarded_watch_save_is_signed_admitted_and_committed_end_to_end() {
     wait_completed(&a, &ca, &id).await;
     wait_released(&[&a, &b]).await;
     let revision = manifest(&b).revision;
+    let mut current_peer =
+        crate::cluster::empty_node("a", "a", &a.url(), 0, false, crate::storage::now());
+    current_peer.notify_bot_profile_sync_version =
+        Some(crate::notify::bot_profile::SUPPORTED_SCHEMA);
+    crate::cluster::cluster_state_write()
+        .nodes
+        .insert("a".into(), current_peer);
     let link = SignedLink::new(b.store.clone(), "b".into());
     let save: CredentialSave = serde_json::from_value(json!({
         "watch": {"base_revision": 0, "enabled": true, "channels": [
@@ -2042,7 +2054,7 @@ async fn a_forwarded_watch_save_is_signed_admitted_and_committed_end_to_end() {
     for kind in [
         "kind=credentials_holder_refused status=403",
         "kind=membership_changed",
-        "kind=holder_not_in_manifest",
+        "kind=peer_protocol_unsupported",
         "kind=request_too_large",
         "kind=unsigned_refusal status=403",
         "kind=bad_reply",

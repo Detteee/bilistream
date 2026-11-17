@@ -650,7 +650,6 @@ async fn first_worker_refresh_after_lifecycle_upgrade_keeps_private_and_platform
     store
         .write(control::RECORD, serde_json::to_value(&checkpoint).unwrap())
         .unwrap();
-    bot_profile::activate_lifecycle(&store, &|| true).unwrap();
 
     let (mut worker, current) = worker_with(&store).await;
     assert_eq!(worker.cfg.llm.talk.value(), 25);

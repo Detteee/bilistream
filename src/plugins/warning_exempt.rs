@@ -476,12 +476,12 @@ mod tests {
 
     #[test]
     fn exempt_entries_store_canonical_identity_and_match_the_hold() {
-        let entry = ExemptChannel::new(" tw ", "StarSea", " 星海频道 ").unwrap();
+        let entry = ExemptChannel::new(" tw ", "Example_Channel_A", " 示例甲频道 ").unwrap();
         assert_eq!(entry.platform, "TW");
-        assert_eq!(entry.channel_id, "starsea");
-        assert_eq!(entry.name, "星海频道");
-        assert!(entry.matches("TW", "STARSEA"));
-        assert!(!entry.matches("YT", "starsea"));
+        assert_eq!(entry.channel_id, "example_channel_a");
+        assert_eq!(entry.name, "示例甲频道");
+        assert!(entry.matches("TW", "EXAMPLE_CHANNEL_A"));
+        assert!(!entry.matches("YT", "example_channel_a"));
         assert!(!entry.matches("TW", "other"));
         // Unknown platforms and blank ids are not identities.
         assert!(ExemptChannel::new("BILI", "x", "").is_none());
@@ -509,12 +509,12 @@ mod tests {
     fn a_pushed_roster_drops_identities_it_no_longer_has() {
         let roster = serde_json::json!({
             "channels": [
-                { "name": "星海频道", "aliases": [], "platforms": { "youtube": "UC1", "twitch": "StarSea" } }
+                { "name": "示例甲频道", "aliases": [], "platforms": { "youtube": "UC1", "twitch": "Example_Channel_A" } }
             ]
         });
         let mut entries = vec![
-            ExemptChannel::new("YT", "UC1", "星海频道").unwrap(),
-            ExemptChannel::new("TW", "starsea", "星海频道").unwrap(),
+            ExemptChannel::new("YT", "UC1", "示例甲频道").unwrap(),
+            ExemptChannel::new("TW", "example_channel_a", "示例甲频道").unwrap(),
             ExemptChannel::new("NC", "ch2648162", "其他").unwrap(),
         ];
         retain_known_channels(&mut entries, Some(&roster));
@@ -535,36 +535,36 @@ mod tests {
     fn the_cooldown_allows_one_restart_per_channel_episode_within_thirty_minutes() {
         let mut cooldown = ExemptCooldown::default();
         let now = 1_000;
-        cooldown.start("TW", "starsea", Some("ep-1"), "idle_recording", now);
-        assert!(cooldown.is_active("TW", "STARSEA", Some("ep-1"), now + 1));
+        cooldown.start("TW", "example_channel_a", Some("ep-1"), "idle_recording", now);
+        assert!(cooldown.is_active("TW", "EXAMPLE_CHANNEL_A", Some("ep-1"), now + 1));
         assert!(
-            !cooldown.is_active("TW", "starsea", Some("ep-2"), now + 1),
+            !cooldown.is_active("TW", "example_channel_a", Some("ep-2"), now + 1),
             "another episode"
         );
         assert!(
-            cooldown.is_active("TW", "starsea", None, now + 1),
+            cooldown.is_active("TW", "example_channel_a", None, now + 1),
             "an unknown episode matches conservatively"
         );
-        assert!(!cooldown.is_active("YT", "starsea", Some("ep-1"), now + 1));
+        assert!(!cooldown.is_active("YT", "example_channel_a", Some("ep-1"), now + 1));
         assert!(
             cooldown.is_active(
                 "TW",
-                "starsea",
+                "example_channel_a",
                 Some("ep-1"),
                 now + EXEMPT_COOLDOWN_SECS - 1
             ),
             "inside the window"
         );
         assert!(
-            !cooldown.is_active("TW", "starsea", Some("ep-1"), now + EXEMPT_COOLDOWN_SECS),
+            !cooldown.is_active("TW", "example_channel_a", Some("ep-1"), now + EXEMPT_COOLDOWN_SECS),
             "expired at the edge"
         );
 
         // A second restart replaces the channel's entry; other channels add.
-        cooldown.start("TW", "starsea", Some("ep-2"), "game_mode_off", now + 10);
+        cooldown.start("TW", "example_channel_a", Some("ep-2"), "game_mode_off", now + 10);
         assert_eq!(cooldown.entries.len(), 1);
-        assert!(!cooldown.is_active("TW", "starsea", Some("ep-1"), now + 11));
-        assert!(cooldown.is_active("TW", "starsea", Some("ep-2"), now + 11));
+        assert!(!cooldown.is_active("TW", "example_channel_a", Some("ep-1"), now + 11));
+        assert!(cooldown.is_active("TW", "example_channel_a", Some("ep-2"), now + 11));
         cooldown.start("YT", "UC1", None, "idle_recording", now);
         assert_eq!(cooldown.entries.len(), 2);
         cooldown.prune(now + EXEMPT_COOLDOWN_SECS + 100);
@@ -573,7 +573,7 @@ mod tests {
 
     #[test]
     fn the_decision_needs_a_known_ticked_reason_an_exempt_channel_and_cooldown_room() {
-        let exempt = vec![ExemptChannel::new("YT", "UC1", "星海频道").unwrap()];
+        let exempt = vec![ExemptChannel::new("YT", "UC1", "示例甲频道").unwrap()];
         let allowed = vec!["idle_recording".to_string(), "game_mode_off".to_string()];
         let idle: BTreeSet<ReasonId> = [ReasonId::IdleRecording].into_iter().collect();
         let both: BTreeSet<ReasonId> = [ReasonId::IdleRecording, ReasonId::GameInfoViolation]

@@ -17,6 +17,7 @@ const out=process.argv[2]||'/tmp/bilistream-bili-ui';
 await mkdir(out,{recursive:true});
 const browser=spawn(process.env.FIREFOX||'firefox',['--headless','--no-remote','--profile',profile,'--remote-debugging-port','0']);
 let ws;
+const browserErrors=[];
 try {
   const address=await new Promise((resolve,reject)=>{
     const timer=setTimeout(()=>reject(new Error('Firefox startup timeout')),20000);
@@ -26,7 +27,7 @@ try {
   ws=new WebSocket(`${address}/session`);
   await new Promise((resolve,reject)=>{ws.onopen=resolve;ws.onerror=reject;});
   let seq=0;const pending=new Map();
-  ws.onmessage=({data})=>{const m=JSON.parse(data),call=pending.get(m.id);if(call){pending.delete(m.id);clearTimeout(call.timer);m.type==='error'?call.reject(new Error(m.message)):call.resolve(m.result);}};
+  ws.onmessage=({data})=>{const m=JSON.parse(data),call=pending.get(m.id);if(m.method==='log.entryAdded'&&m.params.type==='javascript'&&m.params.level==='error')browserErrors.push(m.params.text);if(call){pending.delete(m.id);clearTimeout(call.timer);m.type==='error'?call.reject(new Error(m.message)):call.resolve(m.result);}};
   const command=(method,params)=>new Promise((resolve,reject)=>{const id=++seq;const timer=setTimeout(()=>{pending.delete(id);reject(new Error(`timeout ${method}`));},20000);pending.set(id,{resolve,reject,timer});ws.send(JSON.stringify({id,method,params}));});
   await command('session.new',{capabilities:{}});
   const thumbnail=(await readFile(new URL('../src/icon.png',import.meta.url))).toString('base64');
@@ -36,7 +37,7 @@ try {
       request:event.params.request.request,statusCode:200,headers:[{name:'Content-Type',value:{type:'string',value:'image/png'}}],body:{type:'base64',value:thumbnail},
     }).catch(error=>console.error(error));
   });
-  await command('session.subscribe',{events:['network.beforeRequestSent']});
+  await command('session.subscribe',{events:['network.beforeRequestSent','log.entryAdded']});
   await command('network.addIntercept',{phases:['beforeRequestSent'],urlPatterns:[{type:'pattern',protocol:'https',hostname:'i0.hdslb.com'}]});
   const {context}=await command('browsingContext.create',{type:'tab'});
   const evaluate=async expression=>{const r=await command('script.evaluate',{expression,target:{context},awaitPromise:true});if(r.type==='exception')throw new Error(r.exceptionDetails.text);return r.result?.value;};
@@ -64,6 +65,13 @@ try {
   await control({source_failure:false});
   await refresh();
   await waitFor(`${el('sources')}.querySelectorAll('select').length===2`);
+  if(process.env.MOCK_CHECKS==='memory') {
+    await evaluate(`${el('memory-panel')}.open=true`);
+    const memoryBrowser=await checkBiliMemoryBrowser({context,command,evaluate,waitFor,control,statsNow,refresh,input,out});
+    assert.deepEqual(browserErrors,[]);
+    await writeFile(join(out,'result.json'),JSON.stringify({passed:true,browserErrors,memoryBrowser},null,2));
+    console.log(`Bili compiled member controls passed; evidence ${out}`);
+  } else {
   const savesBeforeInvalid=(await statsNow()).save;
   await input('talk-value','');
   await refresh();
@@ -182,7 +190,7 @@ try {
   await control({account:{takeover_ready:true},assistant:{holder_ready:true}});await refresh();
   await evaluate(`${el('reload')}.click()`);
   await waitFor(`${el('talk-value')}.value==='73'&&!${el('refresh')}.disabled`);
-  await control({policy:{knowledge_docs:{vspo:{reply:'always',caption:false}}}});await refresh();
+  await control({policy:{knowledge_docs:{vspo:{reply:'priority_excerpt',caption:false}}}});await refresh();
   assert.equal(await evaluate(`${el('sources')}.querySelector('select').value`),'always','pristine grants receive saved changes');
   await evaluate(`window.biliFocusedSource=${el('sources')}.querySelector('select');window.biliFocusedSource.focus()`);
   await refresh();
@@ -192,9 +200,9 @@ try {
   await refresh();
   assert.equal((await statsNow()).sources,sourcesBefore+1);
   await waitFor(`${el('sources')}.textContent.includes('示例知识来源 002')`);
-  await evaluate(`(()=>{const select=${el('sources')}.querySelector('[data-document-id="new"]');select.value='search';select.dispatchEvent(new Event('change',{bubbles:true}));${el('save')}.click()})()`);
+  await evaluate(`(()=>{const select=${el('sources')}.querySelector('[data-document-id="new"]');select.value='on_demand';select.dispatchEvent(new Event('change',{bubbles:true}));${el('save')}.click()})()`);
   await waitFor(`${el('draft')}.textContent==='与已保存设置一致'&&!${el('refresh')}.disabled`);
-  assert.deepEqual((await (await fetch(`${base}/api/danmaku-bot`)).json()).data.policy.knowledge_docs.new,{reply:'search',caption:false});
+  assert.deepEqual((await (await fetch(`${base}/api/danmaku-bot`)).json()).data.policy.knowledge_docs.new,{reply:'on_demand',caption:false});
   await evaluate(`${el('bind')}.click()`);
   await waitFor(`!${el('commit')}.disabled`);
   await control({account:{writer_local:false},mechanical_node:'ca'});await refresh();
@@ -221,10 +229,11 @@ try {
   await control({account:{learning_account_ready:true},assistant:{learning_ready:true}});await refresh();
   assert.match(await evaluate(`${el('effective')}.textContent`),/只学习账号已就绪.*AI 发言需专用账号/);
   assert.match(await evaluate(`${el('assistant')}.textContent`),/正在接收和整理.*保持静默/);
-  await control({memories:{episodes:[],members:[{key:'qq-a',display_name:'同名观众',facts:'QQ群成员',origin:{kind:'qq_group',local_id:1,binding:'a'.repeat(64)},names:{revision:2,aliases:[{value:'旧称呼'}]}},{key:'bili-b',display_name:'同名观众',facts:'Bili 观众',origin:{kind:'bili_room',room_id:777,binding:'bili-source'},names:{revision:3}}],
-    learned:[{value:{kind:'episode',text:'通过整理新学到的社区事件',status:'observed',audience:{kind:'community'}}}],revision:6,domain:{kind:'qq_group',local_id:1,binding:'a'.repeat(64)},origin:{kind:'bili_room',room_id:777,binding:'bili-source'},link_generation:1,shared_with_qq:true}});
+  const explicitNote=(id,text)=>({id,revision:1,text,enabled:true,principal:'operator',at:100});
+  await control({memories:{members:[{key:'qq-a',display_name:'同名观众',notes:[explicitNote('qq-note','QQ群成员')],origin:{kind:'qq_group',local_id:1,binding:'a'.repeat(64)},names:{revision:2,aliases:[{value:'旧称呼'}]}},{key:'bili-b',display_name:'同名观众',notes:[explicitNote('bili-note','Bili 观众')],origin:{kind:'bili_room',room_id:777,binding:'bili-source'},names:{revision:3}}],
+    revision:6,domain:{kind:'qq_group',local_id:1,binding:'a'.repeat(64)},origin:{kind:'bili_room',room_id:777,binding:'bili-source'},link_generation:1,shared_with_qq:true}});
   await evaluate(`${el('memory-refresh')}.click()`);
-  await waitFor(`${el('memory-list')}.textContent.includes('新学到的社区事件')`);
+  await waitFor(`${el('memory-list')}.textContent.includes('QQ群成员')`);
   await evaluate(`${el('memory-kind')}.value='notes';${el('memory-kind')}.dispatchEvent(new Event('change'))`);
   await input('memory-query','旧称呼');
   assert.equal(await evaluate(`${el('memory-list')}.children.length`),1);
@@ -240,22 +249,21 @@ try {
   await control({memory_link:{candidates:[{group_local_id:1,group_binding:'a'.repeat(64),name:'改名后的示例群',available:true,memory_ready:true}]}});await refresh();
   assert.equal(await evaluate(`${el('memory-link')}.value`),linkDraft,'group rename retains stable association');
   await evaluate(`window.biliClearPrompt='';window.confirm=text=>{window.biliClearPrompt=text;return false};${el('memory-clear')}.click()`);
-  await waitFor("window.biliClearPrompt.includes('共享记忆')");
-  assert.ok(await evaluate("window.biliClearPrompt.includes('QQ 群')&&window.biliClearPrompt.includes('关联直播间')"));
+  await waitFor("window.biliClearPrompt.includes('称呼与人工备注')");
+  assert.ok(await evaluate("window.biliClearPrompt.includes('群 1')&&window.biliClearPrompt.includes('关联直播间')"));
   await evaluate('window.confirm=()=>true');
-  await control({next_clear_pending:true});
+  await control({next_clear_unknown:true});
   const clearsBefore=(await statsNow()).memory_clear;
   await evaluate(`${el('memory-clear-origin')}.click()`);
-  await waitFor(`${el('message')}.textContent.includes('清理待完成')`);
+  await waitFor(`${el('message')}.textContent.includes('待核对')`);
   assert.equal(await evaluate(`${el('memory-clear-origin')}.disabled&&${el('memory-clear')}.disabled`),true);
   await evaluate(`${el('memory-refresh')}.click()`);
-  await waitFor(`${el('memory-hint')}.textContent.includes('清理待完成')`);
+  await waitFor(`${el('memory-hint')}.textContent.includes('待核对')`);
   assert.equal((await statsNow()).memory_clear,clearsBefore+1,'pending cleanup GET does not repeat DELETE');
   assert.ok(await evaluate(`${el('memory-list')}.textContent.includes('QQ群成员')&&!${el('memory-list')}.textContent.includes('Bili 观众')`));
   assert.equal((await statsNow()).clear_requests.at(-1).origin.kind,'bili_room');
-  assert.equal((await statsNow()).clear_requests.at(-1).expected_knowledge_receipt,'c'.repeat(64));
-  await control({cleanup_pending:false});
-  await evaluate(`${el('memory-refresh')}.click()`);
+  assert.equal(Object.hasOwn((await statsNow()).clear_requests.at(-1),'expected_knowledge_receipt'),false);
+  await evaluate(`${el('memory-recovery')}.click()`);
   await waitFor(`!${el('memory-clear-origin')}.disabled`);
   const delivery=await checkBiliDelivery({context,command,evaluate,waitFor,control,statsNow,refresh,input,out});
   await writeFile(join(out,'delivery-result.json'),JSON.stringify(delivery,null,2));
@@ -272,8 +280,9 @@ try {
   assert.equal(after,before,'hidden panel must not poll');
   const stats=(await (await fetch(`${base}/mock/bili-stats`)).json()).data;
   assert.equal(stats.begin,3);assert.equal(stats.cancel,2);assert.equal(stats.commit,1);
-  await writeFile(join(out,'result.json'),JSON.stringify({passed:true,stats,memoryBrowser,checks:['live-view-save','live-view-dirty-poll','live-view-readiness','live-view-writer-gate','numeric-draft','cap-retention','discard-confirm','conflict-review-retry','remote-link','no-active','sync-pending','room-repair','sources-refresh','qr-role-loss','readonly-preview','hidden-polling','main-learn-save','main-participate-blocked','main-learning-account-status','memory-link-save','linked-rename','member-name-cas','old-name-search','learned-memory-visible','shared-clear-impact','bounded-memory-directory','memory-keyboard-detail','memory-filter-draft-retention','memory-readonly-name-editor','memory-origin-provenance','memory-responsive-layout'],themes:['dark','light'],widths:[1440,768,375,320]},null,2));
+  await writeFile(join(out,'result.json'),JSON.stringify({passed:true,stats,memoryBrowser,checks:['live-view-save','live-view-dirty-poll','live-view-readiness','live-view-writer-gate','numeric-draft','cap-retention','discard-confirm','conflict-review-retry','remote-link','no-active','sync-pending','room-repair','sources-refresh','qr-role-loss','readonly-preview','hidden-polling','main-learn-save','main-participate-blocked','main-learning-account-status','memory-link-save','linked-rename','member-name-cas','old-name-search','explicit-member-notes','shared-clear-impact','bounded-memory-directory','memory-keyboard-detail','memory-filter-draft-retention','memory-readonly-name-editor','memory-origin-provenance','memory-responsive-layout'],themes:['dark','light'],widths:[1440,768,375,320]},null,2));
   console.log(`Bili compiled controls passed; evidence ${out}`);
+  }
 } finally {
   ws?.close();browser.kill();server.closeAllConnections();await new Promise(resolve=>server.close(resolve));await rm(profile,{recursive:true,force:true});
 }

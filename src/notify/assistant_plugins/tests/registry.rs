@@ -1,9 +1,10 @@
 use super::*;
+use crate::notify::assistant_operations as operations;
 use crate::notify::config::{ModelRoute, NotifyConfig};
 
 #[test]
-fn initialization_preserves_legacy_image_settings_and_blocks_old_mutation() {
-    let fixture = TestStore::new("plugin-image-migration");
+fn image_settings_have_one_materialized_plugin_authority() {
+    let fixture = TestStore::new("plugin-image-authority");
     let mut config = NotifyConfig::default();
     config.llm.planner_routes = vec![ModelRoute {
         provider_id: "test".into(),
@@ -13,30 +14,25 @@ fn initialization_preserves_legacy_image_settings_and_blocks_old_mutation() {
     config.llm.image_generation.model_id = "image".into();
     config.llm.image_generation.enabled = true;
     config.llm.image_generation.per_group_hourly = 7;
-    store::save_config(&fixture.1, &config, None).unwrap();
-    bot_profile::activate_lifecycle(&fixture.1, &|| true).unwrap();
-    assert_eq!(bot_profile::active_schema(&fixture.1).unwrap(), 6);
-    assert!(registry(&fixture.1).unwrap().is_none());
-    assert!(
-        !learning::lifecycle_state(&fixture.1)
-            .unwrap()
-            .unwrap()
-            .plugins_initialized
-    );
+    let revision = store::save_config(&fixture.1, &config, None).unwrap();
+    assert!(!image_configuration(&fixture.1).unwrap().enabled);
     assert_eq!(
-        image_projection(&fixture.1, &config.llm).unwrap(),
-        config.llm
+        image_configuration(&fixture.1).unwrap().settings,
+        ImageSettings::default()
     );
-    assert!(!read(&fixture.1, &Query::Registry).unwrap()["initialized"]
+    assert!(read(&fixture.1, &Query::Registry).unwrap()["initialized"]
         .as_bool()
         .unwrap());
-    assert!(registry(&fixture.1).unwrap().is_none());
-    let revision = store::load_config(&fixture.1).unwrap().1.unwrap();
     let request = WriteRequest {
-        operation: key(&fixture.1, "initialize_exact"),
-        expected_revision: 0,
-        command: Command::Initialize {
-            expected_config_revision: revision,
+        operation: key(&fixture.1, "image_settings_exact"),
+        expected_revision: 1,
+        command: Command::ImageSettings {
+            settings: ImageSettings {
+                planner_routes: config.llm.planner_routes.clone(),
+                provider_id: "test".into(),
+                model_id: "image".into(),
+                per_group_hourly: 7,
+            },
         },
     };
     let receipt = execute_guarded(&fixture.1, &request, &|| true).unwrap();
@@ -44,15 +40,24 @@ fn initialization_preserves_legacy_image_settings_and_blocks_old_mutation() {
         execute_guarded(&fixture.1, &request, &|| true).unwrap(),
         receipt
     );
-    assert_eq!(bot_profile::active_schema(&fixture.1).unwrap(), 7);
     assert_eq!(
-        image_projection(&fixture.1, &config.llm).unwrap(),
-        config.llm
+        bot_profile::active_schema(&fixture.1).unwrap(),
+        bot_profile::SUPPORTED_SCHEMA
+    );
+    execute(
+        &fixture.1,
+        "image_activate",
+        2,
+        Command::Toggle {
+            plugin_id: IMAGE_PLUGIN.into(),
+            enabled: true,
+            impact_hash: None,
+        },
     );
     config.llm.image_generation.per_group_hourly = 12;
-    assert!(store::save_config(&fixture.1, &config, Some(revision)).is_err());
+    store::save_config(&fixture.1, &config, Some(revision)).unwrap();
     assert_eq!(
-        image_configuration(&fixture.1, &config.llm)
+        image_configuration(&fixture.1)
             .unwrap()
             .settings
             .per_group_hourly,
@@ -105,7 +110,10 @@ fn managed_role_edits_respect_plugin_disable_and_keep_uninstall_detaches() {
     let store = &fixture.1;
     install_character(store);
     let record = profiles::lookup(store, "test.cat").unwrap().unwrap();
-    assert_eq!(record.status, learning::Status::Disabled);
+    assert_eq!(
+        record.status,
+        crate::notify::llm::characters::Status::Disabled
+    );
     let mut profile = record.profile;
     profile.description = "管理员改写，保留完整正文".into();
     profiles::save_guarded(
@@ -174,7 +182,7 @@ fn conflict_and_revocation_roll_back_all_plugin_state() {
     };
     assert!(matches!(
         execute_guarded(store, &request, &|| true),
-        Err(learning::Error::Conflict(_))
+        Err(Error::Conflict(_))
     ));
     assert_eq!(registry(store).unwrap().unwrap(), before);
     let rejected = WriteRequest {
@@ -186,10 +194,10 @@ fn conflict_and_revocation_roll_back_all_plugin_state() {
     };
     assert!(matches!(
         execute_guarded(store, &rejected, &|| false),
-        Err(learning::Error::Revoked)
+        Err(Error::Revoked)
     ));
     assert_eq!(registry(store).unwrap().unwrap(), before);
-    assert!(learning::operation_receipt(store, &rejected.operation).is_err());
+    assert!(operations::operation_receipt(store, &rejected.operation).is_err());
 }
 
 #[test]
@@ -286,7 +294,7 @@ fn stale_dependency_preview_and_multi_character_adoption_are_atomic() {
     };
     assert!(matches!(
         execute_guarded(store, &request, &|| true),
-        Err(learning::Error::ImpactChanged)
+        Err(Error::ImpactChanged)
     ));
     let mut second_package = package();
     let mut new_profile = second_package.profiles[0].clone();
@@ -337,7 +345,7 @@ fn stale_dependency_preview_and_multi_character_adoption_are_atomic() {
     };
     assert!(matches!(
         execute_guarded(store, &request, &|| true),
-        Err(learning::Error::Conflict(_))
+        Err(Error::Conflict(_))
     ));
     assert!(profiles::lookup(store, "second.cat").unwrap().is_none());
     assert_eq!(registry(store).unwrap().unwrap(), before);
@@ -350,7 +358,7 @@ fn system_plugin_uninstall_is_rejected_without_changing_installation_or_data() {
     let before_registry = registry(store).unwrap().unwrap();
     let before_plugin = before_registry.plugins[IMAGE_PLUGIN].clone();
     let before_config = store::load_config(store).unwrap();
-    let before_image = image_configuration(store, &before_config.0.llm).unwrap();
+    let before_image = image_configuration(store).unwrap();
     let before_current = plugin_current(store, IMAGE_PLUGIN, before_plugin.generation);
     let preview = impact(store, IMAGE_PLUGIN).unwrap();
     let request = WriteRequest {
@@ -365,11 +373,11 @@ fn system_plugin_uninstall_is_rejected_without_changing_installation_or_data() {
     };
     assert!(matches!(
         execute_guarded(store, &request, &|| true),
-        Err(learning::Error::Invalid("system_plugin_reset_only"))
+        Err(Error::Invalid("system_plugin_reset_only"))
     ));
     let after_registry = registry(store).unwrap().unwrap();
     let after_config = store::load_config(store).unwrap();
-    let after_image = image_configuration(store, &after_config.0.llm).unwrap();
+    let after_image = image_configuration(store).unwrap();
     assert_eq!(after_registry, before_registry);
     assert_eq!(after_config, before_config);
     assert_eq!(after_image, before_image);

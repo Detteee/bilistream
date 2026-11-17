@@ -1,43 +1,19 @@
+use crate::notify::assistant_operations as operations;
 use std::sync::Arc;
 
 use super::*;
 use crate::notify::llm::{characters, knowledge};
-use crate::notify::{bot_profile, store, test_support::TestStore};
+use crate::notify::test_support::TestStore;
 
-pub(super) fn key(store: &Store, id: &str) -> learning::OperationKey {
-    learning::OperationKey {
-        epoch: learning::lifecycle_state(store)
-            .unwrap()
-            .unwrap()
-            .operation_epoch,
+pub(super) fn key(store: &Store, id: &str) -> operations::OperationKey {
+    operations::OperationKey {
+        epoch: operations::epoch_in(&knowledge::open(store).unwrap()).unwrap(),
         id: id.into(),
     }
 }
 
 pub(super) fn initialized(label: &str) -> TestStore {
-    let fixture = TestStore::new(label);
-    bot_profile::activate_lifecycle(&fixture.1, &|| true).unwrap();
-    let revision = store::load_config(&fixture.1).unwrap().1.unwrap_or(0);
-    execute(
-        &fixture.1,
-        "plugin_initialize",
-        0,
-        Command::Initialize {
-            expected_config_revision: revision,
-        },
-    );
-    fixture
-}
-
-pub(super) fn initialized_with_characters(label: &str) -> TestStore {
-    let fixture = initialized(label);
-    initialize_characters(&fixture.1);
-    fixture
-}
-
-fn initialize_characters(store: &Arc<Store>) {
-    bot_profile::initialize_characters(store, &key(store, "characters_initialize"), &|| true)
-        .unwrap();
+    TestStore::new(label)
 }
 
 pub(super) fn execute(
@@ -45,7 +21,7 @@ pub(super) fn execute(
     id: &str,
     revision: u64,
     command: Command,
-) -> learning::OperationReceipt {
+) -> operations::OperationReceipt {
     execute_guarded(
         store,
         &WriteRequest {
@@ -100,7 +76,6 @@ pub(super) fn plugin_package() -> package::InstallPackage {
 }
 
 pub(super) fn install_character(store: &Arc<Store>) {
-    initialize_characters(store);
     execute(
         store,
         "source_install",
@@ -153,7 +128,7 @@ pub(super) fn saved_design(store: &Store, id: &str) -> CharacterDesign {
         .unwrap()
 }
 
-pub(crate) fn impact(store: &Store, id: &str) -> Result<serde_json::Value, learning::Error> {
+pub(crate) fn impact(store: &Store, id: &str) -> Result<serde_json::Value, Error> {
     let database = knowledge::open(store)?;
     let conn = database.unchecked_transaction()?;
     super::operations::uninstall::impact_in(store, &conn, id)

@@ -4,11 +4,11 @@ use super::*;
 
 pub(crate) async fn read(permit: ResourceReadPermit, auth: Mutation, body: Read) -> Response {
     if !auth.current() {
-        return learning_error(learning::Error::Revoked);
+        return domain_error(Error::Revoked);
     }
     let store = auth.store();
     let query = match body {
-        Read::Overview {} | Read::InitializePreview {} => plugins::Query::Registry,
+        Read::Overview {} => plugins::Query::Registry,
         Read::Detail { plugin_id } => plugins::Query::Plugin { plugin_id },
         Read::Source {
             plugin_id,
@@ -63,11 +63,11 @@ pub(crate) async fn read(permit: ResourceReadPermit, auth: Mutation, body: Read)
             return permit
                 .reply(move || {
                     if !auth.current() {
-                        return learning_error(learning::Error::Revoked);
+                        return domain_error(Error::Revoked);
                     }
                     let descriptor = match descriptor(&store, &plugin_id, &source_id) {
                         Ok(value) => value,
-                        Err(problem) => return learning_error(problem),
+                        Err(problem) => return domain_error(problem),
                     };
                     match plugins::source::cached_detail(
                         &store,
@@ -78,7 +78,7 @@ pub(crate) async fn read(permit: ResourceReadPermit, auth: Mutation, body: Read)
                         Ok(detail) => respond(
                             &auth,
                             serde_json::to_value(detail)
-                                .map_err(|_| learning::Error::Invalid("serialization")),
+                                .map_err(|_| Error::Invalid("serialization")),
                         ),
                         Err(problem) => source_error(problem),
                     }
@@ -97,16 +97,16 @@ pub(crate) async fn read(permit: ResourceReadPermit, auth: Mutation, body: Read)
                     "packs":library.packs.iter().map(|pack| json!({"id":pack.manifest.id,"name":pack.manifest.name,"categories":pack.manifest.categories})).collect::<Vec<_>>(),
                     "saving_node":super::super::notify_shared::target(&store).ok(),
                 }))
-                .map_err(|_| learning::Error::Invalid("plugin_gallery_unavailable")))).await;
+                .map_err(|_| Error::Invalid("plugin_gallery_unavailable")))).await;
         }
         Read::DesignPreview { design, request } => {
             return permit.reply(move || {
-                if !auth.current() { return learning_error(learning::Error::Revoked); }
+                if !auth.current() { return domain_error(Error::Revoked); }
                 let mut checked = (*design).clone();
                 checked.revision = checked.revision.max(1);
                 checked.generation = checked.generation.max(1);
                 if let Err(problem) = plugins::validate_record(&plugins::PluginRecord::Design(checked)) {
-                    return learning_error(problem);
+                    return domain_error(problem);
                 }
                 let labels = design.reference_bindings.iter().filter(|binding| binding.enabled).map(|binding| {
                     crate::notify::llm::image_generation::design_prompt::ReferenceLabel {
@@ -129,16 +129,16 @@ pub(crate) async fn read(permit: ResourceReadPermit, auth: Mutation, body: Read)
     permit
         .reply(move || {
             if !auth.current() {
-                return learning_error(learning::Error::Revoked);
+                return domain_error(Error::Revoked);
             }
             respond(&auth, plugins::read(&store, &query))
         })
         .await
 }
 
-fn respond(auth: &Mutation, result: Result<Value, learning::Error>) -> Response {
+fn respond(auth: &Mutation, result: Result<Value, Error>) -> Response {
     if !auth.current() {
-        return learning_error(learning::Error::Revoked);
+        return domain_error(Error::Revoked);
     }
     match result {
         Ok(mut data) => match current_publication(&auth.store()) {
@@ -146,9 +146,9 @@ fn respond(auth: &Mutation, result: Result<Value, learning::Error>) -> Response 
                 data["publication"] = json!(publication);
                 reply(StatusCode::OK, Some(data), "")
             }
-            Err(problem) => learning_error(problem),
+            Err(problem) => domain_error(problem),
         },
-        Err(problem) => learning_error(problem),
+        Err(problem) => domain_error(problem),
     }
 }
 
@@ -161,11 +161,11 @@ async fn browse(
     let store = auth.store();
     let descriptor = match descriptor(&store, &body.plugin_id, &body.source_id) {
         Ok(descriptor) => descriptor,
-        Err(problem) => return learning_error(problem),
+        Err(problem) => return domain_error(problem),
     };
-    let namespace = match super::super::notify_shared::learning_namespace(&store) {
+    let namespace = match super::super::notify_shared::assistant_namespace(&store) {
         Ok(namespace) => namespace,
-        Err(_) => return learning_error(learning::Error::Revoked),
+        Err(_) => return domain_error(Error::Revoked),
     };
     let query = plugins::source::ArtworkQuery {
         character_id: (!body.character_id.is_empty()).then_some(body.character_id),
@@ -184,7 +184,7 @@ async fn browse(
         .reply(move || match page {
             Ok(page) => respond(
                 &auth,
-                serde_json::to_value(page).map_err(|_| learning::Error::Invalid("serialization")),
+                serde_json::to_value(page).map_err(|_| Error::Invalid("serialization")),
             ),
             Err(problem) => source_error(problem),
         })

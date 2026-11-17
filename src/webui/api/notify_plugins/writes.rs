@@ -6,7 +6,7 @@ use super::*;
 
 pub(crate) async fn write(permit: ResourcePermit, auth: Mutation, body: Write) -> Response {
     if !auth.current() {
-        return learning_error(learning::Error::Revoked);
+        return domain_error(Error::Revoked);
     }
     let Write {
         operation,
@@ -14,11 +14,6 @@ pub(crate) async fn write(permit: ResourcePermit, auth: Mutation, body: Write) -
         action,
     } = body;
     let command = match action {
-        Action::Activate {
-            expected_config_revision,
-        } => plugins::Command::Initialize {
-            expected_config_revision,
-        },
         Action::Install(input) => {
             return install(permit, auth, operation, expected_revision, input).await
         }
@@ -55,7 +50,7 @@ pub(crate) async fn write(permit: ResourcePermit, auth: Mutation, body: Write) -
             return permit
                 .reply(move || {
                     if !auth.current() {
-                        return learning_error(learning::Error::Revoked);
+                        return domain_error(Error::Revoked);
                     }
                     match catalogue::selection(&auth.store(), &selection) {
                         Ok(artwork) => execute(
@@ -68,7 +63,7 @@ pub(crate) async fn write(permit: ResourcePermit, auth: Mutation, body: Write) -
                                 },
                             },
                         ),
-                        Err(problem) => learning_error(problem),
+                        Err(problem) => domain_error(problem),
                     }
                 })
                 .await;
@@ -149,39 +144,37 @@ fn execute(auth: &Mutation, request: plugins::WriteRequest) -> Response {
             }
             reply(StatusCode::OK, Some(data), "插件操作已保存")
         }
-        Err(problem) => learning_error(problem),
+        Err(problem) => domain_error(problem),
     }
 }
 
 async fn install(
     permit: ResourcePermit,
     auth: Mutation,
-    operation: learning::OperationKey,
+    operation: operations::OperationKey,
     expected_revision: u64,
     input: Install,
 ) -> Response {
     if input.expected_sha256.as_ref().is_some_and(|value| {
         value.len() != 64 || !value.bytes().all(|byte| byte.is_ascii_hexdigit())
     }) {
-        return learning_error(learning::Error::Invalid("plugin_archive_request"));
+        return domain_error(Error::Invalid("plugin_archive_request"));
     }
     let maximum = plugins::package::MAX_ARCHIVE_BYTES;
     let bytes = match (input.zip_base64, input.url) {
         (Some(encoded), None) if encoded.len() <= maximum.div_ceil(3) * 4 => {
             match base64::engine::general_purpose::STANDARD.decode(encoded) {
                 Ok(bytes) if bytes.len() <= maximum => bytes,
-                _ => return learning_error(learning::Error::Invalid("plugin_archive")),
+                _ => return domain_error(Error::Invalid("plugin_archive")),
             }
         }
         (None, Some(url)) => {
             if !catalogue::https_url(&url) {
-                return learning_error(learning::Error::Invalid("plugin_archive_url"));
+                return domain_error(Error::Invalid("plugin_archive_url"));
             }
             let client = match crate::plugins::http::public_media_client() {
                 Ok(client) => client,
-                Err(_) => {
-                    return learning_error(learning::Error::Invalid("plugin_archive_network"))
-                }
+                Err(_) => return domain_error(Error::Invalid("plugin_archive_network")),
             };
             let response = match client.get(url).send().await {
                 Ok(response) if response.status().is_success() => response,
@@ -204,17 +197,17 @@ async fn install(
                 }
             }
         }
-        _ => return learning_error(learning::Error::Invalid("plugin_archive")),
+        _ => return domain_error(Error::Invalid("plugin_archive")),
     };
     permit
         .reply(move || {
             if !auth.current() {
-                return learning_error(learning::Error::Revoked);
+                return domain_error(Error::Revoked);
             }
             if input.expected_sha256.as_ref().is_some_and(|expected| {
                 !expected.eq_ignore_ascii_case(&format!("{:x}", Sha256::digest(&bytes)))
             }) {
-                return learning_error(learning::Error::Invalid("plugin_archive_digest_changed"));
+                return domain_error(Error::Invalid("plugin_archive_digest_changed"));
             }
             match plugins::package::parse(&bytes) {
                 Ok(package) => execute(

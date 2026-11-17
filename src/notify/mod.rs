@@ -7,12 +7,16 @@
 
 #[cfg(test)]
 pub(crate) mod architecture_tests;
-pub mod authority;
+pub(crate) mod assistant_error;
+pub(crate) mod assistant_operations;
+pub(crate) mod assistant_rules;
 pub(crate) mod assistant_plugins;
-pub mod bind;
+pub(crate) mod assistant_transition;
+pub mod authority;
 pub(crate) mod bilibili;
-pub mod bot_profile;
+pub mod bind;
 pub mod bot_control;
+pub mod bot_profile;
 pub mod bus;
 pub mod card_font;
 pub mod commands;
@@ -33,6 +37,8 @@ pub mod observer;
 pub mod openid_sync;
 pub(crate) mod outbound;
 pub mod policy;
+pub mod persona;
+pub(crate) mod scope;
 pub mod qq;
 pub mod readiness;
 pub(crate) mod routing;

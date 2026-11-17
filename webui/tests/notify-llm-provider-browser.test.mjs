@@ -24,8 +24,7 @@ test('provider summaries expose only host, configured credential and exact assig
   assert.deepEqual(providerSummary(catalog[1], {
     reply: pair('first', 'same'), vision: pair('second', 'same'),
     replyRoutes: [{ provider_id: 'second', model_id: 'same' }],
-    plannerRoutes: [{ provider_id: 'second', model_id: 'same' }],
-  }).roles, ['回话', '生图规划', 'Image View']);
+  }).roles, ['回话', 'Image View']);
   assert.deepEqual(providerSummary(catalog[0], { reply: pair('first', 'same'), replyRoutes: [] }).roles, []);
 });
 

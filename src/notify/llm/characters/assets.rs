@@ -4,7 +4,10 @@ use base64::Engine;
 use serde::{Deserialize, Serialize};
 use tokio::time::{timeout_at, Instant};
 
-use super::{associations, fingerprint, learning, memory, profiles, Association};
+use super::{
+    associations, fingerprint, memory, profiles, storage, Association, AssociationRecord, Audience,
+    Domain, Error, Status,
+};
 use crate::cluster::{membership, peer_call};
 use crate::notify::{bot_profile, stickers};
 use crate::storage::Store;
@@ -17,7 +20,7 @@ pub(crate) struct Handle {
     pub entry_id: String,
     pub revision: u64,
     pub sha256: String,
-    pub audience: learning::Audience,
+    pub audience: Audience,
     pub characters: Vec<String>,
 }
 
@@ -26,11 +29,11 @@ pub(crate) struct Pin {
     pub entry_id: String,
     pub revision: u64,
     pub sha256: String,
-    pub audience: learning::Audience,
+    pub audience: Audience,
     pub characters: Vec<String>,
 }
 
-pub(crate) fn pins(store: &Store) -> Result<Vec<Pin>, learning::Error> {
+pub(crate) fn pins(store: &Store) -> Result<Vec<Pin>, Error> {
     Ok(associations(store)?
         .into_iter()
         .filter_map(|(entry, association)| {
@@ -43,11 +46,11 @@ pub(crate) fn pins(store: &Store) -> Result<Vec<Pin>, learning::Error> {
             else {
                 return None;
             };
-            (entry.value.status == learning::Status::UserConfirmed).then(|| Pin {
+            (entry.status == Status::UserConfirmed).then(|| Pin {
                 entry_id: entry.id,
                 revision: entry.revision,
                 sha256,
-                audience: entry.value.audience,
+                audience: entry.audience,
                 characters: depicted
                     .into_iter()
                     .map(|depiction| depiction.character_id)
@@ -84,7 +87,7 @@ pub(crate) fn availability(store: &Store, handle: &Handle) -> Option<Availabilit
     })
 }
 
-pub(super) fn handle(entry: &learning::Entry, association: &Association) -> Option<Handle> {
+pub(super) fn handle(entry: &AssociationRecord, association: &Association) -> Option<Handle> {
     let Association::Asset {
         sha256,
         depicted,
@@ -94,11 +97,11 @@ pub(super) fn handle(entry: &learning::Entry, association: &Association) -> Opti
     else {
         return None;
     };
-    (entry.value.status == learning::Status::UserConfirmed).then(|| Handle {
+    (entry.status == Status::UserConfirmed).then(|| Handle {
         entry_id: entry.id.clone(),
         revision: entry.revision,
         sha256: sha256.clone(),
-        audience: entry.value.audience.clone(),
+        audience: entry.audience.clone(),
         characters: depicted
             .iter()
             .map(|depiction| depiction.character_id.clone())
@@ -106,10 +109,10 @@ pub(super) fn handle(entry: &learning::Entry, association: &Association) -> Opti
     })
 }
 
-fn local_id(audience: &learning::Audience) -> Option<u32> {
+fn local_id(audience: &Audience) -> Option<u32> {
     match audience {
-        learning::Audience::Community {
-            domain: learning::Domain::QqGroup { local_id, .. },
+        Audience::Community {
+            domain: Domain::QqGroup { local_id, .. },
         } => Some(*local_id),
         _ => None,
     }
@@ -118,21 +121,18 @@ fn local_id(audience: &learning::Audience) -> Option<u32> {
 pub(super) fn eligible_item(
     store: &Store,
     hash: &str,
-    audience: &learning::Audience,
+    audience: &Audience,
 ) -> Option<stickers::Item> {
     stickers::library(store)
         .ok()?
         .items
         .into_iter()
-        .find(|item| item_eligible(store, item, hash, audience) && stickers::plugin::visible(store, item))
+        .find(|item| {
+            item_eligible(store, item, hash, audience) && stickers::plugin::visible(store, item)
+        })
 }
 
-fn item_eligible(
-    store: &Store,
-    item: &stickers::Item,
-    hash: &str,
-    audience: &learning::Audience,
-) -> bool {
+fn item_eligible(store: &Store, item: &stickers::Item, hash: &str, audience: &Audience) -> bool {
     let group = local_id(audience);
     item.sha256 == hash
         && item
@@ -153,7 +153,7 @@ pub(crate) fn pin_present(store: &Store, library: &stickers::Library, pin: &Pin)
 pub(super) fn association_available(
     store: &Store,
     association: &Association,
-    audience: &learning::Audience,
+    audience: &Audience,
 ) -> bool {
     match association {
         Association::Asset {
@@ -176,70 +176,56 @@ pub(super) fn association_available(
     }
 }
 
-pub(crate) fn authorized(store: &Store, handle: &Handle) -> Result<(), learning::Error> {
+pub(crate) fn authorized(store: &Store, handle: &Handle) -> Result<(), Error> {
+    let conn = crate::notify::llm::knowledge::open(store)?;
+    let tx = conn.unchecked_transaction()?;
+    authorized_in(store, &tx, handle).map(|_| ())
+}
+
+/// Validate one exact handle within the caller's SQL snapshot and return its
+/// ownership stamp, so a surrounding guard need not reopen and recheck it.
+pub(crate) fn authorized_in(
+    store: &Store,
+    conn: &rusqlite::Connection,
+    handle: &Handle,
+) -> Result<String, Error> {
     if handle.entry_id.len() > 128
         || handle.revision == 0
         || handle.sha256.len() != 64
         || handle.characters.is_empty()
         || handle.characters.len() > 4
     {
-        return Err(learning::Error::Invalid("character_reference"));
+        return Err(Error::Invalid("character_reference"));
     }
-    let entry = learning::entry(store, &handle.entry_id)?;
-    let association: Association = serde_json::from_str(&entry.value.text)
-        .map_err(|_| learning::Error::Invalid("character_reference"))?;
-    if !association.valid() {
-        return Err(learning::Error::Invalid("character_reference"));
+    let entry = storage::association_in(conn, &handle.entry_id)?.ok_or(Error::NotFound)?;
+    let current = self::handle(&entry, &entry.association).ok_or(Error::Revoked)?;
+    if &current != handle {
+        return Err(Error::Revoked);
     }
-    let current = self::handle(&entry, &association).ok_or(learning::Error::Revoked)?;
-    if entry.value.kind != learning::Kind::CharacterAssociation
-        || current.revision != handle.revision
-        || current.sha256 != handle.sha256
-        || current.audience != handle.audience
-        || current.characters != handle.characters
-    {
-        return Err(learning::Error::Revoked);
-    }
-    crate::notify::assistant_plugins::reference_stamp(store, handle)?;
-    if let learning::Audience::Community { domain } = &handle.audience {
+    let stamp = crate::notify::assistant_plugins::reference_stamp_in(conn, handle)?;
+    if let Audience::Community { domain } = &handle.audience {
         let scope = match domain {
-            learning::Domain::QqGroup { local_id, .. } => memory::Scope::Group(*local_id),
-            learning::Domain::BiliRoom { room_id } => memory::Scope::Bilibili(*room_id),
+            Domain::QqGroup { local_id, .. } => memory::Scope::Group(*local_id),
+            Domain::BiliRoom { room_id } => memory::Scope::Bilibili(*room_id),
         };
         if super::audience(store, scope).as_ref() != Some(&handle.audience) {
-            return Err(learning::Error::Revoked);
+            return Err(Error::Revoked);
         }
-    }
-    let at = crate::storage::now();
-    if entry.value.valid_from.is_some_and(|start| start > at)
-        || entry.value.expires_at.is_some_and(|end| end <= at)
-    {
-        return Err(learning::Error::Revoked);
-    }
-    let mut qualified = vec![entry];
-    learning::filter_current_sources(store, &mut qualified, at)?;
-    if qualified.is_empty() {
-        return Err(learning::Error::Revoked);
     }
     for id in &handle.characters {
-        if !profiles::lookup(store, id)?.is_some_and(|record| record.usable) {
-            return Err(learning::Error::Revoked);
+        if !profiles::usable_in(conn, id)? {
+            return Err(Error::Revoked);
         }
     }
-    Ok(())
+    Ok(stamp)
 }
 
-pub(crate) fn read_local(
-    store: &Store,
-    handle: &Handle,
-) -> Result<(Vec<u8>, &'static str), learning::Error> {
+pub(crate) fn read_local(store: &Store, handle: &Handle) -> Result<(Vec<u8>, &'static str), Error> {
     authorized(store, handle)?;
-    let item =
-        eligible_item(store, &handle.sha256, &handle.audience).ok_or(learning::Error::NotFound)?;
-    let (bytes, content_type) =
-        stickers::read(store, &item.file).ok_or(learning::Error::NotFound)?;
+    let item = eligible_item(store, &handle.sha256, &handle.audience).ok_or(Error::NotFound)?;
+    let (bytes, content_type) = stickers::read(store, &item.file).ok_or(Error::NotFound)?;
     if bytes.len() > MAX_READ_BYTES || fingerprint(&bytes) != handle.sha256 {
-        return Err(learning::Error::Invalid("character_reference_bytes"));
+        return Err(Error::Invalid("character_reference_bytes"));
     }
     authorized(store, handle)?;
     Ok((bytes, content_type))
@@ -290,9 +276,7 @@ pub(crate) async fn read_current(
             && authorized(store, handle).is_ok())
         .then_some(bytes);
     }
-    if bot_profile::published_schema(store).ok()? < bot_profile::ROUTE_GROUP_SCHEMA {
-        return None;
-    }
+    bot_profile::load(store).ok()??;
     let membership = membership::Membership::new(Arc::clone(store));
     let trust = membership::trust_snapshot(store).ok()?;
     let client = peer_call::peer_client().ok()?;
@@ -380,17 +364,14 @@ mod tests {
         crate::install_crypto_provider();
         let fixture = TestStore::new("reference-upload-separation");
         bot_profile::activate_reference_assets(&fixture.1, Arc::new(|| true)).unwrap();
-        let lifecycle = bot_profile::activate_lifecycle(&fixture.1, &|| true).unwrap();
-        let operation_key = |id: &str| learning::OperationKey {
-            epoch: lifecycle.operation_epoch,
-            id: id.into(),
-        };
-        bot_profile::initialize_characters(
-            &fixture.1,
-            &operation_key("local_reference_initialize"),
-            &|| true,
+        let epoch = crate::notify::assistant_operations::epoch_in(
+            &crate::notify::llm::knowledge::open(&fixture.1).unwrap(),
         )
         .unwrap();
+        let operation_key = |id: &str| crate::notify::assistant_operations::OperationKey {
+            epoch,
+            id: id.into(),
+        };
         let mut record = profiles::lookup(&fixture.1, "gemini.cat").unwrap().unwrap();
         record.profile.variants.clear();
         profiles::save_guarded(
@@ -422,18 +403,25 @@ mod tests {
         let receipt = characters::save_managed_guarded(
             &fixture.1,
             association(&item.sha256, true),
-            learning::Audience::Global,
+            Audience::Global,
             0,
             &operation_key("reference_assoc"),
             true,
             &|| true,
         )
         .unwrap();
-        let learning::OperationResult::Entries { entries } = receipt.result else {
+        let crate::notify::assistant_operations::OperationResult::Entries { entries } =
+            receipt.result
+        else {
             panic!("reference association save must return the committed entry");
         };
         assert_eq!(entries.len(), 1);
-        let entry = learning::entry(&fixture.1, &entries[0].id).unwrap();
+        let entry = storage::association_in(
+            &crate::notify::llm::knowledge::open(&fixture.1).unwrap(),
+            &entries[0].id,
+        )
+        .unwrap()
+        .unwrap();
         let snapshot = Snapshot::capture(&fixture.1, memory::Scope::Direct, "哈基米角色").unwrap();
         let plan = snapshot.plan(&fixture.1, "different-image").unwrap();
         assert_eq!(plan.references.len(), 1);
@@ -487,7 +475,7 @@ mod tests {
         characters::save_managed_guarded(
             &fixture.1,
             association(&item.sha256, true),
-            learning::Audience::Global,
+            Audience::Global,
             entry.revision,
             &operation_key("disable_reference"),
             false,
@@ -518,7 +506,7 @@ mod tests {
         let entry = characters::save(
             &fixture.1,
             disabled,
-            learning::Audience::Global,
+            Audience::Global,
             0,
             "not_a_reference",
             true,
@@ -533,13 +521,18 @@ mod tests {
         characters::save(
             &fixture.1,
             association(&ordinary.sha256, true),
-            learning::Audience::Global,
+            Audience::Global,
             entry.revision,
             "allow_reference",
             true,
         )
         .unwrap();
-        let current = learning::entry(&fixture.1, &entry.id).unwrap();
+        let current = storage::association_in(
+            &crate::notify::llm::knowledge::open(&fixture.1).unwrap(),
+            &entry.id,
+        )
+        .unwrap()
+        .unwrap();
         let mut handle = handle(&current, &association(&ordinary.sha256, true)).unwrap();
         assert!(read_local(&fixture.1, &handle).is_ok());
         handle.revision += 1;
@@ -548,8 +541,8 @@ mod tests {
         handle.characters = vec!["deepseek.whale".into()];
         assert!(read_local(&fixture.1, &handle).is_err());
         handle.characters = vec!["gemini.cat".into()];
-        handle.audience = learning::Audience::Community {
-            domain: learning::Domain::BiliRoom { room_id: 123 },
+        handle.audience = Audience::Community {
+            domain: Domain::BiliRoom { room_id: 123 },
         };
         assert!(read_local(&fixture.1, &handle).is_err());
         let wrong = format!("r{}", "0".repeat(64));
@@ -603,7 +596,7 @@ mod tests {
         characters::save(
             &fixture.1,
             association(&reference.sha256, true),
-            learning::Audience::Global,
+            Audience::Global,
             0,
             "selected_reference",
             true,
@@ -682,7 +675,7 @@ mod tests {
         assert!(characters::save(
             &fixture.1,
             association(&fingerprint(&bytes), false),
-            learning::Audience::Global,
+            Audience::Global,
             0,
             "wrong_generated_scope",
             true
@@ -761,17 +754,28 @@ mod tests {
         let group_one = before
             .items
             .iter()
-            .find(|item| item.generated.as_ref().is_some_and(|scope| scope.local_id == 1))
+            .find(|item| {
+                item.generated
+                    .as_ref()
+                    .is_some_and(|scope| scope.local_id == 1)
+            })
             .unwrap();
         let group_two = before
             .items
             .iter()
-            .find(|item| item.generated.as_ref().is_some_and(|scope| scope.local_id == 2))
+            .find(|item| {
+                item.generated
+                    .as_ref()
+                    .is_some_and(|scope| scope.local_id == 2)
+            })
             .unwrap();
         assert_eq!(group_one.sha256, group_two.sha256);
         let selected = [group_one.id.clone()];
         assert!(stickers::bulk_items(&fixture.1, stickers::LOCAL_PACK, &selected, None).is_err());
-        assert_eq!(stickers::library(&fixture.1).unwrap().revision, before.revision);
+        assert_eq!(
+            stickers::library(&fixture.1).unwrap().revision,
+            before.revision
+        );
         assert_eq!(read_local(&fixture.1, &handle).unwrap().0, bytes);
         let reference = stickers::references::add(
             &fixture.1,
@@ -786,12 +790,8 @@ mod tests {
             1
         );
         assert_eq!(read_local(&fixture.1, &handle).unwrap().0, bytes);
-        assert!(stickers::bulk_items(
-            &fixture.1,
-            stickers::LOCAL_PACK,
-            &[reference.id],
-            None,
-        )
-        .is_err());
+        assert!(
+            stickers::bulk_items(&fixture.1, stickers::LOCAL_PACK, &[reference.id], None,).is_err()
+        );
     }
 }

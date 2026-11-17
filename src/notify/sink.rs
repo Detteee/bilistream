@@ -59,6 +59,8 @@ pub struct Rendered {
     /// Markdown body, when the style asks for it.
     pub markdown: Option<String>,
     pub(crate) caption: Option<GuardedCaption>,
+    /// Present only for a standalone generated caption; every fallback keeps that line.
+    pub(crate) references: Option<super::llm::knowledge::reference_usage::Capture>,
     /// JPEG/PNG cover for a single `stream.live` notice. The sink uploads it
     /// and sends `msg_type=7` with the text as caption; missing cover stays text.
     pub cover: Option<Vec<u8>>,
@@ -73,6 +75,7 @@ pub struct Rendered {
 pub(crate) struct GuardedCaption {
     pub text: String,
     pub current: super::llm::live::Guard,
+    pub references: Option<super::llm::knowledge::reference_usage::Capture>,
 }
 
 impl std::fmt::Debug for GuardedCaption {
@@ -82,17 +85,40 @@ impl std::fmt::Debug for GuardedCaption {
 }
 
 impl Rendered {
+    #[cfg(test)]
     pub(crate) fn body(&self, markdown: bool) -> String {
+        self.body_capture(markdown).0
+    }
+
+    pub(crate) fn body_capture(
+        &self,
+        markdown: bool,
+    ) -> (
+        String,
+        Option<super::llm::knowledge::reference_usage::Capture>,
+        Option<super::assistant_transition::activity::Activity>,
+    ) {
         let mut body = if markdown {
             self.markdown.as_deref().unwrap_or(&self.text).to_owned()
         } else {
             self.text.clone()
         };
+        let mut references = self.references.clone();
+        let mut activity = None;
         if let Some(caption) = self.caption.as_ref().filter(|caption| (caption.current)()) {
-            body.push_str("\n\n");
-            body.push_str(&caption.text);
+            if let Ok(admitted) = caption
+                .references
+                .as_ref()
+                .map(|references| references.activity())
+                .transpose()
+            {
+                body.push_str("\n\n");
+                body.push_str(&caption.text);
+                references = caption.references.clone();
+                activity = admitted;
+            }
         }
-        body
+        (body, references, activity)
     }
 }
 

@@ -1,5 +1,5 @@
 import { sharedRead, sharedWrite, sharedBinding, sameSharedBinding, sharedOutcomeUnknown } from './notify-shared.js';
-import { operationKey, receiptMatches } from './notify-content-state.js';
+import { operationKey, receiptMatches } from './notify-assistant-common.js';
 import { activateNotifyPage, revealNotifyTarget } from './notify-navigation.js';
 import { publishNotifyScope } from './notify-scope-status.js';
 import { pluginFromResponse, pluginOrigin, pluginIsImage, pluginStateLine, pluginPackageProblem, pluginUrl } from './notify-plugin-state.js';
@@ -12,10 +12,10 @@ import { createPluginView } from './notify-plugin-view.js';
 export function createPluginManager({doc=document,getView,getConfig=()=>globalThis.window?.configData,canWrite,read=sharedRead,write=sharedWrite,onProvider}) {
   const element=key=>doc.getElementById(`notify-plugin-${key}`);
   const {make,button,link,select,field}=pluginDom(doc);
-  const state={loaded:false,initialized:false,revision:0,epoch:0,binding:null,plugins:[],market:[],tab:'installed',query:'',kind:'',selectedId:'',detail:null,
+  const state={loaded:false,revision:0,epoch:0,binding:null,plugins:[],market:[],tab:'installed',query:'',kind:'',selectedId:'',detail:null,
     screen:'list',content:'characters',stale:false,readiness:null,loading:false,detailLoading:false,busy:false,pending:null,readVersion:0,detailVersion:0,publication:'current',confirmation:null,visible:false,marketLoaded:false,marketVersion:0,abandoned:[]};
   const message=text=>{if(element('message'))element('message').textContent=text;};
-  const writable=binding=>canWrite()&&state.loaded&&state.initialized&&!state.stale&&!state.loading&&!state.detailLoading&&!state.busy&&!state.pending&&state.publication!=='pending'&&sameSharedBinding(binding||state.binding,getView());
+  const writable=binding=>canWrite()&&state.loaded&&!state.stale&&!state.loading&&!state.detailLoading&&!state.busy&&!state.pending&&state.publication!=='pending'&&sameSharedBinding(binding||state.binding,getView());
   const view=createPluginView({doc,state,getView,canWrite,onDetail:openDetail,onToggle:toggle});
   const imageEditor=createPluginImageEditor({doc,getView,canWrite:()=>writable(imageEditor.state.binding),commit,onProviders:()=>{onProvider?.();revealNotifyTarget('notify-llm-provider-title',{doc});}});
   const designEditor=createPluginDesignEditor({doc,getView,canWrite:()=>writable(designEditor.state.catalogueBinding||designEditor.state.binding),read,write,commit,onBrowse:characterId=>openSource({character_id:characterId})});
@@ -67,10 +67,10 @@ export function createPluginManager({doc=document,getView,getConfig=()=>globalTh
     try{
       const data=await query({action:'overview'},null);
       if(version!==state.readVersion||authority&&!sameSharedBinding(authority,getView()))return;
-      if(!Array.isArray(data.plugins)||!Number.isSafeInteger(data.revision)||typeof data.initialized!=='boolean'||!Number.isSafeInteger(data.operation_epoch))throw new Error('插件状态响应不完整。');
+      if(!Array.isArray(data.plugins)||!Number.isSafeInteger(data.revision)||data.initialized!==true||!Number.isSafeInteger(data.operation_epoch))throw new Error('插件状态响应不完整。');
       const plugins=data.plugins.map(pluginFromResponse);const binding=sharedBinding(data);
       if(!binding||!sameSharedBinding(binding,getView()))throw new Error('插件保存节点已变化，请重新读取。');
-      state.plugins=plugins;state.initialized=data.initialized===true;
+      state.plugins=plugins;
       state.revision=data.revision;state.epoch=data.operation_epoch;state.binding=binding;state.publication=data.publication||'current';state.readiness=data.readiness||null;state.loaded=true;state.stale=false;
       if(keepDetail&&state.selectedId)await openDetail(state.selectedId,{focus:false});
       else if(keepDetail&&state.screen==='saved')openSaved();
@@ -148,7 +148,7 @@ export function createPluginManager({doc=document,getView,getConfig=()=>globalTh
   }
 
   async function commit(action,payload,expectedRevision,binding=state.binding,{refresh:shouldRefresh=true}={}){
-    if(!writable(binding))throw new Error(state.pending?'原插件操作待核对，请先重新核对结果。':'插件暂不可写，请重新读取状态或完成初始化。');
+    if(!writable(binding))throw new Error(state.pending?'原插件操作待核对，请先重新核对结果。':'插件暂不可写，请重新读取状态。');
     const operation=operationKey(state.epoch);const body={action,...payload,expected_revision:expectedRevision,operation};
     const pending={body:structuredClone(body),binding:sharedBinding(binding),checked:false};state.busy=true;message('正在保存…');availabilityChanged();
     let received=false;
@@ -208,23 +208,6 @@ export function createPluginManager({doc=document,getView,getConfig=()=>globalTh
       state.pending=null;state.publication='current';artworks.resolved(pending.body);await refresh();message('原导入图片已恢复，群使用规则保持原设置。');
     }catch(error){message(error.message);}
     finally{state.busy=false;availabilityChanged();}
-  }
-  async function initialize(){
-    if(state.busy||state.pending||!canWrite())return;
-    try{
-      const preview=await query({action:'initialize_preview'});
-      if(!preview.readiness?.all_members_ready||!preview.operation_epoch){message(preview.message||preview.reason||'先在学习与审查中完成管理初始化，并等待各节点就绪。');return;}
-      if(!globalThis.confirm?.('启用插件管理，并保留当前图片生成设置与启用状态？新角色资料不会自动安装。'))return;
-      const operation=operationKey(preview.operation_epoch);
-      const body={action:'activate',operation,expected_revision:preview.revision||0,expected_config_revision:preview.expected_config_revision};
-      state.busy=true;availabilityChanged();let received=false;
-      try{
-        const result=await write('plugin_write',body,sharedBinding(preview));received=true;
-        if(!receiptMatches(result.data?.receipt,operation))throw new Error('初始化回执仍待核对。');
-        await refresh();message('插件管理已启用，原图片设置已保留。');
-      }catch(error){if(received||sharedOutcomeUnknown(error))state.pending={body,binding:sharedBinding(preview),checked:false};message(error.message);}
-      finally{state.busy=false;availabilityChanged();}
-    }catch(error){message(error.message);}
   }
   async function toggle(plugin){
     try{
@@ -332,7 +315,7 @@ export function createPluginManager({doc=document,getView,getConfig=()=>globalTh
   }
   function wire(){
     imageEditor.wire();artworks.wire();designEditor.wire();
-    element('refresh')?.addEventListener('click',()=>refresh());element('initialize')?.addEventListener('click',initialize);
+    element('refresh')?.addEventListener('click',()=>refresh());
     element('market-read')?.addEventListener('click',market);
     for(const tab of ['market','installed'])element(`tab-${tab}`)?.addEventListener('click',()=>{showList(tab);if(tab==='market'&&!state.marketLoaded)market();});
     element('query')?.addEventListener('input',()=>{state.query=element('query').value;paintList();});element('kind')?.addEventListener('change',()=>{state.kind=element('kind').value;paintList();});

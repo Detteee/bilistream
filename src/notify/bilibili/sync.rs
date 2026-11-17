@@ -162,9 +162,9 @@ fn memory_ready() -> bool {
     ) else {
         return false;
     };
-    crate::notify::llm::memory::learning::ready(&ctx.store, &binding.domain)
-        && crate::notify::llm::memory::learning::ready(
+    crate::notify::llm::memory::community::ready(&ctx.store, &binding.domain)
+        && crate::notify::llm::memory::community::ready(
             &ctx.store,
-            &crate::notify::llm::learning::Domain::BiliRoom { room_id },
+            &crate::notify::scope::Domain::BiliRoom { room_id },
         )
 }

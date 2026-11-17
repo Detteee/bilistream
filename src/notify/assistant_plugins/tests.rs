@@ -3,7 +3,7 @@ use super::test_support::{
     plugin_package as package, saved_artwork, saved_design, set_plugin_enabled, transfer,
 };
 use super::*;
-use crate::notify::llm::{characters::profiles, knowledge, learning};
+use crate::notify::llm::{characters::profiles, knowledge};
 use crate::notify::{bot_profile, store, test_support::TestStore};
 use std::collections::BTreeMap;
 

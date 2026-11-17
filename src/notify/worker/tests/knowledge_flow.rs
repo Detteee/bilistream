@@ -4,10 +4,10 @@ use crate::notify::llm::{knowledge, packs};
 use std::collections::BTreeMap;
 use std::io::{Cursor, Write};
 
-const PACK_ID: &str = "lantern-fixture";
-const PACK_PATH: &str = "notes/lantern.md";
-const PACK_TITLE: &str = "灯塔组合资料";
-const PACK_BODY: &str = "灯塔组合指纸鹤与墨鲸，限定于本测试频道。";
+const PACK_ID: &str = "knowledge-fixture";
+const PACK_PATH: &str = "notes/knowledge.md";
+const PACK_TITLE: &str = "测试组合甲资料";
+const PACK_BODY: &str = "测试组合甲指测试成员甲与测试成员乙，限定于本测试频道。";
 const OTHER_GROUP: &str = "G2A2B3C4D5E6F708192A3B4C5D6E7F80";
 
 fn pack_archive() -> Vec<u8> {
@@ -40,26 +40,26 @@ async fn installed_pack_import_selection_and_scope_reach_worker_wire_and_qq() {
         (
             "installed_only",
             false,
-            KnowledgeReply::Always,
+            KnowledgeReply::PriorityExcerpt,
             GROUP,
             1,
             false,
         ),
-        ("selected", true, KnowledgeReply::Always, GROUP, 1, true),
+        ("selected", true, KnowledgeReply::PriorityExcerpt, GROUP, 1, true),
         ("off", true, KnowledgeReply::Off, GROUP, 1, false),
         (
             "other_group",
             true,
-            KnowledgeReply::Always,
+            KnowledgeReply::PriorityExcerpt,
             OTHER_GROUP,
             2,
             false,
         ),
     ] {
         let response = if expected_fact {
-            "灯塔组合在本测试频道指纸鹤与墨鲸。"
+            "测试组合甲在本测试频道指测试成员甲与测试成员乙。"
         } else {
-            "当前没有可用的灯塔组合资料。"
+            "当前没有可用的测试组合甲资料。"
         };
         let mock = MockQq::start().await;
         let relay = Relay::start([(200, answer(response))]).await;
@@ -125,7 +125,7 @@ async fn installed_pack_import_selection_and_scope_reach_worker_wire_and_qq() {
         };
 
         let (mut worker, now) = worker_with(&store).await;
-        let question = "<@!BOTID> 灯塔组合指的是谁？";
+        let question = "<@!BOTID> 测试组合甲指的是谁？";
         let mut event = at(question, case, now);
         if let GatewayEvent::GroupAt { openid, .. } = &mut event {
             *openid = group.into();
@@ -171,7 +171,7 @@ async fn installed_pack_import_selection_and_scope_reach_worker_wire_and_qq() {
         assert_eq!(requests.len(), 1, "{case}");
         let reference = reference_message(&requests[0].1);
         assert_eq!(
-            reference.contains("纸鹤与墨鲸"),
+            reference.contains("测试成员甲与测试成员乙"),
             expected_fact,
             "{case}: {reference}"
         );
@@ -182,7 +182,7 @@ async fn installed_pack_import_selection_and_scope_reach_worker_wire_and_qq() {
         );
         if expected_fact {
             assert!(reference.contains("限定于本测试频道"));
-            assert_eq!(reference.matches("纸鹤与墨鲸").count(), 1);
+            assert_eq!(reference.matches("测试成员甲与测试成员乙").count(), 1);
         }
         if let Some(document) = document {
             assert_eq!(knowledge::list(&store).unwrap(), vec![document], "{case}");

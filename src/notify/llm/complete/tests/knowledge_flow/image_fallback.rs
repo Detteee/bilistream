@@ -5,7 +5,7 @@ use std::io::Cursor;
 
 const MISSING_PIXELS: &str = "【本次视觉输入】本次请求未提供图片像素，只能使用实际列出的文字证据或Image View描述；角色候选和布局说明不能证明当前画面。";
 const CURRENT: &str = "现在这张图里的角色在做什么？";
-const CANDIDATES: &str = "【角色候选】纸鹤；墨鲸。布局说明：左侧为本次输入，右侧为角色参考。";
+const CANDIDATES: &str = "【角色候选】示例角色甲；示例角色乙。布局说明：左侧为本次输入，右侧为角色参考。";
 const IMAGE_VIEW: &str = "【Image View描述】仅确认一块蓝色方形，不能确定角色或动作。";
 
 fn attachment(animated: bool) -> Image {

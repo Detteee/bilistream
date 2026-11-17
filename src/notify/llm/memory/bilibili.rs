@@ -9,18 +9,7 @@ mod tests;
 
 pub(crate) const RECORD: &str = "assistant-bilibili-memory-v1";
 pub(crate) const MAX_BYTES: usize = 256 * 1024;
-const MAX_EPISODES: usize = 40;
 const MAX_MEMBERS: usize = 200;
-
-#[derive(Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct RoomEpisode {
-    room_id: u64,
-    text: String,
-    at: u64,
-    importance: u8,
-    expires_at: u64,
-}
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -28,7 +17,6 @@ struct RoomMember {
     room_id: u64,
     key: String,
     label: String,
-    facts: String,
     at: u64,
     names: MemberNames,
 }
@@ -52,46 +40,35 @@ pub(crate) struct Record {
     pub schema: u8,
     pub stamp: bot_profile::Stamp,
     pub control: Control,
-    pub(super) facts_generation: u64,
+    pub(super) generation: u64,
     pub(super) salt: String,
-    episodes: Vec<RoomEpisode>,
     members: Vec<RoomMember>,
+    #[serde(default)]
+    pub(super) notes: Vec<curated::Note>,
     names_limited: bool,
-    pub(super) clear_heads: Vec<super::super::learning::ClearHead>,
-    pub(super) cleanup: Vec<super::super::learning::Deletion>,
 }
 
 impl Default for Record {
     fn default() -> Self {
         Self {
-            schema: 3,
+            schema: 4,
             stamp: bot_profile::Stamp::default(),
             control: Control::default(),
-            facts_generation: 0,
+            generation: 0,
             salt: String::new(),
-            episodes: Vec::new(),
             members: Vec::new(),
+            notes: Vec::new(),
             names_limited: false,
-            clear_heads: Vec::new(),
-            cleanup: Vec::new(),
         }
     }
 }
 
 impl Record {
     pub(crate) fn validate(&self) -> io::Result<()> {
-        cleanup::validate_heads(&self.cleanup, &self.clear_heads, self.facts_generation)?;
-        if self
-            .clear_heads
-            .iter()
-            .any(|head| !matches!(head.domain, super::super::learning::Domain::BiliRoom { .. }))
-        {
-            return Err(invalid("直播间清理域无效"));
-        }
+        curated::validate(&self.notes)?;
         let control = &self.control;
-        if self.schema != 3
+        if self.schema != 4
             || self.stamp.writer.len() > 128
-            || self.episodes.len() > MAX_EPISODES
             || self.members.len() > MAX_MEMBERS
             || control.tasks.len() > bot_control::MAX_ROLLING
             || control.judge.len() > bot_control::MAX_ROLLING
@@ -111,23 +88,13 @@ impl Record {
             })
             || control.unknown_until > control.at.saturating_add(3600)
             || control.social.mute_until > control.at.saturating_add(bot_control::MUTE_SECS)
-            || self
-                .episodes
-                .iter()
-                .any(|row| !(1..=IMPORTANCE_MAX).contains(&row.importance))
             || !control.social.fatigue.is_finite()
             || self.salt.len() > 64
             || (!self.salt.is_empty() && unhex(&self.salt).is_none())
-            || self
-                .episodes
-                .iter()
-                .any(|row| row.room_id == 0 || row.text.len() > 4096 || is_rejected(&row.text))
             || self.members.iter().any(|row| {
                 row.room_id == 0
                     || row.key.len() != 16
-                    || row.facts.chars().count() > MEMBER_FACTS_CHARS
                     || row.label.chars().count() > MEMBER_LABEL_CHARS
-                    || is_rejected(&row.facts)
                     || !row.names.valid()
             })
             || self
@@ -144,35 +111,7 @@ impl Record {
     }
 }
 
-fn parse_record(mut value: serde_json::Value) -> io::Result<Record> {
-    if value["schema"] == 1 {
-        if value.get("names_limited").is_some()
-            || value.get("learned").is_some()
-            || value.get("cleanup").is_some()
-            || value.get("clear_heads").is_some()
-            || value["members"]
-                .as_array()
-                .is_some_and(|members| members.iter().any(|member| member.get("names").is_some()))
-        {
-            return Err(invalid("直播间记忆记录版本混用"));
-        }
-        value["schema"] = serde_json::json!(3);
-        value["names_limited"] = serde_json::json!(false);
-        value["clear_heads"] = serde_json::json!([]);
-        value["cleanup"] = serde_json::json!([]);
-        if value.get("facts_generation").is_none() {
-            value["facts_generation"] = serde_json::json!(0);
-        }
-        let members = value["members"]
-            .as_array_mut()
-            .ok_or_else(|| invalid("直播间记忆记录格式无效"))?;
-        for member in members {
-            member
-                .as_object_mut()
-                .ok_or_else(|| invalid("直播间记忆记录格式无效"))?
-                .insert("names".into(), serde_json::json!({}));
-        }
-    }
+pub(super) fn parse_record(value: serde_json::Value) -> io::Result<Record> {
     let record: Record = serde_json::from_value(value).map_err(io::Error::other)?;
     record.validate()?;
     Ok(record)
@@ -266,35 +205,6 @@ pub(crate) fn accept(
     })
 }
 
-pub(crate) fn recall(
-    store: &Store,
-    room: u64,
-    question: &str,
-    context: &str,
-    now: u64,
-    policy: &crate::notify::config::LlmMemory,
-) -> Vec<String> {
-    let Some(record) = load(store).ok().flatten() else {
-        return Vec::new();
-    };
-    recall_rows(
-        record
-            .episodes
-            .iter()
-            .filter(|row| row.room_id == room)
-            .map(|row| EpisodeView {
-                text: &row.text,
-                at: row.at,
-                importance: row.importance,
-                expires_at: row.expires_at,
-            }),
-        question,
-        context,
-        now,
-        policy,
-    )
-}
-
 pub(crate) fn profile(store: &Store, room: u64, identity: &str) -> Option<String> {
     let record = load(store).ok().flatten()?;
     let key = member_key(&record.salt, Scope::Bilibili(room), identity)?;
@@ -306,7 +216,6 @@ pub(crate) fn profile(store: &Store, room: u64, identity: &str) -> Option<String
         local_id: 0,
         key: row.key.clone(),
         label: row.label.clone(),
-        facts: row.facts.clone(),
         at: row.at,
         names: row.names.clone(),
         origin: None,
@@ -316,149 +225,61 @@ pub(crate) fn profile(store: &Store, room: u64, identity: &str) -> Option<String
 }
 
 pub(crate) fn view(store: &Store, room: u64) -> io::Result<serde_json::Value> {
+    use crate::notify::scope::{Audience, Domain};
+    use serde_json::json;
     let record = load(store)?.unwrap_or_default();
     let origin = super::super::memory_binding::origin_for_scope(store, Scope::Bilibili(room))?;
-    Ok(serde_json::json!({
-        "episodes": record.episodes.iter().filter(|row| row.room_id == room).collect::<Vec<_>>(),
-        "members": record.members.iter().filter(|row| row.room_id == room).map(|row| serde_json::json!({
-            "room_id": row.room_id, "key": row.key, "label": row.label,
-            "display_name": names::display_for_origin(&row.names, &row.label, &row.key, &origin), "names": row.names,
-            "origin": origin,
-            "facts": row.facts, "at": row.at,
-        })).collect::<Vec<_>>(),
-        "revision": record.stamp.revision,
-        "names_limited": record.names_limited,
-    }))
+    let mut members = record
+        .members
+        .iter()
+        .filter(|row| row.room_id == room)
+        .map(|row| {
+            let audience = Audience::Member {
+                domain: Domain::BiliRoom { room_id: room },
+                origin: origin.clone(),
+                key: row.key.clone(),
+            };
+            json!({"room_id":room,"key":row.key,"label":row.label,
+            "display_name":names::display_for_origin(&row.names,&row.label,&row.key,&origin),
+            "names":row.names,"origin":origin,"domain":Domain::BiliRoom{room_id:room},"name_editable":true,"at":row.at,
+            "notes":record.notes.iter().filter(|note|note.audience==audience).collect::<Vec<_>>()})
+        })
+        .collect::<Vec<_>>();
+    for note in &record.notes {
+        let Audience::Member {
+            domain: Domain::BiliRoom { room_id },
+            origin,
+            key,
+        } = &note.audience
+        else {
+            continue;
+        };
+        if *room_id != room
+            || members
+                .iter()
+                .any(|row| row["key"] == *key && row["origin"] == json!(origin))
+        {
+            continue;
+        }
+        members.push(json!({"room_id":room,"key":key,"label":"","display_name":format!("观众#{key}"),
+            "names":{},"origin":origin,"domain":Domain::BiliRoom{room_id:room},"name_editable":false,"at":note.at,
+            "notes":record.notes.iter().filter(|held|held.audience==note.audience).collect::<Vec<_>>()}));
+    }
+    Ok(
+        json!({"members":members,"revision":record.stamp.revision,"names_limited":record.names_limited}),
+    )
 }
 
+#[cfg(test)]
 pub(super) fn member_display(store: &Store, room: u64, key: &str) -> io::Result<Option<String>> {
     let origin = super::super::memory_binding::origin_for_scope(store, Scope::Bilibili(room))?;
     Ok(load(store)?.and_then(|record| {
-        record.members.iter().find(|member| member.room_id == room && member.key == key)
+        record
+            .members
+            .iter()
+            .find(|member| member.room_id == room && member.key == key)
             .map(|member| names::display_for_origin(&member.names, &member.label, key, &origin))
     }))
-}
-
-#[cfg(test)]
-pub(crate) struct Consolidation<'a> {
-    pub store: Arc<Store>,
-    pub http: &'a reqwest::Client,
-    pub routes: &'a [crate::notify::llm::Route],
-    pub room: u64,
-    pub writer: String,
-    pub current: Arc<dyn Fn() -> bool + Send + Sync>,
-}
-
-#[cfg(test)]
-pub(crate) async fn consolidate(
-    input: Consolidation<'_>,
-    window: &ConsolidationWindow,
-    options: &ConsolidationOptions,
-) -> Result<ConsolidationCounts, &'static str> {
-    if !(input.current)() {
-        return Err("cancelled");
-    }
-    let facts_generation = load(&input.store)
-        .map_err(|_| "store")?
-        .map_or(0, |record| record.facts_generation);
-    let (fresh, members) = distill(input.http, input.routes, window, options, |identity| {
-        profile(&input.store, input.room, identity)
-    })
-    .await?;
-    if !(input.current)() {
-        return Err("cancelled");
-    }
-    let now = window.now;
-    let half_days = options.policy.fresh_half_days;
-    let Consolidation {
-        store,
-        room,
-        writer,
-        current,
-        ..
-    } = input;
-    tokio::task::spawn_blocking(move || {
-        mutate(&store, &writer, current, move |record| {
-            if record.facts_generation != facts_generation {
-                return Err(invalid("记忆已清除，旧整理结果已失效"));
-            }
-            let mut counts = ConsolidationCounts::default();
-            for fresh in fresh {
-                let text = clip(fresh.text.trim(), 1024);
-                if text.is_empty() || is_rejected(&text) {
-                    continue;
-                }
-                let (importance, expires_at) = fresh.lifetime(now);
-                let key = episode_key(&text);
-                if let Some(held) = record
-                    .episodes
-                    .iter_mut()
-                    .find(|row| row.room_id == room && episode_key(&row.text) == key)
-                {
-                    held.at = held.at.max(now);
-                    held.importance = held.importance.max(importance);
-                    held.expires_at = held.expires_at.max(expires_at);
-                } else {
-                    record.episodes.push(RoomEpisode {
-                        room_id: room,
-                        text,
-                        at: now,
-                        importance,
-                        expires_at,
-                    });
-                }
-                counts.episodes += 1;
-            }
-            record
-                .episodes
-                .retain(|row| row.expires_at == 0 || now < row.expires_at);
-            record.episodes.sort_by(|a, b| {
-                score_fields(1, b.importance, b.at, now, half_days)
-                    .total_cmp(&score_fields(1, a.importance, a.at, now, half_days))
-                    .then_with(|| b.at.cmp(&a.at))
-            });
-            record.episodes.truncate(MAX_EPISODES);
-            if !members.is_empty() && record.salt.is_empty() {
-                record.salt = new_salt()?;
-            }
-            for (identity, member) in members {
-                if member.facts.trim().is_empty() || is_rejected(&member.facts) {
-                    continue;
-                }
-                let Some(key) = member_key(&record.salt, Scope::Bilibili(room), &identity) else {
-                    continue;
-                };
-                let previous = record
-                    .members
-                    .iter()
-                    .find(|row| row.room_id == room && row.key == key);
-                let names = previous.map(|row| row.names.clone()).unwrap_or_default();
-                let label = if member.label.trim().is_empty() {
-                    previous.map(|row| row.label.clone()).unwrap_or_default()
-                } else {
-                    crate::notify::format::delink(&clip(member.label.trim(), MEMBER_LABEL_CHARS))
-                };
-                record
-                    .members
-                    .retain(|row| !(row.room_id == room && row.key == key));
-                record.members.push(RoomMember {
-                    room_id: room,
-                    key,
-                    label,
-                    facts: clip(member.facts.trim(), MEMBER_FACTS_CHARS),
-                    at: now,
-                    names,
-                });
-                counts.members += 1;
-            }
-            record.members.sort_by_key(|row| std::cmp::Reverse(row.at));
-            record.members.truncate(MAX_MEMBERS);
-            Ok(counts)
-        })
-    })
-    .await
-    .map_err(|_| "store")?
-    .map_err(|_| "store")
 }
 
 pub(crate) fn observe_member(
@@ -507,7 +328,6 @@ pub(crate) fn observe_member(
                     room_id: room,
                     key,
                     label: String::new(),
-                    facts: String::new(),
                     at: observed.at,
                     names: MemberNames::default(),
                 });
@@ -573,62 +393,27 @@ pub(crate) fn set_member_name(
     })
 }
 
-/// Facts-only clear; paid-attempt/mute state and the member salt survive.
-#[cfg(test)]
-pub(crate) fn clear(
+/// Clear selected member records while retaining paid attempts, mute state and salt.
+pub(crate) fn clear_members(
     store: &Store,
     room: u64,
     expected: u64,
     writer: &str,
     current: Arc<dyn Fn() -> bool + Send + Sync>,
 ) -> io::Result<()> {
-    clear_with_knowledge_receipt(store, room, expected, None, writer, current)
-}
-
-pub(crate) fn clear_with_knowledge_receipt(
-    store: &Store,
-    room: u64,
-    expected: u64,
-    expected_knowledge_receipt: Option<&str>,
-    writer: &str,
-    current: Arc<dyn Fn() -> bool + Send + Sync>,
-) -> io::Result<()> {
-    let expected_receipt = match expected_knowledge_receipt {
-        Some(receipt) => receipt.to_owned(),
-        None => super::super::knowledge::replication::receipt(store)?,
-    };
-    {
-        let _publication = super::super::knowledge::replication::publication(store)?;
-        if super::super::knowledge::replication::receipt(store)? != expected_receipt
-            || bot_profile::load(store)?.is_some_and(|meta| meta.text_pending)
-        {
+    mutate(store, writer, current, move |record| {
+        if record.stamp.revision != expected {
             return Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
-                "学习知识已更新，请重新读取",
+                "成员资料已更新，请刷新后重试",
             ));
         }
-        mutate(store, writer, Arc::clone(&current), move |record| {
-            if record.stamp.revision != expected {
-                return Err(io::Error::new(
-                    io::ErrorKind::WouldBlock,
-                    "记忆已更新，请刷新后重试",
-                ));
-            }
-            record.episodes.retain(|row| row.room_id != room);
-            record.members.retain(|row| row.room_id != room);
-            record.facts_generation = record
-                .facts_generation
-                .checked_add(1)
-                .ok_or_else(|| invalid("记忆版本已用尽"))?;
-            cleanup::queue(
-                &mut record.cleanup,
-                &mut record.clear_heads,
-                super::super::learning::Domain::BiliRoom { room_id: room },
-                record.facts_generation,
-                super::super::learning::DeleteSelection::Domain,
-            )?;
-            Ok(())
-        })?;
-    }
-    cleanup::reconcile(store, writer, current)
+        record.members.retain(|row| row.room_id != room);
+        record.notes.retain(|note| !matches!(note.audience.domain(),Some(crate::notify::scope::Domain::BiliRoom{room_id}) if *room_id==room));
+        record.generation = record
+            .generation
+            .checked_add(1)
+            .ok_or_else(|| invalid("成员版本已用尽"))?;
+        Ok(())
+    })
 }

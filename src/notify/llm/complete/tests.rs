@@ -1,4 +1,4 @@
-use super::super::Picture;
+use super::super::{tools, Picture};
 use super::*;
 use crate::notify::config::{Effort, EffortKind, LlmModel, Provider};
 use axum::{
@@ -11,11 +11,11 @@ use axum::{
 use serde_json::json;
 use std::sync::{Arc, Mutex};
 
-#[path = "video_tests.rs"]
-mod video;
+mod knowledge_flow;
 #[path = "live_tests.rs"]
 mod live;
-mod knowledge_flow;
+#[path = "video_tests.rs"]
+mod video;
 
 #[cfg(target_os = "linux")]
 pub(crate) use live::assert_live_frame_generation;
@@ -218,7 +218,7 @@ async fn search_page(
 async fn page(State((_, _, lookups)): State<MockState>, uri: axum::http::Uri) -> Response {
     lookups.lock().unwrap().push(uri.to_string());
     (
-        StatusCode::OK,
+        [(axum::http::header::CONTENT_TYPE, "text/html; charset=utf-8")],
         "<html><body><nav>首页</nav><article><h1>测试页</h1>\
              <p>网页正文测试。</p></article></body></html>",
     )
@@ -257,10 +257,11 @@ fn search_at(base: &str) -> super::search::Search {
         2,
     )
     .expect("one candidate")
+    .with_test_page_origin(base)
 }
 
-fn tools_at(base: &str) -> super::tools::TurnTools {
-    super::tools::TurnTools::web_only(std::sync::Arc::new(search_at(base)))
+fn tools_at(base: &str) -> tools::TurnTools {
+    tools::TurnTools::web_only(std::sync::Arc::new(search_at(base)))
 }
 
 struct ToolStore(std::path::PathBuf, Arc<crate::storage::Store>);
@@ -2031,13 +2032,22 @@ async fn planner_search_failover_rechecks_revocation_without_debiting_model_admi
             );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = format!("http://{}", listener.local_addr().unwrap());
-        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
-        let search = search::Search::from_candidates(["held", "fallback"].into_iter().map(|path| {
-            search::ReadyProvider {
-                id: path.into(), kind: SearchKind::Bing, endpoint: format!("{endpoint}/{path}"),
-                key: zeroize::Zeroizing::new(String::new()),
-            }
-        }).collect(), 2).unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let search = search::Search::from_candidates(
+            ["held", "fallback"]
+                .into_iter()
+                .map(|path| search::ReadyProvider {
+                    id: path.into(),
+                    kind: SearchKind::Bing,
+                    endpoint: format!("{endpoint}/{path}"),
+                    key: zeroize::Zeroizing::new(String::new()),
+                })
+                .collect(),
+            2,
+        )
+        .unwrap();
         let tools = TurnTools::web_only(Arc::new(search));
         let current = AtomicBool::new(true);
         let calls = Arc::new(AtomicUsize::new(0));
@@ -2311,7 +2321,7 @@ async fn failover_does_not_allow_a_second_page_read() {
 
 #[tokio::test]
 async fn failover_keeps_kb_and_meme_quotas_and_all_four_steps() {
-    let _stats = super::tools::STATS_TEST_LOCK.lock().await;
+    let _stats = tools::STATS_TEST_LOCK.lock().await;
     let first = Relay::start([
         Reply::tool("old_kb", "kb_search", json!({"query": "firstkb"})),
         Reply::tool("old_meme", "meme_lookup", json!({"query": "firstmeme"})),
@@ -2387,20 +2397,21 @@ async fn protocol_fallback_transfers_evidence_without_old_tool_envelopes() {
         (Protocol::Responses, Protocol::AnthropicMessages),
         (Protocol::AnthropicMessages, Protocol::ChatCompletions),
     ] {
+        let query = format!("直播安排 protocol_fallback_{from:?}_{to:?}");
         let tool = match from {
             Protocol::ChatCompletions => json!({"choices": [{"message": {
                 "reasoning_content": "opaque-reasoning",
                 "tool_calls": [{"id": "old_call", "type": "function", "function": {
-                    "name": "web_search", "arguments": "{\"query\": \"大肥鱼\"}"
+                    "name": "web_search", "arguments": json!({"query":query}).to_string()
                 }}]
             }}]}),
             Protocol::Responses => json!({"output": [{
                 "type": "function_call", "call_id": "old_call", "name": "web_search",
-                "arguments": "{\"query\": \"大肥鱼\"}", "signature": "opaque-signature"
+                "arguments": json!({"query":query}).to_string(), "signature": "opaque-signature"
             }]}),
             Protocol::AnthropicMessages => json!({"content": [
                 {"type": "thinking", "thinking": "opaque-reasoning", "signature": "opaque-signature"},
-                {"type": "tool_use", "id": "old_call", "name": "web_search", "input": {"query": "大肥鱼"}}
+                {"type": "tool_use", "id": "old_call", "name": "web_search", "input": {"query": query}}
             ]}),
         };
         let answer = match to {

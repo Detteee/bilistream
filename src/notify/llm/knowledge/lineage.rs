@@ -6,8 +6,12 @@ use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use super::publication;
 use super::{DocKind, DocMeta, Error, Store};
-use crate::notify::llm::learning::{self, Audience, Kind};
+use crate::notify::assistant_error::Error as DomainError;
+use crate::notify::assistant_operations as operations;
+use crate::notify::llm::learned::{self, Kind, State};
+use crate::notify::scope::Audience;
 
 pub(crate) const MAX_BLOCKS: usize = 128;
 pub(crate) const MAX_ROOTS: usize = 8;
@@ -110,7 +114,7 @@ pub(crate) fn digest(bytes: &[u8]) -> String {
 }
 
 pub(crate) fn record_id(document_id: &str) -> String {
-    format!("lp_{}", learning::hash_json(document_id))
+    format!("lp_{}", operations::hash_json(document_id))
 }
 
 pub(crate) fn valid_id(value: &str) -> bool {
@@ -200,7 +204,7 @@ impl DocumentPublication {
                 || route.subject_key.len() > 256
                 || route.predicate.is_empty()
                 || route.predicate.chars().count() > 80
-                || !matches!(route.claim_kind, Kind::Knowledge | Kind::Glossary)
+                || !matches!(route.claim_kind, Kind::Fact | Kind::Term)
                 || route.heading.heading.is_empty()
                 || route.heading.heading.chars().count() > 160
                 || route.heading.occurrence > 1024
@@ -314,11 +318,44 @@ impl DocumentUse {
 }
 
 #[derive(Debug, Clone, Default)]
-pub(crate) struct UseTracker(Arc<Mutex<Vec<DocumentUse>>>);
+pub(crate) struct UseTracker {
+    reference_units: Arc<Mutex<Vec<super::reference_usage::Unit>>>,
+    documents: Arc<Mutex<Vec<DocumentUse>>>,
+    learned: Arc<
+        Mutex<
+            Vec<(
+                crate::notify::scope::Audience,
+                super::super::learned::ItemUse,
+            )>,
+        >,
+    >,
+}
 
 impl UseTracker {
+    pub(crate) fn adopt_reference_units(&self, units: &[super::reference_usage::Unit]) {
+        let mut held = self
+            .reference_units
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        for unit in units {
+            if !held.contains(unit) {
+                held.push(unit.clone());
+            }
+        }
+    }
+
+    pub(crate) fn reference_units(&self) -> Vec<super::reference_usage::Unit> {
+        self.reference_units
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+    }
+
     pub(crate) fn adopt(&self, uses: &[DocumentUse]) {
-        let mut held = self.0.lock().unwrap_or_else(|error| error.into_inner());
+        let mut held = self
+            .documents
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         for selected in uses {
             if !held.contains(selected) {
                 held.push(selected.clone());
@@ -328,25 +365,41 @@ impl UseTracker {
 
     pub(crate) fn current(&self, store: &Store) -> bool {
         let held = self
-            .0
+            .documents
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone();
+        let learned = self
+            .learned
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .clone();
         uses_current(store, &held)
+            && learned.iter().all(|(audience, reference)| {
+                super::super::learned::references_current(
+                    store,
+                    std::slice::from_ref(reference),
+                    audience,
+                    super::now_secs(),
+                )
+            })
     }
-}
 
-#[derive(Debug, Clone)]
-pub(super) struct Hit {
-    pub text: String,
-    pub uses: Vec<DocumentUse>,
-}
-
-impl Hit {
-    pub(super) fn authored(text: String) -> Self {
-        Self {
-            text,
-            uses: Vec::new(),
+    pub(crate) fn adopt_learned(
+        &self,
+        uses: &[(
+            crate::notify::scope::Audience,
+            super::super::learned::ItemUse,
+        )],
+    ) {
+        let mut held = self
+            .learned
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        for selected in uses {
+            if !held.contains(selected) {
+                held.push(selected.clone());
+            }
         }
     }
 }
@@ -358,8 +411,8 @@ pub(super) fn chunk_use(
     block_id: Option<&str>,
 ) -> Result<Option<Vec<DocumentUse>>, Error> {
     if block_id.is_none() && meta.publication.is_none() {
-        return if learning::publication_in(conn, &meta.id)
-            .map_err(learning_error)?
+        return if publication::get_in(conn, &meta.id)
+            .map_err(domain_error)?
             .is_none()
         {
             Ok(Some(vec![DocumentUse::authored(meta)]))
@@ -389,59 +442,10 @@ pub(super) fn chunk_use(
     }]))
 }
 
-pub(super) struct IndexedChunk {
-    pub text: String,
-    pub block_id: Option<String>,
-}
-
 pub(super) fn has_body_text(text: &str) -> bool {
     text.lines()
         .map(str::trim)
         .any(|line| !line.is_empty() && !line.starts_with('#'))
-}
-
-pub(super) fn chunks(
-    body: &str,
-    publication: Option<&DocumentPublication>,
-) -> Result<Vec<IndexedChunk>, Error> {
-    let Some(publication) = publication else {
-        return Ok(super::chunk_text(body)
-            .into_iter()
-            .map(|text| IndexedChunk {
-                text,
-                block_id: None,
-            })
-            .collect());
-    };
-    publication.validate_body(body)?;
-    let mut result = Vec::new();
-    let mut offset = 0;
-    for block in &publication.blocks {
-        for text in super::chunk_text(&body[offset..block.start])
-            .into_iter()
-            .filter(|text| has_body_text(text))
-        {
-            result.push(IndexedChunk {
-                text,
-                block_id: None,
-            });
-        }
-        result.push(IndexedChunk {
-            text: body[block.range()].to_owned(),
-            block_id: Some(block.id.clone()),
-        });
-        offset = block.end;
-    }
-    result.extend(
-        super::chunk_text(&body[offset..])
-            .into_iter()
-            .filter(|text| has_body_text(text))
-            .map(|text| IndexedChunk {
-                text,
-                block_id: None,
-            }),
-    );
-    Ok(result)
 }
 
 pub(crate) fn load_for_doc(
@@ -449,7 +453,7 @@ pub(crate) fn load_for_doc(
     meta: &DocMeta,
     body: &str,
 ) -> Result<Option<DocumentPublication>, Error> {
-    let publication = learning::publication_in(conn, &meta.id).map_err(learning_error)?;
+    let publication = publication::get_in(conn, &meta.id).map_err(domain_error)?;
     match (&meta.publication, publication) {
         (None, None) => Ok(None),
         (Some(reference), Some(publication))
@@ -465,7 +469,7 @@ pub(crate) fn load_for_doc(
 }
 
 pub(crate) fn validate_corpus(conn: &Connection) -> Result<(), Error> {
-    let publications = learning::publications_in(conn).map_err(learning_error)?;
+    let publications = publication::list_in(conn).map_err(domain_error)?;
     if publications.len() > MAX_PUBLICATIONS
         || publications
             .iter()
@@ -485,7 +489,7 @@ pub(crate) fn validate_corpus(conn: &Connection) -> Result<(), Error> {
     let publisher = if publications.is_empty() {
         None
     } else {
-        Some(learning::publication_origin_in(conn).map_err(learning_error)?)
+        Some(publication::origin_in(conn).map_err(domain_error)?)
     };
     for publication in &publications {
         let doc = super::documents::read(conn, &publication.document_id)?
@@ -517,8 +521,8 @@ pub(crate) fn document_view(store: &Store, id: &str) -> Result<Option<serde_json
         return Ok(None);
     };
     let at = super::now_secs();
-    let state = learning::lifecycle_state_in(&tx)
-        .map_err(learning_error)?
+    operations::state_in(&tx)
+        .map_err(domain_error)?
         .ok_or(Error::Publication("publication_inactive"))?;
     let blocks = publication
         .blocks
@@ -527,20 +531,23 @@ pub(crate) fn document_view(store: &Store, id: &str) -> Result<Option<serde_json
             let mut view = serde_json::to_value(block)
                 .map_err(|_| Error::Publication("publication_metadata_invalid"))?;
             view["usable"] = serde_json::json!(block_current(store, &tx, block, at)?);
+            if roots_denied(&tx, block.origin.roots())? {
+                view["unavailable_reason"] = serde_json::json!("learning_reset");
+            }
             Ok(view)
         })
         .collect::<Result<Vec<_>, Error>>()?;
     Ok(Some(
-        serde_json::json!({"metadata_revision":publication.metadata_revision,"body_sha256":publication.body_sha256,"blocks":blocks,"routes":publication.routes,"operation_epoch":state.operation_epoch,"retirement_epoch":state.retirement_epoch,"identity_digest":identities.digest}),
+        serde_json::json!({"metadata_revision":publication.metadata_revision,"body_sha256":publication.body_sha256,"blocks":blocks,"routes":publication.routes,"operation_epoch":crate::notify::assistant_operations::epoch_in(&tx).map_err(domain_error)?,"identity_digest":identities.digest}),
     ))
 }
 
-pub(crate) fn learning_error(error: learning::Error) -> Error {
+pub(crate) fn domain_error(error: DomainError) -> Error {
     match error {
-        learning::Error::Knowledge(error) => error,
-        learning::Error::Conflict(revision) => Error::Conflict(revision),
-        learning::Error::NotFound => Error::NotFound,
-        learning::Error::Revoked => Error::Revoked,
+        DomainError::Knowledge(error) => error,
+        DomainError::Conflict(revision) => Error::Conflict(revision),
+        DomainError::NotFound => Error::NotFound,
+        DomainError::Revoked => Error::Revoked,
         _ => Error::Publication("publication_source_unavailable"),
     }
 }
@@ -551,16 +558,15 @@ pub(crate) fn entry_current(
     reference: &EntryRef,
     at: u64,
 ) -> Result<bool, Error> {
-    let Some(entry) = learning::entry_in(conn, &reference.id).map_err(learning_error)? else {
+    let Some(entry) = learned::item_in(conn, &reference.id).map_err(domain_error)? else {
         return Ok(false);
     };
     Ok(entry.revision == reference.revision
-        && entry.value.audience == Audience::Global
-        && matches!(entry.value.kind, Kind::Knowledge | Kind::Glossary)
-        && entry.value.status.usable()
-        && entry.value.valid_from.is_none_or(|start| start <= at)
-        && entry.value.expires_at.is_none_or(|end| end > at)
-        && learning::entry_eligible_in(store, conn, &entry, at).map_err(learning_error)?)
+        && entry.audience == Audience::Global
+        && matches!(entry.content.kind(), Kind::Fact | Kind::Term)
+        && entry.state == State::Enabled
+        && entry.expires_at.is_none_or(|end| end > at)
+        && learned::sources_current(store, &entry))
 }
 
 pub(crate) fn block_current(
@@ -569,7 +575,7 @@ pub(crate) fn block_current(
     block: &Block,
     at: u64,
 ) -> Result<bool, Error> {
-    if !block.in_time(at) {
+    if !block.in_time(at) || roots_denied(conn, block.origin.roots())? {
         return Ok(false);
     }
     match &block.origin {
@@ -581,14 +587,14 @@ pub(crate) fn block_current(
             }
         }
         Origin::PublishedSnapshot { roots } => {
-            let publisher = learning::publication_origin_in(conn).map_err(learning_error)?;
+            let publisher = publication::origin_in(conn).map_err(domain_error)?;
             for root in roots.iter().filter(|root| root.publisher == publisher) {
                 let Some((document_id, block_id)) = root.publication_reference.split_once("__")
                 else {
                     return Ok(false);
                 };
                 let Some(publication) =
-                    learning::publication_in(conn, document_id).map_err(learning_error)?
+                    publication::get_in(conn, document_id).map_err(domain_error)?
                 else {
                     return Ok(false);
                 };
@@ -615,6 +621,15 @@ pub(crate) fn block_current(
         }
     }
     Ok(true)
+}
+
+fn roots_denied(conn: &Connection, roots: &[RootOrigin]) -> Result<bool, Error> {
+    for root in roots {
+        if publication::root_denied_in(conn, root).map_err(domain_error)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 pub(crate) fn uses_current(store: &Store, uses: &[DocumentUse]) -> bool {

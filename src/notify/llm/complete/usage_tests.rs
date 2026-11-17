@@ -714,7 +714,7 @@ async fn tool_round_on_fallback_is_still_a_tool_continuation() {
 
 #[tokio::test]
 async fn judge_vision_and_two_reply_attempts_share_one_operation_and_canonical_binding() {
-    use crate::notify::llm::{decide, knowledge, learning, memory, memory_binding, prompt, room};
+    use crate::notify::llm::{decide, knowledge, memory, memory_binding, prompt, room};
     let relay = Relay::start([
         Reply::ok(json!({"usage":{"prompt_tokens":10,"completion_tokens":2,"total_tokens":12},
             "choices":[{"message":{"content":"{\"should_reply\":0.95,\"intent\":\"asking_the_bot\"}"}}]})),
@@ -724,7 +724,7 @@ async fn judge_vision_and_two_reply_attempts_share_one_operation_and_canonical_b
     ]).await;
     let scope = memory::Scope::Bilibili(8);
     let binding = memory_binding::MemoryBinding {
-        domain: learning::Domain::QqGroup {
+        domain: crate::notify::scope::Domain::QqGroup {
             local_id: 3,
             binding: "stable-group-binding".into(),
         },
@@ -990,7 +990,7 @@ async fn judge_vision_and_two_reply_attempts_share_one_operation_and_canonical_b
         );
         assert_eq!(
             attempt.started.attribution.memory_domain_ref.as_deref(),
-            Some(learning::hash_json(&binding.domain).as_str())
+            Some(crate::notify::assistant_operations::hash_json(&binding.domain).as_str())
         );
         assert_eq!(attempt.started.attribution.binding_generation, Some(7));
     }
@@ -1050,10 +1050,13 @@ async fn judge_vision_and_two_reply_attempts_share_one_operation_and_canonical_b
 }
 
 #[tokio::test]
-async fn caption_records_excerpts_from_its_actual_knowledge_selection() {
+async fn caption_records_omissions_from_its_complete_knowledge_selection() {
+    use crate::notify::config::{KnowledgeReply, KnowledgeSource, LlmConfig};
     use crate::notify::llm::{comment, knowledge, ReplyPlan};
     let temp = crate::notify::test_support::TestStore::new("caption-usage-omissions");
-    let body = format!("{}OreApo 是 Hinano 与 Kamito 的组合。", "垫".repeat(650));
+    let complete = "OreApo 是 Hinano 与 Kamito 的组合；此资料仅说明组合关系。";
+    let oversized = format!("OreApo 的活动记录：{}", "完整活动说明。".repeat(100));
+    let body = format!("{oversized}\n\n{complete}");
     let document = knowledge::upload(
         &temp.1,
         "caption.md",
@@ -1062,8 +1065,14 @@ async fn caption_records_excerpts_from_its_actual_knowledge_selection() {
         knowledge::Scope::all(),
     )
     .unwrap();
-    let sources = knowledge::SourcePlan::of(&crate::notify::config::LlmConfig {
-        caption_prefer_docs: vec![document.id],
+    let sources = knowledge::SourcePlan::of(&LlmConfig {
+        knowledge_sources: Some(std::collections::BTreeMap::from([(
+            document.id,
+            KnowledgeSource {
+                reply: KnowledgeReply::Off,
+                caption: true,
+            },
+        )])),
         ..Default::default()
     });
     let brief = comment::Brief {
@@ -1079,12 +1088,14 @@ async fn caption_records_excerpts_from_its_actual_knowledge_selection() {
     };
     let knowledge = sources.caption_measured(&temp.1, &comment::caption_query(&brief));
     assert_eq!(knowledge.lines.len(), 1);
-    assert!(knowledge
-        .omissions
-        .iter()
-        .any(|omission| omission.kind == OmissionKind::KnowledgeExcerpt
-            && omission.items == Some(1)
-            && omission.chars.is_some_and(|chars| chars > 0)));
+    assert!(knowledge.lines[0].ends_with(complete));
+    assert!(!knowledge.lines[0].contains(&oversized));
+    assert!(knowledge.omissions.iter().any(|omission| omission.kind
+        == OmissionKind::KnowledgeSkipped
+        && omission.items == Some(1)
+        && omission
+            .chars
+            .is_some_and(|chars| chars >= oversized.chars().count() as u64)));
     let relay = Relay::start([Reply::ok(receipt(
         Protocol::ChatCompletions,
         Some("今晚配合看起来不错"),
@@ -1210,4 +1221,111 @@ async fn probe_and_media_stages_survive_nested_image_description() {
         assert_eq!(attempt.started.context.requested_output_tokens, Some(1024));
         assert_eq!(relay.requests()[0]["max_tokens"], 1024);
     }
+}
+
+#[tokio::test]
+async fn source_observations_count_physical_fallbacks_and_complete_units_only() {
+    use crate::notify::llm::knowledge::{
+        self,
+        lineage::UseTracker,
+        reference_usage::{self, Capture, Reference, Unit},
+    };
+    let fixture = crate::notify::test_support::TestStore::new("reference-request-boundary");
+    let tracker = UseTracker::default();
+    tracker.adopt_reference_units(&[
+        Unit {
+            text: "资料甲：活动在周六，雨天延期".into(),
+            references: vec![Reference::document("doc_a", 2)],
+        },
+        Unit {
+            text: "资料乙：完整条件不能被截断".into(),
+            references: vec![Reference::document("doc_b", 1)],
+        },
+    ]);
+    let capture = Capture::new(Arc::clone(&fixture.1), tracker);
+    let before = knowledge::replication::receipt(&fixture.1).unwrap();
+    assert!(reference_usage::snapshot(&fixture.1).unwrap().is_empty());
+    let relay = Relay::start([
+        Reply::status(StatusCode::BAD_GATEWAY, json!({})),
+        Reply::ok(receipt(Protocol::ChatCompletions, Some("收到"), 12)),
+    ])
+    .await;
+    let routes = [
+        route(&relay.base, Protocol::ChatCompletions, "first", "key"),
+        route(&relay.base, Protocol::ChatCompletions, "second", "key"),
+    ];
+    let messages = [
+        Message::system("资料甲：活动在周六，雨天延期\n资料乙：完整条件…"),
+        Message::user("活动安排是什么"),
+    ];
+    reference_usage::scope(
+        capture.clone(),
+        chat_guarded(&client(), &routes, &messages, None, &|| true),
+    )
+    .await
+    .unwrap();
+    assert_eq!(relay.requests().len(), 2);
+    let key = ("document".into(), "doc_a".into(), 2);
+    reference_usage::flush().await;
+    let counts = reference_usage::snapshot(&fixture.1).unwrap();
+    assert_eq!(counts.len(), 1, "the truncated unit was never included");
+    assert_eq!(counts[&key].model_requests, 2);
+    assert_eq!(
+        counts[&key].delivered_replies, 0,
+        "model success is not platform delivery"
+    );
+    capture.delivered("first-destination");
+    capture.clone().delivered("first-destination");
+    capture.delivered("second-destination");
+    reference_usage::flush().await;
+    let counts = reference_usage::snapshot(&fixture.1).unwrap();
+    assert_eq!(counts[&key].delivered_replies, 2);
+    assert_eq!(
+        knowledge::replication::receipt(&fixture.1).unwrap(),
+        before,
+        "observations never invalidate content"
+    );
+}
+
+#[tokio::test]
+async fn cancelled_model_attempt_keeps_request_inclusion_without_delivery() {
+    use crate::notify::llm::knowledge::{
+        lineage::UseTracker,
+        reference_usage::{self, Capture, Reference, Unit},
+    };
+    let fixture = crate::notify::test_support::TestStore::new("reference-cancelled-attempt");
+    let tracker = UseTracker::default();
+    tracker.adopt_reference_units(&[Unit {
+        text: "完整资料".into(),
+        references: vec![Reference::learned("li_fixture", 1)],
+    }]);
+    let capture = Capture::new(Arc::clone(&fixture.1), tracker);
+    let relay = Relay::start([Reply::delayed(
+        receipt(Protocol::ChatCompletions, Some("不会返回"), 10),
+        Duration::from_secs(30),
+    )])
+    .await;
+    let routes = [route(
+        &relay.base,
+        Protocol::ChatCompletions,
+        "fixture",
+        "key",
+    )];
+    let messages = [Message::system("完整资料"), Message::user("请回答")];
+    let http = client();
+    let attempt = reference_usage::scope(
+        capture.clone(),
+        chat_guarded(&http, &routes, &messages, None, &|| true),
+    );
+    tokio::pin!(attempt);
+    tokio::select! {
+        _=relay.arrived.notified()=>{},
+        _=&mut attempt=>panic!("the fixture should still be awaiting the provider"),
+    }
+    capture.delivered("unconfirmed-destination");
+    reference_usage::flush().await;
+    let counts = reference_usage::snapshot(&fixture.1).unwrap();
+    let row = &counts[&("learned".into(), "li_fixture".into(), 1)];
+    assert_eq!(row.model_requests, 1);
+    assert_eq!(row.delivered_replies, 0);
 }
