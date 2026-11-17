@@ -51,7 +51,8 @@ export function createPluginArtworkBrowser({doc,getView,getConfig,getPlugins,can
   function paint() {
     const host = element('grid');if(!host)return;
     host.replaceChildren(...state.items.map(work=>{
-      const card=make('article',null,'notify-plugin-artwork-card');card.dataset.workId=work.id;
+      const card=make('article',null,'notify-plugin-artwork-card notify-resource-artwork-card');card.dataset.workId=work.id;
+      card.dataset.selected=String(state.selected.has(artworkSelectionKey(work,state.source_id)));
       const preview=button('',()=>openDetail(work),'notify-plugin-artwork-preview');preview.setAttribute('aria-label',`查看「${work.title}」`);
       if(work.preview_url)preview.append(image(work.preview_url,work.title));else preview.append(make('span','暂无预览','settings-help-text'));
       const body=make('div',null,'notify-plugin-artwork-copy');
@@ -60,8 +61,10 @@ export function createPluginArtworkBrowser({doc,getView,getConfig,getPlugins,can
       const label=make('label',null,'notify-plugin-artwork-select');const check=input('','checkbox');
       check.checked=state.selected.has(artworkSelectionKey(work,state.source_id));check.disabled=working;
       check.setAttribute('aria-label',`选择「${work.title}」`);
-      check.addEventListener('change',()=>{state.select(work,check.checked);paintSelection();});
-      label.append(check,make('span','选择作品'));body.append(title,meta,label);card.append(preview,body);return card;
+      check.addEventListener('change',()=>{state.select(work,check.checked);card.dataset.selected=String(check.checked);paintSelection();});
+      label.append(check,make('span','选择作品'));body.append(title,meta);
+      if(work.author)body.append(make('p',work.author,'notify-resource-artwork-author'));
+      body.append(label);card.append(preview,body);return card;
     }));
     if(element('empty')){
       element('empty').hidden=state.items.length>0;

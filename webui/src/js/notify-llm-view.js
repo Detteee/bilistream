@@ -425,6 +425,8 @@ export const IDS = {
   personaDefault: 'notify-llm-persona-default',
   personaList: 'notify-llm-persona-list',
   personaCount: 'notify-llm-persona-count',
+  personaSearch: 'notify-llm-persona-search',
+  personaEditorEmpty: 'notify-llm-persona-editor-empty',
   personaEmpty: 'notify-llm-persona-empty',
   personaEditorTitle: 'notify-llm-persona-editor-title',
   personaName: 'notify-llm-persona-name',

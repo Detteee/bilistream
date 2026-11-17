@@ -217,6 +217,19 @@ test('renderKnowledgeInto still paints docs and kb tools together', () => {
     assistantGroups: [],
   });
   assert.equal(els.kbSearchEnabled.checked, false);
-  assert.equal(els.knowledgeCount.textContent, '0 份文档');
+  assert.equal(els.knowledgeCount.textContent, '0 份文档 · 0 个知识包');
   assert.match(els.kbSearchHelp.textContent, /适用范围/);
+});
+
+test('installed pack counts do not imply that its documents were imported', () => {
+  const els = makeKbEls();
+  const doc = { createElement: tag => new FakeElement(tag), getElementById: id => Object.values(els).find(node => node.id === id) || null };
+  renderKnowledgeInto(doc, els, {
+    ready: true, knowledge: [], assistantGroups: [],
+    packs: [{id:'notes',title:'活动资料',files:[{path:'notes.md',selectable:true}]}],
+  });
+  assert.equal(els.knowledgeCount.textContent, '0 份文档 · 1 个知识包');
+  assert.equal(els.knowledgeList.children.length, 1);
+  assert.match(els.knowledgeList.textContent, /已导入 0 份文档/);
+  assert.equal(els.knowledgeEmpty.hidden, true);
 });

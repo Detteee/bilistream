@@ -18,7 +18,7 @@ export const NOTIFY_PAGES = Object.freeze({
   'resources/plugins': { workspace: 'resources', title: '插件与角色资料', description: '配置已安装能力，浏览来源作品，维护角色外观。', scope: '插件与已保存资料共用 · 图片文件按节点保存', saveScope: 'independent' },
 });
 
-const workspaceDefaults = { overview: 'overview', notifications: 'notifications/account', assistants: 'assistants/qq', resources: 'resources/models' };
+const workspaceDefaults = { overview: 'overview', notifications: 'notifications/account', assistants: 'assistants/qq', resources: 'resources/knowledge' };
 const workspaceNames = { overview: '概览', notifications: '通知', assistants: '助手', resources: '共用资源' };
 const states = new WeakMap();
 const documentValue = () => typeof document === 'undefined' ? null : document;

@@ -67,6 +67,25 @@ export function renderStickerManager(doc,state,current,handlers,disabled = false
   renderStickerCollectionStatus(doc,state,current);
   options(els['browse-pack'],gallery.packs.map(pack=>[pack.id,`${pack.name}${pack.enabled?'':'（停用）'}`]),ui.pack);
   options(els['browse-category'],[['*','全部分类'],...categories.map(([id])=>[id,id])],ui.category);
+  set('pack-title',pack?.name || '我的图库');
+  els['pack-list']?.replaceChildren(...gallery.packs.map(entry=>{
+    const row=button('',()=>{
+      handlers.stickerBrowsePack?.(entry.id);
+      [...els['pack-list'].children].find(choice=>choice.dataset.packId===ui.pack)?.focus?.({preventScroll:true});
+    },'notify-sticker-pack-row');
+    row.dataset.packId=entry.id;row.setAttribute('aria-pressed',String(entry.id===ui.pack));
+    const count=gallery.items.filter(item=>item.pack_id===entry.id).length;
+    const content=node('span','','notify-sticker-pack-copy');content.append(node('strong',entry.name),node('small',entry.enabled?'可在规则中选用':'已停用'));
+    row.append(content,node('span',String(count),'notify-sticker-pack-count'));return row;
+  }));
+  if(els['pack-list']&&!gallery.packs.length)els['pack-list'].append(node('p','新建表情包，开始整理图片。','notify-resource-empty'));
+  els['category-list']?.replaceChildren(...[['*','全部图片'],...categories.map(([id])=>[id,id])].map(([id,label])=>{
+    const row=button(label,()=>{
+      handlers.stickerBrowseCategory?.(id);
+      [...els['category-list'].children].find(choice=>choice.dataset.category===ui.category)?.focus?.({preventScroll:true});
+    },'notify-sticker-category-chip');
+    row.dataset.category=id;row.setAttribute('aria-pressed',String(id===ui.category));return row;
+  }));
   set('info',pack ? [pack.enabled?'已启用':'已停用',`${pack.version || ''}`,pack.description,pack.source && `来源：${pack.source.repo} · ${pack.source.ref}`,pack.author && `作者：${pack.author}`,pack.maintainer && pack.maintainer!==pack.author && `维护者：${pack.maintainer}`,pack.license && `许可：${pack.license}`].filter(Boolean).join(' · ') : '还没有表情包，可以新建或从资源广场安装。');
   set('export-note',pack?.export_skipped?`导出 ZIP 时会跳过 ${pack.export_skipped} 张限定群、参考专用、由插件管理或单独停用的图片。`:'');
   if(els['export-note'])els['export-note'].hidden=!pack?.export_skipped;
@@ -95,14 +114,16 @@ export function renderStickerManager(doc,state,current,handlers,disabled = false
     els['select-page'].indeterminate=shown.some(item=>ui.selected.has(item.id)) && !els['select-page'].checked;
   };
   els.grid.replaceChildren(...shown.map(item=>{
-    const tile=node('article','','notify-sticker-tile');tile.dataset.itemId=item.id;
+    const tile=node('article','','notify-sticker-tile notify-resource-image-tile');tile.dataset.itemId=item.id;
     const localId=item.generated?.local_id ?? item.understanding?.local_id;
     const group=gallery.groups.find(group=>group.local_id===localId);
     const scope=item.reference_only ? '仅作角色参考，不作为聊天表情发送' : item.disabled ? '此图片已单独停用' : localId ? `仅供 ${group?.label || `群 ${localId}`} 使用` : item.plugin_owner ? '由来源插件管理，并按使用规则选用' : '按使用规则选用';
     const image=node('img');image.src=`${STICKER_PATH}/${encodeURIComponent(item.file)}`;image.alt=item.name;image.loading='lazy';image.decoding='async';
-    image.addEventListener('error',()=>tile.classList.add('image-missing'),{once:true});
+    const missing=node('span','图片暂不可用','notify-resource-image-fallback');missing.hidden=true;
+    image.addEventListener('error',()=>{tile.classList.add('image-missing');image.hidden=true;missing.hidden=false;},{once:true});
     const check=node('input');check.type='checkbox';check.checked=ui.selected.has(item.id);check.disabled=disabled;check.setAttribute('aria-label',`选择 ${item.name}`);
     check.addEventListener('change',()=>{if(check.checked)ui.selected.add(item.id);else ui.selected.delete(item.id);selectionStatus();});
+    const selection=node('label','','notify-resource-image-select');selection.append(check,node('span',`选择 ${item.name}`,'sr-only'));
     const title=node('span',item.name,'notify-sticker-image-name');title.title=item.name;
     const detail=node('details','','notify-sticker-detail disclosure-panel disclosure-panel--detail');
     const summary=node('summary','图片详情');summary.setAttribute('aria-label',`${item.name} 的图片详情`);
@@ -137,24 +158,32 @@ export function renderStickerManager(doc,state,current,handlers,disabled = false
       if(event.key==='Escape'&&detail.open){event.preventDefault();event.stopPropagation();close.click();}
     });
     const open=button('',()=>{detail.open=true;showDetail();summary.focus();},'notify-sticker-image-button');
-    open.setAttribute('aria-label',`查看 ${item.name} 的完整图片与用途`);open.append(image);
-    tile.append(open,check,title);if(ui.category==='*')tile.append(node('small',item.category,'settings-help-text'));
+    open.setAttribute('aria-label',`查看 ${item.name} 的完整图片与用途`);open.append(image,missing);
+    tile.append(open,selection,title);if(ui.category==='*')tile.append(node('small',item.category,'settings-help-text'));
     if(item.tags.length)tile.append(node('small',item.tags.join(' · '),'settings-help-text'));
+    const states=node('div','','notify-resource-image-states');
+    if(item.generated)states.append(node('small','生成图片'));
+    if(item.reference_only)states.append(node('small','仅作角色参考'));
+    if(item.disabled)states.append(node('small','单独停用'));
+    if(item.plugin_owner)states.append(node('small','来源插件管理'));
+    if(localId)states.append(node('small',scope));
+    if(states.children.length)tile.append(states);
+    const actions=node('div','','notify-resource-image-actions');
     const edit=button('改标签',event=>{event.preventDefault();event.stopPropagation();handlers.stickerEditTags?.(item);});
-    edit.setAttribute('aria-label',`修改 ${item.name} 的标签`);tile.append(edit);
-    if(item.generated)tile.append(node('small','生成图片','settings-help-text'));
-    if(item.reference_only)tile.append(node('small','仅作角色参考','settings-help-text'));
-    if(item.disabled)tile.append(node('small','单独停用','settings-help-text'));
-    if(item.plugin_owner)tile.append(node('small','来源插件管理','settings-help-text'));
-    if(localId)tile.append(node('small',scope,'settings-help-text'));
+    edit.setAttribute('aria-label',`修改 ${item.name} 的标签`);actions.append(edit);
     if(item.understanding) {
       const meaning=button('编辑理解',event=>{event.preventDefault();event.stopPropagation();handlers.stickerMeaningEdit?.(item);});
-      meaning.setAttribute('aria-label',`编辑 ${item.name} 的群内理解`);tile.append(meaning);
+      meaning.setAttribute('aria-label',`编辑 ${item.name} 的群内理解`);actions.append(meaning);
     }
-    tile.append(detail);showDetail();
+    tile.append(actions,detail);showDetail();
     return tile;
   }));
-  if(!shown.length)els.grid.append(node('p','这个分类还没有图片。','settings-help-text'));
+  if(!shown.length){
+    const empty=node('div','','notify-resource-empty');
+    empty.append(node('strong',ui.filter?'没有匹配的图片':pack?'这个分类还没有图片':'尚未建立图库'),
+      node('p',ui.filter?'换一个名字或标签，或清空搜索后查看全部图片。':pack?'选择或新建分类后，可上传图片；也可以从资源广场安装表情包。':'新建一个表情包，或到资源广场选择现成内容。'));
+    els.grid.append(empty);
+  }
   selectionStatus();set('count',`${all.length} 张${ui.category==='*'?'':` · ${pack?.categories[ui.category]?.description || ''}`}`);
   set('page-label',`${ui.page+1} / ${pages}`);els['page-prev'].disabled=disabled || ui.page===0;els['page-next'].disabled=disabled || ui.page>=pages-1;
   if(!gallery.packs.some(pack=>pack.id===ui.targetPack))ui.targetPack=ui.pack;

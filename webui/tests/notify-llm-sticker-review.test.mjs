@@ -54,6 +54,30 @@ async function harness(run,options={}){
 }
 const selectFirst=({els})=>els['review-grid'].children[0].click();
 
+test('包目录与分类入口复用浏览状态，不改会话选包或产生请求',async()=>{
+  await harness(async({els,state,current,calls})=>{
+    const before=structuredClone(current.stickerGallery.rules);
+    state.stickersUI.selected.add(current.stickerGallery.items[0].id);
+    await els['pack-list'].children.find(row=>row.dataset.packId==='reactions').click();
+    assert.equal(state.stickersUI.pack,'reactions');assert.equal(els['browse-pack'].value,'reactions');
+    assert.equal(els['pack-title'].textContent,'日常反应');assert.equal(state.stickersUI.selected.size,0);
+    assert.equal(els['pack-list'].children.find(row=>row.dataset.packId==='reactions').attributes['aria-pressed'],'true');
+    await els['category-list'].children.find(row=>row.dataset.category==='happy').click();
+    assert.equal(state.stickersUI.category,'happy');assert.equal(els['browse-category'].value,'happy');
+    assert.equal(els['category-list'].children.find(row=>row.dataset.category==='happy').attributes['aria-pressed'],'true');
+    assert.deepEqual(current.stickerGallery.rules,before);assert.equal(calls.length,0);
+  });
+});
+
+test('包目录切换保留未确认放弃的编辑草稿',async()=>{
+  await harness(async({els,state,calls,confirmations})=>{
+    await els['pack-edit'].click();await change(els['pack-name'],'保留的包名');
+    await els['pack-list'].children.find(row=>row.dataset.packId==='reactions').click();
+    assert.equal(state.stickersUI.pack,'local');assert.equal(els['pack-name'].value,'保留的包名');
+    assert.equal(state.stickersUI.packDraft.name,'保留的包名');assert.equal(confirmations.length,1);assert.equal(calls.length,0);
+  },{confirm:false});
+});
+
 test('图库先浏览图片，收集配置独立切换且保留草稿和选包规则',async()=>{
   await harness(async({els,tabs,state,current,calls,dirty})=>{
     const before=structuredClone(current.stickerGallery.rules);

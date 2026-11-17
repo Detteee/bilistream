@@ -272,6 +272,28 @@ test('knowledge status changes preserve dirty draft, focus and CAS; file save le
   });
 });
 
+test('catalogue search retains an open dirty document without HTTP or a hidden deletion target', async () => {
+  await harness(async ({els,state,manager,calls,render}) => {
+    assert.equal(els.knowledgeEditorEmpty.hidden,false);
+    await manager.handlers.openKnowledgeFile('existing');
+    change(els.knowledgeEditorBody,'保留正在写的内容');
+    const draft=state.knowledgeDraft;
+    const before=calls.length;
+    assert.equal(els.knowledgeEditorEmpty.hidden,true);
+    assert.equal(els.knowledgeList.children.find(row=>row.dataset.sourceKey==='existing').dataset.selected,'true');
+    change(els.knowledgeQuery,'不匹配');
+    assert.equal(els.knowledgeList.children.length,0);
+    assert.equal(state.knowledgeDraft,draft);
+    assert.equal(els.knowledgeEditorBody.value,'保留正在写的内容');
+    assert.equal(calls.length,before);
+    change(els.knowledgeQuery,'说明');
+    assert.deepEqual(els.knowledgeList.children.map(row=>row.dataset.sourceKey),['existing']);
+    render();
+    assert.equal(els.knowledgeQuery.value,'说明');
+    assert.equal(calls.length,before);
+  });
+});
+
 test('pending upload reconciliation preserves another dirty editor and its original CAS', async () => {
   const uploaded = { id: 'uploaded', title: '上传.md', filename: '上传.md', kind: 'document', revision: 1,
     scope: { all_assistant_groups: true }, body: '已上传内容' };

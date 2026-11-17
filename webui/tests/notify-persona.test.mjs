@@ -155,6 +155,35 @@ test('identity list shows saved content and active names without synthetic facto
   assert.equal(els.personaEditor.hidden,true);
 });
 
+test('persona catalogue selection is separate from active identity and filtering preserves the draft',async()=>{
+  await withPanel(async({els,panel,calls})=>{
+    assert.equal(els.personaEditorEmpty.hidden,false);
+    findByClass(els.personaList,'notify-llm-persona-edit')[1].click();
+    assert.equal(els.personaEditorEmpty.hidden,true);
+    assert.equal(els.personaList.children[1].dataset.selected,'true');
+    assert.equal(els.personaList.children[0].dataset.selected,'false');
+    assert.equal(panel.state.view.personas.default_id,'builtin');
+    els.personaContent.value='尚未保存的人格';els.personaContent.dispatch('input');
+    const baseline=panel.state.personaBaseline;
+    els.personaSearch.value='小助手';els.personaSearch.dispatch('input');
+    assert.equal(els.personaList.children.length,1);
+    assert.equal(els.personaList.children[0].dataset.personaId,'builtin');
+    assert.equal(els.personaContent.value,'尚未保存的人格');
+    assert.equal(panel.state.personaBaseline,baseline);
+    assert.equal(panel.state.personaEditor.id,'p_second');
+    assert.equal(calls.length,0);
+    els.personaSearch.value='找不到';els.personaSearch.dispatch('input');
+    assert.equal(els.personaEmpty.hidden,false);
+    assert.match(els.personaEmpty.textContent,/没有匹配/);
+    els.personaSearch.value='';els.personaSearch.dispatch('input');
+    assert.equal(els.personaList.children[1].dataset.selected,'true');
+    els.personaCancel.click();
+    assert.equal(els.personaEditorEmpty.hidden,false);
+    assert.ok(els.personaList.children.every(row=>row.dataset.selected==='false'));
+    assert.equal(calls.length,0);
+  });
+});
+
 test('one identity save submits text, names and depiction; common config remains pristine',async()=>{
   await withPanel(async({els,panel,calls})=>{
     findByClass(els.personaList,'notify-llm-persona-edit')[0].click();

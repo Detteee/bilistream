@@ -459,6 +459,26 @@ test('asset preview releases old URLs on leave and reloads the writer image on r
   });
 });
 
+test('plugins and persona share the character preview without redundant reads or lost association drafts',async()=>{
+  await withEditor(async env=>{
+    env.element('source').value='保留图片来源草稿';await env.element('source').dispatch('input');
+    env.doc.dispatch('bilistream:notify-page-change',{detail:{page:'resources/knowledge'}});
+    assert.equal(env.element('preview').hidden,true);
+    const before=env.calls.filter(call=>call.action==='character_asset').length;
+    env.doc.dispatch('bilistream:notify-page-change',{detail:{page:'resources/plugins'}});await settle();
+    assert.equal(env.element('preview').hidden,false);
+    const preview=env.element('preview').src;
+    assert.equal(env.calls.filter(call=>call.action==='character_asset').length,before+1);
+    for(const page of ['resources/persona','resources/plugins']){
+      env.doc.dispatch('bilistream:notify-page-change',{detail:{page}});await settle();
+      assert.equal(env.element('preview').hidden,false);assert.equal(env.element('preview').src,preview);
+      assert.equal(env.element('source').value,'保留图片来源草稿');
+    }
+    assert.equal(env.calls.filter(call=>call.action==='character_asset').length,before+1);
+    assert.equal(env.writes().length,0);
+  });
+});
+
 test('profile validation preserves oversized drafts and source links admit only HTTP(S)',()=>{
   const profile={id:'valid',name:'name',aliases:[],context_aliases:[],description:'x'.repeat(8192),sources:[],variants:[]};
   assert.throws(()=>validateCharacterProfile(profile),/8 KiB/); assert.equal(profile.description.length,8192);

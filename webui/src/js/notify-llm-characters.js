@@ -267,7 +267,9 @@ export function createCharacterEditor({ doc = document, getView, canWrite, write
       element(id)?.addEventListener(['reference', 'enabled'].includes(id) ? 'change' : 'input',changed);
     }
     doc.addEventListener?.('bilistream:notify-page-change', event => {
-      visible = event.detail?.page === 'resources/persona';
+      const nextVisible = ['resources/persona', 'resources/plugins'].includes(event.detail?.page);
+      if (nextVisible === visible) return;
+      visible = nextVisible;
       if (!visible) { clearPreview(); browser.close(); }
       else if (data) loadPreview(element('asset').value,sharedBinding(data));
     });

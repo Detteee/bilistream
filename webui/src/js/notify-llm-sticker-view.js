@@ -8,7 +8,7 @@ export const STICKER_PERSPECTIVES = { self:'自己 / 自嘲',other:'对方 / 指
 export const STICKER_SOURCE_LABELS = { current:'当前消息的图片',quote:'引用的图片',previous:'紧邻上一条图片' };
 export const STICKER_APPROVAL_HELP = '收录到所选表情包，仅供本群使用；是否参与回复仍由使用规则决定。';
 export const STICKER_IDS = Object.fromEntries([
-  'library','market','rules','collection','scope','browse-pack','browse-category','filter','grid','count','info',
+  'library','market','rules','collection','scope','browse-pack','browse-category','pack-list','category-list','pack-title','filter','grid','count','info',
   'pack-new','pack-edit','pack-delete','pack-export','pack-editor','pack-id','pack-name','pack-enabled','pack-save','pack-cancel',
   'category-new','category-edit','category-delete','category-editor','category-name','category-description','category-save','category-cancel',
   'upload-name','upload-tags','upload-file','upload','select-page','selected-count','target-pack','target-category','move','delete',

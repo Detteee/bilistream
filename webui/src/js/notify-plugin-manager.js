@@ -109,12 +109,13 @@ export function createPluginManager({doc=document,getView,getConfig=()=>globalTh
     else{
       artworks.updatePlugin(plugin);
       const list=element('character-list');list.replaceChildren(...plugin.profiles.map(character=>{
-        const row=make('article',null,'notify-plugin-character-row');const text=make('div');text.append(make('strong',character.name||character.id),make('p',character.description||'','settings-help-text'));
+        const row=make('article',null,'notify-plugin-character-row notify-resource-character-card');const text=make('div',null,'notify-resource-character-copy');text.append(make('strong',character.name||character.id),make('p',character.description||'尚未填写角色描述。','settings-help-text'));
         const adopted=state.plugins.find(item=>item.id===plugin.id)?.members.find(item=>item.character_id===character.id&&!item.deleted);
         const controls=make('div',null,'notify-plugin-actions');controls.append(button('查看作品',()=>openSource({character_id:character.id}),'btn-secondary compact-btn'));
         if(adopted)controls.append(button('编辑外观',()=>openDesign(character.id),'btn-ghost compact-btn'));
         else controls.append(mutationButton('采用角色资料',()=>adoptCharacter(character),'btn-ghost compact-btn'));
-        text.append(make('small',adopted?`${adopted.enabled?'采用':'单独停用'}${!plugin.enabled?' · 所属插件已停用':''}`:'候选资料 · 尚未采用','settings-help-text'));
+        const status=make('small',adopted?`${adopted.enabled?'已采用':'单独停用'}${!plugin.enabled?' · 所属插件已停用':''}`:'候选资料 · 尚未采用','notify-resource-character-state');
+        status.dataset.adopted=String(Boolean(adopted));text.append(status);
         row.append(text,controls);return row;
       }));
       if(!plugin.profiles.length)list.append(make('p',plugin.installed?'此插件暂无可用角色资料。':'安装后可以浏览完整角色和作品目录。','settings-help-text'));

@@ -13,6 +13,7 @@ export const KNOWLEDGE_IDS = {
   knowledgeOperationError: 'notify-llm-knowledge-operation-error',
   knowledgeEditorHelp: 'notify-llm-knowledge-editor-help', knowledgeEditorError: 'notify-llm-knowledge-editor-error',
   knowledgeEditorResult: 'notify-llm-knowledge-editor-result', knowledgeFilter: 'notify-llm-knowledge-filter',
+  knowledgeQuery: 'notify-llm-knowledge-query', knowledgeEditorEmpty: 'notify-llm-knowledge-editor-empty',
   knowledgeImportPack: 'notify-llm-knowledge-import-pack', knowledgeImportFiles: 'notify-llm-knowledge-import-files',
   knowledgeImportSubmit: 'notify-llm-knowledge-import-submit', knowledgeImportScopeAll: 'notify-llm-knowledge-import-scope-all',
   knowledgeImportScopeGroups: 'notify-llm-knowledge-import-scope-groups', knowledgeImportScopeList: 'notify-llm-knowledge-import-scope-list',
@@ -63,6 +64,14 @@ export function knowledgeSourceRows(view = {}, rules = knowledgeSourceRules(view
     inherited: Boolean(doc.source_pack && !Object.hasOwn(rules,doc.id)) });
   for (const key of Object.keys(rules)) if (!rows.some(row=>row.key===key)) rows.push({key,title:key.startsWith('pack:')?key.slice(5):'已移除的文档',kind:'未导入',scope:'暂无内容',count:0,usage:sourceUsage(rules,key),inherited:false,missing:true});
   return rows;
+}
+
+export function filterKnowledgeSources(rows, filter = 'all', query = '') {
+  const needle = String(query).trim().toLocaleLowerCase();
+  return rows.filter(row => (filter === 'all' || (filter === 'glossary' ? row.doc?.kind === 'glossary'
+    : filter === 'packs' ? Boolean(row.pack) : Boolean(row.doc)))
+    && (!needle || [row.title, row.doc?.filename, row.doc?.source_pack, row.scope, row.key]
+      .some(value => String(value || '').toLocaleLowerCase().includes(needle))));
 }
 
 export function knowledgeDocumentPath(id) { return `/api/notify/llm/knowledge/${encodeURIComponent(String(id))}`; }

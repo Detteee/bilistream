@@ -193,8 +193,10 @@ export async function checkCharacters({base,context,command,evaluate,waitFor,cap
   await evaluate(`${element('enabled')}.checked=false;${element('enabled')}.dispatchEvent(new Event('change'))`); await click('save'); await waitFor(`${element('message')}.textContent.includes('已保存')`);
   const repaired=(await writes()).findLast(row=>row.operation==='character_save'); assert.equal(repaired.payload.depicted[0].character_id,'fixture.role.173'); assert.equal(repaired.payload.expected_revision,7);
   await waitFor(`!${element('preview')}.hidden`);
-  const preview=await evaluate(`${element('preview')}.src`); await openNotifyPage({evaluate,waitFor},'resources/knowledge'); await openNotifyPage({evaluate,waitFor},'resources/persona');
-  await waitFor(`!${element('preview')}.hidden`); assert.notEqual(await evaluate(`${element('preview')}.src`),preview);
+  const preview=await evaluate(`${element('preview')}.src`); await openNotifyPage({evaluate,waitFor},'resources/knowledge'); await openNotifyPage({evaluate,waitFor},'resources/plugins');
+  await waitFor(`!${element('preview')}.hidden`); const pluginPreview=await evaluate(`${element('preview')}.src`); assert.notEqual(pluginPreview,preview);
+  await openNotifyPage({evaluate,waitFor},'resources/persona');
+  assert.equal(await evaluate(`${element('preview')}.src`),pluginPreview);
   await control({characters:{count:9}}); await click('refresh'); await waitFor(`!${element('add-person')}.disabled`);
   for (const id of ['deepseek.whale','vspo:kurumi_noah','gpt.dragon','gemini.cat']) {
     await click('add-person'); await waitFor(`${element('browser')}.open`); if (await evaluate(`${element('query')}.value!==''`)) await input('query','');

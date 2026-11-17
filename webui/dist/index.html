@@ -11,6 +11,9 @@
   <link rel="stylesheet" href="shared.css">
   <link rel="stylesheet" href="styles.css">
   <link rel="stylesheet" href="responsive.css">
+  <link rel="stylesheet" href="notify-workspace.css">
+  <link rel="stylesheet" href="notify-resource-editors.css">
+  <link rel="stylesheet" href="notify-resource-gallery.css">
 </head>
 
 <body>
@@ -2512,17 +2515,17 @@
              of styles.css so the existing scoped rules stay untouched. -->
         <div class="notify-settings stack" id="notify-settings" data-state="loading">
           <nav class="notify-workspaces" id="notify-workspace-nav" aria-label="通知工作区">
-            <button type="button" data-notify-workspace="overview" aria-pressed="true"><svg aria-hidden="true"><use href="#i-gauge" /></svg>概览</button>
-            <button type="button" data-notify-workspace="notifications" aria-pressed="false" tabindex="-1"><svg aria-hidden="true"><use href="#i-bell" /></svg>通知</button>
-            <button type="button" data-notify-workspace="assistants" aria-pressed="false" tabindex="-1"><svg aria-hidden="true"><use href="#i-channel" /></svg>助手</button>
-            <button type="button" data-notify-workspace="resources" aria-pressed="false" tabindex="-1"><svg aria-hidden="true"><use href="#i-library" /></svg>共用资源</button>
+            <button type="button" data-notify-workspace="overview" aria-pressed="true"><svg aria-hidden="true"><use href="#i-gauge" /></svg><span><strong>概览</strong><small>运行状态与最近活动</small></span></button>
+            <button type="button" data-notify-workspace="notifications" aria-pressed="false" tabindex="-1"><svg aria-hidden="true"><use href="#i-bell" /></svg><span><strong>通知</strong><small>连接、关注与发送规则</small></span></button>
+            <button type="button" data-notify-workspace="assistants" aria-pressed="false" tabindex="-1"><svg aria-hidden="true"><use href="#i-channel" /></svg><span><strong>助手</strong><small>参与方式、成员与学习</small></span></button>
+            <button type="button" data-notify-workspace="resources" aria-pressed="false" tabindex="-1"><svg aria-hidden="true"><use href="#i-library" /></svg><span><strong>共用资源</strong><small>资料、形象与模型能力</small></span></button>
           </nav>
           <div class="notify-workspace-layout">
             <aside class="notify-workspace-sidebar" aria-label="工作区内容">
               <nav data-notify-menu="overview" aria-label="概览内容"><span class="notify-nav-caption">运行与阅读</span><button type="button" data-notify-page-link="overview" aria-current="page">运行概况</button><button type="button" data-learning-review>最近学习</button></nav>
               <nav data-notify-menu="notifications" aria-label="通知内容" hidden><span class="notify-nav-caption">QQ 通知</span><button type="button" data-notify-page-link="notifications/account">连接与发送</button><button type="button" data-notify-page-link="notifications/rules">规则与关注</button><button type="button" data-notify-page-link="notifications/groups">QQ 群名单</button><button type="button" data-notify-page-link="notifications/appearance">查询图与字体</button><button type="button" data-notify-page-link="notifications/advanced">指令与高级</button></nav>
               <nav data-notify-menu="assistants" aria-label="助手内容" hidden><span class="notify-nav-caption">参与与学习</span><button type="button" data-notify-page-link="assistants/qq">QQ 群与私聊</button><button type="button" data-notify-page-link="assistants/bili">B站直播间</button><button type="button" data-notify-page-link="assistants/common">学习与上下文</button><button type="button" data-notify-page-link="assistants/memory">成员与称呼</button><button type="button" data-learning-review data-notify-page-link="assistants/learning">学习活动</button></nav>
-              <nav data-notify-menu="resources" aria-label="共用资源内容" hidden><span class="notify-nav-caption">能力与资料</span><button type="button" data-notify-page-link="resources/models">模型与判定</button><button type="button" data-notify-page-link="resources/persona">人格与表达</button><button type="button" data-notify-page-link="resources/knowledge">知识库</button><button type="button" data-notify-page-link="resources/stickers">图库与素材</button><button type="button" data-notify-page-link="resources/search">联网搜索</button><button type="button" data-notify-page-link="resources/plugins">插件与角色资料</button></nav>
+              <nav data-notify-menu="resources" aria-label="共用资源内容" hidden><span class="notify-nav-caption">内容与形象</span><button type="button" data-notify-page-link="resources/knowledge">知识库</button><button type="button" data-notify-page-link="resources/persona">人格与表达</button><button type="button" data-notify-page-link="resources/stickers">图库与素材</button><button type="button" data-notify-page-link="resources/plugins">插件与角色资料</button><span class="notify-nav-caption">服务与能力</span><button type="button" data-notify-page-link="resources/models">模型与判定</button><button type="button" data-notify-page-link="resources/search">联网搜索</button></nav>
               <p class="notify-sidebar-note">切换页面保留草稿。每项设置沿自己的范围保存。</p>
               <details id="notify-pending-summary" class="notify-pending-summary disclosure-panel disclosure-panel--detail" hidden><summary>其他待处理</summary><ul id="notify-pending-list"></ul></details>
             </aside>
@@ -3274,15 +3277,13 @@
                 </section>
               </div>
 
-              <div class="notify-llm-tabpanel" id="notify-llm-panel-persona" data-notify-pages="resources/persona resources/stickers">
+              <div class="notify-llm-tabpanel" id="notify-llm-panel-persona" data-notify-pages="resources/persona resources/stickers resources/plugins">
                 <section class="notify-section" id="notify-llm-persona" aria-labelledby="notify-llm-persona-title" data-notify-pages="resources/persona">
                   <h3 class="subsection-title" id="notify-llm-persona-title">
                     <span>人格卡</span>
                     <span class="notify-save-mode" data-mode="single" title="人格卡的保存/设为默认会直接提交">单独保存</span>
                     <span class="cluster-badge" id="notify-llm-persona-count" role="status">共 0 张</span>
                   </h3>
-                  <div class="notify-persona-workspace">
-                  <div class="notify-persona-library">
                   <div class="notify-persona-selection">
                   <div id="notify-llm-persona-active" class="notify-persona-active" role="status"></div>
                   <div class="notify-llm-persona-default-row">
@@ -3293,7 +3294,10 @@
                   </div>
                   <small class="settings-help-text" id="notify-llm-persona-default-help">切换后同时使用这张人格的说明、称呼和角色形象。</small>
                   </div>
+                  <div class="notify-persona-workspace">
+                  <div class="notify-persona-library">
                   <div class="notify-persona-directory">
+                  <div class="notify-persona-directory-toolbar"><label for="notify-llm-persona-search">人格目录</label><input id="notify-llm-persona-search" type="search" placeholder="查找人格或称呼" autocomplete="off"></div>
                   <div class="notify-llm-persona-list" id="notify-llm-persona-list"></div>
                   <p class="settings-help-text notify-watch-empty" id="notify-llm-persona-empty">正在读取人格目录…</p>
                   <div class="notify-llm-actions">
@@ -3322,6 +3326,7 @@
                   </div>
                   </div>
 
+                  <div class="notify-resource-editor-empty" id="notify-llm-persona-editor-empty"><svg aria-hidden="true"><use href="#i-edit" /></svg><h4>选择人格卡开始编辑</h4><p>从目录打开一张卡，或新建、复制已有的人格。</p></div>
                   <div class="notify-llm-persona-editor" id="notify-llm-persona-editor" hidden>
                     <h4 class="notify-llm-persona-editor-title" id="notify-llm-persona-editor-title">新建人格卡</h4>
                     <div class="control-group">
@@ -3397,7 +3402,7 @@
   <div class="notify-learned-browser"><div><div id="notify-expression-list" class="notify-learned-list"></div><p id="notify-expression-empty" class="settings-help-text">读取后可查看当前内容。</p><div class="notify-content-actions"><button id="notify-expression-prev" type="button" class="btn-ghost" disabled>上一页</button><button id="notify-expression-next" type="button" class="btn-ghost" disabled>下一页</button></div></div><section id="notify-expression-detail" class="notify-learned-detail" aria-label="表达示例详情" hidden></section></div>
 </section></section>
 
-                <div class="notify-page-fragment" data-notify-pages="resources/persona">
+                <div class="notify-page-fragment" data-notify-pages="resources/plugins resources/persona">
                 <details class="notify-section disclosure-panel disclosure-panel--section" id="notify-character-panel">
                   <summary>角色资料与图片标注</summary>
                   <p id="notify-character-access" class="settings-help-text"></p>
@@ -3462,6 +3467,8 @@
                     <div class="notify-character-toolbar"><button id="notify-character-recover" type="button" class="btn-secondary" hidden>核对原资料操作回执</button><button id="notify-character-profile-end-wait" type="button" class="btn-ghost" hidden>结束原操作等待</button></div>
                   </dialog>
                 </details>
+                </div>
+                <div class="notify-page-fragment" data-notify-pages="resources/persona">
                 <section class="notify-section">
                   <h3 class="subsection-title">管理员授权</h3>
                   <p class="settings-help-text">授权管理员在指定群或直播间明确设置规则；授权只对所选范围有效。</p>
@@ -3525,13 +3532,17 @@
                     <p class="settings-help-text">只收集已获准接话时看到的当前、引用或紧邻上一条图片。回话模型直接看图时，收集可能增加一次 Image View 调用；失败也计入额外额度。收录需人工审核。</p>
                     <p id="notify-sticker-collect-state" class="settings-help-text" role="status"></p>
                   </div>
-                  <div id="notify-sticker-library" class="notify-sticker-panel">
+                  <div id="notify-sticker-library" class="notify-sticker-panel notify-sticker-workspace">
+                    <aside class="notify-sticker-directory" aria-label="表情包目录"><div class="notify-resource-directory-heading"><h4>表情包</h4><button type="button" class="btn-secondary compact-btn" id="notify-sticker-pack-new">新建包</button></div><div id="notify-sticker-pack-list"></div><p class="settings-help-text">浏览与聊天选包分别维护。</p></aside>
+                    <div class="notify-sticker-content">
+                    <h4 id="notify-sticker-pack-title" class="notify-sticker-pack-title">所选表情包</h4>
                     <div class="notify-sticker-toolbar">
-                      <label>浏览表情包<select id="notify-sticker-browse-pack" aria-label="浏览表情包"></select></label>
-                      <button type="button" class="btn-ghost compact-btn" id="notify-sticker-pack-new">新建包</button>
+                      <label class="notify-sticker-select-fallback">浏览表情包<select id="notify-sticker-browse-pack" aria-label="浏览表情包"></select></label>
+                      <details class="notify-resource-management disclosure-panel disclosure-panel--editor"><summary>管理这个包</summary><div class="notify-sticker-actions">
                       <button type="button" class="btn-ghost compact-btn" id="notify-sticker-pack-edit">编辑包</button>
                       <button type="button" class="btn-ghost compact-btn" id="notify-sticker-pack-export">导出 ZIP</button>
                       <button type="button" class="btn-ghost compact-btn btn-danger" id="notify-sticker-pack-delete">删除包</button>
+                      </div></details>
                     </div>
                     <p class="settings-help-text" id="notify-sticker-info"></p>
                     <p class="settings-help-text">切换表情包只影响浏览与整理。聊天选包请到「使用规则」保存。</p>
@@ -3542,12 +3553,15 @@
                       <label class="notify-sticker-check"><input id="notify-sticker-pack-enabled" type="checkbox" checked>启用这个包</label>
                       <div class="notify-sticker-actions"><button id="notify-sticker-pack-save" type="button" class="btn-primary compact-btn">保存包</button><button id="notify-sticker-pack-cancel" type="button" class="btn-ghost compact-btn">取消</button></div>
                     </div>
+                    <div id="notify-sticker-category-list" class="notify-sticker-category-list" aria-label="图片分类"></div>
                     <div class="notify-sticker-toolbar">
-                      <label>分类<select id="notify-sticker-browse-category" aria-label="浏览分类"></select></label>
+                      <label class="notify-sticker-select-fallback">分类<select id="notify-sticker-browse-category" aria-label="浏览分类"></select></label>
                       <input id="notify-sticker-filter" type="search" placeholder="查找图片或标签" aria-label="查找图片或标签">
+                      <details class="notify-resource-management disclosure-panel disclosure-panel--editor"><summary>管理分类</summary><div class="notify-sticker-actions">
                       <button id="notify-sticker-category-new" type="button" class="btn-ghost compact-btn">新增分类</button>
                       <button id="notify-sticker-category-edit" type="button" class="btn-ghost compact-btn">编辑分类</button>
                       <button id="notify-sticker-category-delete" type="button" class="btn-ghost compact-btn btn-danger">删除分类</button>
+                      </div></details>
                     </div>
                     <div class="notify-sticker-editor" id="notify-sticker-category-editor" hidden>
                       <label>分类名<input id="notify-sticker-category-name" type="text" maxlength="64" placeholder="happy" autocomplete="off"></label>
@@ -3589,6 +3603,7 @@
                       </div>
                     </details>
                     <small class="settings-help-text">图库最多 2000 张、512 MiB；每个包最多 128 个分类。导出 ZIP 最多 128 MiB，较大的包请先拆分。</small>
+                    </div>
                   </div>
                   <div id="notify-sticker-market" class="notify-sticker-panel" hidden>
                     <div class="notify-plugin-source-entry"><div><strong>蓝色大肥鱼梗图</strong><p class="settings-help-text">浏览完整角色作品库，挑选梗图导入现有表情包。</p></div><button type="button" class="btn-secondary" data-plugin-open="" data-plugin-purpose="meme" data-plugin-character="deepseek.whale">浏览梗图</button></div>
@@ -3800,21 +3815,15 @@
   <div class="notify-learned-browser"><div><div id="notify-learned-list" class="notify-learned-list"></div><p id="notify-learned-empty" class="settings-help-text">读取后可查看当前内容。</p><div class="notify-content-actions"><button id="notify-learned-prev" type="button" class="btn-ghost" disabled>上一页</button><button id="notify-learned-next" type="button" class="btn-ghost" disabled>下一页</button></div></div><section id="notify-learned-detail" class="notify-learned-detail" aria-label="知识内容详情" hidden></section></div>
 </section></div>
                 </section>
-                <details id="notify-publication-panel" data-knowledge-content="documents" hidden class="notify-section notify-publication-panel disclosure-panel disclosure-panel--section" data-notify-pages="resources/knowledge" aria-labelledby="notify-publication-title">
-                  <summary id="notify-publication-title">整理资料与导出知识包</summary>
-                  <p class="settings-help-text">从当前可公开复用的知识、术语生成紧凑模板，人工核对后保存至文档。学习条目保留，来源失效会影响对应资料段。此流程不调用模型。</p>
-                  <div class="notify-content-actions"><button id="notify-publication-select" type="button" class="btn-secondary">选择当前内容</button><button id="notify-publication-recover" type="button" class="btn-secondary" hidden>读取原发布回执</button><button id="notify-publication-end-wait" type="button" class="btn-ghost" hidden>结束等待，保留草稿</button></div>
-                  <p id="notify-publication-message" class="settings-help-text" role="status" aria-live="polite"></p>
-                  <div id="notify-publication-draft" hidden></div>
-                  <section id="notify-publication-preview" class="notify-publication-preview" hidden></section>
-                  <details class="disclosure-panel disclosure-panel--editor" id="notify-publication-export"><summary>审阅并生成知识包文件</summary><p class="settings-help-text">选择已保存的公开资料并核对版本和授权。生成 ZIP 文件不会安装、导入或自动同步到其他节点。</p><button id="notify-publication-documents" type="button" class="btn-secondary">读取可选文档</button><div id="notify-publication-files"></div><div class="notify-content-toolbar"><label>包标识<input id="notify-publication-pack-id" type="text" maxlength="64" placeholder="streamer-relationships"></label><label>标题<input id="notify-publication-pack-title" type="text" maxlength="80"></label><label>版本<input id="notify-publication-pack-version" type="text" maxlength="64" placeholder="1.0.0"></label><label>授权说明<input id="notify-publication-pack-license" type="text" maxlength="128"></label><label>署名<input id="notify-publication-pack-attribution" type="text" maxlength="256"></label></div><label><input id="notify-publication-public-confirmed" type="checkbox">已核对所选文档可公开分享，包含的署名与授权正确</label><div class="notify-content-actions"><button id="notify-publication-download" type="button" class="btn-primary" disabled>生成知识包文件</button></div><p id="notify-publication-export-message" class="settings-help-text" role="status"></p></details>
-                </details>
                 <section data-knowledge-content="documents" hidden class="notify-section notify-llm-knowledge-manager" aria-labelledby="notify-llm-knowledge-title" data-notify-pages="resources/knowledge">
-                  <h3 class="subsection-title" id="notify-llm-knowledge-title"><span>知识库</span><span class="cluster-badge" id="notify-llm-knowledge-count" role="status">0 份文档</span></h3>
+                  <h3 class="subsection-title" id="notify-llm-knowledge-title"><span>文档资料</span><span class="cluster-badge" id="notify-llm-knowledge-count" role="status">0 份文档</span></h3>
                   <p class="settings-help-text" id="notify-llm-knowledge-section-help">文档保留完整正文与适用范围。回话可按需查找、优先摘录或关闭；优先摘录仍受上下文容量限制。开播附句单独选择。</p>
                   <p class="settings-help-text notify-editor-access" id="notify-llm-knowledge-access"></p>
                   <div class="notify-llm-switches" id="notify-llm-switches-knowledge"></div>
-                  <div class="notify-llm-knowledge-toolbar">
+                  <div class="notify-knowledge-workspace">
+                  <div class="notify-knowledge-directory">
+                  <label class="notify-resource-query" for="notify-llm-knowledge-query">查找文档<input id="notify-llm-knowledge-query" type="search" placeholder="名称、来源或适用范围" autocomplete="off"></label>
+                  <div class="notify-llm-knowledge-toolbar notify-resource-directory-toolbar">
                     <button type="button" class="btn-primary compact-btn" id="notify-llm-knowledge-new-glossary">新建梗词文档</button>
                     <button type="button" class="btn-ghost compact-btn" id="notify-llm-knowledge-new">新建说明文档</button>
                     <label class="notify-llm-knowledge-filter-label" for="notify-llm-knowledge-filter">显示<select id="notify-llm-knowledge-filter"><option value="all">全部来源</option><option value="documents">文档</option><option value="glossary">梗词文档</option><option value="packs">知识包</option></select></label>
@@ -3822,6 +3831,9 @@
                   <div class="notify-llm-knowledge-list" id="notify-llm-knowledge-list"></div>
                   <p class="settings-help-text notify-watch-empty" id="notify-llm-knowledge-empty">还没有文档。新建一份梗词或说明文档，也可以上传已有文件。</p>
                   <small class="settings-help-text">来源用法随「保存共用AI设置」应用。来自知识包的文档可跟随整包设置，也能单独修改。</small>
+                  </div>
+                  <div class="notify-knowledge-editor-pane">
+                  <div class="notify-resource-editor-empty" id="notify-llm-knowledge-editor-empty"><svg aria-hidden="true"><use href="#i-library" /></svg><h4>选择一份文档</h4><p>在目录中打开文档，或新建知识说明。</p></div>
                   <section class="notify-llm-file-editor" id="notify-llm-knowledge-editor" aria-labelledby="notify-llm-knowledge-editor-heading" hidden>
                     <h4 id="notify-llm-knowledge-editor-heading">编辑文档</h4>
                     <div class="notify-llm-file-editor-fields">
@@ -3835,6 +3847,8 @@
                     <p class="settings-help-text" id="notify-llm-knowledge-editor-result" role="status" aria-live="polite"></p>
                     <small class="settings-help-text is-invalid" id="notify-llm-knowledge-editor-error" role="alert" hidden></small>
                   </section>
+                  </div>
+                  </div>
                   <details class="notify-llm-knowledge-import disclosure-panel disclosure-panel--editor"><summary>上传已有文档</summary>
                     <div class="notify-llm-knowledge-upload"><div class="control-group"><label for="notify-llm-knowledge-title-input">名称</label><input id="notify-llm-knowledge-title-input" type="text" maxlength="80" placeholder="留空使用文件名"></div><div class="control-group"><label for="notify-llm-knowledge-file">文档文件</label><input id="notify-llm-knowledge-file" type="file" accept=".md,.txt,text/plain,text/markdown"></div></div>
                     <fieldset class="notify-llm-knowledge-scope"><legend>适用范围</legend><label class="notify-llm-check-row"><input type="radio" name="notify-llm-knowledge-scope" id="notify-llm-knowledge-scope-all" checked>全部助手群</label><label class="notify-llm-check-row"><input type="radio" name="notify-llm-knowledge-scope" id="notify-llm-knowledge-scope-groups">指定助手群</label><div id="notify-llm-knowledge-scope-list" hidden></div></fieldset>
@@ -3862,6 +3876,15 @@
                     <label class="notify-llm-check-row"><input type="checkbox" id="notify-llm-meme-lookup-enabled"><span id="notify-llm-meme-lookup-label">允许查公网梗词</span></label><small class="settings-help-text" id="notify-llm-meme-lookup-help">本地文档未找到时，可主动查询公网梗词库。</small>
                   </details>
                 </section>
+                <details id="notify-publication-panel" data-knowledge-content="documents" hidden class="notify-section notify-publication-panel disclosure-panel disclosure-panel--section" data-notify-pages="resources/knowledge" aria-labelledby="notify-publication-title">
+                  <summary id="notify-publication-title">整理资料与导出知识包</summary>
+                  <p class="settings-help-text">从当前可公开复用的知识、术语生成紧凑模板，人工核对后保存至文档。学习条目保留，来源失效会影响对应资料段。此流程不调用模型。</p>
+                  <div class="notify-content-actions"><button id="notify-publication-select" type="button" class="btn-secondary">选择当前内容</button><button id="notify-publication-recover" type="button" class="btn-secondary" hidden>读取原发布回执</button><button id="notify-publication-end-wait" type="button" class="btn-ghost" hidden>结束等待，保留草稿</button></div>
+                  <p id="notify-publication-message" class="settings-help-text" role="status" aria-live="polite"></p>
+                  <div id="notify-publication-draft" hidden></div>
+                  <section id="notify-publication-preview" class="notify-publication-preview" hidden></section>
+                  <details class="disclosure-panel disclosure-panel--editor" id="notify-publication-export"><summary>审阅并生成知识包文件</summary><p class="settings-help-text">选择已保存的公开资料并核对版本和授权。生成 ZIP 文件不会安装、导入或自动同步到其他节点。</p><button id="notify-publication-documents" type="button" class="btn-secondary">读取可选文档</button><div id="notify-publication-files"></div><div class="notify-content-toolbar"><label>包标识<input id="notify-publication-pack-id" type="text" maxlength="64" placeholder="streamer-relationships"></label><label>标题<input id="notify-publication-pack-title" type="text" maxlength="80"></label><label>版本<input id="notify-publication-pack-version" type="text" maxlength="64" placeholder="1.0.0"></label><label>授权说明<input id="notify-publication-pack-license" type="text" maxlength="128"></label><label>署名<input id="notify-publication-pack-attribution" type="text" maxlength="256"></label></div><label><input id="notify-publication-public-confirmed" type="checkbox">已核对所选文档可公开分享，包含的署名与授权正确</label><div class="notify-content-actions"><button id="notify-publication-download" type="button" class="btn-primary" disabled>生成知识包文件</button></div><p id="notify-publication-export-message" class="settings-help-text" role="status"></p></details>
+                </details>
                 <section data-knowledge-content="documents" hidden class="notify-section notify-llm-half" aria-labelledby="notify-llm-knowledge-preview-title" data-notify-pages="resources/knowledge"><h3 class="subsection-title" id="notify-llm-knowledge-preview-title"><span>预览参考</span></h3><p class="settings-help-text">输入一个问题，查看已保存的使用规则会取用哪些资料。不会调用模型。</p><div class="control-group"><label for="notify-llm-knowledge-preview-text">想试的问题</label><textarea id="notify-llm-knowledge-preview-text" rows="2" maxlength="2000" placeholder="这里的常用梗是什么意思？"></textarea></div><div class="control-group"><label for="notify-llm-knowledge-preview-group">适用群</label><select id="notify-llm-knowledge-preview-group"></select></div><button type="button" class="btn-ghost compact-btn" id="notify-llm-knowledge-preview-run">查看会用的参考</button><small class="settings-help-text is-invalid" id="notify-llm-knowledge-preview-error" role="alert" hidden></small><div id="notify-llm-knowledge-preview-result" aria-live="polite"></div></section>
 
                 <section class="notify-section notify-search-panel" aria-labelledby="notify-llm-search-title" data-notify-pages="resources/search">
@@ -3916,7 +3939,7 @@
               <section class="notify-plugin-panel" id="notify-plugin-panel" data-notify-pages="resources/plugins" aria-label="插件管理">
                 <div class="notify-plugin-toolbar">
                   <nav class="notify-plugin-tabs" aria-label="插件任务"><button id="notify-plugin-tab-installed" class="btn-ghost" type="button" aria-pressed="true">已安装</button><button id="notify-plugin-saved-works" type="button" class="btn-ghost" aria-pressed="false">已保存作品</button><button id="notify-plugin-tab-market" class="btn-ghost" type="button" aria-pressed="false">添加插件</button></nav>
-                  <button id="notify-plugin-refresh" type="button" class="btn-ghost">重新读取</button>
+                  <div class="notify-plugin-actions"><button type="button" class="btn-secondary" data-notify-page-link="resources/plugins" data-notify-target="notify-character-panel">角色资料与图片标注</button><button id="notify-plugin-refresh" type="button" class="btn-ghost">重新读取</button></div>
                 </div>
                 <section class="notify-plugin-sync" aria-label="保存与同步状态">
                   <div class="notify-plugin-section-heading"><p id="notify-plugin-access" role="status">正在确认保存节点…</p><span id="notify-plugin-sync-state" class="cluster-badge">尚未读取</span></div>

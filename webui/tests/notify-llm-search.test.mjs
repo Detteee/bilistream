@@ -542,7 +542,7 @@ test('知识库：空列表文案与 HTML 骨架', async () => {
   await withPanel(EXA, async ({ els }) => {
     assert.equal(els.knowledgeEmpty.hidden, false);
     assert.match(els.knowledgeEmpty.textContent, /还没有(?:上传的)?文档/);
-    assert.equal(els.knowledgeCount.textContent, '0 份文档');
+    assert.equal(els.knowledgeCount.textContent, '0 份文档 · 0 个知识包');
   });
   const html = await readFile(new URL('../src/index.html', import.meta.url), 'utf8');
   for (const id of [

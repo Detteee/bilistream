@@ -1,4 +1,5 @@
 import { checkAssistantRedesign } from './assistant-redesign-checks.mjs';
+import { checkNotifyWorkspace } from './notify-workspace-checks.mjs';
 import { spawn } from 'node:child_process';
 import { mkdtemp, mkdir, rm, readFile, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -106,7 +107,8 @@ try {
       heldStickerRequest = null;
       await command('network.continueRequest', { request });
     } };
-  if (process.env.MOCK_CHECKS === 'assistant-redesign') await checkAssistantRedesign(tools);
+  if (process.env.MOCK_CHECKS === 'notify-workspace') await checkNotifyWorkspace(tools);
+  else if (process.env.MOCK_CHECKS === 'assistant-redesign') await checkAssistantRedesign(tools);
   else if (process.env.MOCK_CHECKS === 'media') await checkMediaSettings(tools);
   else if (process.env.MOCK_CHECKS === 'plugins') await checkPlugins(tools);
   else if (process.env.MOCK_CHECKS === 'disclosures') await checkDisclosures(tools);
@@ -128,7 +130,7 @@ try {
     await checkQqMemoryAdministrators(tools);
   }
   if (browserErrors.length) throw new Error(`Browser JavaScript errors: ${browserErrors.join('; ')}`);
-  await writeFile(join(captureDir, 'result.json'), JSON.stringify({ passed: true, suite: process.env.MOCK_CHECKS || 'settings', themes: ['dark', 'light'], widths: [375, 1440],
+  await writeFile(join(captureDir, 'result.json'), JSON.stringify({ passed: true, suite: process.env.MOCK_CHECKS || 'settings', themes: ['dark', 'light'], widths: ['notify-workspace', 'characters'].includes(process.env.MOCK_CHECKS) ? [320, 375, 768, 1440] : [375, 1440],
     injectedKnowledgeReadFailures, browserErrors }, null, 2));
 } catch (error) {
   if (capture) await capture(join(captureDir, 'failure.png')).catch(() => {});

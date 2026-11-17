@@ -158,7 +158,7 @@ test('workspace keyboard navigation wraps and preserves one roving tab stop', ()
   let prevented = false;
   state.navigation.handlers.get('keydown')({ target: state.workspaces[0], key: 'ArrowLeft', preventDefault() { prevented = true; } });
   assert.equal(prevented, true);
-  assert.equal(state.root.dataset.notifyPage, 'resources/models');
+  assert.equal(state.root.dataset.notifyPage, 'resources/knowledge');
   assert.equal(state.doc.activeElement, state.workspaces[3]);
   assert.equal(state.workspaces.filter(button => button.tabIndex === 0).length, 1);
 });

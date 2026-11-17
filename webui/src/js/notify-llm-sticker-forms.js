@@ -42,6 +42,10 @@ export function bindStickerManager({doc,state,getView,render,setBusy,reload,noti
     if(!ready() || !closeDrafts()){render();return;}
     ui.pack=id;ui.category='*';ui.page=0;ui.selected.clear();clearError();render();
   }
+  function browseCategory(id) {
+    if(!ready() || !closeDrafts()){render();return;}
+    ui.category=id;ui.page=0;render();
+  }
   function editPack(edit) {
     if(!ready() || !closeDrafts())return;
     const pack=gallery().packs.find(pack=>pack.id===ui.pack);
@@ -235,7 +239,7 @@ export function bindStickerManager({doc,state,getView,render,setBusy,reload,noti
     } catch(error){draft.error=stickerReviewError(error);if(error?.status!==400)draft.stale=true;}
     finally {setBusy(false);render();}
   }
-  const handlers={...bili.handlers,stickerRuleToggle:ruleToggle,stickerRuleMove:ruleMove,stickerReviewSelect:selectReview,stickerMeaningEdit:editMeaning,
+  const handlers={...bili.handlers,stickerBrowsePack:browsePack,stickerBrowseCategory:browseCategory,stickerRuleToggle:ruleToggle,stickerRuleMove:ruleMove,stickerReviewSelect:selectReview,stickerMeaningEdit:editMeaning,
     stickerSetDisabled:(item,disabled)=>{
       if(!ready()||typeof item.disabled!=='boolean'||item.reference_only||!Number.isSafeInteger(gallery().revision))return;
       const expected=gallery().revision;
@@ -280,7 +284,7 @@ export function bindStickerManager({doc,state,getView,render,setBusy,reload,noti
       if(!ready())return;ui.tab=tab.dataset.stickerTab;if(elements().result)elements().result.textContent='';clearError();render();if(ui.tab==='market' && !ui.communityLoaded)loadCommunity();if(ui.tab==='bilibili')return bili.open();
     });
     on('browse-pack','change',()=>browsePack(els['browse-pack'].value));
-    on('browse-category','change',()=>{if(!ready() || !closeDrafts()){render();return;}ui.category=els['browse-category'].value;ui.page=0;render();});
+    on('browse-category','change',()=>browseCategory(els['browse-category'].value));
     on('filter','input',()=>{ui.filter=els.filter.value;ui.page=0;render();});
     on('pack-new','click',()=>editPack(false));on('pack-edit','click',()=>editPack(true));
     for(const [key,field] of [['pack-id','id'],['pack-name','name']])on(key,'input',()=>{if(ui.packDraft)ui.packDraft[field]=els[key].value;scopeChanged();});

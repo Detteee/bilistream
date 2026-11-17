@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { knowledgeSourceRules, knowledgeSourceRows, sourceUsage, knowledgeDraft, knowledgeDraftBody,
   knowledgeDraftFromResponse, knowledgeDraftDirty, knowledgeDraftProblem, sourceMapsMatch,
-  knowledgeDownloadPath } from '../src/js/notify-llm-knowledge-view.js';
+  knowledgeDownloadPath, filterKnowledgeSources } from '../src/js/notify-llm-knowledge-view.js';
 import { llmView, llmPatch, llmPatchMatches } from '../src/js/notify-llm-view.js';
 
 test('explicit current source modes round trip without old preference synthesis',()=>{
@@ -42,6 +42,20 @@ test('missing sources remain visible until explicitly removed and recover when t
   assert.equal(recovered.find(row=>row.key==='removed').usage.reply,'off');
   assert.equal(recovered.find(row=>row.key==='pack:waiting').usage.caption,true);
   assert.equal(Object.keys(rules).length,2);
+});
+
+test('source catalogue search combines type with filename, scope and unavailable identifiers',()=>{
+  const view={packs:[{id:'p1',title:'活动资料'}],knowledge:[
+    {id:'d1',title:'活动安排',filename:'schedule.MD',kind:'document',scope_summary:'测试群'},
+    {id:'d2',title:'群聊词语',filename:'词语.md',kind:'glossary',scope_summary:'全部助手群'},
+  ]};
+  const rules={missing:{reply:'off',caption:false}};
+  const rows=knowledgeSourceRows(view,rules);
+  assert.deepEqual(filterKnowledgeSources(rows,'documents','SCHEDULE').map(row=>row.key),['d1']);
+  assert.deepEqual(filterKnowledgeSources(rows,'documents','测试群').map(row=>row.key),['d1']);
+  assert.deepEqual(filterKnowledgeSources(rows,'glossary','活动'),[]);
+  assert.deepEqual(filterKnowledgeSources(rows,'all','missing').map(row=>row.key),['missing']);
+  assert.equal(Object.keys(rules).length,1);
 });
 
 test('full text is preserved in drafts and a changed revision is sent only for existing files',()=>{

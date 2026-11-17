@@ -1,0 +1,112 @@
+#view-notify [data-notify-hidden="true"] { display: none !important; }
+
+#view-notify .notify-workspaces {
+  display: flex;
+  gap: 4px;
+  padding: 6px;
+  border: 1px solid var(--line);
+  background: var(--surface-1);
+  border-radius: var(--r-lg);
+}
+
+#view-notify .notify-workspaces button {
+  flex: 1 1 0;
+  justify-content: flex-start;
+  gap: 12px;
+  min-height: 68px;
+  padding: 12px 18px;
+  border-radius: var(--r-md);
+  text-align: left;
+  color: var(--text-dim);
+}
+
+#view-notify .notify-workspaces button > span { display: grid; gap: 4px; min-width: 0; }
+#view-notify .notify-workspaces strong { color: inherit; font-size: var(--fs-base); font-weight: 650; }
+#view-notify .notify-workspaces small { color: var(--text-mute); font-size: var(--fs-xs); font-weight: 400; }
+#view-notify .notify-workspaces button[aria-pressed="true"] { background: var(--selected); color: var(--brand-hi); box-shadow: inset 0 0 0 1px var(--line); }
+#view-notify .notify-workspaces svg { width: 22px; height: 22px; flex: 0 0 22px; }
+
+#view-notify .notify-workspace-layout { display: grid; grid-template-columns: 192px minmax(0, 1fr); gap: 28px; align-items: start; }
+#view-notify .notify-workspace-sidebar { position: sticky; top: calc(var(--appbar-h) + var(--tabbar-h) + var(--sp-4)); display: grid; min-width: 0; padding: 12px 0; gap: 24px; }
+#view-notify .notify-workspace-sidebar nav { display: grid; gap: 4px; }
+#view-notify .notify-nav-caption { padding: 4px 12px 8px; color: var(--text-mute); font-size: var(--fs-xs); font-weight: 600; }
+#view-notify .notify-nav-caption:not(:first-child) { margin-top: 20px; }
+#view-notify .notify-workspace-sidebar nav button { width: 100%; justify-content: flex-start; min-height: 44px; padding-inline: var(--sp-3); border-radius: var(--r-sm); color: var(--text-dim); font-size: var(--fs-sm); text-align: left; }
+#view-notify .notify-workspace-sidebar nav button:hover { color: var(--text); background: var(--surface-3); }
+#view-notify .notify-workspace-sidebar nav button[aria-current="page"] { color: var(--brand-hi); background: var(--selected); box-shadow: inset 3px 0 var(--brand); font-weight: 650; }
+#view-notify .notify-sidebar-note { padding: 0 12px; color: var(--text-mute); font-size: var(--fs-xs); line-height: 1.7; }
+#view-notify .notify-pending-summary { padding: var(--sp-3); border: 1px solid var(--line); border-radius: var(--r-md); background: var(--surface-1); font-size: var(--fs-sm); }
+#view-notify #notify-pending-list { display: grid; gap: var(--sp-2); margin-top: var(--sp-3); padding: 0; list-style: none; }
+#view-notify #notify-pending-list button { width: 100%; flex-wrap: wrap; justify-content: flex-start; text-align: left; font-size: var(--fs-sm); }
+
+#view-notify .notify-page-heading { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; padding: 10px 0 18px; border-bottom: 1px solid var(--line); gap: 10px 18px; }
+#view-notify .notify-page-heading .page-eyebrow { margin-bottom: 6px; font-size: var(--fs-xs); color: var(--text-mute); }
+#view-notify .notify-page-heading h2 { margin-bottom: var(--sp-2); font-size: 24px; font-weight: 650; letter-spacing: -.025em; }
+#view-notify .notify-page-heading > div > p:not(.page-eyebrow) { max-width: 68ch; color: var(--text-mute); line-height: 1.7; font-size: var(--fs-sm); }
+#view-notify .notify-scope-note { flex-basis: 100%; padding-top: 0; border: 0; font-size: var(--fs-xs); color: var(--text-mute); }
+#view-notify .notify-workspace-main { display: grid; gap: 20px; min-width: 0; }
+#view-notify :is(#notify-page-title, [data-notify-pages]) { scroll-margin-top: calc(var(--appbar-h) + var(--tabbar-h) + var(--sp-4)); }
+#view-notify #notify-page-title:focus { outline: none; }
+#view-notify .notify-section { min-width: 0; }
+#view-notify .notify-section > .subsection-title { margin-bottom: 14px; }
+#view-notify :is(.notify-llm-knowledge-manager, .notify-persona-workspace, .notify-persona-selection, .notify-sticker-workspace) :is(button, select, input:not([type="checkbox"]):not([type="radio"]), summary) { min-height: 44px; }
+#view-notify :is(.notify-knowledge-tabs, .notify-sticker-tabs, .notify-plugin-tabs) {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  padding: 4px;
+  background: var(--surface-2);
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+}
+#view-notify :is(.notify-knowledge-tabs, .notify-sticker-tabs, .notify-plugin-tabs) button {
+  min-height: 44px;
+  border-radius: var(--r-sm);
+  box-shadow: none;
+}
+#view-notify :is(.notify-knowledge-tabs, .notify-sticker-tabs, .notify-plugin-tabs) button[aria-pressed="true"] {
+  background: var(--surface-1);
+  color: var(--brand-hi);
+  box-shadow: 0 1px 3px #00000012;
+}
+#view-notify .notify-resource-directory-heading { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
+#view-notify .notify-resource-editor-empty svg { width: 32px; height: 32px; color: var(--text-mute); }
+#view-notify .notify-resource-query { display: grid; gap: 8px; font-size: var(--fs-sm); }
+#view-notify .notify-resource-query input { width: 100%; min-width: 0; }
+#view-notify #notify-settings[data-notify-page="resources/plugins"] #notify-llm-panel-persona { order: 2; }
+#view-notify #notify-settings[data-notify-page="resources/plugins"] #notify-plugin-panel { order: 1; }
+#view-notify #notify-settings[data-notify-workspace="resources"] #notify-llm > .panel__head { display: flex; align-items: center; padding: 0 0 12px; gap: 8px 16px; }
+#view-notify #notify-settings[data-notify-workspace="resources"] #notify-llm > .panel__head .panel__title { display: none; }
+#view-notify #notify-settings[data-notify-workspace="resources"] #notify-llm > .panel__head .panel__sub { flex: 1; font-size: var(--fs-xs); }
+#view-notify #notify-settings[data-notify-page="resources/plugins"] #notify-llm > .panel__head { display: none; }
+#view-notify #notify-knowledge-hub:has([data-knowledge-content="learned"][hidden]) { border: 0; padding: 0; background: transparent; box-shadow: none; }
+#view-notify .notify-knowledge-tabs { justify-content: flex-start; border: 0; padding: 0; background: transparent; }
+#view-notify .notify-sticker-tabs { border: 0; padding: 0 0 12px; border-bottom: 1px solid var(--line); background: transparent; border-radius: 0; }
+#view-notify :is(.notify-knowledge-tabs, .notify-sticker-tabs, .notify-plugin-tabs) .btn-ghost { border-color: transparent; background: transparent; }
+#view-notify #notify-settings[data-notify-workspace="resources"] .notify-management:not([data-state="pending"]):not([data-tone="warning"]) { padding: 8px 0; border: 0; border-bottom: 1px solid var(--line); border-radius: 0; background: transparent; font-size: var(--fs-xs); }
+
+@media (max-width: 1100px) {
+  #view-notify .notify-workspace-layout { grid-template-columns: 160px minmax(0, 1fr); gap: 20px; }
+  #view-notify .notify-workspaces button { padding-inline: 12px; }
+  #view-notify .notify-workspaces small { display: none; }
+}
+
+@media (max-width: 900px) {
+  #view-notify .notify-workspace-layout { grid-template-columns: minmax(0, 1fr); gap: 12px; }
+  #view-notify .notify-workspace-sidebar { position: static; padding: 0; gap: 12px; }
+  #view-notify .notify-workspaces button { justify-content: center; min-height: 52px; }
+  #view-notify .notify-page-heading { padding-top: 4px; }
+  #view-notify .notify-workspace-sidebar nav { display: flex; overflow-x: auto; border-bottom: 1px solid var(--line); padding: var(--sp-1) 2px 8px; }
+  #view-notify .notify-workspace-sidebar nav button { flex: 0 0 auto; width: auto; white-space: nowrap; }
+  #view-notify .notify-nav-caption, #view-notify .notify-sidebar-note { display: none; }
+}
+
+@media (max-width: 560px) {
+  #view-notify .notify-workspaces { gap: 0; padding: 3px; }
+  #view-notify .notify-workspaces button { gap: 5px; padding: 10px 5px; min-height: 48px; font-size: var(--fs-sm); }
+  #view-notify .notify-workspaces strong { font-size: 12px; white-space: nowrap; }
+  #view-notify .notify-workspaces svg { width: 15px; height: 15px; flex-basis: 15px; }
+  #view-notify .notify-page-heading h2 { font-size: 22px; }
+  #view-notify .notify-page-heading > div > p { font-size: var(--fs-sm); }
+  #view-notify .notify-resource-editor-empty svg { width: 26px; height: 26px; }
+}

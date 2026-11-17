@@ -14,6 +14,7 @@ export function bindKnowledgeManager({ doc, state, getView, render, setBusy, onD
   state.knowledgeDraft ??= null;
   state.knowledgeSourceDraft ??= null;
   state.knowledgeFilter ??= 'all';
+  state.knowledgeQuery ??= '';
   state.knowledgeImportScope ??= 'all';
   state.knowledgeImportPaths ??= null;
   state.knowledgePreview ??= null;
@@ -402,6 +403,7 @@ export function bindKnowledgeManager({ doc, state, getView, render, setBusy, onD
     for(const key of ['knowledgeEditorTitle','knowledgeEditorFilename','knowledgeEditorKind','knowledgeEditorBody'])els[key]?.addEventListener('input',syncKnowledgeDraft);
     for(const key of ['knowledgeEditorScopeAll','knowledgeEditorScopeGroups'])els[key]?.addEventListener('change',syncKnowledgeDraft);
     els.knowledgeFilter?.addEventListener('change',()=>{state.knowledgeFilter=els.knowledgeFilter.value;render();});
+    els.knowledgeQuery?.addEventListener('input',()=>{state.knowledgeQuery=els.knowledgeQuery.value;render();});
     els.knowledgeImportPack?.addEventListener('change',()=>selectKnowledgeImport(els.knowledgeImportPack.value));
     for(const key of ['knowledgeImportScopeAll','knowledgeImportScopeGroups'])els[key]?.addEventListener('change',syncKnowledgeImportScope);
     els.knowledgeImportSubmit?.addEventListener('click',importKnowledgePack);

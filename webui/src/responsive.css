@@ -21,11 +21,6 @@
     border-radius: var(--r-md) var(--r-md) 0 0;
   }
 
-  #view-notify .notify-workspace-layout { grid-template-columns: minmax(0, 1fr); gap: var(--sp-4); }
-  #view-notify .notify-workspace-sidebar { position: static; gap: var(--sp-2); }
-  #view-notify .notify-workspace-sidebar nav { display: flex; overflow-x: auto; gap: var(--sp-1); padding: var(--sp-1) 2px; }
-  #view-notify .notify-workspace-sidebar nav button { flex: 0 0 auto; width: auto; min-height: 44px; white-space: nowrap; }
-  #view-notify .notify-nav-caption, #view-notify .notify-sidebar-note { display: none; }
   #view-notify .notify-overview { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   #view-notify .notify-overview article:last-child { grid-column: 1 / -1; }
 }
@@ -37,14 +32,10 @@
 
   .page-section-links { gap: 0; }
   .page-section-links a { min-height: 44px; }
-  #view-notify .notify-workspaces button { gap: var(--sp-1); padding-inline: var(--sp-1); font-size: var(--fs-sm); }
-  #view-notify .notify-workspaces svg { width: 15px; height: 15px; flex-basis: 15px; }
   #view-notify .notify-overview { grid-template-columns: minmax(0, 1fr); }
   #view-notify .notify-overview article { padding: var(--sp-4); grid-template-columns: 26px minmax(0, 1fr); grid-template-rows: auto; gap: var(--sp-2) var(--sp-3); }
   #view-notify .notify-overview article > svg { grid-column: 1; grid-row: 1 / span 2; }
   #view-notify .notify-overview article > :is(h3, p, button) { grid-column: 2; }
-  #view-notify .notify-page-heading h2 { font-size: 20px; }
-  #view-notify .notify-page-heading > div > p { font-size: var(--fs-sm); }
   #view-notify .notify-page-fragment > :is(section, details) { padding: var(--sp-3); }
   #view-notify .notify-sticker-detail-body { grid-template-columns: minmax(0, 1fr); }
   #view-notify .notify-save-scope-actions { justify-content: flex-start; }

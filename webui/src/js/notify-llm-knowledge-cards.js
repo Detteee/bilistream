@@ -1,5 +1,5 @@
 // Render the unified source list and full-text editor from panel-owned state.
-import { knowledgeSourceRows, knowledgeSourceRules, knowledgeDraftDirty } from './notify-llm-knowledge-view.js';
+import { knowledgeSourceRows, knowledgeSourceRules, knowledgeDraftDirty, filterKnowledgeSources } from './notify-llm-knowledge-view.js';
 import { publishNotifyScope } from './notify-scope-status.js';
 import { renderReferencePreview } from './notify-reference-preview.js';
 
@@ -28,18 +28,28 @@ export function renderKnowledgeManager(doc,els,view,state,handlers,disabled=fals
   const rules=state.knowledgeSourceDraft || knowledgeSourceRules(view);
   const allRows=knowledgeSourceRows(view,rules);
   const filter=state.knowledgeFilter || 'all';
-  const rows=allRows.filter(row=>filter==='all' || (filter==='glossary' ? row.doc?.kind==='glossary' : filter==='packs' ? Boolean(row.pack) : Boolean(row.doc)));
+  const query=state.knowledgeQuery || '';
+  const rows=filterKnowledgeSources(allRows,filter,query);
   const focused=doc.activeElement?.dataset;
   const previousIndex=Array.from(els.knowledgeList?.children || []).findIndex(row=>row.dataset.sourceKey===focused?.sourceKey);
   const focusTargets=new Map();
-  if(els.knowledgeCount) els.knowledgeCount.textContent=`${view?.knowledge?.length || 0} 份文档`;
-  if(els.knowledgeEmpty) {els.knowledgeEmpty.hidden=rows.length>0;els.knowledgeEmpty.textContent=filter==='all'?'还没有文档。新建一份梗词或说明文档，也可以上传已有文件。':'没有符合筛选的来源。';}
+  if(els.knowledgeCount) els.knowledgeCount.textContent=filter==='all'&&!query.trim()
+    ? `${view?.knowledge?.length || 0} 份文档 · ${allRows.filter(row=>row.pack).length} 个知识包`
+    : `${rows.length} / ${allRows.length} 个来源`;
+  if(els.knowledgeEmpty) {els.knowledgeEmpty.hidden=rows.length>0;els.knowledgeEmpty.textContent=!allRows.length?'还没有文档。新建一份知识说明，或上传已有文件。':'没有匹配的来源，试试其他名称或类型。';}
   if(els.knowledgeFilter) {els.knowledgeFilter.value=filter;els.knowledgeFilter.disabled=disabled;}
+  if(els.knowledgeQuery) {if(els.knowledgeQuery.value!==query)els.knowledgeQuery.value=query;els.knowledgeQuery.disabled=disabled;}
+  if(els.knowledgeEditorEmpty)els.knowledgeEditorEmpty.hidden=Boolean(state.knowledgeDraft);
   for(const key of ['knowledgeNew','knowledgeNewGlossary','knowledgeUpload','knowledgeTitle','knowledgeFile']) if(els[key]) els[key].disabled=writeDisabled;
   if(els.knowledgeList) els.knowledgeList.replaceChildren(...rows.map(row=>{
     const node=el(doc,'div','notify-llm-source-row');node.dataset.sourceKey=row.key;
+    node.dataset.selected=String(Boolean(row.doc&&state.knowledgeDraft?.id===row.doc.id));
+    node.dataset.missing=String(Boolean(row.missing));
     const info=el(doc,'div','notify-llm-source-info');
-    info.append(el(doc,'strong','',row.title));
+    const heading=el(doc,'div','notify-resource-row-heading');
+    heading.append(el(doc,'span','notify-resource-kind',row.kind),el(doc,'strong','',row.title));
+    if(node.dataset.selected==='true')heading.append(el(doc,'span','notify-resource-selection','编辑中'));
+    info.append(heading);
     const note=row.missing ? `来源标识：${row.key} · 当前未找到内容。移除来源后，请保存群助手设置。`
       : row.doc ? `${row.kind} · ${row.doc.filename} · ${row.scope}${row.doc.source_pack ? ` · 来自 ${row.doc.source_pack}` : ''}` : `${row.kind} · 已导入 ${row.count} 份文档 · ${row.scope}`;
     info.append(el(doc,'small','settings-help-text',note));
@@ -56,7 +66,9 @@ export function renderKnowledgeManager(doc,els,view,state,handlers,disabled=fals
     input.addEventListener('change',()=>handlers.changeKnowledgeCaption?.(row.key,input.checked,row.usage));caption.append(input,el(doc,'span','','开播附句'));
     const actions=el(doc,'div','notify-llm-source-actions');
     if(row.doc) {
-      actions.append(button(doc,'打开',disabled,()=>handlers.openKnowledgeFile?.(row.doc.id)));
+      const open=button(doc,'打开',disabled,()=>handlers.openKnowledgeFile?.(row.doc.id));
+      open.setAttribute('aria-current',node.dataset.selected==='true'?'true':'false');
+      actions.append(open);
       actions.append(button(doc,'下载',disabled,()=>handlers.downloadKnowledgeFile?.(row.doc.id)));
       const remove=button(doc,'删除',writeDisabled,()=>handlers.deleteKnowledge?.(row.doc.id,row.title));remove.className+=' btn-danger';remove.dataset.knowledgeWrite='';actions.append(remove);
     } else if(row.pack) {const importButton=button(doc,'导入文档',writeDisabled,()=>handlers.selectKnowledgeImport?.(row.pack.id));importButton.dataset.knowledgeWrite='';actions.append(importButton);}

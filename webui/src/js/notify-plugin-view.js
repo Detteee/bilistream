@@ -63,9 +63,11 @@ export function createPluginView({ doc, state, getView, canWrite, onDetail, onTo
     const values = plugins.filter(plugin => pluginMatches(plugin, state.query, state.kind));
     const host = element('list'); if (!host) return;
     host.replaceChildren(...values.map(plugin => {
-      const card = make('article', null, 'notify-plugin-card'); card.dataset.pluginId = plugin.id;
-      const icon = make('span', pluginIsImage(plugin) ? '✦' : '▧', 'notify-plugin-card-icon'); icon.setAttribute('aria-hidden', 'true');
-      const head = make('div', null, 'notify-plugin-card-head'); head.append(icon, make('h3', plugin.name), make('span', pluginOrigin(plugin), 'notify-plugin-origin'));
+      const card = make('article', null, 'notify-plugin-card notify-resource-plugin-card'); card.dataset.pluginId = plugin.id;
+      card.dataset.enabled = String(plugin.enabled);card.dataset.kind = pluginIsImage(plugin) ? 'image' : 'characters';
+      const icon = make('span', pluginIsImage(plugin) ? '图' : '角', 'notify-plugin-card-icon'); icon.setAttribute('aria-hidden', 'true');
+      const heading = make('div', null, 'notify-resource-plugin-heading');heading.append(make('span', pluginOrigin(plugin), 'notify-plugin-origin'),make('h3', plugin.name));
+      const head = make('div', null, 'notify-plugin-card-head'); head.append(icon, heading);
       const status = make('p', pluginStateLine(plugin), 'notify-plugin-card-state'); status.dataset.enabled = String(plugin.enabled);
       const description = make('p', plugin.description || (pluginIsImage(plugin) ? '配置图片生成线路、服务和额度。' : '选择角色资料与作品，编辑自己的外观版本。'), 'notify-plugin-card-description');
       const footer = make('div', null, 'notify-plugin-card-footer');
@@ -76,8 +78,14 @@ export function createPluginView({ doc, state, getView, canWrite, onDetail, onTo
         toggle.dataset.pluginMutation = ''; toggle.setAttribute('aria-label', `${plugin.enabled ? '停用' : '启用'}「${plugin.name}」`); actions.append(toggle);
       }
       actions.append(open);
-      footer.append(make('small', plugin.available_version ? `可审阅 v${plugin.available_version}` : plugin.origin === 'system' ? '随程序更新' : plugin.author || '外部资料'), actions);
-      card.append(head, status, description, footer); return card;
+      const metadata = make('div', null, 'notify-resource-plugin-metadata');
+      if(plugin.installed&&!pluginIsImage(plugin)){
+        const adopted=plugin.members.filter(member=>!member.deleted).length;
+        metadata.append(make('span',`${adopted} 项已采用角色资料`));
+      }
+      metadata.append(make('span', plugin.available_version ? `可审阅 v${plugin.available_version}` : plugin.origin === 'system' ? '随程序更新' : plugin.author || '外部资料'));
+      footer.append(actions);
+      card.append(head, status, description, metadata, footer); return card;
     }));
     const empty = element('empty');
     if (empty) {

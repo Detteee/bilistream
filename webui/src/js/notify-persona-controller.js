@@ -1,5 +1,6 @@
 import { sharedRead, sharedBinding, sameSharedBinding, sharedOutcomeUnknown, mergeSharedSettings } from './notify-shared.js';
 import { publishNotifyScope } from './notify-scope-status.js';
+import { updatePersonaSelection } from './notify-persona-view.js';
 import { personaCopyDraft, personaDefaultSubmit, personaDraftDirty, personaEditorHeading, personaSaveLabel,
   personaTableAfterDelete, validatePersonaCards, LLM_MAX_PERSONAS, PERSONA_BUILTIN_ID } from './notify-persona-model.js';
 
@@ -24,6 +25,7 @@ export function bindPersonaEditor({doc, state, elements, render, setBusy, writer
   }
   function refresh() {
     const els = elements();
+    updatePersonaSelection(els, state);
     if (els.personaDirty) els.personaDirty.hidden = !dirty();
     text(els.personaEditorTitle, personaEditorHeading(state.personaEditor, state.view?.personas));
     text(els.personaSave, personaSaveLabel(state.personaEditor));
@@ -160,6 +162,7 @@ export function bindPersonaEditor({doc, state, elements, render, setBusy, writer
   }
   function wire() {
     const els = elements();
+    els.personaSearch?.addEventListener('input', () => { state.personaQuery = els.personaSearch.value; render(); });
     els.personaDefault?.addEventListener('change',() => { state.personaBaseline ??= structuredClone(state.view.personas); state.personaDraftDefault=els.personaDefault.value; refresh(); });
     for (const key of ['personaName','personaContent','personaAliases','personaCharacter','personaCharacterEnabled']) {
       els[key]?.addEventListener(key === 'personaCharacter' || key === 'personaCharacterEnabled' ? 'change' : 'input',() => {
