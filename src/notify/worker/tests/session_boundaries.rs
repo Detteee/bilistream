@@ -1215,6 +1215,7 @@ async fn only_accepted_expression_samples_from_this_community_reach_generation()
                 audience: audience.clone(),
                 observed_at: now_secs(),
                 excerpt: excerpt.into(),
+                context: None,
             })
             .collect(),
             replaces: None,

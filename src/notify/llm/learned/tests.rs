@@ -31,6 +31,60 @@ fn proposal(statement: &str) -> Proposal {
             audience: Audience::Global,
             observed_at: 1,
             excerpt: statement.into(),
+            context: None,
+        }],
+        replaces: None,
+        expires_at: None,
+    }
+}
+fn relay_proposal(store: &Store) -> Proposal {
+    use crate::notify::relay_context::{RelayContext, RelaySource};
+
+    let mut config = crate::test_support::config("ny", 1);
+    config.cluster.enabled = false;
+    let mut config = serde_json::to_value(config).unwrap();
+    config["bililive"]["room"] = serde_json::json!(370627);
+    store.write("config.json", config).unwrap();
+    let domain = Domain::BiliRoom { room_id: 370627 };
+    let audience = Audience::Community {
+        domain: domain.clone(),
+    };
+    let at = crate::storage::now();
+    Proposal {
+        content: Content::Fact {
+            subject: "LTK正赛".into(),
+            statement: "正赛安排在周末".into(),
+            qualifiers: vec!["观众提供的安排".into()],
+            retrieval_phrases: vec![],
+        },
+        audience: audience.clone(),
+        evidence: vec![Evidence {
+            source: Source::Message {
+                domain,
+                origin: super::super::memory_binding::origin_for_scope(
+                    store,
+                    super::super::memory::Scope::Bilibili(370627),
+                )
+                .unwrap(),
+                generation: 0,
+                link_generation: 0,
+                message_id: "ltk_schedule".into(),
+                reply_to: None,
+            },
+            audience,
+            observed_at: at,
+            excerpt: "正赛安排在周末".into(),
+            context: Some(RelayContext {
+                room_id: 370627,
+                source: RelaySource {
+                    node_id: "ny".into(),
+                    platform: "YT".into(),
+                    channel_id: "ltk_channel".into(),
+                    stream_id: Some("ltk_session".into()),
+                },
+                title: "LTK练习赛".into(),
+                observed_at: at,
+            }),
         }],
         replaces: None,
         expires_at: None,
@@ -175,6 +229,168 @@ fn malformed_proposal_does_not_commit_or_erase_another_supported_item() {
 }
 
 #[test]
+fn relay_background_requires_matching_human_room_and_observation_time() {
+    let fixture = fixture("learned-relay-evidence");
+    let valid = relay_proposal(&fixture.1);
+    let at = crate::storage::now();
+    validate_proposal(&valid, at).unwrap();
+
+    let mut variants = Vec::new();
+    let mut wrong_room = valid.clone();
+    wrong_room.evidence[0].context.as_mut().unwrap().room_id += 1;
+    variants.push(wrong_room);
+    let mut future = valid.clone();
+    future.evidence[0].context.as_mut().unwrap().observed_at += 1;
+    variants.push(future);
+    let mut stale = valid.clone();
+    stale.evidence[0].context.as_mut().unwrap().observed_at -= 31;
+    variants.push(stale);
+    let mut web = proposal("网页声称的安排");
+    web.evidence[0].observed_at = valid.evidence[0].observed_at;
+    web.evidence[0].context = valid.evidence[0].context.clone();
+    variants.push(web);
+    let mut operator = valid.clone();
+    operator.evidence[0].source = Source::Operator {
+        principal: "operator".into(),
+        operation_id: "manual".into(),
+    };
+    variants.push(operator);
+    let mut group = valid.clone();
+    let binding = operations::hash_json(&"group");
+    let domain = Domain::QqGroup {
+        local_id: 1,
+        binding: binding.clone(),
+    };
+    let audience = Audience::Community {
+        domain: domain.clone(),
+    };
+    group.audience = audience.clone();
+    group.evidence[0].audience = audience;
+    group.evidence[0].source = Source::Message {
+        domain,
+        origin: Origin::QqGroup {
+            local_id: 1,
+            binding,
+        },
+        generation: 0,
+        link_generation: 0,
+        message_id: "group_message".into(),
+        reply_to: None,
+    };
+    variants.push(group);
+    for invalid in variants {
+        assert!(matches!(
+            validate_proposal(&invalid, at),
+            Err(Error::Invalid("learned_evidence_context"))
+        ));
+    }
+}
+
+#[test]
+fn relay_background_survives_storage_and_review_history_without_backfill() {
+    let fixture = fixture("learned-relay-history");
+    let proposal = relay_proposal(&fixture.1);
+    let original = pending(&fixture.1, &proposal);
+    let stored = storage::item_in(&knowledge::open(&fixture.1).unwrap(), &original.id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.evidence, proposal.evidence);
+    assert!(sources_current(&fixture.1, &stored));
+    let receipt = command(
+        &fixture.1,
+        &Command {
+            operation: operation("edit_relay_fact"),
+            id: original.id.clone(),
+            expected_revision: original.revision,
+            action: Decision::Edit,
+            content: Some(serde_json::json!({
+                "subject":"LTK正赛",
+                "statement":"周日举行，时间以官方公告为准",
+                "qualifiers":[],
+                "retrieval_phrases":[]
+            })),
+        },
+        &|| true,
+    )
+    .unwrap();
+    let current = item_for_receipt(&fixture.1, &receipt).unwrap().unwrap();
+    assert_eq!(current.prior[0].evidence, original.evidence);
+    assert!(current.evidence[0].context.is_none());
+
+    let mut invalid_history = current.clone();
+    invalid_history.prior[0].evidence[0]
+        .context
+        .as_mut()
+        .unwrap()
+        .room_id += 1;
+    assert!(matches!(
+        validate(&invalid_history),
+        Err(Error::Invalid("learned_evidence_context"))
+    ));
+
+    let mut retained = serde_json::to_value(&original.evidence[0]).unwrap();
+    retained.as_object_mut().unwrap().remove("context");
+    let retained: Evidence = serde_json::from_value(retained).unwrap();
+    assert!(retained.context.is_none());
+    assert!(serde_json::to_value(retained)
+        .unwrap()
+        .get("context")
+        .is_none());
+}
+
+#[test]
+fn replica_same_revision_cannot_rewrite_historical_relay_background() {
+    let fixture = fixture("learned-relay-replica");
+    let proposal = relay_proposal(&fixture.1);
+    let original = pending(&fixture.1, &proposal);
+    let key = format!("learned_{}", original.id);
+    let mut conn = knowledge::open(&fixture.1).unwrap();
+    let raw: String = conn
+        .query_row(
+            "SELECT meta_json FROM learned_items WHERE id=?1",
+            [&key],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let meta: knowledge::DocMeta = serde_json::from_str(&raw).unwrap();
+    let mut variants = Vec::new();
+    let mut renamed = original.clone();
+    renamed.evidence[0].context.as_mut().unwrap().title = "另一赛事".into();
+    variants.push(renamed);
+    let mut switched = original.clone();
+    switched.evidence[0]
+        .context
+        .as_mut()
+        .unwrap()
+        .source
+        .stream_id = Some("other_session".into());
+    variants.push(switched);
+    let mut retimed = original.clone();
+    retimed.evidence[0].context.as_mut().unwrap().observed_at -= 1;
+    variants.push(retimed);
+    let mut removed = original.clone();
+    removed.evidence[0].context = None;
+    variants.push(removed);
+    for item in variants {
+        validate(&item).unwrap();
+        let (meta, body, digest) = replica_body(
+            meta.clone(),
+            serde_json::json!({"record":"item","value":item}),
+        );
+        let tx = conn.transaction().unwrap();
+        assert!(matches!(
+            storage::restore_in(&tx, &meta, &body, &digest),
+            Err(Error::Invalid("learned_downgrade"))
+        ));
+        assert_eq!(
+            storage::item_in(&tx, &original.id).unwrap().unwrap(),
+            original
+        );
+        tx.rollback().unwrap();
+    }
+}
+
+#[test]
 fn expression_requires_an_actual_reply_link_and_private_evidence_cannot_become_global() {
     let fixture = fixture("learned-evidence");
     let domain = Domain::BiliRoom { room_id: 7 };
@@ -197,6 +413,7 @@ fn expression_requires_an_actual_reply_link_and_private_evidence_cannot_become_g
         audience: audience.clone(),
         observed_at: 1,
         excerpt: text.into(),
+        context: None,
     };
     let mut p = Proposal {
         content: Content::Expression {
@@ -306,6 +523,7 @@ fn changed_source_link_does_not_resurrect_an_accepted_item() {
                 audience: audience.clone(),
                 observed_at: 1,
                 excerpt: "范围内来源".into(),
+                context: None,
             }],
             replaces: None,
             expires_at: None,
@@ -558,6 +776,7 @@ fn expired_or_revoked_first_page_cannot_hide_a_later_usable_reference() {
                 audience: audience.clone(),
                 observed_at: at - 60,
                 excerpt: "当前有效的比赛安排".into(),
+                context: None,
             }],
             replaces: None,
             prior: vec![],
@@ -639,6 +858,7 @@ fn false_substrings_do_not_consume_the_learned_candidate_limit() {
             audience: Audience::Global,
             observed_at: at,
             excerpt: "o7 is a salute.".into(),
+            context: None,
         }],
         replaces: None,
         prior: Vec::new(),

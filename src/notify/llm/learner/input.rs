@@ -8,14 +8,17 @@ use super::super::room::LogLine;
 pub(crate) const RAW_EVENTS: usize = 256;
 const RAW_BYTES: usize = 64 * 1024;
 const ALL_BYTES: usize = 2 * 1024 * 1024;
-const AGE: u64 = 600;
+pub(crate) const AGE: u64 = 600;
 pub(crate) const SEALED_EVENTS: usize = 64;
 pub(crate) const SOURCE_CHARS: usize = 8000;
+pub(crate) const CONTEXT_EVENTS: usize = 8;
+pub(crate) const CONTEXT_CHARS: usize = 1600;
 static HELD_BYTES: AtomicUsize = AtomicUsize::new(0);
 
 #[derive(Debug, Default)]
 pub(crate) struct Buffer {
     events: VecDeque<LogLine>,
+    background: VecDeque<LogLine>,
     seen: VecDeque<(String, u64)>,
     bytes: usize,
     pub(crate) received: u64,
@@ -23,7 +26,17 @@ pub(crate) struct Buffer {
 }
 
 fn cost(line: &LogLine) -> usize {
-    line.text.len() + line.msg_id.len() + line.reply_to.as_ref().map_or(0, String::len)
+    line.text.len()
+        + line.msg_id.len()
+        + line.reply_to.as_ref().map_or(0, String::len)
+        + line
+            .observed_name
+            .as_ref()
+            .map_or(0, |name| name.value.len())
+        + line
+            .relay_context
+            .as_ref()
+            .map_or(0, |context| context.bytes())
 }
 fn reaction(text: &str) -> bool {
     let text = text.trim();
@@ -34,35 +47,117 @@ fn reaction(text: &str) -> bool {
             .all(|ch| "哈啊哦嗯噢呃呵嘿嘻草艹笑6!?！？~～.。… ".contains(ch))
 }
 
-pub(crate) fn substantive(lines: &[LogLine]) -> bool {
-    substantive_events(lines.iter())
+fn informative(line: &LogLine) -> bool {
+    let text = line.text.trim();
+    !reaction(text)
+        && !question(text)
+        && ([
+            "是指", "意思", "叫作", "称为", "更正", "实际", "不是", "：", ":", "=",
+        ]
+        .iter()
+        .any(|term| text.contains(term))
+            || (text.chars().count() >= 24
+                || text.contains(['，', '。', '；'])
+                || line
+                    .relay_context
+                    .as_ref()
+                    .is_some_and(|context| context.valid_for(context.room_id, line.at)))
+                && text
+                    .chars()
+                    .filter(|ch| ch.is_alphanumeric())
+                    .collect::<HashSet<_>>()
+                    .len()
+                    >= 8)
 }
 
-fn substantive_events<'a>(lines: impl Iterator<Item = &'a LogLine> + Clone) -> bool {
-    lines.clone().any(|line| {
-        let text = line.text.trim();
-        !reaction(text)
-            && ([
-                "是指", "意思", "叫作", "称为", "更正", "实际", "不是", "：", ":", "=",
+fn question(text: &str) -> bool {
+    let text = text.trim();
+    text.ends_with(['?', '？'])
+        || !text.contains(['，', ',', '。', '.', '；', ';', '\n'])
+            && [
+                "什么时候",
+                "何时",
+                "怎么",
+                "什么",
+                "谁",
+                "哪里",
+                "哪天",
+                "多久",
+                "多少",
+                "是否",
             ]
             .iter()
-            .any(|term| text.contains(term))
-                || text.chars().count() >= 24
-                    && text
+            .any(|word| text.contains(word))
+}
+
+pub(crate) fn required(lines: &[LogLine], background: &[LogLine]) -> Option<HashSet<String>> {
+    let mut selected = lines
+        .iter()
+        .enumerate()
+        .find(|(_, line)| informative(line))
+        .map(|(index, line)| (index, HashSet::from([line.msg_id.clone()])));
+    let mut consider = |index: usize, prior: &LogLine, line: &LogLine| {
+        let first = lines
+            .iter()
+            .position(|held| held.msg_id == prior.msg_id)
+            .unwrap_or(index)
+            .min(index);
+        if selected
+            .as_ref()
+            .is_none_or(|(selected, ids)| first < *selected || first == *selected && ids.len() == 1)
+        {
+            selected = Some((
+                first,
+                HashSet::from([prior.msg_id.clone(), line.msg_id.clone()]),
+            ));
+        }
+    };
+    for (index, line) in lines
+        .iter()
+        .enumerate()
+        .filter(|(_, line)| !reaction(&line.text))
+    {
+        if let Some(prior) = lines
+            .iter()
+            .chain(background)
+            .find(|prior| line.reply_to.as_ref() == Some(&prior.msg_id) && !reaction(&prior.text))
+        {
+            consider(index, prior, line);
+        }
+    }
+    for (index, line) in lines.iter().enumerate().filter(|(_, line)| {
+        line.reply_to.is_none() && !question(&line.text) && !reaction(&line.text)
+    }) {
+        if let Some(prior) = lines[..index]
+            .iter()
+            .rev()
+            .chain(background.iter().rev())
+            .take(CONTEXT_EVENTS)
+            .find(|prior| {
+                question(&prior.text)
+                    && prior
+                        .text
                         .chars()
-                        .filter(|ch| ch.is_alphanumeric())
-                        .collect::<HashSet<_>>()
-                        .len()
-                        >= 8
-                || line.reply_to.as_ref().is_some_and(|parent| {
-                    lines
-                        .clone()
-                        .any(|first| first.msg_id == *parent && !reaction(&first.text))
-                }))
-    })
+                        .filter(|character| character.is_alphanumeric())
+                        .count()
+                        >= 4
+                    && line.at.checked_sub(prior.at).is_some_and(|age| age <= 90)
+            })
+        {
+            consider(index, prior, line);
+        }
+    }
+    selected.map(|(_, ids)| ids)
 }
 
 impl Buffer {
+    fn remove_background_front(&mut self) {
+        if let Some(line) = self.background.pop_front() {
+            let bytes = cost(&line);
+            self.bytes -= bytes;
+            HELD_BYTES.fetch_sub(bytes, Ordering::AcqRel);
+        }
+    }
     fn remove_front(&mut self, dropped: bool) {
         if let Some(line) = self.events.pop_front() {
             let bytes = cost(&line);
@@ -72,6 +167,13 @@ impl Buffer {
         }
     }
     fn expire(&mut self, now: u64) {
+        while self
+            .background
+            .front()
+            .is_some_and(|line| now.saturating_sub(line.at) > AGE)
+        {
+            self.remove_background_front();
+        }
         while self
             .events
             .front()
@@ -93,7 +195,12 @@ impl Buffer {
             return;
         }
         let observed = self.seen.iter().any(|(id, _)| id == &line.msg_id);
-        let duplicate = observed || self.events.iter().any(|old| old.msg_id == line.msg_id);
+        let duplicate = observed
+            || self
+                .events
+                .iter()
+                .chain(&self.background)
+                .any(|old| old.msg_id == line.msg_id);
         // Remember every observed platform identity, including commands,
         // notices and bot output. A weaker duplicate cannot promote an event
         // already known to be ineligible into human learning evidence.
@@ -111,6 +218,16 @@ impl Buffer {
                         let bytes = cost(old);
                         self.bytes -= bytes;
                         self.dropped += 1;
+                        HELD_BYTES.fetch_sub(bytes, Ordering::AcqRel);
+                        false
+                    } else {
+                        true
+                    }
+                });
+                self.background.retain(|old| {
+                    if old.msg_id == id {
+                        let bytes = cost(old);
+                        self.bytes -= bytes;
                         HELD_BYTES.fetch_sub(bytes, Ordering::AcqRel);
                         false
                     } else {
@@ -141,6 +258,9 @@ impl Buffer {
         if !line.learnable() {
             return;
         }
+        line.observed_name = line.observed_name.and_then(|name| {
+            super::super::memory::ObservedName::new(&name.value, name.source, name.at)
+        });
         self.received += 1;
         // Do not silently truncate evidence. Oversize events cannot fit any
         // sealed request and are an explicit drop.
@@ -153,8 +273,10 @@ impl Buffer {
         }
         line.quote = None;
         line.rich_summary.clear();
-        line.observed_name = None;
         let bytes = cost(&line);
+        while self.bytes + bytes > RAW_BYTES && !self.background.is_empty() {
+            self.remove_background_front();
+        }
         while self.events.len() >= RAW_EVENTS || self.bytes + bytes > RAW_BYTES {
             self.remove_front(true);
         }
@@ -172,6 +294,27 @@ impl Buffer {
     }
     pub(crate) fn pending(&self) -> usize {
         self.events.len()
+    }
+    pub(crate) fn context(&self, lines: &[LogLine]) -> Vec<LogLine> {
+        let Some(first) = lines.first() else {
+            return Vec::new();
+        };
+        let Some(first_order) = self.seen.iter().position(|(id, _)| id == &first.msg_id) else {
+            return Vec::new();
+        };
+        self.background
+            .iter()
+            .filter(|line| {
+                line.at <= first.at
+                    && first.at.saturating_sub(line.at) <= AGE
+                    && self
+                        .seen
+                        .iter()
+                        .position(|(id, _)| id == &line.msg_id)
+                        .is_some_and(|order| order < first_order)
+            })
+            .cloned()
+            .collect()
     }
     pub(crate) fn seal(&mut self, now: u64) -> Option<Vec<LogLine>> {
         self.expire(now);
@@ -227,16 +370,38 @@ impl Buffer {
         // Reserve a complete useful component before a short conversational
         // prefix can consume the window. Other components keep their original
         // order and remain pending when they do not fit.
-        let reserved = units
+        let available: Vec<_> = self
+            .events
             .iter()
-            .position(|(unit, _)| substantive_events(unit.iter().copied()))?;
-        let (first_unit, first_cost) = &units[reserved];
-        let mut chosen_ids: HashSet<_> =
-            first_unit.iter().map(|line| line.msg_id.clone()).collect();
-        let mut count = first_unit.len();
-        let mut chars = *first_cost;
+            .filter(|line| {
+                units
+                    .iter()
+                    .any(|(unit, _)| unit.iter().any(|held| held.msg_id == line.msg_id))
+            })
+            .cloned()
+            .collect();
+        let background = self.context(&available);
+        let required = required(&available, &background)?;
+        let reserved: HashSet<_> = units
+            .iter()
+            .enumerate()
+            .filter(|(_, (unit, _))| unit.iter().any(|line| required.contains(&line.msg_id)))
+            .map(|(index, _)| index)
+            .collect();
+        let mut chosen_ids = HashSet::new();
+        let mut count = 0;
+        let mut chars = 0;
+        for index in &reserved {
+            let (unit, cost) = &units[*index];
+            count += unit.len();
+            chars += cost;
+            chosen_ids.extend(unit.iter().map(|line| line.msg_id.clone()));
+        }
+        if count > SEALED_EVENTS || chars > SOURCE_CHARS {
+            return None;
+        }
         for (index, (unit, cost)) in units.iter().enumerate() {
-            if index == reserved
+            if reserved.contains(&index)
                 || count + unit.len() > SEALED_EVENTS
                 || chars + cost > SOURCE_CHARS
             {
@@ -253,20 +418,32 @@ impl Buffer {
             .filter(|line| chosen_ids.contains(&line.msg_id))
             .cloned()
             .collect::<Vec<_>>();
-        substantive(&chosen).then_some(chosen)
+        Some(chosen)
     }
     pub(crate) fn consume(&mut self, lines: &[LogLine]) {
         let ids: HashSet<_> = lines.iter().map(|line| &line.msg_id).collect();
-        self.events.retain(|line| {
+        for line in std::mem::take(&mut self.events) {
             if ids.contains(&line.msg_id) {
-                let bytes = cost(line);
-                self.bytes -= bytes;
-                HELD_BYTES.fetch_sub(bytes, Ordering::AcqRel);
-                false
+                self.background.push_back(line);
             } else {
-                true
+                self.events.push_back(line);
             }
-        });
+        }
+        self.background
+            .make_contiguous()
+            .sort_by_key(|line| line.at);
+        let mut chars: usize = self
+            .background
+            .iter()
+            .map(|line| line.text.chars().count())
+            .sum();
+        while self.background.len() > CONTEXT_EVENTS || chars > CONTEXT_CHARS {
+            chars -= self
+                .background
+                .front()
+                .map_or(0, |line| line.text.chars().count());
+            self.remove_background_front();
+        }
     }
 }
 impl Drop for Buffer {
@@ -341,11 +518,15 @@ mod tests {
         assert!(input.seal(400).is_none());
         input.push(line(80, "术语=示例"), 180);
         assert_eq!(input.seal(400).unwrap()[0].text, "术语=示例");
-        assert!(!substantive(&[line(1, "在哪"), line(2, "这里")]));
-        assert!(substantive(&[
-            line(1, "在哪"),
-            line(2, "这里").with_reply_to(Some("message_1".into()))
-        ]));
+        assert!(required(&[line(1, "在哪"), line(2, "这里")], &[]).is_none());
+        assert!(required(
+            &[
+                line(1, "在哪"),
+                line(2, "这里").with_reply_to(Some("message_1".into()))
+            ],
+            &[]
+        )
+        .is_some());
     }
 
     #[test]
@@ -415,5 +596,25 @@ mod tests {
         assert_eq!(input.pending(), 1);
         assert_eq!(input.dropped, 1);
         assert!(input.seal(400).unwrap()[0].text.chars().count() > 400);
+    }
+
+    #[test]
+    fn classification_revokes_retained_context_after_seen_identity_eviction() {
+        let mut input = Buffer::default();
+        let original = line(0, "术语=定义");
+        input.push(original.clone(), 100);
+        input.consume(std::slice::from_ref(&original));
+        for index in 1..=2 * RAW_EVENTS as u64 {
+            let mut command = line(index, "命令").with_operation(true);
+            command.at = 101;
+            input.push(command, 101);
+        }
+        assert!(!input.seen.iter().any(|(id, _)| id == &original.msg_id));
+        assert_eq!(input.background.len(), 1);
+        input.push(original.clone().with_operation(true), 102);
+        assert!(input.background.is_empty());
+        input.push(original, 103);
+        assert_eq!(input.pending(), 0);
+        assert_eq!(input.bytes, 0);
     }
 }

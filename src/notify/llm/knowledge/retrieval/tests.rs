@@ -385,6 +385,8 @@ fn fitting_skips_oversized_qualified_units_and_tracks_only_retained_sources() {
             text_sha256: String::new(),
         }],
         learned_use: None,
+        comparison_item: None,
+        pending_use: None,
         fragment: None,
     };
     let selected = pack(

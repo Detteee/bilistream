@@ -24,7 +24,7 @@ pub(crate) use documents::{
     save_document_guarded,
 };
 pub use documents::{get_document, DocDraft, DocKind};
-pub(crate) use sources::SourcePlan;
+pub(crate) use sources::{ComparisonItem, ComparisonUnit, SourcePlan};
 
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -512,6 +512,8 @@ pub(crate) fn fit_hits_measured(
             priority: false,
             uses: Vec::new(),
             learned_use: None,
+            comparison_item: None,
+            pending_use: None,
             fragment: None,
         })
         .collect();

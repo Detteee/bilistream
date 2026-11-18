@@ -373,6 +373,32 @@ async fn cache_capture_fixture() {
         start_local_cache(99, Some((80, 90, 80, 0)), directory.0.join("output.flv")).await;
     use futures_util::FutureExt;
     let result = std::panic::AssertUnwindSafe(async {
+        let at = crate::storage::now();
+        let (origin, progress_at) = relay_origin(99, at).unwrap();
+        assert_eq!(origin.node_id, "local");
+        assert_eq!(origin.source.episode_id.as_deref(), Some("episode-one"));
+        assert!(progress_at <= at);
+        assert!(relay_origin(100, at).is_none());
+        assert!(relay_origin(99, 0).is_none());
+        assert!(relay_origin(99, u64::MAX).is_none());
+        let mut cfg = crate::test_support::config("local", 0);
+        cfg.cluster.enabled = false;
+        cfg.bililive.room = 99;
+        let mut selected = crate::cluster::ClusterStreamIdentity {
+            platform: "YT".into(),
+            channel_name: "frame fixture".into(),
+            channel_id: "frame-fixture".into(),
+            stream_id: Some("episode-one".into()),
+            title: Some("LTK 正赛前讨论".into()),
+        };
+        assert!(crate::cluster::local_may_push(&cfg, Some(selected.clone())));
+        let frozen = crate::notify::relay_context::capture(&cfg, 99, at).unwrap();
+        selected.stream_id = Some("episode-two".into());
+        selected.title = Some("下一个赛事".into());
+        assert!(crate::cluster::local_may_push(&cfg, Some(selected)));
+        assert!(crate::notify::relay_context::capture(&cfg, 99, at).is_none());
+        assert_eq!(frozen.title, "LTK 正赛前讨论");
+        assert_eq!(frozen.source.stream_id.as_deref(), Some("episode-one"));
         assert!(
             sample(100, None).await.is_err(),
             "different destination room accepted"
@@ -428,6 +454,7 @@ async fn cache_capture_fixture() {
         // Holding the registry is a nonwaiting refusal, never a queued frame job.
         let registry = FFMPEG_SUPERVISOR.lock().await;
         assert!(!is_current(&known));
+        assert!(relay_origin(99, crate::storage::now()).is_none());
         drop(registry);
         assert!(is_current(&known));
 
@@ -445,6 +472,7 @@ async fn cache_capture_fixture() {
             .await
             .unwrap();
         assert!(!is_current(&known));
+        assert!(relay_origin(99, crate::storage::now()).is_none());
         drop(flight);
         let pause = pause.await.unwrap().unwrap();
         assert!(admit().is_err());

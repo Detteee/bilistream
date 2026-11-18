@@ -192,6 +192,7 @@ mod tests {
             network_unstable: false,
             ffmpeg_running: true,
             active_stream: None,
+            relay: None,
             status: Some(StatusData {
                 bilibili: BiliStatus {
                     is_live: true,

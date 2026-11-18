@@ -43,6 +43,7 @@ pub(crate) const CONSOLIDATION_COOLDOWN_SECS: u64 = 90;
 pub(crate) struct ConsolidationWindow {
     pub(crate) now: u64,
     pub(crate) log: Vec<super::room::LogLine>,
+    pub(crate) context: Vec<super::room::LogLine>,
     pub(crate) speakers: BTreeMap<String, String>,
     pub(crate) captured: u64,
     pub(crate) received: u64,

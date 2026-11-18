@@ -480,6 +480,7 @@ mod tests {
             network_unstable: false,
             ffmpeg_running: false,
             active_stream: None,
+            relay: None,
             status: None,
             network: None,
             config_version: String::new(),

@@ -57,7 +57,7 @@ impl Drop for ConsolidationFlight {
 }
 
 pub(super) async fn run(
-    mut rx: mpsc::Receiver<ChatEvent>,
+    mut rx: mpsc::Receiver<ObservedEvent>,
     alive: Arc<AtomicBool>,
     room: Arc<Mutex<Room>>,
 ) {

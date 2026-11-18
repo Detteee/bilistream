@@ -2,10 +2,31 @@
 use std::collections::{BTreeMap, HashSet};
 
 use serde_json::json;
+use serde::Serialize;
 
 use super::lineage::UseTracker;
 use super::{DocKind, DocMeta, Error, Selection, Store};
 use crate::notify::config::{KnowledgeReply, KnowledgeSource, LlmConfig};
+
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct ComparisonItem {
+    pub id: String,
+    pub revision: u64,
+    pub state: super::super::learned::State,
+    #[serde(flatten)]
+    pub content: super::super::learned::Content,
+}
+
+#[derive(Debug)]
+pub(crate) struct ComparisonUnit {
+    pub text: String,
+    pub item: Option<ComparisonItem>,
+    selection: Selection,
+    pending_use: Option<(
+        crate::notify::scope::Audience,
+        super::super::learned::ComparisonUse,
+    )>,
+}
 
 #[derive(Debug, Clone)]
 pub(crate) struct SourcePlan {
@@ -285,6 +306,8 @@ impl SourcePlan {
                     priority: false,
                     uses: Vec::new(),
                     learned_use: None,
+                    comparison_item: None,
+                    pending_use: None,
                     fragment: None,
                 });
             }
@@ -387,27 +410,47 @@ impl SourcePlan {
         store: &Store,
         query: &str,
         local_id: Option<u32>,
-    ) -> Result<Vec<Selection>, Error> {
+    ) -> Result<Vec<ComparisonUnit>, Error> {
         use super::retrieval::{self, Purpose};
         if !self.enabled {
             return Ok(Vec::new());
         }
         let mut candidates =
             retrieval::documents(store, self, query, local_id, Purpose::Comparison)?;
-        candidates.extend(retrieval::learned(store, query, self.community.as_ref())?);
+        candidates.extend(retrieval::learned_comparison(
+            store,
+            query,
+            self.community.as_ref(),
+        )?);
         Ok(
             retrieval::pack_query(candidates, Purpose::Comparison, query)
                 .units
                 .into_iter()
-                .map(|unit| Selection {
-                    reference_units: vec![unit.reference_unit()],
-                    lines: vec![unit.text],
-                    omissions: Vec::new(),
-                    document_uses: unit.uses,
-                    learned_uses: unit.learned_use.into_iter().collect(),
+                .map(|unit| ComparisonUnit {
+                    selection: Selection {
+                        reference_units: if unit.pending_use.is_none() {
+                            vec![unit.reference_unit()]
+                        } else {
+                            Vec::new()
+                        },
+                        lines: vec![unit.text.clone()],
+                        omissions: Vec::new(),
+                        document_uses: unit.uses,
+                        learned_uses: unit.learned_use.into_iter().collect(),
+                    },
+                    text: unit.text,
+                    item: unit.comparison_item,
+                    pending_use: unit.pending_use,
                 })
                 .collect(),
         )
+    }
+
+    pub(crate) fn adopt_comparison(&self, unit: &ComparisonUnit) {
+        self.adopt_selection(&unit.selection);
+        if let Some((audience, reference)) = &unit.pending_use {
+            self.tracker.adopt_comparison(audience, reference);
+        }
     }
     pub(crate) fn adopt_selection(&self, selected: &Selection) {
         self.tracker.adopt(&selected.document_uses);

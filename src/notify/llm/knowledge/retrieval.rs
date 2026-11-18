@@ -60,6 +60,11 @@ pub(super) struct Candidate {
         crate::notify::scope::Audience,
         super::super::learned::ItemUse,
     )>,
+    pub comparison_item: Option<super::ComparisonItem>,
+    pub pending_use: Option<(
+        crate::notify::scope::Audience,
+        super::super::learned::ComparisonUse,
+    )>,
     pub fragment: Option<comparison::KnownFragment>,
 }
 
@@ -126,6 +131,11 @@ impl Candidate {
             .map(|fragment| fragment.doc_id.clone())
             .or_else(|| {
                 self.learned_use
+                    .as_ref()
+                    .map(|(_, held)| format!("learned:{}", held.id))
+            })
+            .or_else(|| {
+                self.pending_use
                     .as_ref()
                     .map(|(_, held)| format!("learned:{}", held.id))
             })
@@ -675,6 +685,8 @@ pub(super) fn documents(
             priority,
             uses: row.uses,
             learned_use: None,
+            comparison_item: None,
+            pending_use: None,
             fragment: Some(fragment),
         });
     }
@@ -772,6 +784,60 @@ pub(super) fn learned_kinds(
                 priority: false,
                 uses: Vec::new(),
                 learned_use: Some((audience.clone(), reference)),
+                comparison_item: None,
+                pending_use: None,
+                fragment: None,
+            }
+        })
+        .collect())
+}
+
+pub(super) fn learned_comparison(
+    store: &Store,
+    raw: &str,
+    community: Option<&crate::notify::scope::Domain>,
+) -> Result<Vec<Candidate>, Error> {
+    use super::super::learned::{self, ItemUse, State};
+    use crate::notify::scope::Audience;
+    let audience = community.map_or(Audience::Global, |domain| Audience::Community {
+        domain: domain.clone(),
+    });
+    let query = normalize(raw);
+    let mut terms = terms(raw);
+    terms.truncate(16);
+    let rows = learned::comparison_rows(store, &audience, &query, &terms, ADAPTER_LIMIT)
+        .map_err(|error| Error::Sync(std::io::Error::other(error.to_string())))?;
+    Ok(rows
+        .into_iter()
+        .map(|row| {
+            let reference = row.reference;
+            let learned_use = (reference.state == State::Enabled).then(|| {
+                (
+                    audience.clone(),
+                    ItemUse {
+                        id: reference.id.clone(),
+                        revision: reference.revision,
+                        evidence_refs: reference.evidence_refs.clone(),
+                    },
+                )
+            });
+            let item = super::ComparisonItem {
+                id: reference.id.clone(),
+                revision: reference.revision,
+                state: reference.state,
+                content: row.content.clone(),
+            };
+            Candidate {
+                text: format!("[{}] {}", row.attribution, row.content.text()),
+                attribution: row.attribution,
+                key: format!("learned:{}", reference.id),
+                score: row.score,
+                priority: false,
+                uses: Vec::new(),
+                learned_use,
+                comparison_item: Some(item),
+                pending_use: (reference.state == State::Pending)
+                    .then(|| (audience.clone(), reference)),
                 fragment: None,
             }
         })

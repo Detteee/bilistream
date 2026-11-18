@@ -6,10 +6,9 @@ pub(crate) mod storage;
 #[cfg(test)]
 mod tests;
 
-use super::{
-    complete, identities, knowledge, learned, memory, memory_binding, search, Message, Route,
-};
+use super::{complete, identities, knowledge, learned, memory, memory_binding, search, Message, Route};
 use crate::notify::assistant_operations::hash_json;
+use crate::notify::relay_context as context;
 use crate::notify::scope::{Audience, Origin};
 use crate::storage::Store;
 use std::sync::{atomic::Ordering, Arc};
@@ -453,6 +452,7 @@ async fn lookup_term(
                 audience: Audience::Global,
                 observed_at: crate::storage::now(),
                 excerpt,
+                context: None,
             })
         })
         .collect::<Vec<_>>();

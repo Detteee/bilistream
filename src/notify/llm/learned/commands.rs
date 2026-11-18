@@ -111,6 +111,7 @@ pub(crate) fn correct(
             audience: request.audience.clone(),
             observed_at: now,
             excerpt: request.excerpt.clone(),
+            context: None,
         }];
         storage::write_in(tx, &item)?;
         operations::operation_finish_in(
@@ -140,6 +141,7 @@ fn authored(audience: &Audience, operation: &operations::OperationKey, at: u64) 
         audience: audience.clone(),
         observed_at: at,
         excerpt: "管理员编写此内容；该署名不构成事实核验".into(),
+        context: None,
     }]
 }
 fn allowed(store: &Store, audience: &Audience) -> bool {

@@ -40,6 +40,7 @@ fn source_value(
             audience: Audience::Global,
             observed_at: super::super::now_secs(),
             excerpt: text.into(),
+            context: None,
         }],
         replaces: None,
         expires_at,

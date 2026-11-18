@@ -48,6 +48,8 @@ pub struct ClusterNodeSnapshot {
     pub network_unstable: bool,
     pub ffmpeg_running: bool,
     pub active_stream: Option<ClusterStreamIdentity>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) relay: Option<super::relay::Snapshot>,
     pub status: Option<StatusData>,
     pub network: Option<NetworkStatus>,
     pub config_version: String,

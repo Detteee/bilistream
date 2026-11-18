@@ -4,6 +4,7 @@ import {controllerDocument,deferred} from './helpers/controller-dom.mjs';
 globalThis.document ??= {addEventListener(){}};
 const {createLearnedBrowser,createKnowledgeHub}=await import('../src/js/notify-learned.js');
 const {learnedItem,learnedQuery,learnedMarkdown}=await import('../src/js/notify-learned-model.js');
+const {learnedEvidence,learnedHistory}=await import('../src/js/notify-learned-detail.js');
 const binding={writer:'ny',namespace:'a'.repeat(64)};
 const shared_edit={version:1,writable:true,writer:'ny',binding};
 const ok=data=>({success:true,data:{...data,shared_edit},shared_edit});
@@ -34,6 +35,51 @@ test('catalogue uses bounded server query and renders content/source without JSO
   assert.deepEqual(env.calls[0].payload,{kind:'fact',q:'',limit:25});
   const text=env.doc.getElementById('notify-learned-detail').textContent;
   assert.match(text,/仅在周末/);assert.match(text,/本周公告/);assert.match(text,/公开公告/);assert.equal(text.includes('retrieval_phrases'),false);
+});
+
+test('captured relay context stays outside the original quotation and renders titles as plain text',()=>{
+  const doc=controllerDocument();
+  const createElement=doc.createElement;
+  doc.createElement=tag=>{
+    const element=createElement(tag);
+    Object.defineProperty(element,'innerHTML',{set(){throw new Error('Evidence must render as text.');}});
+    return element;
+  };
+  const title='<img src=x onerror=alert(1)> LTK 正赛';
+  const evidence={source:{kind:'message'},excerpt:'正赛在周末',observed_at:1794904740,
+    context:{room_id:370627,source:{node_id:'private-node',platform:'youtube',channel_id:'private-channel',stream_id:'private-stream'},title,observed_at:1794904680}};
+  const section=learnedEvidence(doc,[evidence]);
+  const quote=section.children.find(child=>child.tagName==='BLOCKQUOTE');
+  const background=section.children.find(child=>child.tagName==='ASIDE');
+  assert.match(quote.textContent,/^正赛在周末原会话消息 · 11-17 16:39$/);
+  assert.equal(quote.textContent.includes(title),false);
+  assert.equal(background.children[0].textContent,'当时转播（理解背景） · 直播间 370627 · 11-17 16:38');
+  assert.equal(background.children[1].textContent,title);
+  assert.equal(background.children[1].children.length,0);
+  assert.doesNotMatch(section.textContent,/private-node|private-channel|private-stream/);
+});
+
+test('Markdown keeps relay background separate from human evidence and escapes title markup',()=>{
+  const evidence={source:{kind:'message'},excerpt:'正赛在周末\n尚未确定具体日期',observed_at:1794904740,
+    context:{room_id:370627,source:{node_id:'private-node',platform:'youtube',channel_id:'private-channel',stream_id:'private-stream'},title:'LTK [正赛](https://example.test) <直播>',observed_at:1794904680}};
+  const markdown=learnedMarkdown([{...fact,evidence:[evidence]}]);
+  assert.ok(markdown.includes('> 正赛在周末\n> 尚未确定具体日期\n\n当时转播（理解背景） · 直播间 370627 · 11-17 16:38\n\nLTK \\[正赛\\]\\(https://example\\.test\\) \\<直播\\>'));
+  assert.doesNotMatch(markdown,/private-node|private-channel|private-stream/);
+  for(const context of [undefined,null,{title:''},{title:'  '}]){
+    const withoutContext={...evidence,context};
+    assert.equal(learnedEvidence(controllerDocument(),[withoutContext]).children.length,2);
+    assert.equal(learnedMarkdown([{...fact,evidence:[withoutContext]}]).includes('当时转播'),false);
+  }
+});
+
+test('historical evidence uses its captured relay title instead of the current revision background',()=>{
+  const evidence=title=>[{source:{kind:'message'},excerpt:'正赛在周末',observed_at:1794904740,
+    context:{room_id:370627,title,observed_at:1794904680}}];
+  const item={...fact,evidence:evidence('LTK 新场次'),prior:[{revision:1,updated_at:1794904740,
+    content:{kind:'fact',content:fact.content},evidence:evidence('LTK 当时的正赛')}]};
+  const history=learnedHistory(controllerDocument(),item);
+  assert.match(history.textContent,/当时转播（理解背景） · 直播间 370627 · 11-17 16:38LTK 当时的正赛/);
+  assert.equal(history.textContent.includes('LTK 新场次'),false);
 });
 
 test('accept and seen actions send exact current revision separately without widening audience',async()=>{

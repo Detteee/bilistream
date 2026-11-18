@@ -1760,12 +1760,14 @@ impl ParticipationBook {
             return None;
         }
         let log = state.learning_input.seal(now)?;
+        let context = state.learning_input.context(&log);
         let speakers = state.identities.eligible(&log);
         state.consolidation.inflight = true;
         state.consolidation.attempted_at = now;
         Some(ConsolidationWindow {
             now,
             log,
+            context,
             speakers,
             captured: state.consolidation.seen,
             received: state.learning_input.pending() as u64 + state.learning_input.dropped,

@@ -303,6 +303,9 @@ pub(crate) fn ensure_configured_nodes(
         .peer_heartbeat_observed
         .retain(|node_id, _| configured.contains(node_id.as_str()));
     state
+        .peer_relay
+        .retain(|node_id, _| configured.contains(node_id.as_str()));
+    state
         .peer_qq
         .retain(|node_id, _| configured.contains(node_id.as_str()));
     state
@@ -364,6 +367,7 @@ pub(crate) fn empty_node(
         network_unstable: false,
         ffmpeg_running: false,
         active_stream: None,
+        relay: None,
         status: None,
         network: None,
         config_version: String::new(),
@@ -480,11 +484,21 @@ pub(crate) fn merge_direct_peer_status(
     let received_at = now_secs();
     state.heartbeat_failures.remove(peer_node_id);
     if heartbeat_ack {
+        state.peer_relay.remove(peer_node_id);
         if let Some(own) = status
             .nodes
             .iter()
             .find(|node| node.node_id == peer_node_id)
         {
+            if status.enabled && status.active_owner.as_deref() == Some(peer_node_id) {
+                if let Some(relay) = own.relay.as_ref().filter(|relay| {
+                    own.ffmpeg_running
+                        && own.active_stream.as_ref() == Some(&relay.stream)
+                        && relay.valid_at(received_at)
+                }) {
+                    state.peer_relay.insert(peer_node_id.to_owned(), relay.clone());
+                }
+            }
             state.peer_qq.insert(
                 peer_node_id.to_string(),
                 super::state::PeerQq {

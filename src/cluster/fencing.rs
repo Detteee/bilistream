@@ -253,10 +253,10 @@ pub fn local_may_push(cfg: &Config, stream: Option<ClusterStreamIdentity>) -> bo
         if state.restart_continuation.is_some() {
             return false;
         }
+        state.local_stream = stream.clone();
         if !cfg.cluster.enabled {
             return true;
         }
-        state.local_stream = stream.clone();
     }
 
     let may_push = local_monitoring_allowed(cfg);
@@ -516,6 +516,9 @@ pub(crate) async fn collect_local_snapshot(
         draining,
         network_unstable: fault_latched,
         ffmpeg_running: network.ffmpeg_running,
+        relay: u64::try_from(cfg.bililive.room)
+            .ok()
+            .and_then(|room_id| super::relay::local(cfg, room_id, now_secs())),
         active_stream,
         status,
         network: Some(network),

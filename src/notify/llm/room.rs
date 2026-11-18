@@ -130,6 +130,7 @@ pub(crate) struct LogLine {
     pub(crate) at: u64,
     pub(crate) speaker: Speaker,
     pub(crate) observed_name: Option<super::memory::ObservedName>,
+    pub(crate) relay_context: Option<crate::notify::relay_context::RelayContext>,
     pub(crate) text: String,
     /// Bounded display material, separate from the member's own words.
     pub(crate) rich_summary: String,
@@ -168,6 +169,7 @@ impl LogLine {
             at,
             speaker: Speaker::Member(member_label(author)),
             observed_name: None,
+            relay_context: None,
             text: text.into().trim().to_owned(),
             rich_summary: String::new(),
             addressed,
@@ -190,6 +192,17 @@ impl LogLine {
     pub(crate) fn with_name(mut self, name: Option<super::memory::ObservedName>) -> Self {
         if matches!(self.speaker, Speaker::Member(_)) {
             self.observed_name = name;
+        }
+        self
+    }
+
+    pub(crate) fn with_relay_context(
+        mut self,
+        context: Option<crate::notify::relay_context::RelayContext>,
+    ) -> Self {
+        if matches!(self.speaker, Speaker::Member(_)) {
+            self.relay_context =
+                context.filter(|context| context.valid_for(context.room_id, self.at));
         }
         self
     }
@@ -243,6 +256,7 @@ impl LogLine {
             at,
             speaker: Speaker::Bot,
             observed_name: None,
+            relay_context: None,
             text: store_text(text.into()),
             rich_summary: String::new(),
             addressed: false,
@@ -264,6 +278,7 @@ impl LogLine {
             at,
             speaker: Speaker::Bot,
             observed_name: None,
+            relay_context: None,
             text: store_text(text.into()),
             rich_summary: String::new(),
             addressed: false,
@@ -282,6 +297,7 @@ impl LogLine {
             at,
             speaker: Speaker::OtherBot,
             observed_name: None,
+            relay_context: None,
             text: store_text(text.into()),
             rich_summary: String::new(),
             addressed: false,
@@ -826,6 +842,39 @@ mod tests {
                 .len(),
             2
         );
+    }
+
+    #[test]
+    fn duplicate_delivery_keeps_the_first_frozen_relay_context() {
+        use crate::notify::relay_context::{RelayContext, RelaySource};
+        let mut context = RelayContext {
+            room_id: 370627,
+            source: RelaySource {
+                node_id: "producer".into(),
+                platform: "TW".into(),
+                channel_id: "source".into(),
+                stream_id: Some("episode-one".into()),
+            },
+            title: "LTK 正赛前讨论".into(),
+            observed_at: 100,
+        };
+        let mut log = RoomLog::default();
+        assert!(log.push(
+            member(100, "viewer", "正赛在周末", "chat").with_relay_context(Some(context.clone()))
+        ));
+        context.title = "后来的节目".into();
+        assert!(!log.push(
+            member(100, "viewer", "正赛在周末", "chat").with_relay_context(Some(context.clone()))
+        ));
+        assert_eq!(
+            log.lines[0].relay_context.as_ref().unwrap().title,
+            "LTK 正赛前讨论"
+        );
+        assert!(log.push(member(100, "viewer", "周末", "missing")));
+        assert!(
+            !log.push(member(100, "viewer", "周末", "missing").with_relay_context(Some(context)))
+        );
+        assert!(log.lines[1].relay_context.is_none());
     }
 
     fn texts(transcript: &Transcript) -> Vec<String> {

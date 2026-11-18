@@ -17,10 +17,11 @@ pub(crate) use commands::{
     command, correct, create, item_for_receipt, proposal_current_for_publication, propose_in,
     validate_proposal, Command, Correction, Create, Proposal,
 };
-pub(crate) use references::{candidate_rows, references_current, ItemUse};
-pub(crate) use storage::{
-    initialize, item_in, restore_in, retain_staged_in, validate_inventory_in,
+pub(crate) use references::{
+    candidate_rows, comparison_references_current, comparison_rows, references_current,
+    ComparisonUse, ItemUse,
 };
+pub(crate) use storage::{initialize, item_in, restore_in, retain_staged_in, validate_inventory_in};
 
 pub(crate) const MAX_ITEMS: usize = 4096;
 pub(crate) const MAX_PENDING: usize = 128;
@@ -193,6 +194,8 @@ pub(crate) struct Evidence {
     pub audience: Audience,
     pub observed_at: u64,
     pub excerpt: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<crate::notify::relay_context::RelayContext>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -271,6 +274,23 @@ fn validate(item: &Item) -> Result<(), Error> {
         })
     {
         return Err(Error::Invalid("learned_item"));
+    }
+    for evidence in item
+        .evidence
+        .iter()
+        .chain(item.prior.iter().flat_map(|prior| &prior.evidence))
+    {
+        if evidence.context.as_ref().is_some_and(|context| {
+            !matches!(
+                &evidence.source,
+                Source::Message {
+                    origin: Origin::BiliRoom { room_id, .. },
+                    ..
+                } if context.valid_for(*room_id, evidence.observed_at)
+            )
+        }) {
+            return Err(Error::Invalid("learned_evidence_context"));
+        }
     }
     for evidence in &item.evidence {
         if !evidence.audience.valid()

@@ -329,6 +329,14 @@ pub(crate) struct UseTracker {
             )>,
         >,
     >,
+    comparison: Arc<
+        Mutex<
+            Vec<(
+                crate::notify::scope::Audience,
+                super::super::learned::ComparisonUse,
+            )>,
+        >,
+    >,
 }
 
 impl UseTracker {
@@ -374,9 +382,22 @@ impl UseTracker {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .clone();
+        let comparison = self
+            .comparison
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone();
         uses_current(store, &held)
             && learned.iter().all(|(audience, reference)| {
                 super::super::learned::references_current(
+                    store,
+                    std::slice::from_ref(reference),
+                    audience,
+                    super::now_secs(),
+                )
+            })
+            && comparison.iter().all(|(audience, reference)| {
+                super::super::learned::comparison_references_current(
                     store,
                     std::slice::from_ref(reference),
                     audience,
@@ -400,6 +421,21 @@ impl UseTracker {
             if !held.contains(selected) {
                 held.push(selected.clone());
             }
+        }
+    }
+
+    pub(crate) fn adopt_comparison(
+        &self,
+        audience: &crate::notify::scope::Audience,
+        reference: &super::super::learned::ComparisonUse,
+    ) {
+        let mut held = self
+            .comparison
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let selected = (audience.clone(), reference.clone());
+        if !held.contains(&selected) {
+            held.push(selected);
         }
     }
 }

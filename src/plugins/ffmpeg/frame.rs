@@ -215,6 +215,22 @@ fn active_process(
     Ok(registry)
 }
 
+pub(crate) fn relay_origin(room_id: u64, now: u64) -> Option<(FrameOrigin, u64)> {
+    let registry = active_process(room_id).ok()?;
+    let process = registry.as_ref()?;
+    let observed_at = u64::from(super::LAST_PUSH_PROGRESS_TIME.load(Ordering::Relaxed));
+    if now.checked_sub(observed_at)? > 30 {
+        return None;
+    }
+    Some((
+        FrameOrigin {
+            node_id: process.log.identity.node.clone(),
+            source: process.log.identity.source.clone(),
+        },
+        observed_at,
+    ))
+}
+
 fn ticket(room_id: u64) -> io::Result<Ticket> {
     let registry = active_process(room_id)?;
     let process = registry.as_ref().ok_or_else(unavailable)?;

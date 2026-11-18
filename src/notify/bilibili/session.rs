@@ -98,7 +98,11 @@ pub(super) async fn prepare(
     true
 }
 
-pub(super) async fn handle(room: &Arc<Mutex<Room>>, mut event: ChatEvent, alive: &Arc<AtomicBool>) {
+pub(super) async fn handle(room: &Arc<Mutex<Room>>, event: ObservedEvent, alive: &Arc<AtomicBool>) {
+    let ObservedEvent {
+        mut event,
+        relay_context,
+    } = event;
     let Some((ctx, account, policy, guard)) = resolve(alive) else {
         return;
     };
@@ -291,6 +295,7 @@ pub(super) async fn handle(room: &Arc<Mutex<Room>>, mut event: ChatEvent, alive:
         .with_reply_to(event.reply_message_id.clone())
         .with_operation(event.command || event.ambiguous_self)
         .with_name(observed_name)
+        .with_relay_context(relay_context)
         .quoting(event.reply_message_id.as_ref().map(|_| llm::room::Quoted {
             text: String::new(),
             ours: replied,

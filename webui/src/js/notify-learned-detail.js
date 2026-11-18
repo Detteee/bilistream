@@ -1,4 +1,4 @@
-import { learnedText, learnedTitle, validLearnedContent } from './notify-learned-model.js';
+import { learnedText, learnedTitle, learnedRelayContext, validLearnedContent } from './notify-learned-model.js';
 import { formatUtc8 } from './notify-state.js';
 
 function node(doc, tag, text, className) {
@@ -30,6 +30,13 @@ export function learnedEvidence(doc, evidence, title = '来源') {
       } catch { /* An unavailable source link does not hide its evidence. */ }
     }
     section.append(quote);
+    const context = learnedRelayContext(source);
+    if (context) {
+      const background = node(doc, 'aside');
+      background.append(node(doc, 'p', context.label, 'settings-help-text'),
+        node(doc, 'p', context.title, 'notify-learned-text'));
+      section.append(background);
+    }
   }
   if (!evidence?.length) section.append(node(doc, 'p', '没有可显示的来源摘录。', 'settings-help-text'));
   return section;

@@ -16,6 +16,32 @@ pub(crate) struct CandidateRow {
     pub evidence_refs: Vec<Evidence>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ComparisonUse {
+    pub id: String,
+    pub revision: u64,
+    pub state: State,
+    pub evidence_refs: Vec<Evidence>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct ComparisonRow {
+    pub reference: ComparisonUse,
+    pub content: Content,
+    pub score: (usize, usize),
+    pub attribution: String,
+}
+
+enum SelectionPurpose {
+    Reference,
+    Comparison,
+}
+
+struct RankedItem {
+    item: Item,
+    score: (usize, usize),
+}
+
 pub(crate) fn candidate_rows(
     store: &Store,
     audience: &Audience,
@@ -24,9 +50,92 @@ pub(crate) fn candidate_rows(
     kinds: &[Kind],
     limit: usize,
 ) -> Result<Vec<CandidateRow>, Error> {
+    Ok(selected_items(
+        store,
+        audience,
+        query,
+        terms,
+        kinds,
+        SelectionPurpose::Reference,
+        limit,
+    )?
+    .into_iter()
+    .map(|RankedItem { item, score }| CandidateRow {
+        text: item.content.text(),
+        attribution: attribution(&item),
+        id: item.id,
+        revision: item.revision,
+        score,
+        evidence_refs: item.evidence,
+    })
+    .collect())
+}
+
+pub(crate) fn comparison_rows(
+    store: &Store,
+    audience: &Audience,
+    query: &str,
+    terms: &[String],
+    limit: usize,
+) -> Result<Vec<ComparisonRow>, Error> {
+    Ok(selected_items(
+        store,
+        audience,
+        query,
+        terms,
+        &[Kind::Fact, Kind::Term],
+        SelectionPurpose::Comparison,
+        limit,
+    )?
+    .into_iter()
+    .map(|RankedItem { item, score }| ComparisonRow {
+        attribution: if item.state == State::Pending {
+            "待审提案，尚未采用".into()
+        } else {
+            attribution(&item)
+        },
+        reference: ComparisonUse {
+            id: item.id,
+            revision: item.revision,
+            state: item.state,
+            evidence_refs: item.evidence,
+        },
+        content: item.content,
+        score,
+    })
+    .collect())
+}
+
+fn attribution(item: &Item) -> String {
+    if item
+        .evidence
+        .iter()
+        .all(|evidence| matches!(evidence.source, Source::Operator { .. }))
+    {
+        "管理员编写".into()
+    } else {
+        "已确认可用的来源记录".into()
+    }
+}
+
+fn selected_items(
+    store: &Store,
+    audience: &Audience,
+    query: &str,
+    terms: &[String],
+    kinds: &[Kind],
+    purpose: SelectionPurpose,
+    limit: usize,
+) -> Result<Vec<RankedItem>, Error> {
     if limit == 0 || limit > 32 || terms.len() > 16 {
         return Err(Error::Invalid("learned_selection"));
     }
+    let comparison = matches!(purpose, SelectionPurpose::Comparison);
+    let states: &[State] = if comparison {
+        &[State::Enabled, State::Pending]
+    } else {
+        &[State::Enabled]
+    };
     let conn = knowledge::open(store)?;
     let mut allowed = vec![Audience::Global, audience.clone()];
     if let Audience::Member { domain, .. } = audience {
@@ -45,9 +154,11 @@ pub(crate) fn candidate_rows(
     let allowed = encode(&allowed)?;
     let kind_keys = encode(&kind_keys)?;
     let encoded_terms = encode(&terms)?;
-    let mut stmt=conn.prepare("SELECT id FROM learned_items WHERE state='\"enabled\"'
+    let state_keys = states.iter().map(encode).collect::<Result<Vec<_>, _>>()?;
+    let state_keys = encode(&state_keys)?;
+    let mut stmt=conn.prepare("SELECT id FROM learned_items WHERE state IN(SELECT value FROM json_each(?6))
         AND audience IN(SELECT value FROM json_each(?1)) AND kind IN(SELECT value FROM json_each(?2))
-        AND (?3='[]' OR EXISTS(SELECT 1 FROM json_each(?3) WHERE instr(search_text,value)>0))
+        AND (?7 OR ?3='[]' OR EXISTS(SELECT 1 FROM json_each(?3) WHERE instr(search_text,value)>0))
         AND id>?5 ORDER BY id LIMIT ?4")?;
     let now = crate::storage::now();
     let mut rows = Vec::new();
@@ -61,7 +172,15 @@ pub(crate) fn candidate_rows(
         let page_limit = 32.min(MAX_ITEMS - scanned);
         let ids = stmt
             .query_map(
-                rusqlite::params![allowed, kind_keys, encoded_terms, page_limit, cursor],
+                rusqlite::params![
+                    allowed,
+                    kind_keys,
+                    encoded_terms,
+                    page_limit,
+                    cursor,
+                    state_keys,
+                    comparison
+                ],
                 |row| row.get::<_, String>(0),
             )?
             .collect::<Result<Vec<_>, _>>()?;
@@ -80,6 +199,7 @@ pub(crate) fn candidate_rows(
                 continue;
             };
             if !kinds.contains(&item.content.kind())
+                || !states.contains(&item.state)
                 || !item.audience.permits(audience)
                 || item.expires_at.is_some_and(|at| at <= now)
             {
@@ -107,31 +227,20 @@ pub(crate) fn candidate_rows(
                 phrases.join(" ")
             ));
             let score = knowledge::retrieval::match_score(&query, &terms, &normalized, &names);
-            if !terms.is_empty() && score == (0, 0) {
+            if score == (0, 0) && (comparison || !terms.is_empty()) {
+                continue;
+            }
+            let index = rows.partition_point(|held: &RankedItem| {
+                held.score > score || (held.score == score && held.item.id < item.id)
+            });
+            if index >= limit {
                 continue;
             }
             if !sources_current(store, &item) {
                 continue;
             }
-            rows.push(CandidateRow {
-                id: item.id,
-                revision: item.revision,
-                text,
-                score,
-                attribution: if item
-                    .evidence
-                    .iter()
-                    .all(|e| matches!(e.source, Source::Operator { .. }))
-                {
-                    "管理员编写".into()
-                } else {
-                    "已确认可用的来源记录".into()
-                },
-                evidence_refs: item.evidence,
-            });
-            if rows.len() == limit {
-                return Ok(rows);
-            }
+            rows.insert(index, RankedItem { item, score });
+            rows.truncate(limit);
         }
         if ids.len() < page_limit {
             break;
@@ -139,6 +248,9 @@ pub(crate) fn candidate_rows(
     }
     Ok(rows)
 }
+
+#[cfg(test)]
+mod tests;
 
 pub(crate) fn references_current(
     store: &Store,
@@ -163,5 +275,32 @@ pub(crate) fn references_current(
                     && sources_current(store, &item)
             })
         })
+    })
+}
+
+pub(crate) fn comparison_references_current(
+    store: &Store,
+    uses: &[ComparisonUse],
+    audience: &Audience,
+    now: u64,
+) -> bool {
+    if uses.len() > 32 {
+        return false;
+    }
+    let Ok(conn) = knowledge::open(store) else {
+        return false;
+    };
+    uses.iter().all(|held| {
+        matches!(held.state, State::Pending | State::Enabled)
+            && storage::item_in(&conn, &held.id).is_ok_and(|item| {
+                item.is_some_and(|item| {
+                    item.revision == held.revision
+                        && item.state == held.state
+                        && item.audience.permits(audience)
+                        && item.expires_at.is_none_or(|at| at > now)
+                        && item.evidence == held.evidence_refs
+                        && sources_current(store, &item)
+                })
+            })
     })
 }

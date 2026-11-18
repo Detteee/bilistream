@@ -11,6 +11,7 @@ pub(crate) mod live_frame;
 pub mod membership;
 pub mod peer_auth;
 pub(crate) mod peer_call;
+pub(crate) mod relay;
 #[cfg(target_os = "linux")]
 pub(crate) mod restart;
 mod self_check;

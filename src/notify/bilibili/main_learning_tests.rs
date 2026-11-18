@@ -173,7 +173,7 @@ async fn observe(room: &Arc<Mutex<Room>>, alive: &Arc<AtomicBool>) {
             event.name = "主播".into();
             event.ambiguous_self = true;
         }
-        session::handle(room, event, alive).await;
+        session::handle(room, event.into(), alive).await;
     }
 }
 
@@ -253,7 +253,7 @@ async fn main_learn_observes_human_messages_and_runs_learning_http_without_chat(
                         cfg: (*context.cfg).clone(),
                         url: format!("{}/send", model.base),
                     },
-                    session::handle(&room, correction, &alive),
+                    session::handle(&room, correction.into(), &alive),
                 )
                 .await;
             assert!(

@@ -321,6 +321,7 @@ mod tests {
             network_unstable: false,
             ffmpeg_running: true,
             active_stream: None,
+            relay: None,
             status: None,
             network: Some(NetworkStatus {
                 stream_bitrate_kbps: Some(4200.0),

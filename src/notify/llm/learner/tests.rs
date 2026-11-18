@@ -10,6 +10,9 @@ use std::sync::atomic::AtomicUsize;
 #[path = "live.rs"]
 mod live;
 
+#[path = "refinement.rs"]
+mod refinement;
+
 fn setup(
     label: &str,
 ) -> (
@@ -63,6 +66,7 @@ fn window(
         received: lines.len() as u64,
         captured: lines.len() as u64,
         log: lines,
+        context: vec![],
         speakers: Default::default(),
         dropped: 0,
         input_binding: Some(input::binding_key(store, binding).unwrap()),
@@ -79,6 +83,8 @@ fn prepared(lines: Vec<super::super::room::LogLine>) -> extract::Prepared {
         maximum: 8,
         comparison: vec![],
         targets: vec![],
+        required: Default::default(),
+        background: vec![],
         lines: lines
             .iter()
             .enumerate()
@@ -86,6 +92,7 @@ fn prepared(lines: Vec<super::super::room::LogLine>) -> extract::Prepared {
                 id: format!("m{index}"),
                 text: line.text.clone(),
                 speaker: line.speaker.label(),
+                display_name: line.observed_name.as_ref().map(|name| name.value.clone()),
                 reply_to: line.reply_to.as_ref().and_then(|id| {
                     lines
                         .iter()
@@ -104,6 +111,7 @@ fn prepared(lines: Vec<super::super::room::LogLine>) -> extract::Prepared {
                     reply_to: line.reply_to.clone(),
                 },
                 at: line.at,
+                context: line.relay_context.clone(),
             })
             .collect(),
     }
@@ -365,6 +373,7 @@ fn near_capacity_operator_writes_and_second_run_respect_reserved_slots() {
                 audience: Audience::Global,
                 observed_at: crate::storage::now(),
                 excerpt: "明确的示例定义".into(),
+                context: None,
             }],
             replaces: None,
             expires_at: None,
@@ -521,6 +530,8 @@ fn operational_first_observation_cannot_be_promoted_by_a_weaker_duplicate() {
 
 #[test]
 fn equal_comparison_text_retains_only_the_occurrence_actually_shown() {
+    use crate::notify::config::{KnowledgeReply, KnowledgeSource};
+
     let (temp, _, _) = setup("learner-comparison-occurrences");
     let text = "同一段完整的比较资料。".repeat(90);
     let first = knowledge::create_document(
@@ -528,7 +539,7 @@ fn equal_comparison_text_retains_only_the_occurrence_actually_shown() {
         knowledge::DocDraft {
             title: "比较资料一".into(),
             filename: "one.md".into(),
-            body: text.clone(),
+            body: "第一份比较资料：一个完整的结论。".into(),
             scope: knowledge::Scope::all(),
             kind: knowledge::DocKind::Document,
         },
@@ -539,43 +550,179 @@ fn equal_comparison_text_retains_only_the_occurrence_actually_shown() {
         knowledge::DocDraft {
             title: "比较资料二".into(),
             filename: "two.md".into(),
-            body: text.clone(),
+            body: "第二份比较资料：另一个完整的结论。".into(),
             scope: knowledge::Scope::all(),
             kind: knowledge::DocKind::Document,
         },
     )
     .unwrap();
-    let targets: Vec<_> = (0..2)
-        .map(|index| learned::Target {
-            id: format!("li_{}", hash_json(&index)),
-            revision: 1,
-        })
-        .collect();
-    let units = [&first, &second]
+    let units: Vec<_> = [&first, &second]
         .into_iter()
         .enumerate()
-        .map(|(ordinal, meta)| extract::ComparisonUnit {
-            ordinal,
-            selection: knowledge::Selection {
-                lines: vec![text.clone()],
-                document_uses: vec![knowledge::lineage::DocumentUse::authored(meta)],
-                ..Default::default()
-            },
-            targets: vec![targets[ordinal].clone()],
+        .map(|(ordinal, meta)| {
+            let mut source_plan = knowledge::SourcePlan::default();
+            source_plan.sources = Some(
+                [&first, &second]
+                    .into_iter()
+                    .map(|source| {
+                        (
+                            source.id.clone(),
+                            KnowledgeSource {
+                                reply: if source.id == meta.id {
+                                    KnowledgeReply::OnDemand
+                                } else {
+                                    KnowledgeReply::Off
+                                },
+                                caption: false,
+                            },
+                        )
+                    })
+                    .collect(),
+            );
+            let mut selected = source_plan
+                .comparison_units(&temp.1, "比较资料", None)
+                .unwrap();
+            assert_eq!(selected.len(), 1);
+            let mut selection = selected.pop().unwrap();
+            selection.text = text.clone();
+            extract::ComparisonUnit { ordinal, selection }
         })
         .collect();
     let mut prepared = prepared(vec![line(0, "测试术语：有具体解释")]);
-    prepared.comparison = vec![text.clone(), text.clone()];
+    prepared.comparison = units
+        .iter()
+        .map(|unit| extract::Comparison {
+            text: unit.selection.text.clone(),
+            item: unit.selection.item.clone(),
+        })
+        .collect();
     extract::fit(&mut prepared, &[]).unwrap();
-    assert_eq!(prepared.comparison, vec![text]);
+    assert_eq!(prepared.comparison.len(), 1);
+    assert_eq!(prepared.comparison[0].text, text);
     let plan = knowledge::SourcePlan::default();
     extract::adopt_comparison(&mut prepared, &plan, units);
-    assert_eq!(prepared.targets, vec![targets[0].clone()]);
+    assert!(prepared.targets.is_empty());
     assert!(plan.tracker().current(&temp.1));
     knowledge::delete(&temp.1, &second.id).unwrap();
     assert!(plan.tracker().current(&temp.1));
     knowledge::delete(&temp.1, &first.id).unwrap();
     assert!(!plan.tracker().current(&temp.1));
+}
+
+#[test]
+fn comparison_targets_require_an_adopted_enabled_item_at_its_shown_revision() {
+    use crate::notify::assistant_operations::OperationKey;
+
+    let (temp, _, _) = setup("learner-comparison-targets");
+    let receipt = learned::create(
+        &temp.1,
+        &learned::Create {
+            operation: OperationKey {
+                epoch: 1,
+                id: "enabled_comparison".into(),
+            },
+            content: learned::Content::Fact {
+                subject: "测试活动".into(),
+                statement: "原定周六举办".into(),
+                qualifiers: vec!["仅本届".into()],
+                retrieval_phrases: Vec::new(),
+            },
+            audience: Audience::Global,
+        },
+        &|| true,
+    )
+    .unwrap();
+    let accepted = learned::item_for_receipt(&temp.1, &receipt)
+        .unwrap()
+        .unwrap();
+    let at = crate::storage::now();
+    let pending = knowledge::replication::edit_with_guarded(&temp.1, &|| true, |tx| {
+        learned::propose_in(
+            tx,
+            &learned::Proposal {
+                content: learned::Content::Fact {
+                    subject: "测试活动".into(),
+                    statement: "据说周一举办".into(),
+                    qualifiers: vec!["日期待确认".into()],
+                    retrieval_phrases: Vec::new(),
+                },
+                audience: Audience::Global,
+                evidence: vec![learned::Evidence {
+                    source: learned::Source::Operator {
+                        principal: "operator".into(),
+                        operation_id: "pending_comparison".into(),
+                    },
+                    audience: Audience::Global,
+                    observed_at: at,
+                    excerpt: "测试活动据说周一举办，日期待确认".into(),
+                    context: None,
+                }],
+                replaces: None,
+                expires_at: None,
+            },
+            at,
+        )
+    })
+    .unwrap()
+    .unwrap();
+    let plan = knowledge::SourcePlan::default();
+    let units: Vec<_> = plan
+        .comparison_units(&temp.1, "测试活动", None)
+        .unwrap()
+        .into_iter()
+        .enumerate()
+        .map(|(ordinal, selection)| extract::ComparisonUnit { ordinal, selection })
+        .collect();
+    assert_eq!(units.len(), 2);
+    let quote = "测试活动：本届现改为周日举办";
+    let mut prepared = prepared(vec![line(0, quote)]);
+    prepared.comparison = units
+        .iter()
+        .map(|unit| extract::Comparison {
+            text: unit.selection.text.clone(),
+            item: unit.selection.item.clone(),
+        })
+        .collect();
+    extract::fit(&mut prepared, &[]).unwrap();
+    assert_eq!(prepared.comparison.len(), 2);
+    extract::adopt_comparison(&mut prepared, &plan, units);
+    let target = learned::Target {
+        id: accepted.id,
+        revision: accepted.revision,
+    };
+    assert_eq!(prepared.targets, vec![target.clone()]);
+    assert!(plan.tracker().current(&temp.1));
+    let audience = Audience::Community {
+        domain: crate::notify::scope::Domain::BiliRoom { room_id: 1 },
+    };
+    for (selected_target, allowed) in [
+        (target.clone(), true),
+        (
+            learned::Target {
+                revision: target.revision + 1,
+                ..target.clone()
+            },
+            false,
+        ),
+        (
+            learned::Target {
+                id: pending.id,
+                revision: pending.revision,
+            },
+            false,
+        ),
+    ] {
+        let mut value = proposal(quote);
+        value["content"]["statement"] = json!("本届现改为周日举办");
+        value["content"]["qualifiers"] = json!([]);
+        value["replaces"] = serde_json::to_value(&selected_target).unwrap();
+        let raw = json!({"proposals": [value], "lookup": null}).to_string();
+        let parsed = extract::parse(&raw, &prepared, &audience, at).unwrap();
+        assert_eq!(parsed.proposals.len(), usize::from(allowed));
+        if allowed {
+            assert_eq!(parsed.proposals[0].replaces, Some(selected_target));
+        }
+    }
 }
 
 #[tokio::test]
@@ -689,9 +836,10 @@ fn correction_target_must_be_an_exact_shown_revision() {
         domain: crate::notify::scope::Domain::BiliRoom { room_id: 1 },
     };
     // A mention of an ID in arbitrary text cannot claim adoption.
-    prepared
-        .comparison
-        .push(format!("{} revision=4", target.id));
+    prepared.comparison.push(extract::Comparison {
+        text: format!("{} revision=4", target.id),
+        item: None,
+    });
     let raw = json!({"proposals":[value],"lookup":null}).to_string();
     assert!(
         extract::parse(&raw, &prepared, &audience, crate::storage::now())

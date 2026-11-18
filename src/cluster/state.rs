@@ -74,6 +74,7 @@ pub(crate) struct ClusterState {
     /// Monotonic observations back the bounded execution lease advertised by
     /// upgraded nodes. Wall-clock adjustments must never extend that lease.
     pub(crate) peer_heartbeat_observed: HashMap<String, Instant>,
+    pub(crate) peer_relay: HashMap<String, super::relay::Snapshot>,
     /// Only a direct signed heartbeat can prove the peer closed its QQ
     /// gateway. Relayed snapshots must not overwrite this evidence.
     pub(crate) peer_qq: HashMap<String, PeerQq>,

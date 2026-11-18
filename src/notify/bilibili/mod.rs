@@ -46,7 +46,7 @@ pub(crate) struct Context {
 }
 
 static CONTEXT: Mutex<Option<Context>> = Mutex::new(None);
-static INPUT: Mutex<Option<mpsc::Sender<ChatEvent>>> = Mutex::new(None);
+static INPUT: Mutex<Option<mpsc::Sender<ObservedEvent>>> = Mutex::new(None);
 static DROPPED: AtomicU64 = AtomicU64::new(0);
 static VIEW: LazyLock<Mutex<serde_json::Value>> = LazyLock::new(|| {
     Mutex::new(serde_json::json!({"ready":false,"reason":"qq_holder_unavailable"}))
@@ -98,11 +98,40 @@ pub(crate) fn holder_guard() -> Option<Guard> {
     Some(Arc::new(move || permit.is_current()))
 }
 
+struct ObservedEvent {
+    event: ChatEvent,
+    relay_context: Option<crate::notify::relay_context::RelayContext>,
+}
+
+impl ObservedEvent {
+    fn capture(event: ChatEvent, cfg: &crate::config::Config) -> Self {
+        let relay_context = crate::notify::relay_context::capture(cfg, event.room_id, event.at);
+        Self {
+            event,
+            relay_context,
+        }
+    }
+}
+
+#[cfg(test)]
+impl From<ChatEvent> for ObservedEvent {
+    fn from(event: ChatEvent) -> Self {
+        Self {
+            event,
+            relay_context: None,
+        }
+    }
+}
+
 /// WebSocket input never waits for a model, disk write, or cross-node metadata.
 pub(crate) fn ingest(event: ChatEvent) -> bool {
-    if event.text.len() > INPUT_BYTES || event.room_id == 0 || !holder_ready() {
+    if event.text.len() > INPUT_BYTES || event.room_id == 0 {
         return false;
     }
+    let Some(context) = current_context() else {
+        return false;
+    };
+    let event = ObservedEvent::capture(event, &context.cfg);
     let sent = INPUT
         .lock()
         .unwrap_or_else(|p| p.into_inner())

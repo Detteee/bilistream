@@ -1,4 +1,5 @@
 import { contentAudience } from './notify-assistant-common.js';
+import { formatUtc8 } from './notify-state.js';
 export { contentAudience as learnedAudience } from './notify-assistant-common.js';
 
 export const LEARNED_KINDS = {fact:'事实',term:'术语',expression:'表达示例'};
@@ -37,11 +38,27 @@ export function learnedContentProblem(kind,value) {
 export function emptyLearnedContent(kind) {
   return Object.fromEntries(LEARNED_FIELDS[kind].map(([key,,type])=>[key,type==='lines'?[]:'']));
 }
+export function learnedRelayContext(evidence) {
+  const context = evidence.context;
+  if (!context || typeof context.title !== 'string' || !context.title.trim()) return null;
+  const details = ['当时转播（理解背景）'];
+  if (Number.isSafeInteger(context.room_id) && context.room_id > 0) details.push(`直播间 ${context.room_id}`);
+  if (Number.isSafeInteger(context.observed_at) && context.observed_at > 0
+    && Number.isFinite(new Date(context.observed_at * 1000).getTime())) details.push(formatUtc8(context.observed_at));
+  return {title:context.title,label:details.join(' · ')};
+}
+function evidenceMarkdown(source) {
+  const quote = `> ${String(source.excerpt || '').replaceAll('\n','\n> ')}`;
+  const context = learnedRelayContext(source);
+  if (!context) return quote;
+  const title = context.title.replace(/[\\`*_{}\[\]<>()#+.!|~-]/g, '\\$&');
+  return `${quote}\n\n${context.label}\n\n${title}`;
+}
 export function learnedMarkdown(items) {
   return items.map(item=>[
     `### ${learnedTitle(item)}`, '', learnedText(item), '',
     `范围：${contentAudience(item.audience)} · ${LEARNED_STATES[item.state]}`,
-    ...(item.evidence || []).map(source=>`> ${String(source.excerpt || '').replaceAll('\n','\n> ')}`),
+    ...(item.evidence || []).map(evidenceMarkdown),
   ].join('\n')).join('\n\n');
 }
 export function learnedQuery({kind,state='',q='',audience=null},cursor=null) {
