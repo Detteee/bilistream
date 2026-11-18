@@ -710,3 +710,96 @@ fn manual_mode_standby_without_toggles_does_not_self_elect() {
 
     assert_eq!(choose_owner(&state, &cfg, now), None);
 }
+
+/// Three healthy, fully connected nodes; `owners[i]` is node i's own view.
+/// Each round every node hears the others' views, then runs its election.
+fn settle_owner_views(owners: [Option<&str>; 3]) -> Vec<[Option<String>; 3]> {
+    const NODES: [(&str, i32); 3] = [("ca", 7), ("jp", 10), ("ny", 5)];
+    let now = 1_000;
+    let mut owners = owners.map(|owner| owner.map(str::to_string));
+    let mut rounds = vec![owners.clone()];
+    for _ in 0..6 {
+        let mut next = owners.clone();
+        for (local, (local_id, local_priority)) in NODES.iter().enumerate() {
+            let mut cfg = test_config(local_id, *local_priority);
+            cfg.cluster.auto_failover = true;
+            cfg.cluster.peers = NODES
+                .iter()
+                .filter(|(id, _)| id != local_id)
+                .map(|(id, priority)| crate::config::ClusterPeer {
+                    node_id: id.to_string(),
+                    name: id.to_string(),
+                    api_url: format!("http://{id}"),
+                    priority: *priority,
+                })
+                .collect();
+            let mut state = ClusterState {
+                active_owner: owners[local].clone(),
+                ..ClusterState::default()
+            };
+            for (peer, (id, priority)) in NODES.iter().enumerate() {
+                let mut node = empty_node(id, id, "", *priority, peer == local, now);
+                node.health = ClusterHealth::healthy();
+                node.last_seen = Some(now);
+                state.nodes.insert(id.to_string(), node);
+                if peer != local {
+                    state.peer_owner_views.insert(
+                        id.to_string(),
+                        PeerOwnerView {
+                            owner: owners[peer].clone(),
+                            received_at: now,
+                            members: NODES.iter().map(|(id, _)| id.to_string()).collect(),
+                            confirmed_by_heartbeat: true,
+                        },
+                    );
+                }
+            }
+            next[local] = choose_owner(&state, &cfg, now);
+        }
+        owners = next;
+        rounds.push(owners.clone());
+    }
+    rounds
+}
+
+#[test]
+fn bystander_follows_the_owner_its_stale_owner_already_reports() {
+    // 2026-11-18: CA owned and JP agreed, while NY kept JP because JP outranks
+    // CA. Nobody saw a competing self-claim, so the split never healed.
+    let rounds = settle_owner_views([Some("ca"), Some("ca"), Some("jp")]);
+    for round in &rounds[1..] {
+        assert_eq!(
+            round,
+            &[
+                Some("ca".to_string()),
+                Some("ca".to_string()),
+                Some("ca".to_string())
+            ]
+        );
+    }
+}
+
+#[test]
+fn every_three_node_owner_split_settles_on_one_owner() {
+    let views = [None, Some("ca"), Some("jp"), Some("ny")];
+    for ca in views {
+        for jp in views {
+            for ny in views {
+                let rounds = settle_owner_views([ca, jp, ny]);
+                let last = rounds.last().unwrap();
+                assert!(
+                    last[0].is_some() && last[0] == last[1] && last[1] == last[2],
+                    "{:?} did not settle: {rounds:?}",
+                    [ca, jp, ny]
+                );
+                assert_eq!(&rounds[rounds.len() - 2], last, "{rounds:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn agreed_lower_priority_owner_stays_when_no_view_differs() {
+    let rounds = settle_owner_views([Some("ny"), Some("ny"), Some("ny")]);
+    assert_eq!(rounds.last().unwrap(), &rounds[0]);
+}

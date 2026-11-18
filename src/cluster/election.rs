@@ -76,16 +76,48 @@ pub(crate) fn choose_owner_with_configured(
             .or_else(|| last_resort_local_owner(state, cfg));
     }
 
-    // Healthy owner stickiness must not preserve two competing self-claims
-    // forever. Resolve observed conflicts with the same stable priority order.
-    let conflicting_claim = state.peer_owner_views.iter().any(|(peer, view)| {
-        configured.contains(peer.as_str())
-            && view.owner.as_deref() == Some(peer.as_str())
-            && view.owner != state.active_owner
-            && now
-                .checked_sub(view.received_at)
-                .is_some_and(|age| age <= cfg.cluster.failover_timeout_secs.max(1))
-    });
+    let fresh_owner_view = |peer: &str| {
+        state
+            .peer_owner_views
+            .get(peer)
+            .filter(|view| {
+                configured.contains(peer)
+                    && now
+                        .checked_sub(view.received_at)
+                        .is_some_and(|age| age <= cfg.cluster.failover_timeout_secs.max(1))
+            })
+            .and_then(|view| view.owner.as_deref())
+    };
+
+    // The peer we follow can itself report a different owner. Its word about
+    // its own role outranks our older view of it: follow the owner it names
+    // once that node claims the role too (or is this node), without a
+    // priority contest that would hand a running stream to someone else.
+    let owner_names_another = state
+        .active_owner
+        .as_deref()
+        .filter(|owner| *owner != cfg.cluster.node_id)
+        .and_then(|owner| fresh_owner_view(owner).filter(|named| *named != owner));
+    if let Some(named) = owner_names_another {
+        let claimed = named == cfg.cluster.node_id || fresh_owner_view(named) == Some(named);
+        if claimed
+            && state
+                .nodes
+                .get(named)
+                .is_some_and(|node| node_is_eligible(node, state, cfg, now, configured))
+        {
+            return Some(named.to_string());
+        }
+    }
+
+    // Healthy owner stickiness must not preserve two competing self-claims,
+    // or an owner nobody claims, forever. Resolve observed conflicts with the
+    // same stable priority order.
+    let conflicting_claim = owner_names_another.is_some()
+        || state.peer_owner_views.keys().any(|peer| {
+            fresh_owner_view(peer) == Some(peer.as_str())
+                && state.active_owner.as_deref() != Some(peer.as_str())
+        });
     if let Some(current_owner) = state.active_owner.as_ref().filter(|_| !conflicting_claim) {
         if state
             .nodes
