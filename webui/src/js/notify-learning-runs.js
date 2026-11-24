@@ -45,8 +45,8 @@ export function learningRunScope(run) {
   return `${source} · ${contentAudience(run.audience)}`;
 }
 
-export function learningRunTrace(run, { readerWriter } = {}) {
-  const reader = String(readerWriter ?? '').trim();
+export function learningRunTrace(run, { configWriter } = {}) {
+  const writer = String(configWriter ?? '').trim();
   const hasUsage = run && run.usage != null && typeof run.usage === 'object' && !Array.isArray(run.usage);
   const usageState = hasUsage ? run.usage.state : null;
   const usageKnown = hasUsage && usageState === 'complete'
@@ -56,12 +56,12 @@ export function learningRunTrace(run, { readerWriter } = {}) {
     id: run?.id ? String(run.id) : '',
     started: formatUtc8Seconds(run?.started_at),
     finished: run?.finished_at == null ? '尚未结束' : formatUtc8Seconds(run.finished_at),
-    reader: reader
-      ? `读取节点：${reader}。这是当前页面读取共用设置的节点，不是这次整理的执行节点。`
-      : '读取节点：未知（尚未取得当前读取节点）。',
+    configWriter: writer
+      ? `配置写入节点：${writer}。这是当前共享配置的保存节点，不是这次整理的执行节点，也不能当作该批次的历史来源。`
+      : '配置写入节点：未知（尚未取得当前共享配置的写入节点）。',
     executor: execute
       ? `执行节点：${execute}`
-      : '执行节点：未记录（此列表未提供实际执行节点，不能把读取节点当作执行节点）。',
+      : '执行节点：未记录（此列表未提供实际执行节点，不能把配置写入节点当作执行节点）。',
     usage: usageKnown
       ? `模型用量：${Number(run.usage.total_tokens ?? run.usage.total)} Token（${usageState}）。`
       : '模型用量：未知（未记录），不能把缺失值显示为零。',
@@ -112,8 +112,8 @@ export function createLearningActivity({doc=document,read=sharedRead,getView=()=
   }
   function paint() {
     const list=el('list');if(!list)return;
-    const readerWriter=sharedBinding(getView())?.writer||state.binding?.writer||'';
-    const signature=JSON.stringify([state.items,readerWriter]);
+    const configWriter=sharedBinding(getView())?.writer||state.binding?.writer||'';
+    const signature=JSON.stringify([state.items,configWriter]);
     if(signature!==listSignature){
       listSignature=signature;
       const focus=list.contains?.(doc.activeElement)?doc.activeElement?.id:null;
@@ -128,7 +128,7 @@ export function createLearningActivity({doc=document,read=sharedRead,getView=()=
       if(!detail){detail=node('details',null,'disclosure-panel disclosure-panel--detail');disclosures.set(run.id,detail);}
       const summary=node('summary','查看过程、诊断、用量与来源');summary.id=`notify-learning-run-${run.id}`;
       const body=node('div',null,'notify-learning-run-detail');
-      for(const item of group.items){const section=node('section');const trace=learningRunTrace(item,{readerWriter});section.append(node('p',`${trace.started}${item.finished_at?` → ${trace.finished}`:' · 尚未结束'}`,'settings-help-text'),metrics(item),diagnostics(item),node('p',trace.usage,'settings-help-text'),node('p',trace.reservation,'settings-help-text'),node('p',trace.reader,'settings-help-text'),node('p',trace.executor,'settings-help-text'));if(trace.failure)section.append(node('p',trace.failure,'settings-help-text'));if(trace.pendingNote)section.append(node('p',trace.pendingNote,'settings-help-text'));body.append(section);}
+      for(const item of group.items){const section=node('section');const trace=learningRunTrace(item,{configWriter});section.append(node('p',`${trace.started}${item.finished_at?` → ${trace.finished}`:' · 尚未结束'}`,'settings-help-text'),metrics(item),diagnostics(item),node('p',trace.usage,'settings-help-text'),node('p',trace.reservation,'settings-help-text'),node('p',trace.configWriter,'settings-help-text'),node('p',trace.executor,'settings-help-text'));if(trace.failure)section.append(node('p',trace.failure,'settings-help-text'));if(trace.pendingNote)section.append(node('p',trace.pendingNote,'settings-help-text'));body.append(section);}
       detail.replaceChildren(summary,body);row.append(detail);return row;
     });
       list.replaceChildren(...rows);

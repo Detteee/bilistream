@@ -71,31 +71,34 @@ test('invalid or incomplete diagnostics cannot replace a previously valid activi
   item={...base,outcome:'failed',diagnostics:diagnostic};await env.controller.refresh();assert.equal(env.controller.state.stale,true);
 });
 
-test('learningRunTrace：未知用量不显示 0，读取节点不当执行节点，待确认不等于已生效',()=>{
+test('learningRunTrace：未知用量不显示 0，配置写入节点不当执行节点或批次历史，待确认不等于已生效',()=>{
   const failed={...base,outcome:'failed',reserved_slots:0,reserved_bytes:0};
-  const trace=learningRunTrace(failed,{readerWriter:'jp'});
+  const trace=learningRunTrace(failed,{configWriter:'jp'});
   assert.match(trace.usage,/模型用量：未知（未记录）/);
   assert.doesNotMatch(trace.usage,/0 Token|0 次/);
   assert.match(trace.reservation,/当前预约已释放/);
   assert.doesNotMatch(trace.reservation,/当前预约：0/);
-  assert.match(trace.reader,/读取节点：jp/);
-  assert.match(trace.reader,/不是这次整理的执行节点/);
+  assert.match(trace.configWriter,/配置写入节点：jp/);
+  assert.match(trace.configWriter,/当前共享配置的保存节点/);
+  assert.match(trace.configWriter,/不能当作该批次的历史来源/);
+  assert.doesNotMatch(trace.configWriter,/读取节点/);
   assert.match(trace.executor,/执行节点：未记录/);
-  assert.match(trace.executor,/不能把读取节点当作执行节点/);
+  assert.match(trace.executor,/不能把配置写入节点当作执行节点/);
   assert.match(trace.failure,/失败原因：未知（未记录）/);
   assert.equal(trace.pendingNote,'');
 
-  const pending=learningRunTrace({...base,outcome:'proposed',pending_ids:['fact-1'],accepted_ids:[]},{readerWriter:'ny'});
+  const pending=learningRunTrace({...base,outcome:'proposed',pending_ids:['fact-1'],accepted_ids:[]},{configWriter:'ny'});
   assert.match(pending.pendingNote,/待确认/);
   assert.match(pending.pendingNote,/尚未作为已学习内容生效/);
-  assert.match(pending.reader,/读取节点：ny/);
+  assert.match(pending.configWriter,/配置写入节点：ny/);
+  assert.doesNotMatch(pending.configWriter,/读取节点/);
 
-  const invented=learningRunTrace({...base,usage:{state:'missing',total_tokens:0},reserved_slots:0},{readerWriter:''});
+  const invented=learningRunTrace({...base,usage:{state:'missing',total_tokens:0},reserved_slots:0},{configWriter:''});
   assert.match(invented.usage,/未知（未记录）/);
   assert.doesNotMatch(invented.usage,/0 Token/);
 });
 
-test('activity row shows copyable run id, second-level time, unknown usage, reader vs executor and pending caveat',async()=>{
+test('activity row shows copyable run id, second-level time, unknown usage, config writer vs executor and pending caveat',async()=>{
   const item={...base,id:'lr_'+'ab'.repeat(32),outcome:'proposed',pending_ids:['fact-other-page'],accepted_ids:[],reserved_slots:0,reserved_bytes:0,started_at:1_700_000_000,finished_at:1_700_000_030};
   const env=harness(async()=>ok({available:true,items:[item],next_cursor:null}));
   await env.controller.refresh();
@@ -109,13 +112,16 @@ test('activity row shows copyable run id, second-level time, unknown usage, read
   assert.match(formatUtc8Seconds(item.started_at),/\d{2}-\d{2} \d{2}:\d{2}:\d{2}/);
   assert.match(text,/模型用量：未知（未记录）/);
   assert.doesNotMatch(text,/模型用量：0/);
-  assert.match(text,/读取节点：ny/);
+  assert.match(text,/配置写入节点：ny/);
+  assert.match(text,/不能当作该批次的历史来源/);
+  assert.doesNotMatch(text,/读取节点/);
   assert.match(text,/执行节点：未记录/);
   assert.doesNotMatch(text,/执行节点：ny/);
   assert.match(text,/待确认尚未作为已学习内容生效/);
   env.move();
   const moved=env.doc.getElementById('notify-learning-list').textContent;
-  assert.match(moved,/读取节点：jp/);
+  assert.match(moved,/配置写入节点：jp/);
+  assert.doesNotMatch(moved,/读取节点/);
   assert.doesNotMatch(moved,/执行节点：jp/);
   assert.doesNotMatch(moved,/执行节点：ny/);
 });
