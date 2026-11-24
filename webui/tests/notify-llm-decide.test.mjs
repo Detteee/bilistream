@@ -21,6 +21,7 @@ const {
   decidePercent,
   llmElements,
   llmView,
+  localTestStatus,
   normalizeDecide,
 } = await import('../src/js/notify-llm-view.js');
 
@@ -131,15 +132,23 @@ const DECIDE = {
   key_set: true,
 };
 
-function notifyData(decide = DECIDE) {
+function notifyData(decide = DECIDE, options = {}) {
   const { key_set, ...snapshot } = decide;
-  return {
+  const data = {
     revision: 11,
     secret_revision: 4,
     // 真实 GET 的 config 快照没有 key_set，回读视图 llm.decide 才有。
     config: { llm: { enabled: true, decide: snapshot } },
     llm: { decide },
   };
+  // 默认带上与回读视图一致的本机测试快照，避免把「本机可写」误当成「本机可测」。
+  if (options.omitLocalProbe) return data;
+  if (Object.hasOwn(options, 'localProbe')) {
+    if (options.localProbe != null) data.local_probe = options.localProbe;
+    return data;
+  }
+  data.local_probe = { providers: [], search: null, decide };
+  return data;
 }
 
 function decideResponse(body, previous) {
@@ -176,8 +185,8 @@ async function withPanel(decide, run, options = {}) {
   const panel = createLlmPanel({ onReload: async () => { state.reloads += 1; if (options.reloadData) panel.update(options.reloadData); } });
   installSharedFixture(panel);
   panel.wire();
-  panel.status({ openid_writer: { node_id: 'local', is_local: true } });
-  panel.update(notifyData(decide));
+  panel.status({ openid_writer: options.writer || { node_id: 'local', is_local: true } });
+  panel.update(options.notifyData || notifyData(decide, options));
   try {
     await run({ doc, panel, els: llmElements(doc), calls, state });
   } finally {
@@ -497,7 +506,8 @@ test('接话判定在判定页签内，id、默认值与关键文案齐全', asy
     'notify-llm-decide-model', 'notify-llm-decide-threshold', 'notify-llm-decide-threshold-value',
     'notify-llm-decide-per-hour', 'notify-llm-decide-key', 'notify-llm-decide-key-state',
     'notify-llm-decide-save', 'notify-llm-decide-result', 'notify-llm-decide-error',
-    'notify-llm-decide-test', 'notify-llm-decide-test-result', 'notify-llm-decide-style',
+    'notify-llm-decide-test', 'notify-llm-decide-test-result', 'notify-llm-decide-local-status',
+    'notify-llm-decide-style',
   ]) {
     assert.match(html, new RegExp(`id="${id}"`), `页面里必须有 #${id}`);
   }
@@ -706,3 +716,117 @@ test('接话判定地址说明同时写出 /v1/decisions、旧 /v1/systemone 与
   assert.match(html, /会自动补 <code>\/chat\/completions<\/code>/);
   assert.doesNotMatch(html, /TypeSafe 填到 <code>\/v1\/systemone<\/code>。必须是 https。/);
 });
+
+test('localTestStatus：未知快照、本机缺项、快照不一致与本机可测分开，不把保存成功当成可测', () => {
+  const shared = { ...DECIDE };
+  const unknown = localTestStatus('decide', { shared, localProbe: null, suppliedKey: '' });
+  assert.equal(unknown.state, 'unknown');
+  assert.equal(unknown.testable, false);
+  assert.match(unknown.text, /尚未读取本机测试快照/);
+  assert.match(unknown.text, /保存成功不代表本机可测试/);
+  assert.doesNotMatch(unknown.text, /同步已完成|密钥已丢失|等待同步/);
+
+  const missingKey = localTestStatus('decide', {
+    shared,
+    localProbe: { decide: { ...DECIDE, key_set: false } },
+    suppliedKey: '',
+  });
+  assert.equal(missingKey.state, 'local_missing');
+  assert.equal(missingKey.testable, false);
+  assert.deepEqual(missingKey.missing, ['密钥']);
+  assert.match(missingKey.text, /本机测试快照缺密钥/);
+  assert.match(missingKey.text, /保存成功不代表本机可测试/);
+  assert.doesNotMatch(missingKey.text, /等待同步|密钥已丢失/);
+
+  const mismatch = localTestStatus('decide', {
+    shared,
+    localProbe: { decide: { ...DECIDE, endpoint: 'https://other.example/v1' } },
+    suppliedKey: '',
+  });
+  assert.equal(mismatch.state, 'snapshot_mismatch');
+  assert.equal(mismatch.testable, false);
+  assert.match(mismatch.text, /与当前已保存的共用配置不一致/);
+  assert.match(mismatch.text, /不能据此认定同步已完成/);
+  assert.doesNotMatch(mismatch.text, /等待同步|密钥已丢失/);
+
+  const ok = localTestStatus('decide', { shared, localProbe: { decide: DECIDE }, suppliedKey: '' });
+  assert.equal(ok.state, 'locally_testable');
+  assert.equal(ok.testable, true);
+  assert.match(ok.text, /本机可测试/);
+  assert.match(ok.text, /本机已有密钥/);
+
+  for (const supplied of [false, true, null, undefined, 1]) {
+    const ignored = localTestStatus('decide', { shared, localProbe: null, suppliedKey: supplied });
+    assert.equal(ignored.state, 'unknown', String(supplied));
+    assert.equal(ignored.testable, false, String(supplied));
+  }
+
+  const typed = localTestStatus('decide', {
+    shared,
+    localProbe: { decide: { ...DECIDE, key_set: false } },
+    suppliedKey: ' draft-key ',
+  });
+  assert.equal(typed.state, 'testable_with_input');
+  assert.equal(typed.testable, true);
+  assert.match(typed.text, /使用本次输入的密钥/);
+});
+
+test('本机状态：已保存共用配置后仍显示未知或本机缺项，不把保存成功写成可测', async () => {
+  await withPanel(DECIDE, async ({ els, calls }) => {
+    assert.match(els.decideLocalStatus.textContent, /尚未读取本机测试快照/);
+    assert.equal(els.decideLocalStatus.dataset.state, 'unknown');
+    els.decideEndpoint.value = 'https://judge.example/v1/decisions';
+    els.decideEndpoint.dispatch('input');
+    await els.decideSave.click();
+    assert.equal(els.decideResult.textContent, '已保存');
+    assert.match(els.decideLocalStatus.textContent, /尚未读取本机测试快照/);
+    assert.match(els.decideLocalStatus.textContent, /保存成功不代表本机可测试/);
+    assert.doesNotMatch(els.decideLocalStatus.textContent, /^本机可测试/);
+    const testsBefore = calls.filter(call => /decide\/test$/.test(call.url)).length;
+    await els.decideTest.click();
+    const testsAfter = calls.filter(call => /decide\/test$/.test(call.url)).length;
+    assert.equal(testsAfter, testsBefore, '未知快照且未提供密钥时不能发送测试');
+    assert.match(els.decideError.textContent, /尚未读取本机测试快照/);
+  }, { omitLocalProbe: true, writer: { node_id: 'local', is_local: true } });
+
+  await withPanel(DECIDE, async ({ els, calls }) => {
+    assert.equal(els.decideLocalStatus.dataset.state, 'local_missing');
+    assert.match(els.decideLocalStatus.textContent, /本机测试快照缺密钥/);
+    assert.match(els.decideKeyState.textContent, /已配置/, '共用回读仍可显示已配置，不能把它当成本机可测');
+    await els.decideTest.click();
+    assert.equal(calls.filter(call => /decide\/test$/.test(call.url)).length, 0);
+  }, {
+    localProbe: { providers: [], search: null, decide: { ...DECIDE, key_set: false } },
+    writer: { node_id: 'remote', is_local: false },
+  });
+});
+
+test('本机状态：切到其他节点时保留已输入密钥，并按输入视为可测', async () => {
+  await withPanel(DECIDE, async ({ els, panel }) => {
+    els.decideKey.value = 'fixture-only-judge-key';
+    els.decideKey.dispatch('input');
+    assert.match(els.decideLocalStatus.textContent, /使用本次输入的密钥/);
+    assert.equal(els.decideLocalStatus.dataset.state, 'testable_with_input');
+    panel.status({ openid_writer: { node_id: 'example-backup', is_local: false, public_url: 'https://backup.example' } });
+    assert.equal(els.decideKey.value, 'fixture-only-judge-key');
+    assert.equal(panel.state.decideKeyTouched, true);
+    assert.match(els.decideLocalStatus.textContent, /使用本次输入的密钥/);
+  }, { omitLocalProbe: true, writer: { node_id: 'local', is_local: true } });
+});
+
+test('本机快照齐全能测试；成功与失败展示及脱敏语义保持不变', async () => {
+  await withPanel(DECIDE, async ({ els, calls }) => {
+    assert.equal(els.decideLocalStatus.dataset.state, 'locally_testable');
+    assert.match(els.decideLocalStatus.textContent, /本机可测试：本机测试快照与已保存的共用配置一致/);
+    await els.decideTest.click();
+    assert.match(calls[0].url, /\/api\/notify\/llm\/decide\/test$/);
+    assert.equal(els.decideTestResult.textContent, '判定服务可用：接（概率 84%，addressed，42ms）');
+    assert.equal(els.decideError.hidden, true);
+  }, {
+    respond: () => jsonResponse(200, {
+      success: true,
+      data: { spoke: true, probability: 835, intent: 'addressed', elapsed_ms: 42, line: 'kept', brief: 'kept' },
+    }),
+  });
+});
+

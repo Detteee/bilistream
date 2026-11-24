@@ -3266,6 +3266,7 @@
                   <div class="notify-llm-actions">
                     <button type="button" class="btn-primary compact-btn" id="notify-llm-decide-save">保存判定设置</button>
                     <button type="button" class="btn-ghost compact-btn" id="notify-llm-decide-test">测试判定</button>
+                    <p class="settings-help-text" id="notify-llm-decide-local-status" role="status" aria-live="polite"></p>
                     <p class="settings-help-text" id="notify-llm-decide-result" role="status" aria-live="polite"></p>
                     <p class="settings-help-text" id="notify-llm-decide-test-result" role="status" aria-live="polite" hidden></p>
                   </div>
@@ -3928,6 +3929,7 @@
                     <button type="button" class="btn-ghost compact-btn" id="notify-llm-search-provider-add">+ 添加搜索源</button>
                     <button type="button" class="btn-primary compact-btn" id="notify-llm-search-save">保存搜索设置</button>
                     <button type="button" class="btn-ghost compact-btn" id="notify-llm-search-test">测试选中源</button>
+                    <p class="settings-help-text" id="notify-llm-search-local-status" role="status" aria-live="polite"></p>
                     <p class="settings-help-text" id="notify-llm-search-result" role="status" aria-live="polite"></p>
                   </div>
                   <p class="settings-help-text" id="notify-llm-search-test-result" role="status" aria-live="polite" hidden></p>
@@ -4073,7 +4075,8 @@
                     </div>
                     <button type="button" class="btn-secondary compact-btn" id="notify-llm-vision-test" disabled>测试图片 / 动图</button>
                   </div>
-                  <p class="settings-help-text" id="notify-llm-vision-test-help">用当前 Image View 选择测试 PNG、JPEG、GIF 或 WebP，文件不超过 8 MiB；动图按时间采样。此处不测试视频，不保存设置或收录图片。</p>
+                  <p class="settings-help-text" id="notify-llm-vision-test-help">用当前 Image View 选择测试 PNG、JPEG、GIF 或 WebP，文件不超过 8 MiB；动图按时间采样。此处不测试视频，不保存设置或收录图片。测试只在当前页面节点执行；保存成功不代表本机可测试。</p>
+                  <p class="settings-help-text" id="notify-llm-vision-local-status" role="status" aria-live="polite"></p>
                   <p class="settings-help-text notify-llm-vision-result" id="notify-llm-vision-result" role="status" aria-live="polite"></p>
                   <small class="settings-help-text is-invalid" id="notify-llm-vision-error" role="alert" hidden></small>
                 </section>

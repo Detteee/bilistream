@@ -334,6 +334,7 @@ export const IDS = {
   visionFile: 'notify-llm-vision-file',
   visionTest: 'notify-llm-vision-test',
   visionResult: 'notify-llm-vision-result',
+  visionLocalStatus: 'notify-llm-vision-local-status',
   visionError: 'notify-llm-vision-error',
   pins: 'notify-llm-pins',
   pinsCount: 'notify-llm-pins-count',
@@ -349,6 +350,7 @@ export const IDS = {
   searchResult: 'notify-llm-search-result',
   searchTest: 'notify-llm-search-test',
   searchTestResult: 'notify-llm-search-test-result',
+  searchLocalStatus: 'notify-llm-search-local-status',
   searchError: 'notify-llm-search-error',
   knowledgeList: 'notify-llm-knowledge-list',
   knowledgeCount: 'notify-llm-knowledge-count',
@@ -377,6 +379,7 @@ export const IDS = {
   decideStyle: 'notify-llm-decide-style',
   decideTest: 'notify-llm-decide-test',
   decideTestResult: 'notify-llm-decide-test-result',
+  decideLocalStatus: 'notify-llm-decide-local-status',
   decideError: 'notify-llm-decide-error',
   commentLive: 'notify-llm-comment-live',
   commentGrace: 'notify-llm-comment-grace',
@@ -2182,6 +2185,128 @@ export function decideErrorMessage(error) {
   const message = error?.body?.message || data.message || error?.message || '保存失败，稍后再试。';
   if (data.code === 'invalid_field' && data.field) return `${message}（${data.field}）`;
   return message;
+}
+
+/// 本机测试就绪：只比较本机测试快照与已保存共用配置的可测试字段，不以保存成功或
+/// 本机为保存节点断言可测，也不从 config 快照推断密钥，不把快照不一致说成同步完成或密钥丢失。
+export function localTestStatus(kind, { shared, localProbe, suppliedKey } = {}) {
+  const typed = typeof suppliedKey === 'string' ? suppliedKey.trim() : '';
+  const names = kind === 'search'
+    ? { item: '搜索源', key: '密钥', address: '接口地址' }
+    : kind === 'provider'
+      ? { item: '提供商', key: '密钥', address: '接口地址' }
+      : { item: '判定', key: '密钥', address: '接口地址' };
+  const here = '此操作只在当前页面节点执行。';
+  const savedNotLocal = '保存成功不代表本机可测试。';
+
+  if (localProbe == null) {
+    if (typed) {
+      return {
+        state: 'testable_with_input',
+        testable: true,
+        missing: [],
+        text: `本机可测试：使用本次输入的${names.key}。尚未读取本机测试快照，不能确认本机已保存配置是否齐全。${here}`,
+      };
+    }
+    return {
+      state: 'unknown',
+      testable: false,
+      missing: [],
+      text: `尚未读取本机测试快照，不能确认本机是否可测试。${savedNotLocal}${here}`,
+    };
+  }
+
+  const localRow = kind === 'provider'
+    ? (Array.isArray(localProbe.providers) ? localProbe.providers : []).find(row => row.id === shared?.id)
+    : kind === 'search'
+      ? (Array.isArray(localProbe.search?.providers) ? localProbe.search.providers : []).find(row => row.id === shared?.id)
+      : localProbe.decide;
+
+  if (localRow == null) {
+    const missing = [`本机${names.item}配置`];
+    return {
+      state: 'local_missing',
+      testable: Boolean(typed),
+      missing,
+      text: typed
+        ? `本机可测试：使用本次输入的${names.key}。本机测试快照没有对应的${names.item}配置。${savedNotLocal}${here}`
+        : `共用设置已保存，但本机测试快照没有对应的${names.item}配置。${savedNotLocal}可在测试输入中提供完整配置与密钥。${here}`,
+    };
+  }
+
+  const local = localTestCore(kind, localRow);
+  const remote = localTestCore(kind, shared);
+  const coreMatch = JSON.stringify(local.core) === JSON.stringify(remote.core);
+  const missing = [];
+  if (local.keyRequired && !local.keySet) missing.push(names.key);
+  if (local.addressRequired && !local.hasAddress) missing.push(names.address);
+
+  if (typed) {
+    return {
+      state: 'testable_with_input',
+      testable: true,
+      missing,
+      text: coreMatch
+        ? `本机可测试：使用本次输入的${names.key}。${here}`
+        : `本机可测试：使用本次输入的${names.key}。本机测试快照与已保存的共用配置仍可能不一致，不能据此认定同步已完成。${here}`,
+    };
+  }
+
+  if (!coreMatch) {
+    return {
+      state: 'snapshot_mismatch',
+      testable: false,
+      missing,
+      text: `本机测试快照与当前已保存的共用配置不一致。请重新读取后再试，或在测试输入中提供完整配置与密钥。不能据此认定同步已完成。${savedNotLocal}${here}`,
+    };
+  }
+
+  if (missing.length) {
+    return {
+      state: 'local_missing',
+      testable: false,
+      missing,
+      text: `共用设置已保存，但本机测试快照缺${missing.join('、')}。${savedNotLocal}可在测试输入中提供完整配置与密钥。${here}`,
+    };
+  }
+
+  return {
+    state: 'locally_testable',
+    testable: true,
+    missing: [],
+    text: `本机可测试：本机测试快照与已保存的共用配置一致，且本机已有${names.key}。${here}`,
+  };
+}
+
+function localTestCore(kind, raw) {
+  if (kind === 'search') {
+    const p = normalizeSearchProvider(raw);
+    return {
+      core: { id: p.id, kind: p.kind, base_url: p.base_url },
+      keyRequired: searchKindNeedsKey(p.kind),
+      keySet: p.key_set === true,
+      addressRequired: false,
+      hasAddress: true,
+    };
+  }
+  if (kind === 'provider') {
+    const p = normalizeProvider(raw);
+    return {
+      core: { id: p.id, base_url: p.base_url, protocol: p.protocol, auth: p.auth },
+      keyRequired: true,
+      keySet: p.set === true,
+      addressRequired: false,
+      hasAddress: true,
+    };
+  }
+  const d = normalizeDecide(raw);
+  return {
+    core: { endpoint: d.endpoint, model: d.model, style: d.style },
+    keyRequired: true,
+    keySet: d.key_set === true,
+    addressRequired: true,
+    hasAddress: Boolean(d.endpoint),
+  };
 }
 
 // 保存时只送三态字段：新增行必须带 id:'' 由服务端发号；已有行带原 id。

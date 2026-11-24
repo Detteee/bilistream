@@ -112,6 +112,7 @@ const pickRoute = (doc, els, role, provider, model = 'same', replaceIndex = null
 const roleConfig = { reply_routes: [route('p1')], vision_provider: 'p2', vision_model: 'same' };
 const data = (llm = roleConfig, catalog = providers(), revision = 11) => ({
   revision, secret_revision: 3, config: { llm: { enabled: true, ...llm } }, llm: { providers: catalog },
+  local_probe: { providers: catalog, search: null, decide: null },
 });
 const response = (status, body) => ({ status, ok: status < 300, text: async () => JSON.stringify(body) });
 const image = () => new File([new Uint8Array([137, 80, 78, 71])], 'example.png', { type: 'image/png' });

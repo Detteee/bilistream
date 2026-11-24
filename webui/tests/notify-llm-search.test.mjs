@@ -153,13 +153,20 @@ function renderedRoles(doc, ids = MULTI.providers.map(p => p.id)) {
 }
 
 function notifyData(search, llm = {}, extra = {}) {
-  return {
+  const data = {
     revision: 11,
     secret_revision: 4,
     config: { llm: { enabled: true, search, ...llm } },
     llm: { search, knowledge: extra.knowledge || [] },
     groups: extra.groups || [],
   };
+  if (Object.hasOwn(extra, 'localProbe')) {
+    if (extra.localProbe != null) data.local_probe = extra.localProbe;
+  } else {
+    // 本机测试快照与回读搜索配置一致，避免把「本机可写」当成「本机可测」。
+    data.local_probe = { providers: [], search, decide: null };
+  }
+  return data;
 }
 
 function searchResponse(body, previous) {

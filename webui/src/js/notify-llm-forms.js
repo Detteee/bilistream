@@ -18,7 +18,7 @@ import { createKnowledgePublication } from './notify-knowledge-publish.js';
 import { createCharacterEditor } from './notify-llm-characters.js';
 import { createPluginManager } from './notify-plugin-manager.js';
 
-import { IDS, LLM_DECIDE_TEST_PATH, LLM_UNMUTE_PATH, LLM_EFFORT_BUDGET, LLM_EFFORT_CUSTOM, LLM_MAX_MODELS, LLM_PICKER_PATH, LLM_KNOWLEDGE_DELETE_CONFIRM, LLM_MAX_SEARCH_PROVIDERS, LLM_SEARCH_KIND_LABELS, LLM_SEARCH_TEST_PATH, LLM_SWITCHES, NEW_PROVIDER_ID, NEW_SEARCH_PROVIDER_ID, PERSONA_PATH, STICKER_MAX_TAG_CHARS, STICKER_MAX_TAGS, addModelEffort, cloneProvider, cloneSearchProvider, decideDirty, decideErrorMessage, decideFromResponse, decidePatch, effort, ensureReasoningEffort, filterModelCatalog, knowledgeClientReject, knowledgeErrorMessage, knowledgeScopeQuery, memeBulkBody, memeBulkProblem, memeBulkResultText, LLM_MEME_DELETE_CONFIRM, memeClientReject, memeErrorMessage, memeSaveBody, normalizeMeme, normalizeTalk, llmElements, llmPatch, llmPatchMatches, llmView, memberDeletePath, memoryClearPath, mergeSelectedModels, modelCatalogErrorMessage, normalizeKnowledgeDoc, normalizeModel, normalizePersonas, normalizeProvider, normalizeSearch, normalizeSearchProvider, off, parseModelCatalog, parsePins, parseStickerTags, personaSaveBody, providerErrorMessage, providerFromResponse, providerKey, providerLabel, providerPreset, providerProbeBody, providerTableAfterDelete, providersPayload, removeModelEffort, searchDirty, searchErrorMessage, searchFromResponse, searchPatch, searchProviderKey, searchProviderLabel, moveSearchProviderInList, stickerDeletePath, stickerErrorMessage, stickerNameFromFile, stickerTagsPath, stickerTagsProblem, stickerUploadPath, validateProviders, validateWake, wakePatch, parseWakeKeywords } from './notify-llm-view.js';
+import { IDS, LLM_DECIDE_TEST_PATH, LLM_UNMUTE_PATH, LLM_EFFORT_BUDGET, LLM_EFFORT_CUSTOM, LLM_MAX_MODELS, LLM_PICKER_PATH, LLM_KNOWLEDGE_DELETE_CONFIRM, LLM_MAX_SEARCH_PROVIDERS, LLM_SEARCH_KIND_LABELS, LLM_SEARCH_TEST_PATH, LLM_SWITCHES, NEW_PROVIDER_ID, NEW_SEARCH_PROVIDER_ID, PERSONA_PATH, STICKER_MAX_TAG_CHARS, STICKER_MAX_TAGS, addModelEffort, cloneProvider, cloneSearchProvider, decideDirty, decideErrorMessage, decideFromResponse, decidePatch, effort, ensureReasoningEffort, filterModelCatalog, knowledgeClientReject, knowledgeErrorMessage, knowledgeScopeQuery, memeBulkBody, memeBulkProblem, memeBulkResultText, LLM_MEME_DELETE_CONFIRM, memeClientReject, memeErrorMessage, memeSaveBody, normalizeMeme, normalizeTalk, llmElements, llmPatch, llmPatchMatches, llmView, localTestStatus, memberDeletePath, memoryClearPath, mergeSelectedModels, modelCatalogErrorMessage, normalizeKnowledgeDoc, normalizeModel, normalizePersonas, normalizeProvider, normalizeSearch, normalizeSearchProvider, off, parseModelCatalog, parsePins, parseStickerTags, personaSaveBody, providerErrorMessage, providerFromResponse, providerKey, providerLabel, providerPreset, providerProbeBody, providerTableAfterDelete, providersPayload, removeModelEffort, searchDirty, searchErrorMessage, searchFromResponse, searchPatch, searchProviderKey, searchProviderLabel, moveSearchProviderInList, stickerDeletePath, stickerErrorMessage, stickerNameFromFile, stickerTagsPath, stickerTagsProblem, stickerUploadPath, validateProviders, validateWake, wakePatch, parseWakeKeywords } from './notify-llm-view.js';
 
 import { modelPair, modelPairValue, modelRoleValues, modelRolePlan, editModelRoutes, LLM_MAX_MODEL_ROUTES, LLM_PRESETS, LLM_VISION_TEST_PATH, visionFileProblem, visionErrorMessage } from './notify-llm-view.js';
 
@@ -400,7 +400,7 @@ function releaseWriterControls() {
 function applyWriterControls() {
   const els = elements();
   const writer = state.writer;
-  for (const key of ['visionTest','searchTest','decideTest']) if (els[key]) els[key].title='在当前页面节点执行，使用本机已保存的密钥；不会在保存节点重复测试。';
+  paintLocalTestStatus();
   if (state.searchPending && els.searchSave) els.searchSave.disabled = true;
   if (state.decidePending && els.decideSave) els.decideSave.disabled = true;
   if (state.personaPending) {
@@ -540,14 +540,63 @@ async function writeShared(operation, payload, binding) {
 }
 
 function localProbeAllows(kind, selected, suppliedKey, errorElement) {
-  if (suppliedKey || state.writerStatus?.openid_writer?.is_local === true) return true;
-  const local=state.view?.localProbe;
-  const saved=kind==='provider' ? local?.providers?.find(row=>row.id===selected?.id)
-    : kind==='search' ? local?.search?.providers?.find(row=>row.id===selected?.id) : local?.decide;
-  const normalize=kind==='provider'?normalizeProvider:kind==='search'?normalizeSearchProvider:normalizeDecide;
-  if (saved && JSON.stringify(normalize(saved))===JSON.stringify(normalize(selected))) return true;
-  showError(errorElement,'本机尚未读取到相同的已保存配置；请等待同步后重新读取，或在测试输入中提供完整配置与密钥。此操作只在本机执行。');
+  const status = localTestStatus(kind, {
+    shared: selected,
+    localProbe: state.view?.localProbe,
+    suppliedKey,
+  });
+  paintLocalTestStatus();
+  if (status.testable) return true;
+  showError(errorElement, status.text);
   return false;
+}
+
+const LOCAL_TEST_TITLE = '在当前页面节点执行测试；使用本机测试快照或本次输入的密钥。保存成功不代表本机可测试；不会在保存节点自动重测。';
+
+function paintLocalTestStatus() {
+  const els = elements();
+  const probe = state.view?.localProbe;
+  const ready = state.view?.ready === true;
+  const decide = localTestStatus('decide', {
+    shared: state.view?.decide,
+    localProbe: probe,
+    suppliedKey: state.decideKeyTouched ? els.decideKey?.value : '',
+  });
+  const searchId = state._searchActiveId || state.editingSearchProvider;
+  const searchShared = (state.view?.search?.providers || []).find(row => (row.id || '') === (searchId || ''))
+    || (state.view?.search?.providers || []).find(row => row.enabled !== false)
+    || state.view?.search?.providers?.[0];
+  const searchKey = searchShared ? state.searchProviderKeys?.get(searchProviderKey(searchShared)) : '';
+  const search = localTestStatus('search', {
+    shared: searchShared,
+    localProbe: probe,
+    suppliedKey: searchKey,
+  });
+  const roles = currentModelRoles();
+  const visionShared = modelRolePlan(state.view?.providers, roles.replyRoutes, roles.vision).vision?.provider || null;
+  const vision = localTestStatus('provider', {
+    shared: visionShared,
+    localProbe: probe,
+    suppliedKey: '',
+  });
+  const fallback = '尚未读取共用设置与本机测试快照。保存成功不代表本机可测试。此操作只在当前页面节点执行。';
+  if (els.decideLocalStatus) {
+    setText(els.decideLocalStatus, ready ? decide.text : fallback);
+    els.decideLocalStatus.dataset.state = ready ? decide.state : 'unknown';
+  }
+  if (els.searchLocalStatus) {
+    const searchText = !ready ? fallback : searchShared ? search.text : '请选择一个搜索源后再查看本机是否可测试。保存成功不代表本机可测试。';
+    setText(els.searchLocalStatus, searchText);
+    els.searchLocalStatus.dataset.state = !ready ? 'unknown' : (searchShared ? search.state : 'unknown');
+  }
+  if (els.visionLocalStatus) {
+    const visionText = !ready ? fallback : visionShared ? vision.text : '尚未选择 Image View 模型，不能确认本机是否可测试。保存成功不代表本机可测试。';
+    setText(els.visionLocalStatus, visionText);
+    els.visionLocalStatus.dataset.state = !ready ? 'unknown' : (visionShared ? vision.state : 'unknown');
+  }
+  for (const key of ['visionTest', 'searchTest', 'decideTest']) {
+    if (els[key]) els[key].title = LOCAL_TEST_TITLE;
+  }
 }
 
 function showRecovery(key, target, discard) {
@@ -1536,6 +1585,7 @@ function refreshSearchDirty() {
   if(dirty&&!state.searchVersions&&state.view)state.searchVersions=versionsOf();
   screen.renderSearchDirty(els, dirty);
   publishNotifyScope({id:'search',label:'搜索设置',target:IDS.searchEnabled,state:state.searchConflict?'conflict':dirty?'dirty':'clean',detail:state.searchConflict?'保留原草稿版本，保存前需核对服务器更改。':''});
+  paintLocalTestStatus();
 }
 
 function beginSearchProviderAdd() {
@@ -2069,6 +2119,7 @@ function refreshDecideDirty() {
   screen.renderDecideDirty(els, dirty);
   publishNotifyScope({id:'judge',label:'接话判定设置',target:'notify-llm-decide-title',state:state.decideConflict?'conflict':dirty?'dirty':'clean',detail:state.decideConflict?'保留原草稿版本，保存前需核对服务器更改。':''});
   hideError(els.decideError);
+  paintLocalTestStatus();
 }
 
 /// Ask the judge one canned question with whatever is on screen. A judge that
