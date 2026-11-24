@@ -1,5 +1,7 @@
 mod launch;
+mod selection;
 pub mod restart;
+use selection::{ChannelProbe, SourceProbePlan, resolve_in_order, select_stream};
 
 use launch::init_logger;
 pub use launch::{cli_main, request_shutdown, BackendRuntime};
@@ -38,7 +40,7 @@ use regex::Regex;
 use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::{error::Error, time::Duration};
 use textwrap;
 use unicode_width::UnicodeWidthStr;
@@ -736,6 +738,7 @@ struct StreamCandidate {
     m3u8_url: Option<String>,
     piped_ingest: Option<PipedIngest>,
     stream_id: Option<String>,
+    requested_video_id: Option<String>,
     channel_name: String,
     channel_id: String,
     area_v2: u64,
@@ -780,6 +783,7 @@ impl StreamCandidate {
             title,
             m3u8_url,
             stream_id,
+            requested_video_id: None,
             piped_ingest: None,
             channel_name: name.to_owned(),
             channel_id: canonical_channel_id(platform.code(), id),
@@ -794,6 +798,14 @@ impl StreamCandidate {
         } else {
             self.m3u8_url.clone().map(FfmpegSource::HlsUrl)
         }
+    }
+
+    fn with_video_target(mut self, video_id: Option<&str>) -> Self {
+        self.requested_video_id = video_id
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string);
+        self
     }
 
     fn stream_title(&self) -> Option<String> {
@@ -828,94 +840,6 @@ fn refetch_skipped_youtube(stream: &StreamCandidate) -> bool {
         && bilistream::plugins::youtube::clear_skipped_live(&stream.channel_id)
 }
 
-/// The first playable candidate: a live priority channel (YouTube, then
-/// Twitch) first, then Niconico, YouTube, Twitch.
-fn select_stream(
-    yt: &StreamCandidate,
-    tw: &StreamCandidate,
-    nico: &StreamCandidate,
-) -> Option<StreamCandidate> {
-    [yt, tw]
-        .into_iter()
-        .filter(|candidate| candidate.is_priority)
-        .chain([nico, yt, tw])
-        .find(|candidate| candidate.is_playable())
-        .cloned()
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct ChannelProbe {
-    platform: StreamPlatform,
-    channel_name: String,
-    channel_id: String,
-}
-
-#[derive(Default)]
-struct SourceProbePlan {
-    channels: Vec<ChannelProbe>,
-    youtube: Option<usize>,
-    twitch: Option<usize>,
-    priority_youtube: Option<usize>,
-    priority_twitch: Option<usize>,
-}
-
-impl SourceProbePlan {
-    fn add(
-        &mut self,
-        enabled: bool,
-        platform: StreamPlatform,
-        name: &str,
-        id: &str,
-    ) -> Option<usize> {
-        let id = canonical_channel_id(platform.code(), id);
-        if !enabled || id.is_empty() {
-            return None;
-        }
-        if let Some(index) = self
-            .channels
-            .iter()
-            .position(|probe| probe.platform == platform && probe.channel_id == id)
-        {
-            return Some(index);
-        }
-        self.channels.push(ChannelProbe {
-            platform,
-            channel_name: name.to_owned(),
-            channel_id: id,
-        });
-        Some(self.channels.len() - 1)
-    }
-
-    fn for_config(cfg: &Config) -> Self {
-        let mut plan = Self::default();
-        plan.youtube = plan.add(
-            cfg.youtube.enable_monitor,
-            StreamPlatform::Youtube,
-            &cfg.youtube.channel_name,
-            &cfg.youtube.channel_id,
-        );
-        plan.priority_youtube = plan.add(
-            cfg.priority_channel.enabled,
-            StreamPlatform::Youtube,
-            &cfg.priority_channel.channel_name,
-            &cfg.priority_channel.youtube_channel_id,
-        );
-        plan.twitch = plan.add(
-            cfg.twitch.enable_monitor,
-            StreamPlatform::Twitch,
-            &cfg.twitch.channel_name,
-            &cfg.twitch.channel_id,
-        );
-        plan.priority_twitch = plan.add(
-            cfg.priority_channel.enabled,
-            StreamPlatform::Twitch,
-            &cfg.priority_channel.channel_name,
-            &cfg.priority_channel.twitch_channel_id,
-        );
-        plan
-    }
-}
-
 enum ProbedClient {
     Youtube(YoutubeClient),
     Twitch(TwitchClient),
@@ -931,74 +855,95 @@ struct ProbedSource {
 /// The plan is the sole owner of per-pass provider checks and prefetch takes.
 /// Keep errors intact until warning-release evidence has been evaluated.
 async fn probe_sources(cfg: &Config, plan: &SourceProbePlan) -> Option<Vec<ProbedSource>> {
-    let mut probes = Vec::with_capacity(plan.channels.len());
-    for channel in &plan.channels {
-        let client = match channel.platform {
-            StreamPlatform::Youtube => ProbedClient::Youtube(YoutubeClient::new(
-                &channel.channel_name,
+    let config = Arc::new(cfg.clone());
+    let probes = futures_util::future::join_all(
+        plan.channels
+            .iter()
+            .map(|channel| probe_source(&config, channel)),
+    )
+    .await;
+    (!config_changed_since_pass(cfg)).then_some(probes)
+}
+
+async fn probe_source(cfg: &Arc<Config>, channel: &ChannelProbe) -> ProbedSource {
+    let client = match channel.platform {
+        StreamPlatform::Youtube => {
+            let target = match bilistream::plugins::youtube::YoutubeTarget::new(
                 &channel.channel_id,
-                cfg.youtube.proxy.clone(),
-            )),
-            StreamPlatform::Twitch => ProbedClient::Twitch(TwitchClient::new(
-                &channel.channel_id,
-                cfg.twitch.proxy_region.clone(),
-                cfg.twitch.proxy.clone(),
-            )),
-            StreamPlatform::Niconico => unreachable!("Niconico uses its listing/ingest path"),
-        };
-        let platform = match channel.platform {
-            StreamPlatform::Youtube => PriorityChannelPlatform::Youtube,
-            _ => PriorityChannelPlatform::Twitch,
-        };
-        let warning = warning_tracker().snapshot();
-        let source = BroadcastSource::new(
-            channel.platform.code(),
-            &channel.channel_name,
+                channel.video_id.as_deref(),
+            ) {
+                Ok(target) => target,
+                Err(error) => {
+                    return ProbedSource {
+                        channel: channel.clone(),
+                        client: None,
+                        status: Err(error),
+                        needs_resolution: false,
+                    };
+                }
+            };
+            ProbedClient::Youtube(YoutubeClient::new(target, Arc::clone(cfg)))
+        }
+        StreamPlatform::Twitch => ProbedClient::Twitch(TwitchClient::new(
             &channel.channel_id,
-            None,
-        );
-        let held = bilistream::plugins::danmaku::source_is_held(cfg, &warning, &source);
-        let observed = if held && channel.platform == StreamPlatform::Youtube {
-            bilistream::plugins::youtube::get_youtube_warning_source_status(
-                &channel.channel_id,
-                warning.episode_id_for(&source),
-            )
+            cfg.twitch.proxy_region.clone(),
+            cfg.twitch.proxy.clone(),
+        )),
+        StreamPlatform::Niconico => unreachable!("Niconico uses its listing/ingest path"),
+    };
+    let platform = match channel.platform {
+        StreamPlatform::Youtube => PriorityChannelPlatform::Youtube,
+        _ => PriorityChannelPlatform::Twitch,
+    };
+    let warning = warning_tracker().snapshot();
+    let source = BroadcastSource::new(
+        channel.platform.code(),
+        &channel.channel_name,
+        &channel.channel_id,
+        None,
+    );
+    let held = bilistream::plugins::danmaku::source_is_held(cfg, &warning, &source);
+    let observed = if held && channel.platform == StreamPlatform::Youtube {
+        let ProbedClient::Youtube(client) = &client else {
+            unreachable!()
+        };
+        client
+            .warning_status(warning.episode_id_for(&source))
             .await
             .map(|status| {
                 let deferred = status.is_live && status.m3u8_url.is_none();
                 (status, deferred)
             })
             .map_err(|error| error.to_string())
-        } else if !held {
-            if let Some(status) = take_prefetched_source_status(platform, &channel.channel_id) {
-                Ok((status, false))
-            } else {
-                observe_client(&client).await
-            }
+    } else if !held {
+        if let Some(status) = take_prefetched_source_status(
+            platform,
+            &channel.channel_id,
+            channel.video_id.as_deref(),
+        ) {
+            Ok((status, false))
         } else {
             observe_client(&client).await
-        };
-        let needs_resolution = observed.as_ref().is_ok_and(|(_, deferred)| *deferred);
-        let status = observed.map(|(status, _)| status);
-        if let Err(error) = &status {
-            tracing::warn!(
-                "[{}] {} 状态检查失败；{}",
-                channel.platform.code(),
-                safe_text(&channel.channel_name, 64),
-                safe_diagnostic(error)
-            );
         }
-        if config_changed_since_pass(cfg) {
-            return None;
-        }
-        probes.push(ProbedSource {
-            channel: channel.clone(),
-            client: Some(client),
-            status,
-            needs_resolution,
-        });
+    } else {
+        observe_client(&client).await
+    };
+    let needs_resolution = observed.as_ref().is_ok_and(|(_, deferred)| *deferred);
+    let status = observed.map(|(status, _)| status);
+    if let Err(error) = &status {
+        tracing::warn!(
+            "[{}] {} 状态检查失败；{}",
+            channel.platform.code(),
+            safe_text(&channel.channel_name, 64),
+            safe_diagnostic(error)
+        );
     }
-    Some(probes)
+    ProbedSource {
+        channel: channel.clone(),
+        client: Some(client),
+        status,
+        needs_resolution,
+    }
 }
 
 async fn observe_client(client: &ProbedClient) -> Result<(SourceStatus, bool), String> {
@@ -1079,8 +1024,9 @@ fn priority_area(platform: StreamPlatform, cfg: &Config) -> u64 {
 fn take_prefetched_source_status(
     platform: PriorityChannelPlatform,
     channel_id: &str,
+    video_id: Option<&str>,
 ) -> Option<SourceStatus> {
-    take_prefetched_playable_stream(platform, channel_id).map(|stream| {
+    take_prefetched_playable_stream(platform, channel_id, video_id).map(|stream| {
         tracing::info!(
             "复用优先频道已确认的 {} 流地址，跳过重新拉取",
             platform.label()
@@ -1114,6 +1060,7 @@ fn selected_source_client<'a>(
     let probe = probes.iter().find(|probe| {
         probe.channel.platform == selected.platform
             && probe.channel.channel_id == selected.channel_id
+            && probe.channel.video_id == selected.requested_video_id
     })?;
     match probe.client.as_ref()? {
         ProbedClient::Youtube(client) => Some(SourceClient::Youtube(client)),
@@ -1728,7 +1675,8 @@ fn stream_candidates(cfg: &bilistream::config::Config, sources: PassSources) -> 
             &cfg.youtube.channel_id,
             cfg.youtube.area_v2,
             sources.youtube,
-        ),
+        )
+        .with_video_target(cfg.youtube.video_id.as_deref()),
         twitch: StreamCandidate::from_status(
             StreamPlatform::Twitch,
             &cfg.twitch.channel_name,
@@ -1752,6 +1700,7 @@ fn stream_candidates(cfg: &bilistream::config::Config, sources: PassSources) -> 
                 None
             },
             stream_id: sources.niconico.video_id,
+            requested_video_id: None,
             channel_name: sources.nico_channel_name,
             channel_id: if sources.nico_channel_id.is_empty() {
                 cfg.niconico.live_id.clone()
@@ -1767,7 +1716,8 @@ fn stream_candidates(cfg: &bilistream::config::Config, sources: PassSources) -> 
             &cfg.priority_channel.youtube_channel_id,
             priority_area(StreamPlatform::Youtube, cfg),
             sources.priority_youtube,
-        ),
+        )
+        .with_video_target(bilistream::plugins::youtube::YoutubeTarget::priority_video_id(cfg)),
         priority_twitch: StreamCandidate::from_status(
             StreamPlatform::Twitch,
             &cfg.priority_channel.channel_name,
@@ -3052,45 +3002,6 @@ async fn filter_stream_candidates(
     }
 }
 
-/// Resolve eligible slots in rank order, stopping at the first playable one.
-/// Shared ordinary/priority IDs reuse both successful and failed resolutions.
-async fn resolve_in_order<F, Fut>(
-    slots: &mut [&mut StreamCandidate],
-    resolved: &mut Vec<StreamCandidate>,
-    mut resolve: F,
-) -> Option<()>
-where
-    F: FnMut(StreamCandidate) -> Fut,
-    Fut: std::future::Future<Output = Option<StreamCandidate>>,
-{
-    for slot in slots {
-        if !slot.is_live {
-            continue;
-        }
-        if !slot.is_playable() && slot.platform != StreamPlatform::Niconico {
-            let result = match resolved.iter().find(|previous| {
-                previous.platform == slot.platform && previous.channel_id == slot.channel_id
-            }) {
-                Some(previous) => previous.clone(),
-                None => {
-                    let result = resolve((**slot).clone()).await?;
-                    resolved.push(result.clone());
-                    result
-                }
-            };
-            slot.is_live = result.is_live;
-            slot.topic = result.topic;
-            slot.title = result.title;
-            slot.m3u8_url = result.m3u8_url;
-            slot.stream_id = result.stream_id;
-        }
-        if slot.is_playable() {
-            break;
-        }
-    }
-    Some(())
-}
-
 async fn resolve_candidate(
     cfg: &Config,
     warnings: &bilistream::plugins::danmaku::warning::WarningTracker,
@@ -3101,6 +3012,7 @@ async fn resolve_candidate(
     let Some(probe) = probes.iter().find(|probe| {
         probe.channel.platform == candidate.platform
             && probe.channel.channel_id == candidate.channel_id
+            && probe.channel.video_id == candidate.requested_video_id
             && probe.needs_resolution
     }) else {
         return Some(candidate);

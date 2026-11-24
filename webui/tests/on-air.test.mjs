@@ -69,6 +69,12 @@ test('admin YouTube rows match without command_platform', () => {
   }), onAir), true);
 });
 
+test('an identified YouTube restream highlights only its exact video', () => {
+  const actual = { ...onAir, stream_id: 'SM4HBbF7kBY' };
+  assert.equal(streamIsOnAir(model({ status: 'live', id: 'SM4HBbF7kBY', channel_name: onAir.channel_name }), actual), true);
+  assert.equal(streamIsOnAir(model({ status: 'live', id: '4s6dVkahNzM', channel_name: onAir.channel_name, title: onAir.title }), actual), false);
+});
+
 const pushing = {
   role: 'active',
   ffmpeg_running: true,
@@ -102,4 +108,5 @@ test('activeRestream reads public stream and admin active_stream', () => {
     ...pushing,
     active_stream: { platform: 'TW', channel_name: '示例频道 001', title: '示例直播' },
   }]), { platform: 'TW', channel_name: '示例频道 001', title: '示例直播' });
+  assert.equal(activeRestream([{ ...pushing, active_stream: { ...onAir, stream_id: 'SM4HBbF7kBY' } }]).stream_id, 'SM4HBbF7kBY');
 });

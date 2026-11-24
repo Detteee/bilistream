@@ -600,6 +600,7 @@ pub async fn update_channel(
         "youtube" => {
             if let Some(channel_id) = payload.channel_id {
                 cfg.youtube.channel_id = channel_id;
+                cfg.youtube.video_id = None;
             }
             if let Some(channel_name) = payload.channel_name {
                 cfg.youtube.channel_name = channel_name;

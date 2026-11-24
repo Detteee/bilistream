@@ -29,7 +29,6 @@ pub(crate) mod community;
 pub(crate) mod curated;
 pub(crate) mod names;
 mod panel;
-pub(crate) mod transition;
 pub(crate) use names::{MemberNames, ObservedName};
 pub(crate) use panel::{delete_member_checked, member_rows, panel_snapshot, MemberSelection};
 

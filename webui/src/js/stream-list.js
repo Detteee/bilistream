@@ -112,13 +112,6 @@ function getHolodexChannelUrl(channelId) {
   if (!channelId) return '';
   return `https://holodex.net/channel/${encodeURIComponent(channelId)}`;
 }
-function getHolodexChannelPhotoUrl(model) {
-  if (model.channelPhoto) {
-    return model.channelPhoto;
-  }
-  if (!model.channelId) return '';
-  return `https://holodex.net/statics/channelImg/${encodeURIComponent(model.channelId)}/50.png`;
-}
 async function refreshChannelsData() {
   const result = await managementRequest('/api/manage/channels');
   if (!result.success || !result.data) {
@@ -145,6 +138,7 @@ function createStreamActionButton(extraClasses, streamActionData, icon) {
   button.className = `stream-btn ${extraClasses}`;
   button.dataset.platform = streamActionData.platform;
   button.dataset.channelId = streamActionData.channelId;
+  button.dataset.videoId = streamActionData.videoId;
   button.dataset.twitchId = streamActionData.twitchId;
   button.dataset.externalLink = streamActionData.externalLink;
   button.dataset.suggestedAreaId = streamActionData.suggestedAreaId;
@@ -164,17 +158,19 @@ function createStreamActionButton(extraClasses, streamActionData, icon) {
 function readStreamActionData(button) {
   return {
     channelId: button.dataset.channelId || '',
+    videoId: button.dataset.videoId || '',
     suggestedAreaId: button.dataset.suggestedAreaId ? parseInteger(button.dataset.suggestedAreaId, 0) || null : null,
     title: button.dataset.title || '',
     topicId: button.dataset.topicId || '',
     status: button.dataset.status || '',
     platform: button.dataset.platform || 'youtube',
-    twitchChannelId: button.dataset.twitchId || '',
+    twitchId: button.dataset.twitchId || '',
     externalLink: button.dataset.externalLink || ''
   };
 }
 
-async function cropAndSwitchToStream(channelId, suggestedAreaId, title, topicId, status, platform = 'youtube', twitchChannelId = '', externalLink = '') {
+async function cropAndSwitchToStream(action) {
+  const { channelId, videoId, platform = 'youtube', twitchId = '' } = action;
   // First, open crop modal and auto-capture
   const session = openCropConfig(platform, { autoCapture: false });
 
@@ -182,24 +178,15 @@ async function cropAndSwitchToStream(channelId, suggestedAreaId, title, topicId,
 
   try {
     const captureUrl = platform === 'twitch'
-      ? `/api/crop/capture/twitch?channel_id=${encodeURIComponent(twitchChannelId)}`
-      : `/api/crop/capture/youtube?channel_id=${encodeURIComponent(channelId)}`;
+      ? `/api/crop/capture/twitch?channel_id=${encodeURIComponent(twitchId)}`
+      : `/api/crop/capture/youtube?${new URLSearchParams({ channel_id: channelId, ...(videoId ? { video_id: videoId } : {}) })}`;
     const result = await postJsonApi(captureUrl, undefined, { signal: session.signal });
     if (!isCropSessionCurrent(session)) return;
 
     if (result.success && result.message) {
       loadCapturedCropFrame(result.message, () => {
         showNotification('直播帧已捕获，请选择裁剪区域后点击"应用裁剪"，然后会自动切换频道', 'success');
-        session.pendingSwitch = {
-          channelId,
-          suggestedAreaId,
-          title,
-          topicId,
-          status,
-          platform,
-          twitchChannelId,
-          externalLink
-        };
+        session.pendingSwitch = { ...action };
       }, session);
     } else {
       showNotification(result.message || '捕获失败，请确保直播正在进行', 'error');
@@ -542,7 +529,6 @@ function createStreamCard(model) {
     thumbnail: model.thumbnail || fallbackThumbnailUrl(model),
     channelHref,
     avatarHref: model.channelId ? channelHref : '',
-    avatarPhoto: model.channelId ? getHolodexChannelPhotoUrl(model) : '',
     areaHint: model.suggestedAreaId && model.suggestedAreaName
       ? `🎯 建议分区：${model.suggestedAreaName}`
       : '',
@@ -691,7 +677,7 @@ async function refreshStreamList({ force = false } = {}) {
       streamListState.lastLive = [];
       streamListState.lastScheduled = [];
       const emptyMessage = isFavorites
-        ? '✅ 收藏夹 - 当前无直播或预告'
+        ? '已配置频道与收藏当前无直播或预告'
         : '当前无直播或预告';
       setStreamListStatus(statusDiv, emptyMessage, 'streams-status-success');
       return;
@@ -940,7 +926,6 @@ export {
   createStreamSvg,
   createStreamCard,
   cropAndSwitchToStream,
-  getHolodexChannelPhotoUrl,
   getHolodexChannelUrl,
   hideStreamListStatus,
   streamListKeepAliveCheckMs,

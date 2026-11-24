@@ -380,14 +380,7 @@ pub(crate) fn apply_save(
     let save = save.clone();
     let node = node.to_string();
     store
-        .transaction(move |tx| {
-            if super::assistant_transition::pending_document(
-                tx.read(super::assistant_transition::RECORD)?,
-            )? {
-                return Err(fail(SaveError::HolderMoved));
-            }
-            apply_save_tx(list, tx, &save, &node, now)
-        })
+        .transaction(move |tx| apply_save_tx(list, tx, &save, &node, now))
         .map_err(|error| super::credentials::save_failed(&error).unwrap_or(SaveError::Store))
 }
 

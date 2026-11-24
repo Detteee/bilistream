@@ -5,13 +5,31 @@ import { openLearned } from './notify-learned.js';
 import { formatUtc8 } from './notify-state.js';
 
 export const RUN_OUTCOMES = {running:'正在整理',empty:'本次无新增',proposed:'有内容待确认',failed:'整理未完成',revoked:'范围或授权已变化',capacity:'本次达到容量上限'};
-const COUNTERS = [['received','收到消息'],['admitted','纳入整理'],['dropped','未纳入'],['model_attempts','模型调用'],['search_requests','搜索请求'],['page_requests','读页请求']];
+const COUNTERS = [['received','收到消息'],['admitted','纳入整理'],['dropped','未纳入的输入消息'],['model_attempts','模型调用'],['search_requests','搜索请求'],['page_requests','读页请求']];
+const REJECTIONS = {shape:'候选格式不符',sources:'引用来源无效',quote:'引文无法核验',missing_context:'缺少所回答的问题',no_new_evidence:'缺少本次新依据',alias:'术语或别名依据不足',replacement:'更正目标未提供',expiry:'截止时间依据无效',invalid_proposal:'未通过内容校验'};
+const SKIPS = {existing:'相同提案已存在',duplicate:'同范围事实重复',denied:'该提案已被拒绝',expired:'提交时已到期'};
+const LOOKUPS = {not_requested:'未请求查词',invalid_request:'查词请求无效',output_full:'候选已达上限',disabled:'查词已关闭',unauthorized:'未获准查询该术语',budget:'模型调用已达上限',unavailable:'查词条件不可用',search_failed:'搜索未完成',no_evidence:'未取得可用公开依据',no_definition:'模型未给出定义',model_failed:'定义生成未完成',invalid_definition:'定义未通过校验',proposed:'已形成查词候选'};
+const diagnosticCounter = value => Number.isSafeInteger(value)&&value>=0&&value<=8;
+const reasonCounts = (value,labels) => value&&typeof value==='object'&&!Array.isArray(value)&&Object.entries(value).every(([key,count])=>Object.hasOwn(labels,key)&&diagnosticCounter(count)&&count>0);
+const total = counts => Object.values(counts).reduce((sum,count)=>sum+count,0);
+function validDiagnostics(run) {
+  const value=run.diagnostics;if(value==null)return true;
+  return typeof value==='object'&&!Array.isArray(value)
+    && Object.keys(value).every(key=>['candidates','validated','rejected','lookup','skipped','proposed'].includes(key))
+    && ['candidates','validated','proposed'].every(key=>diagnosticCounter(value[key]))
+    && reasonCounts(value.rejected,REJECTIONS)&&reasonCounts(value.skipped,SKIPS)&&Object.hasOwn(LOOKUPS,value.lookup)
+    && value.candidates===value.validated+total(value.rejected)
+    && value.validated+Number(value.lookup==='proposed')<=8
+    && value.validated+Number(value.lookup==='proposed')===value.proposed+total(value.skipped)
+    && value.proposed===run.pending_ids.length&&run.outcome===(value.proposed?'proposed':'empty')
+    && run.model_attempts>0&&(value.lookup!=='proposed'||run.model_attempts===2);
+}
 const exactScope = run => run.origin?.kind && run.domain?.kind && run.audience?.kind ? JSON.stringify([run.origin,run.domain,run.audience]) : null;
 export function validLearningRun(run) {
   return run && typeof run.id==='string' && run.id && RUN_OUTCOMES[run.outcome] && Number.isSafeInteger(run.started_at)
     && Array.isArray(run.pending_ids) && Array.isArray(run.accepted_ids)
     && [...run.pending_ids,...run.accepted_ids].every(id=>typeof id==='string'&&id)
-    && COUNTERS.every(([key])=>Number.isSafeInteger(run[key])&&run[key]>=0);
+    && COUNTERS.every(([key])=>Number.isSafeInteger(run[key])&&run[key]>=0)&&validDiagnostics(run);
 }
 export function learningRunGroups(items) {
   const groups=[];
@@ -37,6 +55,15 @@ export function createLearningActivity({doc=document,read=sharedRead,getView=()=
     for(const [key,label] of COUNTERS)list.append(node('dt',label),node('dd',String(run[key])));
     return list;
   }
+  function diagnostics(run) {
+    const value=run.diagnostics;
+    if(value==null)return node('p','候选与落库诊断：未知（未记录完整诊断）。','settings-help-text');
+    const list=node('dl',null,'notify-learning-run-metrics');
+    for(const [label,count] of [['模型候选',value.candidates],['校验通过',value.validated],['校验拒绝',total(value.rejected)],['落库跳过',total(value.skipped)],['新增提案',value.proposed]])list.append(node('dt',label),node('dd',String(count)));
+    for(const [counts,labels] of [[value.rejected,REJECTIONS],[value.skipped,SKIPS]])for(const [key,count] of Object.entries(counts))list.append(node('dt',labels[key]),node('dd',String(count)));
+    list.append(node('dt','查词结果'),node('dd',LOOKUPS[value.lookup]));
+    return list;
+  }
   function links(run) {
     const actions=node('div',null,'notify-content-actions');
     for(const [ids,label,kind] of [[run.pending_ids,'查看待确认内容','pending'],[run.accepted_ids,'查看已保存内容','accepted']])ids.forEach((id,index)=>{
@@ -59,9 +86,9 @@ export function createLearningActivity({doc=document,read=sharedRead,getView=()=
       if(run.pending_ids.length||run.accepted_ids.length)row.append(node('p',`${run.pending_ids.length} 项待确认 · ${run.accepted_ids.length} 项已保存`),links(run));
       let detail=disclosures.get(run.id);
       if(!detail){detail=node('details',null,'disclosure-panel disclosure-panel--detail');disclosures.set(run.id,detail);}
-      const summary=node('summary','查看过程与用量');summary.id=`notify-learning-run-${run.id}`;
+      const summary=node('summary','查看过程、诊断与用量');summary.id=`notify-learning-run-${run.id}`;
       const body=node('div',null,'notify-learning-run-detail');
-      for(const item of group.items){const section=node('section');section.append(node('p',`${formatUtc8(item.started_at)}${item.finished_at?` → ${formatUtc8(item.finished_at)}`:' · 尚未结束'}`,'settings-help-text'),metrics(item));body.append(section);}
+      for(const item of group.items){const section=node('section');section.append(node('p',`${formatUtc8(item.started_at)}${item.finished_at?` → ${formatUtc8(item.finished_at)}`:' · 尚未结束'}`,'settings-help-text'),metrics(item),diagnostics(item));body.append(section);}
       detail.replaceChildren(summary,body);row.append(detail);return row;
     });
       list.replaceChildren(...rows);

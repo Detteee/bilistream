@@ -14,13 +14,11 @@ use crate::notify::llm::learned::{self, Content, Item, Kind, State};
 use crate::notify::scope::Audience;
 
 mod storage;
-pub(crate) mod transition;
+#[cfg(test)]
+pub(crate) use storage::list_in;
 pub(crate) use storage::{
-    get_in, initialize, list_in, origin_in, remove_in, restore_in, retain_staged_in,
-    root_denied_in, save_in, validate_inventory_in,
-};
-pub(crate) use transition::{
-    apply_in as apply_transition_in, preview_in as preview_transition_in, PublicationTransition,
+    get_in, initialize, origin_in, remove_in, restore_in, retain_staged_in, root_denied_in,
+    save_in, validate_inventory_in,
 };
 
 const MAX_SELECTION: usize = 16;

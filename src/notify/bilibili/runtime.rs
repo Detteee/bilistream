@@ -87,16 +87,7 @@ pub(super) async fn checkpoint(
         if held.baseline && (initial || at.saturating_sub(held.saved_at) < CHECKPOINT_SECS) {
             return true;
         }
-        llm::memory::bilibili::Control {
-            room_id: held.id,
-            at,
-            tasks: held.tasks.control(at),
-            judge: held.judge.control(at),
-            social: held.book.control(&group(held.id), at),
-            asked: llm::memory::lock(&ctx.memory)
-                .control_asked(llm::memory::Scope::Bilibili(held.id), at),
-            unknown_until: held.unknown_until,
-        }
+        held.control(&ctx.memory, at)
     };
     let store = Arc::clone(&ctx.store);
     let writer = ctx.cfg.cluster.node_id.clone();

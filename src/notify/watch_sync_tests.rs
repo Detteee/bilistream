@@ -64,6 +64,7 @@ fn document(value: serde_json::Value) -> crate::storage::Document {
         value,
         revision: 1,
         updated_at: 10,
+        predecessor: None,
     }
 }
 

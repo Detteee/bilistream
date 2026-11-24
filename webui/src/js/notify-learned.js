@@ -4,7 +4,8 @@ import { publishNotifyScope } from './notify-scope-status.js';
 import { operationKey, receiptMatches } from './notify-assistant-common.js';
 import { learnedEvidence, learnedReplacement, learnedHistory, replacementReady } from './notify-learned-detail.js';
 import { LEARNED_FIELDS, LEARNED_KINDS, LEARNED_STATES, learnedItem, learnedTitle, learnedText, learnedAudience,
-  learnedContentProblem, emptyLearnedContent, learnedMarkdown, learnedQuery } from './notify-learned-model.js';
+  learnedContentProblem, emptyLearnedContent, learnedDeadlineInput, learnedDeadlineLabel, learnedExpired, learnedMarkdown,
+  learnedQuery, parseLearnedDeadline } from './notify-learned-model.js';
 
 export function openLearned(detail={},doc=document) {
   const EventType=doc.defaultView?.CustomEvent || globalThis.CustomEvent;
@@ -27,7 +28,8 @@ export function createLearnedBrowser({doc=document,prefix='notify-learned',kind=
   let returnFocus = null;
   const resetReplacement = () => { replacementRead++; state.replacement = null; };
   function focusDetail(editing = false) {
-    const field = editing ? element(`field-${LEARNED_FIELDS[state.kind][0][0]}`) : element('detail-heading');
+    const fieldName = state.draft?.expiryOnly ? 'expiry' : LEARNED_FIELDS[state.kind][0][0];
+    const field = editing ? element(`field-${fieldName}`) : element('detail-heading');
     field?.focus?.({preventScroll:true});
     element('detail')?.scrollIntoView?.({block:'nearest'});
   }
@@ -70,16 +72,35 @@ export function createLearnedBrowser({doc=document,prefix='notify-learned',kind=
     const host=element('detail');if(!host)return;
     const draft=state.draft;const item=selectedItem();
     host.hidden=!draft&&!item;if(host.hidden){host.replaceChildren();detailSignature='';return;}
-    const signature=JSON.stringify([state.selected,item,draft?.id,draft?.revision,draft?.conflict,writable(),state.pending,state.replacement]);
+    const signature=JSON.stringify([state.selected,item,draft?.id,draft?.revision,draft?.expiryOnly,draft?.conflict,writable(),state.pending,state.replacement]);
     if(signature===detailSignature)return;detailSignature=signature;
     const focused=host.contains?.(doc.activeElement)?doc.activeElement:null;
     const selection=focused&&Number.isInteger(focused.selectionStart)?[focused.selectionStart,focused.selectionEnd]:null;
     const historyOpen=host.querySelector?.('[data-learned-disclosure="history"]')?.open===true;
-    const heading=node('h4',draft?draft.id?'编辑内容':`添加${LEARNED_KINDS[state.kind]}`:learnedTitle(item));
+    const headingText = draft?.expiryOnly ? '编辑召回截止时间'
+      : draft ? draft.id ? '编辑内容' : `添加${LEARNED_KINDS[state.kind]}` : learnedTitle(item);
+    const heading=node('h4',headingText);
     heading.id=`${prefix}-detail-heading`;heading.tabIndex=-1;
     host.replaceChildren(heading);
     if(item)host.append(node('p',`${LEARNED_STATES[item.state]} · ${learnedAudience(item.audience)}`,'settings-help-text'));
-    if(draft){
+    if (draft?.expiryOnly) {
+      const field = node('label', '召回截止时间（UTC+8，留空表示无截止）', 'control-group');
+      const input = node('input');
+      input.type = 'datetime-local';
+      input.step = '1';
+      input.id = `${prefix}-field-expiry`;
+      input.value = draft.expiry;
+      input.disabled = !writable() || !sameSharedBinding(draft.binding, state.binding) || draft.conflict;
+      input.addEventListener('input', () => {
+        draft.expiry = input.value;
+        draft.invalidExpiry = input.validity?.badInput === true;
+        draft.dirty = true;
+        message('');
+        publish();
+      });
+      field.append(input);
+      host.append(field);
+    } else if(draft){
       for(const [key,label,type] of LEARNED_FIELDS[state.kind]){
         const field=node('label',label,'control-group');const input=node(type==='input'?'input':'textarea');
         input.id=`${prefix}-field-${key}`;input.value=type==='lines'?draft.content[key].join('\n'):draft.content[key];
@@ -94,14 +115,16 @@ export function createLearnedBrowser({doc=document,prefix='notify-learned',kind=
         select.value=draft.audience?JSON.stringify(draft.audience):'';select.disabled=!writable();
         select.addEventListener('change',()=>{draft.audience=select.value?JSON.parse(select.value):null;draft.dirty=true;publish();});label.append(select);host.append(label);
       }
-      if(draft.conflict)host.append(node('p','当前内容已变化。原草稿保留，请核对后重新编辑。','settings-help-text is-invalid'));
     }else if(!item.replaces){
       if(item.kind==='expression'){
         host.append(node('blockquote',item.content.cue),node('blockquote',item.content.reply));
         host.append(node('p',item.content.scene,'settings-help-text'));
       }else host.append(node('p',learnedText(item),'notify-learned-text'));
       if(item.kind==='term'&&item.content.aliases.length)host.append(node('p',`同义称呼：${item.content.aliases.join('、')}`,'settings-help-text'));
+      const deadline = learnedDeadlineLabel(item);
+      if (deadline) host.append(node('p', deadline, 'settings-help-text'));
     }
+    if(draft?.conflict)host.append(node('p','当前内容已变化。原草稿保留，请核对后重新编辑。','settings-help-text is-invalid'));
     if(item){
       if(item.replaces)host.append(learnedReplacement(doc,item,state.replacement));
       else host.append(learnedEvidence(doc,item.evidence));
@@ -110,14 +133,18 @@ export function createLearnedBrowser({doc=document,prefix='notify-learned',kind=
     }
     const actions=node('div',null,'notify-content-actions');
     const action=(label,callback,css)=>{const value=button(label,callback,css);value.id=`${prefix}-action-${actions.children.length}`;value.disabled=!writable()||Boolean(draft?.conflict);actions.append(value);return value;};
-    if(draft)action('保存内容',save,'btn-primary');
+    if(draft){
+      const chatFactEdit = !draft.expiryOnly && item?.kind === 'fact' && item.evidence.some(source => source.source?.kind === 'message');
+      action(draft.expiryOnly ? '保存截止时间' : chatFactEdit ? '保存为待确认' : '保存内容',save,'btn-primary');
+    }
     else{
       if(item.state!=='enabled'){
         const accept=action(item.state==='pending'?'确认并使用':'启用',()=>command('accept'),'btn-primary');
-        accept.disabled ||= Boolean(item.replaces&&!replacementReady(item,state.replacement));
+        accept.disabled ||= Boolean(item.replaces&&!replacementReady(item,state.replacement)) || learnedExpired(item);
       }
       if(item.state==='enabled')action('停用',()=>command('disable'));
       action('编辑',()=>edit(item));
+      if (item.kind === 'fact') action('编辑截止时间', () => edit(item, true), 'btn-ghost');
       if(!item.seen_at)action('标为已看',()=>command('mark_seen'),'btn-ghost');
       if(item.state==='pending')action('拒绝提案',()=>command('reject'),'btn-ghost btn-danger');
       actions.append(button('复制 Markdown',()=>copyText([item]),'btn-ghost'));
@@ -166,7 +193,13 @@ export function createLearnedBrowser({doc=document,prefix='notify-learned',kind=
     state.scopes=Array.isArray(data.scopes)?data.scopes:[];state.available=data.available===true;state.loaded=true;state.stale=false;
     detailSignature='';paintScopes();paintList();paintDetail();message('已读取所引用的当前内容。');focusDetail();void loadReplacement();return true;
   }
-  function edit(item){detailSignature='';state.draft={id:item.id,revision:item.revision,content:structuredClone(item.content),audience:item.audience,binding:state.binding,dirty:false,conflict:false};paintDetail();focusDetail(true);}
+  function edit(item, expiryOnly = false) {
+    detailSignature = '';
+    state.draft = {id:item.id, revision:item.revision, audience:item.audience, binding:state.binding, dirty:false, conflict:false, expiryOnly};
+    if (expiryOnly) state.draft.expiry = learnedDeadlineInput(item.expires_at);
+    else state.draft.content = structuredClone(item.content);
+    paintDetail();focusDetail(true);
+  }
   function create(){if(!writable()||state.draft?.dirty&&!confirm('放弃当前编辑，添加新内容？'))return;returnFocus=element('new')?.id;resetReplacement();detailSignature='';state.selected=null;state.reference=null;state.draft={id:null,content:emptyLearnedContent(state.kind),audience:state.filters.audience,binding:state.binding,dirty:false};paintDetail();focusDetail(true);}
   async function refresh(page=0){
     if(state.busy)return false;resetReplacement();clearTimeout(timer);const version=++state.readVersion;const observed=sharedBinding(getView());state.loading=true;message('');paintList();
@@ -217,7 +250,18 @@ export function createLearnedBrowser({doc=document,prefix='notify-learned',kind=
   }
   async function save(){
     if(!writable()||!state.draft||state.draft.conflict)return;
-    const draft=state.draft;const problem=learnedContentProblem(state.kind,draft.content);if(problem){message(problem,true);return;}
+    const draft=state.draft;
+    if (draft.expiryOnly) {
+      const expiry = parseLearnedDeadline(draft.expiry);
+      if (draft.invalidExpiry || (expiry !== null && (!Number.isSafeInteger(expiry) || expiry <= Date.now() / 1000))) {
+        message('请选择有效的未来截止时间，或留空。', true);
+        return;
+      }
+      await send('learned_command', {operation:operationKey(state.epoch), id:draft.id,
+        expected_revision:draft.revision, action:'set_expiry', content:{expires_at:expiry}});
+      return;
+    }
+    const problem=learnedContentProblem(state.kind,draft.content);if(problem){message(problem,true);return;}
     if(!draft.audience||!state.scopes.some(scope=>JSON.stringify(scope.audience)===JSON.stringify(draft.audience))&&!draft.id){message('请选择当前可用的适用范围。',true);return;}
     const operation=operationKey(state.epoch);
     await send(draft.id?'learned_command':'learned_create',draft.id?{operation,id:draft.id,expected_revision:draft.revision,action:'edit',content:draft.content}
@@ -225,6 +269,10 @@ export function createLearnedBrowser({doc=document,prefix='notify-learned',kind=
   }
   async function command(action){
     if(!writable())return;const item=selectedItem();if(!item)return;
+    if (action === 'accept' && learnedExpired(item)) {
+      message('此事实已过召回截止时间。', true);
+      return;
+    }
     if(action==='accept'&&item.replaces&&!replacementReady(item,state.replacement)){
       message('请先重新读取并核对被替换的原修订。',true);return;
     }

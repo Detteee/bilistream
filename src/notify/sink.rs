@@ -96,7 +96,6 @@ impl Rendered {
     ) -> (
         String,
         Option<super::llm::knowledge::reference_usage::Capture>,
-        Option<super::assistant_transition::activity::Activity>,
     ) {
         let mut body = if markdown {
             self.markdown.as_deref().unwrap_or(&self.text).to_owned()
@@ -104,21 +103,12 @@ impl Rendered {
             self.text.clone()
         };
         let mut references = self.references.clone();
-        let mut activity = None;
         if let Some(caption) = self.caption.as_ref().filter(|caption| (caption.current)()) {
-            if let Ok(admitted) = caption
-                .references
-                .as_ref()
-                .map(|references| references.activity())
-                .transpose()
-            {
-                body.push_str("\n\n");
-                body.push_str(&caption.text);
-                references = caption.references.clone();
-                activity = admitted;
-            }
+            body.push_str("\n\n");
+            body.push_str(&caption.text);
+            references = caption.references.clone();
         }
-        (body, references, activity)
+        (body, references)
     }
 }
 

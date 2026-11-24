@@ -878,7 +878,6 @@ fn replay(history: Vec<(String, String)>, scope: memory::Scope) -> Vec<(String, 
 /// their own contribution and nothing else. Only the relay call itself is
 /// allowed to end the attempt without a send.
 pub(crate) async fn run(mut job: Job) -> Option<String> {
-    let _activity = crate::notify::assistant_transition::activity::enter(&job.store).ok()?;
     let store = Arc::clone(&job.store);
     let scope = job.lease.scope();
     let behavior = tokio::task::spawn_blocking(move || behavior::snapshot(&store, scope))

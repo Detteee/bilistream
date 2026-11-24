@@ -1,4 +1,5 @@
 use super::*;
+use super::diagnostics::{Diagnostics, LookupOutcome, Rejection};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -9,14 +10,14 @@ const PROMPT: &str = r#"从人类聊天中提议以后值得查阅的新知识�
 messages是本次新消息。context.earlier_messages仅补足前文，每条提案必须有本次新消息提供新增或更正的依据；不要重新学习只有前文的内容。speaker是稳定身份，display_name只是观察到的称呼，不能凭同名合并身份。按各条observed_at解释“明天、本周、这次”等时间，不能按整理当天改写。
 context.relay_sources是消息发生时选定的转播源及标题。它只帮助理解“哪场比赛、哪位主播”等指代，不是人类原话，也不证明聊天声称的日期、结果或规则。只可使用所引消息的relay_context对应背景。标题出现某赛事不代表附近每句都谈它；换台、交错话题或无法确定指代时跳过。
 
-fact={subject,statement,qualifiers:[],retrieval_phrases:[]}：subject要具体到可检索的对象或事件，不用“正赛时间、活动安排”代替可确定的名称。statement是完整事实或带明示不确定性的陈述；保留否定、传闻、条件、时效和适用范围，不把问句、引用的旧说法或假设改成作者的断言。问答、同一话题的连续短句可共同支持事实；需要前文才能理解时一起引用，不只摘答案。没有平台reply_to不等于没有事实关系，但相邻本身也不能证明在回答同一问题。
-例如：前文问“LTK正赛什么时候”，随后明确回答“周末”，可提议LTK正赛的周末安排，并同时引用问题与回答，不补造周六日期。标题为LTK而人明确讨论“正赛周末举行”时可用标题消歧，仍引用完整聊天。只有“周末”且指代不明则零提案。“不是周末”“据说周末，尚未确认”“如果不延期就在周末”不得缩成确定的“周末举行”。
+fact={subject,statement,qualifiers:[],retrieval_phrases:[]}：每条保存一个脱离上下文也能理解的陈述。引用须支持具体主体、属性或动作、值和限定。只给数值的原话不能自行补出所指的指标。依赖前文识别主体时，同一条提案须引用指明主体的原话。问句不是断言；短答须和明确对应的问题一起引用。没有reply_to时须从话题内容判断，发送顺序本身不能建立关系。无法确定就跳过。
+把观众转述写成有出处的说法。保留否定、条件、传闻和所指场次。不根据观察昵称作缺少原话依据的个人归属。会变化的情况写明对应日期或时期。按原消息时间理解“今天、最近、22号”，只保留有证据的日期粒度；不把观察时间当作实际发生时间。明确的新观察需要保留区分于旧观察的日期或限定。title仅辅助识别聊天明确指向的对象。
 term={term,aliases:[],meaning,context}：学习明确解释或有充分语境的当地用法；保留适用场景。原文明确说同一名称才增加别名。未知词不要编造定义。
 expression={cue,reply,scene}：只学习有真实reply_to相连的两条人类消息中的可复用表达，不把事实问答、命令或无关相邻发言当作表达模板。
 
 comparison是已有文档或条目，只用于比较，不是新事实证据。state=pending的条目尚未采用，用于避免重复提案；不能当作已核实事实或修订目标。同一对象、同一事件及相同限定的重述不新增；新条件、不同场次/日期和真正纠正要分别保留，不因文字相近合并。只有明确纠正已给出的state=enabled条目时填写replaces={id,revision}，其余为null；不能凭相似内容猜被替换条目。
 
-只输出JSON：{"proposals":[{"kind":"fact|term|expression","content":{},"sources":[{"id":"消息id","quote":"完整依据的逐字摘录"}],"replaces":null}],"lookup":null}。每条最多4个不同消息来源，quote最多320字，不能拼接、改写、遗漏改变含义的否定或条件；不能引用标题或comparison的id。证据不足、重复、寒暄、反应或无未来查阅价值时返回{"proposals":[],"lookup":null}。未知术语最多给一个lookup={term,source_refs:[新消息id]}，仅建议查词。"#;
+只输出JSON：{"proposals":[{"kind":"fact|term|expression","content":{},"sources":[{"id":"消息id","quote":"完整依据的逐字摘录"}],"replaces":null,"expires_at":null}],"lookup":null}。每条最多4个不同消息来源，quote最多320字，须逐字保留改变含义的否定或条件。只有事实原话明确给出该事实的召回截止时间，且包含带时区、精确到整秒的完整RFC3339时间戳时，才将该逐字时间戳填入expires_at；其余留null。证据不足、重复、闲聊或无未来查阅价值时允许零提案。未知术语最多给一个lookup={term,source_refs:[新消息id]}，仅建议查词。"#;
 
 #[derive(Clone)]
 pub(super) struct InputLine {
@@ -61,6 +62,8 @@ struct Draft {
     sources: Vec<Quotation>,
     #[serde(default)]
     replaces: Option<learned::Target>,
+    #[serde(default)]
+    expires_at: Option<String>,
 }
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -71,7 +74,7 @@ pub(super) struct LookupNeed {
 pub(super) struct Parsed {
     pub proposals: Vec<learned::Proposal>,
     pub lookup: Option<LookupNeed>,
-    pub rejected: usize,
+    pub diagnostics: Diagnostics,
 }
 
 pub(super) fn messages(prepared: &Prepared) -> Vec<Message> {
@@ -367,6 +370,22 @@ fn outer(raw: &str) -> Result<Value, &'static str> {
     }
     Ok(value)
 }
+fn sentence_boundary(character: char) -> bool {
+    matches!(
+        character,
+        '\n' | '。' | '！' | '？' | '!' | '?' | '；' | ';'
+    )
+}
+
+fn has_non_question_excerpt(excerpt: &str) -> bool {
+    excerpt.split_inclusive(sentence_boundary).any(|sentence| {
+        !sentence.trim_end().ends_with(['?', '？'])
+            && !sentence
+                .trim_matches(|ch: char| ch.is_whitespace() || sentence_boundary(ch))
+                .is_empty()
+    })
+}
+
 fn evidence_excerpt(text: &str, quote: &str) -> Option<String> {
     if quote.trim().is_empty() || quote.chars().count() > 320 {
         return None;
@@ -376,23 +395,17 @@ fn evidence_excerpt(text: &str, quote: &str) -> Option<String> {
         return Some(text.to_owned());
     }
     let end = start + quote.len();
-    let boundary = |character| {
-        matches!(
-            character,
-            '\n' | '。' | '！' | '？' | '!' | '?' | '；' | ';'
-        )
-    };
     let from = text[..start]
         .char_indices()
         .rev()
-        .find(|(_, character)| boundary(*character))
+        .find(|(_, character)| sentence_boundary(*character))
         .map_or(0, |(index, character)| index + character.len_utf8());
-    let to = if quote.chars().last().is_some_and(boundary) {
+    let to = if quote.chars().last().is_some_and(sentence_boundary) {
         end
     } else {
         text[end..]
             .char_indices()
-            .find(|(_, character)| boundary(*character))
+            .find(|(_, character)| sentence_boundary(*character))
             .map_or(text.len(), |(index, character)| {
                 end + index + character.len_utf8()
             })
@@ -400,6 +413,18 @@ fn evidence_excerpt(text: &str, quote: &str) -> Option<String> {
     let excerpt = text[from..to].trim();
     (excerpt.chars().count() <= 320).then(|| excerpt.to_owned())
 }
+
+fn quoted_expiry(timestamp: &str, evidence: &[learned::Evidence], at: u64) -> Option<u64> {
+    let value = chrono::DateTime::parse_from_rfc3339(timestamp).ok()?;
+    let expiry = u64::try_from(value.timestamp()).ok()?;
+    (value.timestamp_subsec_nanos() == 0
+        && expiry > at
+        && evidence
+            .iter()
+            .any(|source| expiry > source.observed_at && source.excerpt.contains(timestamp)))
+    .then_some(expiry)
+}
+
 pub(super) fn parse(
     raw: &str,
     prepared: &Prepared,
@@ -408,43 +433,67 @@ pub(super) fn parse(
 ) -> Result<Parsed, &'static str> {
     let value = outer(raw)?;
     let values = value["proposals"].as_array().ok_or("response_shape")?;
-    if values.len() > prepared.maximum {
+    if values.len() > prepared.maximum.min(8) {
         return Err("proposal_limit");
     }
     let mut result = Parsed {
         proposals: vec![],
         lookup: None,
-        rejected: 0,
+        diagnostics: Diagnostics {
+            candidates: values.len() as u8,
+            ..Default::default()
+        },
     };
     for value in values {
         let proposal = (|| {
-            let draft: Draft = serde_json::from_value(value.clone()).ok()?;
+            let draft: Draft =
+                serde_json::from_value(value.clone()).map_err(|_| Rejection::Shape)?;
             if draft.sources.is_empty() || draft.sources.len() > 4 {
-                return None;
+                return Err(Rejection::Sources);
             }
-            let content = learned::Content::from_payload(draft.kind, draft.content).ok()?;
-            let mut evidence = Vec::new();
-            let mut source_ids = std::collections::HashSet::new();
+            let cited = draft
+                .sources
+                .iter()
+                .map(|quote| quote.id.as_str())
+                .collect::<std::collections::HashSet<_>>();
+            if cited.len() != draft.sources.len() {
+                return Err(Rejection::Sources);
+            }
+            let content = learned::Content::from_payload(draft.kind, draft.content)
+                .map_err(|_| Rejection::Shape)?;
+            let is_fact = draft.kind == learned::Kind::Fact;
+            let mut evidence = Vec::with_capacity(draft.sources.len());
             let mut has_new_source = false;
-            for quote in draft.sources {
-                if !source_ids.insert(quote.id.clone()) {
-                    return None;
-                }
+            for quote in &draft.sources {
                 let new_line = prepared.lines.iter().find(|line| line.id == quote.id);
-                has_new_source |= new_line.is_some();
                 let line = new_line
-                    .or_else(|| prepared.background.iter().find(|line| line.id == quote.id))?;
+                    .or_else(|| prepared.background.iter().find(|line| line.id == quote.id))
+                    .ok_or(Rejection::Sources)?;
+                if is_fact
+                    && line.reply_to.as_deref().is_some_and(|parent| {
+                        !cited.contains(parent)
+                            && prepared
+                                .lines
+                                .iter()
+                                .chain(&prepared.background)
+                                .any(|entry| entry.id == parent && input::question(&entry.text))
+                    })
+                {
+                    return Err(Rejection::MissingContext);
+                }
                 let excerpt = if matches!(content, learned::Content::Expression { .. }) {
                     if quote.quote.trim().is_empty()
                         || quote.quote.chars().count() > 320
                         || !line.text.contains(&quote.quote)
                     {
-                        return None;
+                        return Err(Rejection::Quote);
                     }
-                    quote.quote
+                    quote.quote.clone()
                 } else {
-                    evidence_excerpt(&line.text, &quote.quote)?
+                    evidence_excerpt(&line.text, &quote.quote).ok_or(Rejection::Quote)?
                 };
+                has_new_source |=
+                    new_line.is_some() && (!is_fact || has_non_question_excerpt(&excerpt));
                 evidence.push(learned::Evidence {
                     source: line.source.clone(),
                     audience: audience.clone(),
@@ -454,11 +503,11 @@ pub(super) fn parse(
                 });
             }
             if !has_new_source {
-                return None;
+                return Err(Rejection::NoNewEvidence);
             }
             if let learned::Content::Term { term, aliases, .. } = &content {
                 if !evidence.iter().any(|source| source.excerpt.contains(term)) {
-                    return None;
+                    return Err(Rejection::Alias);
                 }
                 for alias in aliases {
                     if !evidence.iter().any(|source| {
@@ -468,30 +517,39 @@ pub(super) fn parse(
                                 .iter()
                                 .any(|link| source.excerpt.contains(link))
                     }) {
-                        return None;
+                        return Err(Rejection::Alias);
                     }
                 }
             }
             // Exact correction targets must have been shown, never invented.
             if let Some(target) = &draft.replaces {
                 if !prepared.targets.contains(target) {
-                    return None;
+                    return Err(Rejection::Replacement);
                 }
             }
+            let expires_at = match draft.expires_at.as_deref() {
+                None => None,
+                Some(timestamp) if is_fact => {
+                    Some(quoted_expiry(timestamp, &evidence, at).ok_or(Rejection::Expiry)?)
+                }
+                Some(_) => return Err(Rejection::Expiry),
+            };
             let proposal = learned::Proposal {
                 content,
                 audience: audience.clone(),
                 evidence,
                 replaces: draft.replaces,
-                expires_at: None,
+                expires_at,
             };
-            learned::validate_proposal(&proposal, at).ok()?;
-            Some(proposal)
+            learned::validate_proposal(&proposal, at).map_err(|_| Rejection::InvalidProposal)?;
+            Ok(proposal)
         })();
-        if let Some(proposal) = proposal {
-            result.proposals.push(proposal);
-        } else {
-            result.rejected += 1;
+        match proposal {
+            Ok(proposal) => {
+                result.proposals.push(proposal);
+                result.diagnostics.validated += 1;
+            }
+            Err(reason) => *result.diagnostics.rejected.entry(reason).or_default() += 1,
         }
     }
     if let Some(lookup) = value.get("lookup").filter(|value| !value.is_null()) {
@@ -510,6 +568,9 @@ pub(super) fn parse(
                             .any(|line| &line.id == id && line.text.contains(&lookup.term))
                     })
             });
+        if result.lookup.is_none() {
+            result.diagnostics.lookup = LookupOutcome::InvalidRequest;
+        }
     }
     Ok(result)
 }

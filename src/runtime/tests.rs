@@ -216,6 +216,7 @@ fn test_stream_candidate(platform: StreamPlatform, is_live: bool) -> StreamCandi
         m3u8_url: Some("https://example.com/live.m3u8".to_string()),
         piped_ingest: None,
         stream_id: Some("stream-id".to_string()),
+        requested_video_id: None,
         channel_name: platform.code().to_string(),
         channel_id: "channel-id".to_string(),
         area_v2: 235,
@@ -347,6 +348,78 @@ async fn changed_source_pass_drops_pending_resolver_and_never_tries_fallback() {
 }
 
 #[tokio::test]
+async fn two_videos_on_one_channel_do_not_share_a_playback_resolution() {
+    let mut first = test_stream_candidate(StreamPlatform::Youtube, true);
+    first.stream_id = Some("SM4HBbF7kBY".into());
+    first.m3u8_url = None;
+    let mut second = first.clone();
+    second.stream_id = Some("4s6dVkahNzM".into());
+    let calls = std::cell::RefCell::new(Vec::new());
+    let mut resolved = Vec::new();
+    resolve_in_order(
+        &mut [&mut first, &mut second],
+        &mut resolved,
+        |mut candidate| {
+            calls.borrow_mut().push(candidate.stream_id.clone());
+            if candidate.stream_id.as_deref() == Some("4s6dVkahNzM") {
+                candidate.m3u8_url = Some("https://example.invalid/second.m3u8".into());
+            }
+            std::future::ready(Some(candidate))
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        *calls.borrow(),
+        [Some("SM4HBbF7kBY".into()), Some("4s6dVkahNzM".into())]
+    );
+    assert!(!first.is_playable());
+    assert!(second.is_playable());
+    assert_eq!(second.stream_id.as_deref(), Some("4s6dVkahNzM"));
+}
+
+#[tokio::test]
+async fn missing_result_identity_does_not_repeat_the_same_failed_video_resolution() {
+    let mut first = test_stream_candidate(StreamPlatform::Youtube, true);
+    first.stream_id = Some("SM4HBbF7kBY".into());
+    first.m3u8_url = None;
+    let mut shared = first.clone();
+    let calls = std::cell::Cell::new(0);
+    resolve_in_order(
+        &mut [&mut first, &mut shared],
+        &mut Vec::new(),
+        |mut candidate| {
+            calls.set(calls.get() + 1);
+            candidate.is_live = false;
+            candidate.stream_id = None;
+            std::future::ready(Some(candidate))
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(calls.get(), 1);
+    assert!(!first.is_live && !shared.is_live);
+    assert!(first.stream_id.is_none() && shared.stream_id.is_none());
+}
+
+#[test]
+fn a_video_target_changes_the_plan_and_is_shared_with_matching_priority() {
+    let mut cfg = test_config();
+    cfg.priority_channel.youtube_channel_id = cfg.youtube.channel_id.clone();
+    cfg.youtube.video_id = Some("SM4HBbF7kBY".into());
+    let first = SourceProbePlan::for_config(&cfg);
+    assert_eq!(first.youtube, first.priority_youtube);
+    assert_eq!(
+        first.channels[first.youtube.unwrap()].video_id.as_deref(),
+        Some("SM4HBbF7kBY")
+    );
+    cfg.youtube.video_id = Some("4s6dVkahNzM".into());
+    let second = SourceProbePlan::for_config(&cfg);
+    assert_ne!(first.channels, second.channels);
+    assert_eq!(second.youtube, second.priority_youtube);
+}
+
+#[tokio::test]
 async fn an_exempt_hold_releases_once_and_a_second_event_holds() {
     use bilistream::plugins::danmaku::warning::{BroadcastSource, WarningTracker};
     use bilistream::plugins::warning_exempt::{ExemptChannel, ReasonId};
@@ -438,15 +511,22 @@ fn priority_area_and_shared_client_follow_channel_ids_without_mutating_config() 
     priority.channel_id = cfg.youtube.channel_id.clone();
     priority.area_v2 = priority_area(StreamPlatform::Youtube, &cfg);
     let selected = overlay_priority(ordinary, priority);
-    let client = YoutubeClient::new(&cfg.youtube.channel_name, &cfg.youtube.channel_id, None);
+    let client = YoutubeClient::new(
+        bilistream::plugins::youtube::YoutubeTarget::configured(&cfg).unwrap(),
+        std::sync::Arc::new(cfg.clone()),
+    );
     let probes = vec![ProbedSource {
         channel: ChannelProbe {
             platform: StreamPlatform::Youtube,
             channel_name: cfg.youtube.channel_name.clone(),
             channel_id: cfg.youtube.channel_id.clone(),
+            video_id: None,
         },
         client: Some(ProbedClient::Youtube(client)),
-        status: Ok(SourceStatus::OFFLINE),
+        status: Ok(SourceStatus {
+            video_id: selected.stream_id.clone(),
+            ..SourceStatus::OFFLINE
+        }),
         needs_resolution: false,
     }];
     let Some(SourceClient::Youtube(selected_client)) =
@@ -463,6 +543,36 @@ fn priority_area_and_shared_client_follow_channel_ids_without_mutating_config() 
     assert_eq!(cluster::monitored_config_version(&cfg), version);
     cfg.priority_channel.youtube_channel_id = "distinct".into();
     assert_eq!(priority_area(StreamPlatform::Youtube, &cfg), 329);
+}
+
+#[test]
+fn confirmed_episode_keeps_the_client_bound_to_its_original_target() {
+    let cfg = test_config();
+    let mut selected = test_stream_candidate(StreamPlatform::Twitch, true);
+    selected.channel_id = cfg.twitch.channel_id.clone();
+    selected.stream_id = Some("confirmed-episode".into());
+    let probes = vec![ProbedSource {
+        channel: ChannelProbe {
+            platform: StreamPlatform::Twitch,
+            channel_name: cfg.twitch.channel_name.clone(),
+            channel_id: cfg.twitch.channel_id.clone(),
+            video_id: None,
+        },
+        client: Some(ProbedClient::Twitch(TwitchClient::new(
+            &cfg.twitch.channel_id,
+            cfg.twitch.proxy_region.clone(),
+            None,
+        ))),
+        status: Ok(SourceStatus {
+            is_live: true,
+            ..SourceStatus::OFFLINE
+        }),
+        needs_resolution: true,
+    }];
+    assert!(matches!(
+        selected_source_client(&selected, &probes, &None),
+        Some(SourceClient::Twitch(_))
+    ));
 }
 
 #[test]

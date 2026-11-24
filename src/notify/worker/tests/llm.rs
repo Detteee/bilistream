@@ -396,7 +396,7 @@ fn exhaust_learning_budget(store: &Arc<Store>) {
         })
         .collect();
     knowledge::replication::edit_accounting_with(store, |tx| {
-        learner::storage::import_budget_in(tx, attempts, now_secs())
+        learner::storage::seed_budget_in(tx, attempts, now_secs())
     })
     .unwrap();
 }

@@ -18,14 +18,14 @@ import { refreshStatus } from './status-refresh.js';
 /// and the area the user picked. One object because both the entry point and the
 /// modal's handlers assign them, and ESM bindings are read-only.
 const switchFlowState = { pending: null, selectedAreaId: null };
-async function switchToStream(channelId, suggestedAreaId, title, topicId, status, platform, twitchChannelId, externalLink) {
-  if (!suggestedAreaId) {
+async function switchToStream(action) {
+  if (!action.suggestedAreaId) {
     // Show modal for area selection
-    switchFlowState.pending = { channelId, areaId: null, title, topicId, status, platform, twitchChannelId, externalLink };
+    switchFlowState.pending = { ...action };
     await showAreaModal();
   } else {
     // Direct switch with suggested area
-    await performSwitch(channelId, suggestedAreaId, title, topicId, status, platform, twitchChannelId, externalLink);
+    await performSwitch(action, action.suggestedAreaId);
   }
 }
 
@@ -126,22 +126,13 @@ async function confirmAreaSelection() {
     return;
   }
 
-  const channelId = switchFlowState.pending.channelId;
-  const { title, topicId, status, platform, twitchChannelId, externalLink } = switchFlowState.pending;
+  const action = switchFlowState.pending;
   closeAreaModal();
-  await performSwitch(channelId, areaId, title, topicId, status, platform, twitchChannelId, externalLink);
+  await performSwitch(action, areaId);
 }
-async function performSwitch(channelId, areaId, title, topicId, status, platform, twitchChannelId, externalLink) {
+async function performSwitch(action, areaId) {
   try {
-    const payload = createSwitchPayload({
-      channelId,
-      title,
-      topicId,
-      status,
-      platform,
-      twitchId: twitchChannelId,
-      externalLink
-    }, areaId);
+    const payload = createSwitchPayload(action, areaId);
     const result = await postJsonApi('/api/holodex/switch', payload);
     if (result.success) {
       showNotification(result.message || '频道切换成功', 'success');

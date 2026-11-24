@@ -14,9 +14,7 @@
 //! index peers answer from (see `cluster::yt_index`).
 
 use super::stream_item::StreamItem;
-use super::youtube_data::{
-    classify, fetch_videos, lane_book, YtLiveState, YtVideo, MAX_IDS_PER_CALL,
-};
+use super::youtube_data::{classify, fetch_videos, lane_book, YtLiveState, YtVideo, MAX_IDS_PER_CALL};
 use crate::cluster::YtIndexPayload;
 use crate::config::{load_config, Config};
 use crate::logging::{human_elapsed, safe_diagnostic, safe_text, FailureReport};
@@ -476,14 +474,7 @@ pub(crate) async fn refresh(keys: &[String], proxy: Option<&str>) -> bool {
         }
     }
 
-    if matches!(
-        crate::cluster::yt_index_role(),
-        crate::cluster::YtIndexRole::Owner
-    ) {
-        let mut discovered = super::youtube_discovery::merge_discovered(Vec::new());
-        discovered.sort_by(|a, b| a.id.cmp(&b.id));
-        with_store(|store| store.publish(discovered, Instant::now(), Utc::now()));
-    }
+    publish_discovery();
     with_store(|store| store.log_stats(now));
     recorded
 }
@@ -519,38 +510,27 @@ pub(crate) fn confirmed_live() -> Vec<YtVideo> {
     }
 }
 
+pub(crate) fn cached_video(video_id: &str) -> Option<YtVideo> {
+    match crate::cluster::yt_index_role() {
+        crate::cluster::YtIndexRole::Peer(index) => index.videos.get(video_id)?.clone(),
+        _ => STORE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_ref()?
+            .entries
+            .get(video_id)?
+            .video
+            .clone(),
+    }
+}
+
 fn live_video(video: Option<&YtVideo>) -> Option<YtVideo> {
     let video = video?;
     matches!(classify(video), YtLiveState::Live { .. }).then(|| video.clone())
 }
 
-fn stream_ended(video: Option<&YtVideo>) -> bool {
+pub(crate) fn stream_ended(video: Option<&YtVideo>) -> bool {
     matches!(video.map(classify), Some(YtLiveState::Ended))
-}
-
-/// The stored answer for this stream has an `actualEndTime`.
-///
-/// A missing, omitted, still-live, or uploaded video is not an end. The
-/// caller asks the source. Freshness is not required: an end time does not
-/// expire when the next refresh is late.
-pub(crate) fn cached_stream_ended(video_id: &str) -> bool {
-    let video_id = video_id.trim();
-    if video_id.is_empty() {
-        return false;
-    }
-    match crate::cluster::yt_index_role() {
-        crate::cluster::YtIndexRole::Peer(index) => {
-            stream_ended(index.videos.get(video_id).and_then(|video| video.as_ref()))
-        }
-        _ => with_store(|store| {
-            stream_ended(
-                store
-                    .entries
-                    .get(video_id)
-                    .and_then(|entry| entry.video.as_ref()),
-            )
-        }),
-    }
 }
 
 /// The index peers download, once there is one.
@@ -561,6 +541,20 @@ pub(crate) fn published() -> Option<Arc<YtIndexPayload>> {
         .as_ref()?
         .published
         .clone()
+}
+
+pub(crate) fn publish_discovery() {
+    if !matches!(
+        crate::cluster::yt_index_role(),
+        crate::cluster::YtIndexRole::Owner
+    ) {
+        return;
+    }
+    let mut discovered = super::youtube_discovery::merge_discovered(Vec::new());
+    let photos = super::youtube_avatars::cached_photos();
+    super::youtube_avatars::fill_missing_photos(&mut discovered, &photos);
+    discovered.sort_by(|left, right| left.id.cmp(&right.id));
+    with_store(|store| store.publish(discovered, Instant::now(), Utc::now()));
 }
 
 /// Whether the store can answer now: a usable key, and no failed refresh
@@ -973,6 +967,42 @@ mod tests {
     }
 
     #[test]
+    fn avatar_metadata_changes_the_export_without_refreshing_video_answers() {
+        let now = Instant::now();
+        let utc = at("2026-09-25T12:00:00Z");
+        let mut store = Store::default();
+        store.record(&ids(&["live"]), vec![live("live")], now);
+        let mut discovered: StreamItem = serde_json::from_value(serde_json::json!({
+            "id": "live", "title": "Example", "type": "stream", "status": "live",
+            "channel": { "id": "UC4w01_HiIMtZeFZocgqB8rw", "name": "Example" }
+        }))
+        .unwrap();
+        store.publish(vec![discovered.clone()], now, utc);
+        let before = store.published.clone().unwrap();
+        let photos = [(
+            discovered.channel.id.clone(),
+            "https://yt3.ggpht.com/shared-avatar".to_string(),
+        )]
+        .into_iter()
+        .collect();
+        super::super::youtube_avatars::fill_missing_photos(
+            std::slice::from_mut(&mut discovered),
+            &photos,
+        );
+        store.publish(vec![discovered.clone()], now, utc);
+        let after = store.published.clone().unwrap();
+        assert_ne!(after.version, before.version);
+        assert_eq!(after.videos, before.videos);
+        assert_eq!(after.discovered[0].id, before.discovered[0].id);
+        assert_eq!(
+            after.discovered[0].channel.photo.as_deref(),
+            Some("https://yt3.ggpht.com/shared-avatar")
+        );
+        store.publish(vec![discovered], now + 2 * LIVE, utc);
+        assert!(store.published.as_ref().unwrap().videos.is_empty());
+    }
+
+    #[test]
     fn a_failed_refresh_stops_answering_until_its_back_off_ends() {
         let now = Instant::now();
         let mut store = Store::default();
@@ -1018,11 +1048,11 @@ mod tests {
             discovered: Vec::new(),
         });
         crate::cluster::with_yt_index_role(crate::cluster::YtIndexRole::Peer(index), async {
-            assert!(cached_stream_ended("ended"));
-            assert!(!cached_stream_ended("live"));
-            assert!(!cached_stream_ended("omitted"));
-            assert!(!cached_stream_ended("missing"));
-            assert!(!cached_stream_ended("  "));
+            assert!(stream_ended(cached_video("ended").as_ref()));
+            assert!(!stream_ended(cached_video("live").as_ref()));
+            assert!(cached_video("omitted").is_none());
+            assert!(cached_video("missing").is_none());
+            assert!(cached_video("  ").is_none());
         })
         .await;
     }

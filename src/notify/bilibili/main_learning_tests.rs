@@ -7,6 +7,9 @@ use axum::{extract::State, routing::post, Json, Router};
 use serde_json::{json, Value};
 use std::time::Duration;
 
+#[path = "recovery_tests.rs"]
+mod recovery;
+
 #[derive(Clone, Default)]
 struct ModelState {
     requests: Arc<Mutex<Vec<Value>>>,
@@ -117,21 +120,8 @@ fn fixture(model: &Model, mode: AssistantMode) -> (TestStore, Context) {
         Arc::clone(&temporary.1),
         Arc::clone(&settings),
         authority::PermitIdentity::read(&settings).unwrap(),
-        None,
-        authority::PermitEvidence {
-            profile: crate::notify::bot_profile::Status {
-                text_data_current: true,
-                ..Default::default()
-            },
-            recovery: Default::default(),
-            capable: true,
-            credentials_ready: true,
-            gateway: true,
-            recovery_secs: 0,
-            fallback_since: None,
-            now: now(),
-            observed_at: std::time::Instant::now(),
-        },
+        Some(Arc::new(cfg.clone())),
+        permit_evidence(),
     )
     .assistant();
     assert!(permit.is_current());
@@ -145,6 +135,23 @@ fn fixture(model: &Model, mode: AssistantMode) -> (TestStore, Context) {
         cfg: Arc::new(cfg),
     };
     (temporary, context)
+}
+
+fn permit_evidence() -> authority::PermitEvidence {
+    authority::PermitEvidence {
+        profile: crate::notify::bot_profile::Status {
+            text_data_current: true,
+            ..Default::default()
+        },
+        recovery: Default::default(),
+        capable: true,
+        credentials_ready: true,
+        gateway: true,
+        recovery_secs: 0,
+        fallback_since: None,
+        now: now(),
+        observed_at: std::time::Instant::now(),
+    }
 }
 
 fn set_mode(store: &Store, cfg: &crate::config::Config, mode: AssistantMode) {

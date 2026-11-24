@@ -1,13 +1,14 @@
-use super::danmaku::get_channel_name;
-use super::holodex::get_holodex_live_title;
+mod extract;
+mod target;
+pub use target::YoutubeTarget;
+pub(crate) use extract::{playback_command, playback_status};
 pub use super::holodex::{
-    get_holodex_favorites_live, get_holodex_streams, holodex_jwt_is_expired, holodex_unix_now,
-    refresh_holodex_jwt, sync_holodex_jwt_if_needed,
+    get_holodex_streams, holodex_jwt_is_expired, holodex_unix_now, refresh_holodex_jwt,
+    sync_holodex_jwt_if_needed,
 };
 use super::stream_item::StreamItem;
-use super::subprocess::{configure_no_window, executable_command};
+use super::subprocess::executable_command;
 use crate::config::load_config;
-use crate::logging::safe_diagnostic;
 use crate::plugins::source_status::SourceStatus;
 use chrono::{DateTime, Local};
 use regex::Regex;
@@ -15,7 +16,7 @@ use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::sync::Notify;
 
@@ -40,21 +41,6 @@ pub(crate) fn apply_deno_js_runtime(command: &mut Command, deno_path: &Option<St
             command.arg("--js-runtimes");
             command.arg(format!("deno:{}", deno));
         }
-    }
-}
-
-fn scheduled_title_suffix_regex() -> Option<&'static Regex> {
-    static SCHEDULED_TITLE_SUFFIX_RE: OnceLock<Option<Regex>> = OnceLock::new();
-    SCHEDULED_TITLE_SUFFIX_RE
-        .get_or_init(|| Regex::new(r"\s+\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}$").ok())
-        .as_ref()
-}
-
-fn strip_scheduled_title_suffix(line: &str) -> String {
-    let trimmed = line.trim();
-    match scheduled_title_suffix_regex() {
-        Some(regex) => regex.replace(trimmed, "").trim().to_string(),
-        None => trimmed.to_string(),
     }
 }
 
@@ -83,87 +69,36 @@ fn capture_first_i64(regex: Option<&Regex>, text: &str) -> Option<i64> {
     regex?.captures(text)?.get(1)?.as_str().parse::<i64>().ok()
 }
 
-fn m3u8_url_regex() -> Option<&'static Regex> {
-    static M3U8_URL_RE: OnceLock<Option<Regex>> = OnceLock::new();
-    M3U8_URL_RE
-        .get_or_init(|| Regex::new(r"https://[^\s]+\.m3u8[^\s]*").ok())
-        .as_ref()
-}
-
-fn yt_dlp_video_id_from_stdout(stdout: &str) -> Option<String> {
-    let mut lines = stdout.lines().filter_map(|line| {
-        let trimmed = line.trim();
-        (!trimmed.is_empty()).then_some(trimmed)
-    });
-    let first = lines.next()?;
-    lines.next().map(|_| first.to_string())
-}
-
-fn first_m3u8_url_from_stdout(stdout: &str) -> Option<(String, bool)> {
-    let mut matches = m3u8_url_regex()?.find_iter(stdout);
-    let first = matches.next()?.as_str().to_string();
-    let has_multiple = matches.next().is_some();
-    Some((first, has_multiple))
-}
-
-fn optional_channel_name_for_holodex<E: std::fmt::Display>(
-    lookup: Result<Option<String>, E>,
-    channel_id: &str,
-) -> Option<String> {
-    match lookup {
-        Ok(channel_name) => channel_name,
-        Err(e) => {
-            tracing::debug!(
-                "Unable to resolve YouTube channel name for {}: {}",
-                channel_id,
-                e
-            );
-            None
-        }
-    }
-}
-
 pub struct Youtube {
-    pub channel_name: String,
-    pub channel_id: String,
-    pub proxy: Option<String>,
+    target: YoutubeTarget,
+    config: Arc<crate::config::Config>,
 }
 impl Youtube {
-    pub fn new(channel_name: &str, channel_id: &str, proxy: Option<String>) -> Self {
-        Youtube {
-            channel_name: channel_name.to_string(),
-            channel_id: channel_id.to_string(),
-            proxy,
-        }
+    pub fn new(target: YoutubeTarget, config: Arc<crate::config::Config>) -> Self {
+        Self { target, config }
     }
 
     pub async fn get_status(&self) -> Result<SourceStatus, Box<dyn Error>> {
-        get_youtube_status_with(&self.channel_id, Probe::Throttled).await
+        self.status(Probe::Throttled).await
+    }
+
+    pub(crate) async fn get_status_ytdlp(&self) -> Result<SourceStatus, Box<dyn Error>> {
+        self.status(Probe::Always).await
     }
 
     /// Observe the monitor's metadata, deferring only a live index answer's
     /// playable confirmation. Rescue/safety probes keep their URL result so a
     /// later selection never repeats an extractor that already ran.
     pub(crate) async fn observe_status(&self) -> Result<(SourceStatus, bool), Box<dyn Error>> {
-        observe_youtube_status(&self.channel_id, Probe::Throttled, true).await
+        observe_youtube_status(&self.config, &self.target, Probe::Throttled, true).await
     }
 
     pub(crate) async fn resolve_status(
         &self,
         status: SourceStatus,
     ) -> Result<SourceStatus, Box<dyn Error>> {
-        let cfg = load_config().await?;
-        let confirmed = get_status_with_yt_dlp(
-            &self.channel_id,
-            cfg.youtube.proxy.clone(),
-            status.title.clone(),
-            Some(&cfg.youtube.quality),
-            &cfg.youtube.cookies_file,
-            &cfg.youtube.cookies_from_browser,
-            &cfg.youtube.deno_path,
-            false,
-        )
-        .await?;
+        let target = self.target.for_video(status.video_id.as_deref())?;
+        let confirmed = get_status_with_yt_dlp(&target, &self.config).await?;
         Ok(confirmed_index_status(
             youtube_channel_status_from_probe(
                 status.is_live,
@@ -185,20 +120,78 @@ impl Youtube {
         &self,
         video_id: Option<&str>,
     ) -> Result<SourceStatus, Box<dyn Error>> {
-        if let Some(video_id) = video_id.filter(|id| !id.is_empty()) {
-            if super::youtube_index::cached_stream_ended(video_id) {
-                tracing::info!("YouTube 视频 {video_id} 索引已记录结束时间，按直播结束处理");
+        let target = self.target.for_video(video_id)?;
+        if let Some(video_id) = target.video_id() {
+            if let Some(video) = super::youtube_index::cached_video(video_id) {
+                target.validate_video(&video.snippet.channel_id, &video.id)?;
+                if super::youtube_index::stream_ended(Some(&video)) {
+                    tracing::info!("YouTube 视频 {video_id} 索引已记录结束时间，按直播结束处理");
+                    return Ok(SourceStatus {
+                        is_live: false,
+                        topic: None,
+                        title: None,
+                        m3u8_url: None,
+                        start_time: None,
+                        video_id: Some(video_id.to_string()),
+                    });
+                }
+            }
+        }
+        get_status_with_yt_dlp(&target, &self.config).await
+    }
+
+    async fn status(&self, probe: Probe) -> Result<SourceStatus, Box<dyn Error>> {
+        observe_youtube_status(&self.config, &self.target, probe, false)
+            .await
+            .map(|(status, _)| status)
+    }
+
+    pub(crate) async fn metadata(&self) -> Result<YoutubeChannelStatus, Box<dyn Error>> {
+        if monitor_mode(&self.config) == MonitorMode::Rescue {
+            let status = self.status(Probe::Now).await?;
+            return Ok(youtube_channel_status_from_probe(
+                status.is_live,
+                status.topic,
+                status.title,
+                status.start_time,
+                status.video_id,
+            ));
+        }
+        index_status(&self.config, &self.target, None)
+            .await
+            .map(|(_, status)| status)
+            .map_err(Into::into)
+    }
+
+    pub(crate) async fn playback_target(&self) -> Result<YoutubeTarget, String> {
+        if self.target.video_id().is_some() || monitor_mode(&self.config) == MonitorMode::Rescue {
+            return Ok(self.target.clone());
+        }
+        match index_status(&self.config, &self.target, None).await {
+            Ok((IndexView::Live, status)) => self.target.for_video(status.video_id.as_deref()),
+            Ok((IndexView::Upcoming | IndexView::Offline, _)) => Err("所选频道尚未直播".into()),
+            Ok(_) | Err(_) => Ok(self.target.clone()),
+        }
+    }
+
+    pub(crate) async fn warning_status(
+        &self,
+        held_episode: Option<&str>,
+    ) -> Result<SourceStatus, Box<dyn Error>> {
+        if monitor_mode(&self.config) == MonitorMode::Index {
+            let status = self.metadata().await?;
+            if !warning_metadata_needs_confirmation(&status, held_episode) {
                 return Ok(SourceStatus {
-                    is_live: false,
-                    topic: None,
-                    title: None,
+                    is_live: status.is_live,
+                    topic: status.topic,
+                    title: status.title,
+                    start_time: status.scheduled_start,
+                    video_id: status.video_id,
                     m3u8_url: None,
-                    start_time: None,
-                    video_id: Some(video_id.to_string()),
                 });
             }
         }
-        get_youtube_status_with(&self.channel_id, Probe::Refetch).await
+        self.status(Probe::Refetch).await
     }
 }
 
@@ -226,10 +219,28 @@ fn select_holodex_channel_status_at(
 ) -> YoutubeChannelStatus {
     let channel_streams: Vec<&StreamItem> = streams
         .iter()
-        .filter(|s| s.channel.id == channel_id)
+        .filter(|s| s.channel.id == channel_id && s.stream_type != "placeholder")
         .collect();
 
-    if let Some(live) = channel_streams.iter().find(|s| s.status == "live") {
+    if let Some(live) = channel_streams
+        .iter()
+        .filter(|stream| stream.status == "live")
+        .min_by(|left, right| {
+            let started = |stream: &StreamItem| {
+                stream
+                    .start_actual
+                    .as_deref()
+                    .and_then(|value| DateTime::parse_from_rfc3339(value).ok())
+            };
+            match (started(left), started(right)) {
+                (Some(left), Some(right)) => left.cmp(&right),
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (None, None) => std::cmp::Ordering::Equal,
+            }
+            .then_with(|| left.id.cmp(&right.id))
+        })
+    {
         return YoutubeChannelStatus {
             is_live: true,
             topic: live.topic_id.clone(),
@@ -310,7 +321,7 @@ pub fn monitor_mode(cfg: &crate::config::Config) -> MonitorMode {
     monitor_mode_for(
         cfg.holodex_monitor_gate,
         has_key(&cfg.holodex_api_key),
-        !cfg.youtube_api_keys().is_empty(),
+        super::youtube_data::youtube_configured(cfg),
     )
 }
 
@@ -444,6 +455,7 @@ enum IndexView {
     Upcoming,
     /// Nothing but discovered waiting rooms, or nothing at all.
     NoAnswer,
+    Offline,
 }
 
 /// Reuse the index's live answer instead of running yt-dlp for the same video.
@@ -479,6 +491,7 @@ fn decide_monitor_action(
     since_last_probe: Option<Duration>,
 ) -> MonitorAction {
     match view {
+        IndexView::Offline => MonitorAction::IndexAnswer,
         IndexView::Unavailable => MonitorAction::YtDlp,
         IndexView::Live => MonitorAction::ConfirmLive,
         _ if matches!(probe, Probe::Always | Probe::Refetch) => MonitorAction::YtDlp,
@@ -496,7 +509,7 @@ fn decide_monitor_action(
 /// Last safety probe per channel, with its not-live answer so ticks between
 /// probes keep yt-dlp's title and schedule. A probe that finds live removes
 /// the entry, so the next tick probes again instead of reusing a stale URL.
-type SafetyProbes = HashMap<String, (Instant, Option<SourceStatus>)>;
+type SafetyProbes = HashMap<YoutubeTarget, (Instant, Option<SourceStatus>)>;
 static SAFETY_PROBES: Mutex<Option<SafetyProbes>> = Mutex::new(None);
 
 /// Probes for different channels (the target and the priority channel) stay
@@ -564,19 +577,23 @@ fn with_probe_turns<T>(f: impl FnOnce(&mut ProbeTurns) -> T) -> T {
     f(guard.get_or_insert_with(ProbeTurns::default))
 }
 
-fn last_safety_probe(channel_id: &str) -> Option<(Duration, Option<SourceStatus>)> {
+fn last_safety_probe(target: &YoutubeTarget) -> Option<(Duration, Option<SourceStatus>)> {
     let guard = SAFETY_PROBES.lock().unwrap_or_else(|e| e.into_inner());
-    let (at, status) = guard.as_ref()?.get(channel_id)?;
+    let (at, status) = guard.as_ref()?.get(target)?;
     Some((at.elapsed(), status.clone()))
 }
 
-fn record_safety_probe(channel_id: &str, status: Option<SourceStatus>) {
+fn record_safety_probe(target: &YoutubeTarget, status: Option<SourceStatus>) {
     let mut guard = SAFETY_PROBES.lock().unwrap_or_else(|e| e.into_inner());
     let probes = guard.get_or_insert_with(HashMap::new);
     if status.as_ref().is_some_and(|status| status.is_live) {
-        probes.remove(channel_id);
+        probes.remove(target);
     } else {
-        probes.insert(channel_id.to_string(), (Instant::now(), status));
+        probes.retain(|previous, (at, _)| {
+            at.elapsed() < SAFETY_PROBE_INTERVAL
+                && (previous.channel_id() != target.channel_id() || previous == target)
+        });
+        probes.insert(target.clone(), (Instant::now(), status));
     }
 }
 
@@ -604,6 +621,68 @@ async fn index_rows(
     Ok((streams, holodex_ids))
 }
 
+async fn index_status(
+    cfg: &crate::config::Config,
+    target: &YoutubeTarget,
+    max_age: Option<Duration>,
+) -> Result<(IndexView, YoutubeChannelStatus), String> {
+    if let Some(video_id) = target.video_id() {
+        let videos = super::youtube_data::videos_within(
+            &cfg.youtube_api_keys(),
+            cfg.youtube.proxy.as_deref(),
+            vec![video_id.into()],
+            max_age,
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+        let Some(video) = videos.get(video_id) else {
+            return Ok((IndexView::NoAnswer, YoutubeChannelStatus::default()));
+        };
+        target.validate_video(&video.snippet.channel_id, &video.id)?;
+        let status = match super::youtube_data::classify(video) {
+            super::youtube_data::YtLiveState::Live { .. } => YoutubeChannelStatus {
+                is_live: true,
+                title: Some(video.snippet.title.clone()),
+                video_id: Some(video.id.clone()),
+                ..Default::default()
+            },
+            super::youtube_data::YtLiveState::Upcoming { scheduled, .. } => YoutubeChannelStatus {
+                title: Some(video.snippet.title.clone()),
+                video_id: Some(video.id.clone()),
+                scheduled_start: scheduled
+                    .as_deref()
+                    .and_then(|value| DateTime::parse_from_rfc3339(value).ok())
+                    .map(|value| value.with_timezone(&Local)),
+                ..Default::default()
+            },
+            super::youtube_data::YtLiveState::Ended | super::youtube_data::YtLiveState::Vod => {
+                return Ok((IndexView::Offline, YoutubeChannelStatus::default()));
+            }
+        };
+        return Ok((
+            if status.is_live {
+                IndexView::Live
+            } else {
+                IndexView::Upcoming
+            },
+            status,
+        ));
+    }
+    let (streams, holodex_ids) = index_rows(cfg, target.channel_id(), max_age).await?;
+    let status = select_holodex_channel_status(target.channel_id(), &streams);
+    let answered = streams
+        .iter()
+        .any(|stream| stream.channel.id == target.channel_id() && holodex_ids.contains(&stream.id));
+    let view = if status.is_live {
+        IndexView::Live
+    } else if answered {
+        IndexView::Upcoming
+    } else {
+        IndexView::NoAnswer
+    };
+    Ok((view, status))
+}
+
 fn youtube_channel_status_from_probe(
     is_live: bool,
     topic: Option<String>,
@@ -628,27 +707,18 @@ fn youtube_channel_status_from_probe(
 pub async fn get_youtube_channel_status(
     channel_id: &str,
 ) -> Result<YoutubeChannelStatus, Box<dyn Error>> {
-    let cfg = load_config().await?;
-    if monitor_mode(&cfg) == MonitorMode::Rescue {
-        let SourceStatus {
-            is_live,
-            topic,
-            title,
-            start_time: scheduled_start,
-            video_id,
-            ..
-        } = get_youtube_status(channel_id).await?;
-        return Ok(youtube_channel_status_from_probe(
-            is_live,
-            topic,
-            title,
-            scheduled_start,
-            video_id,
-        ));
-    }
+    let cfg = Arc::new(load_config().await?);
+    Youtube::new(YoutubeTarget::new(channel_id, None)?, cfg)
+        .metadata()
+        .await
+}
 
-    let (streams, _) = index_rows(&cfg, channel_id, None).await?;
-    Ok(select_holodex_channel_status(channel_id, &streams))
+pub(crate) async fn get_youtube_target_metadata(
+    cfg: &crate::config::Config,
+) -> Result<YoutubeChannelStatus, Box<dyn Error>> {
+    Youtube::new(YoutubeTarget::configured(cfg)?, Arc::new(cfg.clone()))
+        .metadata()
+        .await
 }
 
 /// The watch poller reuses `videos.list` answers the channel list fetched less
@@ -743,76 +813,6 @@ fn with_discovered_rows(channel_id: &str, streams: Vec<StreamItem>) -> Vec<Strea
         .collect()
 }
 
-/// Channel status without a playable URL, falling back to yt-dlp in rescue
-/// mode.
-///
-/// In index mode this stays an index read. In rescue mode it uses
-/// `get_youtube_status`, which resolves a stream URL as a side effect of
-/// answering.
-pub async fn get_youtube_channel_metadata(
-    channel_id: &str,
-) -> Result<YoutubeChannelStatus, Box<dyn Error>> {
-    let cfg = load_config().await?;
-    if monitor_mode(&cfg) == MonitorMode::Index {
-        return get_youtube_channel_status(channel_id).await;
-    }
-
-    let SourceStatus {
-        is_live,
-        topic,
-        title,
-        start_time: scheduled_start,
-        video_id,
-        ..
-    } = get_youtube_status(channel_id).await?;
-    Ok(youtube_channel_status_from_probe(
-        is_live,
-        topic,
-        title,
-        scheduled_start,
-        video_id,
-    ))
-}
-
-/// A held channel still needs live-episode evidence. Metadata avoids playable
-/// prefetch in index mode; without an index only a strict source probe can
-/// distinguish offline from a failed request.
-pub(crate) async fn get_youtube_warning_status(
-    channel_id: &str,
-    held_episode: Option<&str>,
-) -> Result<YoutubeChannelStatus, Box<dyn Error>> {
-    let status = get_youtube_warning_source_status(channel_id, held_episode).await?;
-    Ok(youtube_channel_status_from_probe(
-        status.is_live,
-        status.topic,
-        status.title,
-        status.start_time,
-        status.video_id,
-    ))
-}
-
-/// Retain any URL obtained by the strict rescue/new-episode confirmation.
-pub(crate) async fn get_youtube_warning_source_status(
-    channel_id: &str,
-    held_episode: Option<&str>,
-) -> Result<SourceStatus, Box<dyn Error>> {
-    let cfg = load_config().await?;
-    if monitor_mode(&cfg) == MonitorMode::Index {
-        let status = get_youtube_channel_status(channel_id).await?;
-        if !warning_metadata_needs_confirmation(&status, held_episode) {
-            return Ok(SourceStatus {
-                is_live: status.is_live,
-                topic: status.topic,
-                title: status.title,
-                m3u8_url: None,
-                start_time: status.scheduled_start,
-                video_id: status.video_id,
-            });
-        }
-    }
-    get_youtube_status_with(channel_id, Probe::Refetch).await
-}
-
 fn warning_metadata_needs_confirmation(
     status: &YoutubeChannelStatus,
     held_episode: Option<&str>,
@@ -827,20 +827,15 @@ fn warning_metadata_needs_confirmation(
 /// Keep the ID returned by the actual live confirmation. A stale index item
 /// must not label a current URL as a different (possibly older) episode.
 fn confirmed_index_status(status: YoutubeChannelStatus, confirmed: SourceStatus) -> SourceStatus {
-    let SourceStatus {
-        is_live,
-        m3u8_url,
-        start_time: scheduled_start,
-        video_id: confirmed_video_id,
-        ..
-    } = confirmed;
+    let same_video = matches!((status.video_id.as_deref(), confirmed.video_id.as_deref()), (Some(expected), Some(observed)) if expected == observed);
     SourceStatus {
-        is_live,
-        topic: status.topic,
-        title: status.title,
-        m3u8_url,
-        start_time: scheduled_start,
-        video_id: confirmed_video_id,
+        topic: confirmed
+            .topic
+            .or_else(|| same_video.then_some(status.topic).flatten()),
+        title: confirmed
+            .title
+            .or_else(|| same_video.then_some(status.title).flatten()),
+        ..confirmed
     }
 }
 
@@ -894,62 +889,30 @@ fn youtube_area_topic_for_video(
 }
 
 pub async fn get_youtube_status(channel_id: &str) -> Result<SourceStatus, Box<dyn Error>> {
-    get_youtube_status_with(channel_id, Probe::Now).await
-}
-
-/// `get_youtube_status` that always asks yt-dlp (see `Probe::Always`).
-pub async fn get_youtube_status_ytdlp(channel_id: &str) -> Result<SourceStatus, Box<dyn Error>> {
-    get_youtube_status_with(channel_id, Probe::Always).await
-}
-
-async fn get_youtube_status_with(
-    channel_id: &str,
-    probe: Probe,
-) -> Result<SourceStatus, Box<dyn Error>> {
-    observe_youtube_status(channel_id, probe, false)
+    let cfg = Arc::new(load_config().await?);
+    Youtube::new(YoutubeTarget::new(channel_id, None)?, cfg)
+        .status(Probe::Now)
         .await
-        .map(|(status, _)| status)
 }
 
 async fn observe_youtube_status(
-    channel_id: &str,
+    cfg: &crate::config::Config,
+    target: &YoutubeTarget,
     probe: Probe,
     defer_confirmation: bool,
 ) -> Result<(SourceStatus, bool), Box<dyn Error>> {
-    let cfg = load_config().await?;
-    let proxy = cfg.youtube.proxy.clone();
-    let quality = cfg.youtube.quality.clone();
-    let cookies_file = &cfg.youtube.cookies_file;
-    let cookies_from_browser = &cfg.youtube.cookies_from_browser;
-    let deno_path = &cfg.youtube.deno_path;
+    let channel_id = target.channel_id();
 
     // The error is reduced to a String inside `index_rows`: Box<dyn Error> is
     // not Send, and held across the awaits below it would make this whole
     // future unspawnable.
-    let (view, status) = match monitor_mode(&cfg) {
+    let (view, status) = match monitor_mode(cfg) {
         MonitorMode::Rescue => {
             tracing::debug!("yt-dlp 兜底模式，直接查询 {}", channel_id);
             (IndexView::Unavailable, YoutubeChannelStatus::default())
         }
-        MonitorMode::Index => match index_rows(&cfg, channel_id, overlay_max_age(probe)).await {
-            Ok((streams, holodex_ids)) => {
-                let status = select_holodex_channel_status(channel_id, &streams);
-                // Holodex omits some streams entirely, so only its own item for
-                // this channel (or a stream YouTube calls live) answers. A
-                // discovered waiting room alone must not hide a stream that
-                // went live on another video.
-                let answered = streams
-                    .iter()
-                    .any(|s| s.channel.id == channel_id && holodex_ids.contains(&s.id));
-                let view = if status.is_live {
-                    IndexView::Live
-                } else if answered {
-                    IndexView::Upcoming
-                } else {
-                    IndexView::NoAnswer
-                };
-                (view, status)
-            }
+        MonitorMode::Index => match index_status(cfg, target, overlay_max_age(probe)).await {
+            Ok(observed) => observed,
             Err(e) => {
                 tracing::error!("Holodex 接口失败，改用 yt-dlp：{e}");
                 (IndexView::Unavailable, YoutubeChannelStatus::default())
@@ -957,11 +920,15 @@ async fn observe_youtube_status(
         },
     };
 
+    if view == IndexView::Offline {
+        drop_skipped_live_if_stale(channel_id, view, None);
+        return Ok((SourceStatus::OFFLINE, false));
+    }
+
     let last_probe = match probe {
-        Probe::Throttled => last_safety_probe(channel_id),
+        Probe::Throttled => last_safety_probe(target),
         Probe::Now | Probe::Always | Probe::Refetch => None,
     };
-    let strict = probe == Probe::Refetch;
     let index_answer = |status: YoutubeChannelStatus| SourceStatus {
         is_live: false,
         topic: status.topic,
@@ -1022,17 +989,8 @@ async fn observe_youtube_status(
         MonitorAction::ConfirmLive => {
             // The index knows the stream; yt-dlp resolves the playable URL and
             // has the final say on whether it is actually live.
-            let confirmed = get_status_with_yt_dlp(
-                channel_id,
-                proxy,
-                status.title.clone(),
-                Some(&quality),
-                cookies_file,
-                cookies_from_browser,
-                deno_path,
-                strict,
-            )
-            .await?;
+            let playback_target = target.for_video(status.video_id.as_deref())?;
+            let confirmed = get_status_with_yt_dlp(&playback_target, cfg).await?;
             Ok(confirmed_index_status(status, confirmed))
         }
         MonitorAction::IndexAnswer => match view {
@@ -1057,21 +1015,9 @@ async fn observe_youtube_status(
             // Recorded before running, so a failing yt-dlp is not retried
             // every tick.
             if probe == Probe::Throttled {
-                record_safety_probe(channel_id, None);
+                record_safety_probe(target, None);
             }
-            let title = get_youtube_live_title(channel_id).await?;
-            // Passing the title in keeps yt-dlp from looking it up again.
-            let probed = get_status_with_yt_dlp(
-                channel_id,
-                proxy,
-                title,
-                Some(&quality),
-                cookies_file,
-                cookies_from_browser,
-                deno_path,
-                strict,
-            )
-            .await?;
+            let probed = get_status_with_yt_dlp(target, cfg).await?;
             let SourceStatus {
                 is_live,
                 title,
@@ -1095,7 +1041,7 @@ async fn observe_youtube_status(
                 }
             };
             if probe == Probe::Throttled {
-                record_safety_probe(channel_id, Some(result.clone()));
+                record_safety_probe(target, Some(result.clone()));
             }
             Ok(result)
         }
@@ -1127,198 +1073,189 @@ const YT_DLP_NOT_LIVE_WORDING: &[&str] = &[
     "Premiere will begin",
 ];
 
-// Update get_status_with_yt_dlp to match the new order
-#[allow(clippy::too_many_arguments)]
 async fn get_status_with_yt_dlp(
-    channel_id: &str,
-    proxy: Option<String>,
-    title: Option<String>,
-    quality: Option<&str>,
-    _cookies_file: &Option<String>,
-    cookies_from_browser: &Option<String>,
-    deno_path: &Option<String>,
-    strict: bool,
+    target: &YoutubeTarget,
+    cfg: &crate::config::Config,
 ) -> Result<SourceStatus, Box<dyn Error>> {
-    let quality = quality.unwrap_or("best");
-
-    let mut command = Command::new(get_yt_dlp_command());
-    configure_no_window(&mut command);
-
-    apply_deno_js_runtime(&mut command, deno_path);
-
-    if let Some(proxy) = proxy.clone() {
-        command.arg("--proxy");
-        command.arg(proxy);
-    }
-
-    // Add cookies arguments
-
-    add_youtube_extractor_args(&mut command);
-
-    command.arg("-f");
-    command.arg(quality);
-    command.arg("--print").arg("id");
-    command.arg("-g");
-
-    command.arg(format!(
-        "https://www.youtube.com/channel/{}/live",
-        channel_id
-    ));
-    let output =
-        super::youtube_cookies::run(command, cookies_from_browser.clone(), YT_DLP_TIMEOUT).await?;
-    // println!("{:?}", output);
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-
-    // Extract video ID from stdout (first line when using --print id)
-    let video_id = yt_dlp_video_id_from_stdout(&stdout);
-
-    if stderr.contains("ERROR: [youtube") {
-        // Check for scheduled start time in stderr
-        if let Some(minutes) = capture_first_i64(live_event_minutes_regex(), &stderr) {
-            let start_time = chrono::Local::now() + chrono::Duration::minutes(minutes);
-            return Ok(SourceStatus {
-                is_live: false,
-                topic: None,
-                title,
-                m3u8_url: None,
-                start_time: Some(start_time),
-                video_id,
-            });
-        }
-        if let Some(hours) = capture_first_i64(live_event_hours_regex(), &stderr) {
-            let start_time = chrono::Local::now() + chrono::Duration::hours(hours);
-            let title = if title.is_some() {
-                title
-            } else {
-                get_youtube_live_title(channel_id).await?
-            };
-            return Ok(SourceStatus {
-                is_live: false,
-                topic: None,
-                title,
-                m3u8_url: None,
-                start_time: Some(start_time),
-                video_id,
-            }); // Return scheduled start time
-        }
-        if let Some(days) = capture_first_i64(live_event_days_regex(), &stderr) {
-            let start_time = chrono::Local::now() + chrono::Duration::days(days);
-            let title = if title.is_some() {
-                title
-            } else {
-                get_youtube_live_title(channel_id).await?
-            };
-            return Ok(SourceStatus {
-                is_live: false,
-                topic: None,
-                title,
-                m3u8_url: None,
-                start_time: Some(start_time),
-                video_id,
-            }); // Return scheduled start time
-        }
-        if strict && !yt_dlp_says_offline(&stderr) {
-            // Network, 429/5xx, bot check or anything else: not a statement
-            // that the channel is offline.
-            // Raw stderr is capped, redacted and single-lined before it can
-            // reach a log record or the operator's status line.
-            return Err(format!(
-                "yt-dlp error is not an offline statement: {}",
-                safe_diagnostic(&stderr)
-            )
-            .into());
-        }
-        // An explicit offline statement is distinct from a scheduled video ID.
-        return Ok(SourceStatus {
-            is_live: false,
-            topic: None,
-            title: None,
-            m3u8_url: None,
-            start_time: None,
-            video_id: if yt_dlp_says_offline(&stderr) {
-                None
-            } else {
-                video_id
-            },
-        });
-    } else if let Some((m3u8_url, has_multiple)) = first_m3u8_url_from_stdout(&stdout) {
-        if has_multiple {
-            tracing::warn!("发现多个 m3u8 地址，可能是分离的音视频流；改用第一个");
-        }
-        return Ok(SourceStatus {
-            is_live: true,
-            topic: None,
-            title,
-            m3u8_url: Some(m3u8_url),
-            start_time: None,
-            video_id,
-        });
-    }
-
-    Err("yt-dlp 返回无法识别的输出".into())
-}
-
-pub async fn get_youtube_live_title(channel_id: &str) -> Result<Option<String>, Box<dyn Error>> {
-    let cfg = load_config().await?;
-    let proxy = cfg.youtube.proxy.clone();
-    let cookies_from_browser = &cfg.youtube.cookies_from_browser;
-    let channel_name =
-        optional_channel_name_for_holodex(get_channel_name("YT", channel_id), channel_id);
-
-    // Helper function to get title using yt-dlp
-    let get_title_with_ytdlp = || async {
-        let mut command = Command::new(get_yt_dlp_command());
-        configure_no_window(&mut command);
-        if let Some(ref p) = proxy {
-            command.arg("--proxy").arg(p);
-        }
-
-        add_youtube_extractor_args(&mut command);
-        command.arg("-e").arg(format!(
-            "https://www.youtube.com/channel/{}/live",
-            channel_id
-        ));
-
-        let output =
-            super::youtube_cookies::run(command, cookies_from_browser.clone(), YT_DLP_TIMEOUT)
-                .await?;
-        let title_str = String::from_utf8_lossy(&output.stdout);
-
-        let title = title_str
-            .lines()
-            .rfind(|line| {
-                !line.trim().is_empty()
-                    && !line.starts_with("WARNING")
-                    && !line.starts_with("ERROR")
-            })
-            .map(strip_scheduled_title_suffix)
-            .filter(|s| !s.is_empty());
-
-        Ok::<_, Box<dyn Error>>(title)
-    };
-
-    // In index mode try Holodex first. Holodex omits some streams, so a
-    // missing title also falls back to yt-dlp.
-    if monitor_mode(&cfg) == MonitorMode::Index {
-        if let Some(key) = cfg.holodex_api_key.clone().filter(|k| !k.is_empty()) {
-            match get_holodex_live_title(&key, channel_id, channel_name.as_deref()).await {
-                Ok(Some(title)) => return Ok(Some(title)),
-                Ok(None) => {}
-                Err(_) => {
-                    tracing::warn!("Holodex 标题查询失败，改用 yt-dlp");
-                }
-            }
-        }
-    }
-
-    // Fallback to yt-dlp
-    get_title_with_ytdlp().await
+    let command = playback_command(&get_yt_dlp_command(), target, &cfg.youtube);
+    let output = super::youtube_cookies::run(
+        command,
+        cfg.youtube.cookies_from_browser.clone(),
+        YT_DLP_TIMEOUT,
+    )
+    .await?;
+    playback_status(
+        &output.stdout,
+        &output.stderr,
+        output.status.success(),
+        target,
+    )
+    .map_err(Into::into)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn exact_video_survives_real_command_resolution_and_refetch() {
+        const CHILD: &str = "BILISTREAM_EXACT_VIDEO_COMMAND_TEST";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "plugins::youtube::tests::exact_video_survives_real_command_resolution_and_refetch", "--nocapture"])
+                .env(CHILD, "1").output().unwrap();
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        use std::os::unix::fs::PermissionsExt;
+        let directory =
+            std::env::temp_dir().join(format!("bilistream-exact-video-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let executable = directory.join("yt-dlp");
+        std::fs::write(
+            &executable,
+            include_str!("../../tests/fixtures/youtube-target/yt-dlp.py"),
+        )
+        .unwrap();
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let calls = directory.join("calls.jsonl");
+        std::env::set_var(
+            "PATH",
+            format!(
+                "{}:{}",
+                directory.display(),
+                std::env::var("PATH").unwrap_or_default()
+            ),
+        );
+        std::env::set_var("BILISTREAM_TEST_YOUTUBE_CALLS", &calls);
+        let mut cfg = crate::test_support::config("exact-video", 0);
+        cfg.cluster.enabled = false;
+        cfg.youtube.channel_id = "UCexample".into();
+        cfg.youtube.video_id = Some("4s6dVkahNzM".into());
+        crate::storage::write_document("config.json", &cfg).unwrap();
+        let cfg = load_config().await.unwrap();
+        let ordinary = get_youtube_status("UCexample").await.unwrap();
+        assert_eq!(ordinary.video_id.as_deref(), Some("SM4HBbF7kBY"));
+        let client = Youtube::new(
+            YoutubeTarget::configured(&cfg).unwrap(),
+            Arc::new(cfg.clone()),
+        );
+        let selected = client.get_status().await.unwrap();
+        assert_eq!(
+            selected.video_id.as_deref(),
+            cfg.youtube.video_id.as_deref()
+        );
+        assert_eq!(
+            selected.title,
+            cfg.youtube
+                .video_id
+                .as_ref()
+                .map(|id| format!("source {id}"))
+        );
+        let resolved = client
+            .resolve_status(SourceStatus {
+                title: Some("stale title".into()),
+                m3u8_url: None,
+                ..selected.clone()
+            })
+            .await
+            .unwrap();
+        assert_eq!(resolved.title, selected.title);
+        assert_eq!(resolved.video_id, selected.video_id);
+        let refreshed = client
+            .get_status_refetch(selected.video_id.as_deref())
+            .await
+            .unwrap();
+        assert_eq!(refreshed.video_id, selected.video_id);
+        let requests = || -> Vec<Vec<String>> {
+            std::fs::read_to_string(&calls)
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect()
+        };
+        let recorded = requests();
+        assert_eq!(recorded.len(), 4);
+        let requested_url = |request: &[String]| {
+            request
+                .iter()
+                .find(|argument| argument.starts_with("https://www.youtube.com/"))
+                .unwrap()
+                .clone()
+        };
+        assert_eq!(
+            requested_url(&recorded[0]),
+            "https://www.youtube.com/channel/UCexample/live"
+        );
+        for request in &recorded[1..] {
+            assert_eq!(
+                requested_url(request),
+                format!(
+                    "https://www.youtube.com/watch?v={}",
+                    cfg.youtube.video_id.as_ref().unwrap()
+                )
+            );
+        }
+        for mode in ["wrong_video", "wrong_channel", "error"] {
+            std::env::set_var("BILISTREAM_TEST_YOUTUBE_MODE", mode);
+            assert!(
+                client
+                    .get_status_refetch(selected.video_id.as_deref())
+                    .await
+                    .is_err(),
+                "{mode}"
+            );
+        }
+        std::env::set_var("BILISTREAM_TEST_YOUTUBE_MODE", "archive");
+        assert!(!client.get_status_refetch(None).await.unwrap().is_live);
+        let ended = |id: &str| super::super::youtube_data::YtVideo {
+            id: id.into(),
+            snippet: super::super::youtube_data::YtSnippet {
+                channel_id: "UCexample".into(),
+                ..Default::default()
+            },
+            content_details: None,
+            live_streaming_details: Some(super::super::youtube_data::YtLiveDetails {
+                actual_start_time: Some("2026-11-21T01:30:06Z".into()),
+                actual_end_time: Some("2026-11-21T13:01:34Z".into()),
+                ..Default::default()
+            }),
+        };
+        super::super::youtube_index::record_for_test(
+            &["SM4HBbF7kBY".into()],
+            vec![ended("SM4HBbF7kBY")],
+        );
+        assert!(client
+            .get_status_refetch(Some("SM4HBbF7kBY"))
+            .await
+            .is_err());
+        super::super::youtube_index::record_for_test(
+            &["4s6dVkahNzM".into()],
+            vec![ended("4s6dVkahNzM")],
+        );
+        let before = requests().len();
+        assert!(!client.get_status_refetch(None).await.unwrap().is_live);
+        assert_eq!(requests().len(), before);
+        let mut wrong_channel = ended("4s6dVkahNzM");
+        wrong_channel.snippet.channel_id = "UCother".into();
+        super::super::youtube_index::record_for_test(&["4s6dVkahNzM".into()], vec![wrong_channel]);
+        assert!(client.get_status_refetch(None).await.is_err());
+        assert!(client
+            .resolve_status(SourceStatus {
+                video_id: Some("SM4HBbF7kBY".into()),
+                ..selected
+            })
+            .await
+            .is_err());
+        assert_eq!(requests().len(), before);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
 
     #[test]
     fn youtube_extractor_args_include_the_web_embedded_player_client() {
@@ -1376,6 +1313,8 @@ mod tests {
             },
         );
         assert_eq!(fresh.video_id.as_deref(), Some("fresh-id"));
+        assert!(fresh.title.is_none());
+        assert!(fresh.topic.is_none());
         let missing = confirmed_index_status(
             index,
             SourceStatus {
@@ -1711,12 +1650,14 @@ mod tests {
             start_time: None,
             video_id: None,
         };
-        record_safety_probe("UCprobe-offline", Some(offline.clone()));
-        let (age, cached) = last_safety_probe("UCprobe-offline").unwrap();
+        let offline_target = YoutubeTarget::new("UCprobe-offline", None).unwrap();
+        record_safety_probe(&offline_target, Some(offline.clone()));
+        let (age, cached) = last_safety_probe(&offline_target).unwrap();
         assert!(age < SAFETY_PROBE_INTERVAL);
         assert_eq!(cached, Some(offline));
 
-        record_safety_probe("UCprobe-live", None);
+        let live_target = YoutubeTarget::new("UCprobe-live", None).unwrap();
+        record_safety_probe(&live_target, None);
         let live: SourceStatus = SourceStatus {
             is_live: true,
             topic: None,
@@ -1725,8 +1666,8 @@ mod tests {
             start_time: None,
             video_id: None,
         };
-        record_safety_probe("UCprobe-live", Some(live));
-        assert!(last_safety_probe("UCprobe-live").is_none());
+        record_safety_probe(&live_target, Some(live));
+        assert!(last_safety_probe(&live_target).is_none());
     }
 
     #[test]
@@ -1736,7 +1677,10 @@ mod tests {
         fn assert_send<T: Send>(_: T) {}
 
         assert_send(get_youtube_status("channel-id"));
-        assert_send(get_youtube_status_with("channel-id", Probe::Throttled));
+        let cfg = crate::test_support::config("send", 0);
+        let client = Youtube::new(YoutubeTarget::configured(&cfg).unwrap(), Arc::new(cfg));
+        assert_send(client.observe_status());
+        assert_send(client.warning_status(None));
         assert_send(get_youtube_channel_status("channel-id"));
     }
 
@@ -1902,44 +1846,94 @@ mod tests {
     }
 
     #[test]
-    fn strip_scheduled_title_suffix_removes_yt_dlp_date_suffix() {
-        assert_eq!(
-            strip_scheduled_title_suffix("Stream Title 2026-07-04 20:30"),
-            "Stream Title"
-        );
+    fn automatic_selection_is_stable_when_two_live_videos_are_reordered() {
+        let mut first = holodex_stream("SM4HBbF7kBY", "live", None);
+        first.start_actual = Some("2026-11-21T01:30:06Z".into());
+        let mut second = holodex_stream("4s6dVkahNzM", "live", None);
+        second.start_actual = Some("2026-11-21T01:30:07Z".into());
+        for streams in [vec![first.clone(), second.clone()], vec![second, first]] {
+            assert_eq!(
+                select_holodex_channel_status("channel-id", &streams)
+                    .video_id
+                    .as_deref(),
+                Some("SM4HBbF7kBY")
+            );
+        }
     }
 
-    #[test]
-    fn strip_scheduled_title_suffix_preserves_normal_title() {
-        assert_eq!(
-            strip_scheduled_title_suffix("Stream Title 20:30"),
-            "Stream Title 20:30"
-        );
-    }
-
-    #[test]
-    fn yt_dlp_video_id_requires_following_output_line() {
-        assert_eq!(
-            yt_dlp_video_id_from_stdout("video-id\nhttps://example.com/live.m3u8\n").as_deref(),
-            Some("video-id")
-        );
-        assert_eq!(yt_dlp_video_id_from_stdout("video-id\n"), None);
-    }
-
-    #[test]
-    fn first_m3u8_url_from_stdout_detects_multiple_urls() {
-        let (url, has_multiple) = first_m3u8_url_from_stdout(
-            "video-id\nhttps://example.com/video.m3u8?token=1\nhttps://example.com/audio.m3u8\n",
+    #[tokio::test]
+    async fn pinned_metadata_uses_only_the_requested_video_and_preserves_known_end() {
+        use super::super::youtube_data::{YtContentDetails, YtLiveDetails, YtSnippet, YtVideo};
+        let video = |id: &str, channel: &str, ended: bool| YtVideo {
+            id: id.into(),
+            snippet: YtSnippet {
+                title: id.into(),
+                channel_id: channel.into(),
+            },
+            content_details: Some(YtContentDetails {
+                duration: Some("P0D".into()),
+            }),
+            live_streaming_details: Some(YtLiveDetails {
+                actual_start_time: Some("2026-11-21T01:30:06Z".into()),
+                actual_end_time: ended.then(|| "2026-11-21T13:01:34Z".into()),
+                ..Default::default()
+            }),
+        };
+        let cfg = crate::test_support::config("target", 0);
+        let target = YoutubeTarget::new("UCexample", Some("4s6dVkahNzM")).unwrap();
+        for ended in [false, true] {
+            let index = crate::cluster::YtIndexPayload {
+                version: "test".into(),
+                videos: [
+                    (
+                        "SM4HBbF7kBY".into(),
+                        Some(video("SM4HBbF7kBY", "UCexample", false)),
+                    ),
+                    (
+                        "4s6dVkahNzM".into(),
+                        Some(video("4s6dVkahNzM", "UCexample", ended)),
+                    ),
+                ]
+                .into(),
+                discovered: Vec::new(),
+            };
+            crate::cluster::with_yt_index_role(
+                crate::cluster::YtIndexRole::Peer(std::sync::Arc::new(index)),
+                async {
+                    let (view, status) = index_status(&cfg, &target, None).await.unwrap();
+                    assert_eq!(monitor_mode(&cfg), MonitorMode::Index);
+                    if ended {
+                        assert_eq!(view, IndexView::Offline);
+                        assert!(!status.is_live);
+                        assert_eq!(
+                            decide_monitor_action(view, Probe::Always, None),
+                            MonitorAction::IndexAnswer
+                        );
+                    } else {
+                        assert_eq!(view, IndexView::Live);
+                        assert_eq!(status.video_id.as_deref(), target.video_id());
+                        assert_eq!(status.title.as_deref(), target.video_id());
+                    }
+                },
+            )
+            .await;
+        }
+        let index = crate::cluster::YtIndexPayload {
+            version: "wrong-channel".into(),
+            videos: [(
+                "4s6dVkahNzM".into(),
+                Some(video("4s6dVkahNzM", "UCother", false)),
+            )]
+            .into(),
+            discovered: Vec::new(),
+        };
+        crate::cluster::with_yt_index_role(
+            crate::cluster::YtIndexRole::Peer(std::sync::Arc::new(index)),
+            async {
+                assert!(index_status(&cfg, &target, None).await.is_err());
+            },
         )
-        .expect("m3u8 URL should be found");
-
-        assert_eq!(url, "https://example.com/video.m3u8?token=1");
-        assert!(has_multiple);
-    }
-
-    #[test]
-    fn first_m3u8_url_from_stdout_returns_none_without_url() {
-        assert!(first_m3u8_url_from_stdout("video-id\nnot-a-stream\n").is_none());
+        .await;
     }
 
     #[test]

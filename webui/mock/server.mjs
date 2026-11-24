@@ -21,10 +21,12 @@ function streamActionFixtures(legacy) {
     { id: 'action-area', link: 'https://twitch.tv/example_channel_102/videos', topic: 'Example topic 102', is_placeholder: true, suggested_area_id: null },
     { id: 'action-crop', link: 'http://twitch.tv/example_channel_103?crop=1', topic: 'Example topic 103', is_placeholder: true },
     { id: 'action-nico', link: 'https://live.nicovideo.jp/watch/lv100000104', topic: 'Example topic 104', is_placeholder: true },
-    { id: 'action-youtube', link: null, topic: null, is_placeholder: false },
+    { id: 'YT000000105', link: null, topic: null, is_placeholder: false, channel_photo: null },
     { id: 'action-shared', link: 'https://twitch.tv/example_channel_106', topic: 'Example topic 106', is_placeholder: true },
     { id: 'action-shared', link: 'https://twitch.tv/example_channel_107', topic: 'Example topic 107', is_placeholder: true },
     { id: 'action-configured', link: 'https://twitch.tv/example_channel_108', topic: 'Example topic 108', is_placeholder: true },
+    { id: 'SM4HBbF7kBY', channel_id: 'UC0000000000000000000105', link: null, topic: 'Example topic 109', is_placeholder: false, channel_photo: '/icon.png?avatar=shared' },
+    { id: '4s6dVkahNzM', channel_id: 'UC0000000000000000000105', link: null, topic: 'Example topic 110', is_placeholder: false, suggested_area_id: null, channel_photo: '/icon.png?avatar=shared' },
   ].map((row, i) => ({
     channel_id: `UC${String(i + 101).padStart(22, '0')}`,
     channel_name: `示例频道 ${i + 101}`, title: `示例直播 ${i + 101}`,
@@ -40,7 +42,10 @@ function streamActionFixtures(legacy) {
       return { ...rest, external_link: link, topic_id: topic, stream_type: is_placeholder ? 'placeholder' : 'stream' };
     }),
     // Match by Twitch identity, independently of display name/YouTube ID.
-    channels: [{ name: '示例已配置频道 108', platforms: { twitch: 'EXAMPLE_CHANNEL_108' } }],
+    channels: [
+      { name: '示例已配置频道 105', platforms: { youtube: 'UC0000000000000000000105' } },
+      { name: '示例已配置频道 108', platforms: { twitch: 'EXAMPLE_CHANNEL_108' } },
+    ],
   };
 }
 
@@ -537,7 +542,14 @@ export function createMockServer({ publicPage = false } = {}) {
       if (path === '/api/areas') return send({ areas: [{ id: 235, name: '其他单机' }, { id: 329, name: '无畏契约' }] });
       if (path === '/api/channels') return send({ channels: [{ name: '示例频道 001', platforms: { youtube: 'UC1111111111111111111111' } }, { name: '示例频道 002', platforms: { twitch: 'demo_games' } }, { name: '示例频道 003', platforms: { youtube: 'UC3333333333333333333333', niconico: 'co3333333' } }] });
       if (path === '/api/youtube/keys') return send(ok({ configured: true, budget_per_key: 9000, remaining_fraction: .78, resets_at: '2026-09-30T07:00:00Z', keys: [{ fingerprint: 'demo…a', used: 2480, state: 'usable' }, { fingerprint: 'demo…b', used: 1480, state: 'usable' }], playlist: { on: true, interval_secs: 180, rss_enabled: config.youtube_rss_enabled, rss_down: false, stretch: 1, websub_slowed: true }, websub: { verified: 24, pending: 0, failed: 0, healthy: true, listening: 3151, last_push: '2026-09-29T04:00:00Z' } }));
-      if (path === '/api/holodex/streams' && streamActions) return send({ success: true, source: 'favorites', data: streamActions.rows });
+      if (path === '/api/holodex/auth/status') return send(ok({ logged_in: !!streamActions, username: streamActions ? '示例账号' : null, expired: false, skip_jwt_verify: false }));
+      if (path === '/api/holodex/streams' && streamActions) {
+        const includeFavorites = new URL(req.url, 'http://mock').searchParams.get('favorites') === 'true';
+        const rows = includeFavorites ? streamActions.rows : streamActions.rows.filter(row =>
+          streamActions.channels.some(channel => channel.platforms.youtube === row.channel_id
+            || (channel.platforms.twitch && (row.link || row.external_link || '').toLowerCase().includes(`/` + channel.platforms.twitch.toLowerCase()))));
+        return send({ success: true, source: includeFavorites ? 'favorites' : 'channels', data: rows });
+      }
       if (path === '/api/holodex/streams') return send({ success: true, source: 'channels', data: [
         { id: 'demoLive', title: '示例直播', channel_name: '示例频道 001', channel_id: 'UC1111111111111111111111', status: 'live', is_premiere: true, start_actual: new Date(Date.now()-2470000).toISOString(), suggested_area_id: 235, suggested_area_name: '其他单机', thumbnail: '/mock-thumbnail.svg', channel_photo: '/icon-blue.png', live_viewers: 1280 },
         { id: 'demoLive2', title: '示例直播', link: 'https://twitch.tv/demo_games', channel_name: '示例频道 002', channel_id: 'demo_games', status: 'live', start_actual: new Date(Date.now()-1870000).toISOString(), suggested_area_id: 235, suggested_area_name: '其他单机', thumbnail: '/mock-thumbnail.svg', channel_photo: '/icon.png', live_viewers: 640 },

@@ -40,15 +40,57 @@ impl Identity {
             local_membership,
         }
     }
+
+    fn same_holder(&self, other: &Self) -> bool {
+        self.send_revision == other.send_revision
+            && self.generation == other.generation
+            && self.binding == other.binding
+            && self.membership == other.membership
+            && self.local_membership == other.local_membership
+    }
 }
 
 struct Held {
     valid: AtomicBool,
+    continuity: Arc<AtomicBool>,
+    control_identity: Option<ControlIdentity>,
     store: Arc<Store>,
     settings: Arc<store::SettingsReader>,
     identity: Identity,
     config: Option<Arc<crate::config::Config>>,
     evidence: Mutex<Evidence>,
+}
+
+#[derive(PartialEq, Eq)]
+struct ControlIdentity {
+    cluster: serde_json::Value,
+    execution_epoch: Option<u64>,
+    config_predecessor: Option<u64>,
+}
+
+impl ControlIdentity {
+    fn capture(
+        store: &Store,
+        identity: &Identity,
+        config: Option<&crate::config::Config>,
+    ) -> Option<Self> {
+        let config = config?;
+        let document = store.read("config.json").ok()??;
+        if Some(document.revision) != identity.config {
+            return None;
+        }
+        let committed: crate::config::ClusterConfig =
+            serde_json::from_value(document.value.get("cluster")?.clone()).ok()?;
+        let cluster = serde_json::to_value(&config.cluster).ok()?;
+        if serde_json::to_value(committed).ok()? != cluster {
+            return None;
+        }
+        Some(Self {
+            cluster,
+            execution_epoch: config.cluster.enabled.then(crate::cluster::execution_epoch),
+            config_predecessor: document.predecessor,
+        })
+    }
 }
 
 #[derive(Clone)]
@@ -86,9 +128,30 @@ impl Permit {
         config: Option<Arc<crate::config::Config>>,
         evidence: Evidence,
     ) -> Self {
+        Self::with_continuity(
+            store,
+            settings,
+            identity,
+            config,
+            evidence,
+            Arc::new(AtomicBool::new(true)),
+        )
+    }
+
+    fn with_continuity(
+        store: Arc<Store>,
+        settings: Arc<store::SettingsReader>,
+        identity: Identity,
+        config: Option<Arc<crate::config::Config>>,
+        evidence: Evidence,
+        continuity: Arc<AtomicBool>,
+    ) -> Self {
+        let control_identity = ControlIdentity::capture(&store, &identity, config.as_deref());
         Self {
             held: Arc::new(Held {
                 valid: AtomicBool::new(true),
+                continuity,
+                control_identity,
                 store,
                 settings,
                 identity,
@@ -97,6 +160,76 @@ impl Permit {
             }),
             assistant: false,
         }
+    }
+
+    pub(crate) fn replace(
+        &self,
+        identity: Identity,
+        config: Option<Arc<crate::config::Config>>,
+        evidence: Evidence,
+    ) -> Self {
+        let previous = self
+            .held
+            .evidence
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        let continuous = self.held.continuity.load(Ordering::Acquire)
+            && self.held.identity.same_holder(&identity)
+            && previous.gateway
+            && evidence.gateway
+            && previous.fallback_since.is_none()
+            && evidence.fallback_since.is_none()
+            && self.held.config.as_ref().is_some_and(|config| {
+                !config.cluster.enabled
+                    || previous.observed_at.elapsed().as_secs()
+                        < crate::cluster::source_fence_deadline_secs(&config.cluster, None)
+            })
+            && self
+                .held
+                .control_identity
+                .as_ref()
+                .zip(ControlIdentity::capture(
+                    &self.held.store,
+                    &identity,
+                    config.as_deref(),
+                ))
+                .is_some_and(|(previous, current)| {
+                    current.config_predecessor == self.held.identity.config
+                        && previous.cluster == current.cluster
+                        && previous.execution_epoch == current.execution_epoch
+                });
+        self.retire();
+        let replacement = Self::with_continuity(
+            Arc::clone(&self.held.store),
+            Arc::clone(&self.held.settings),
+            identity,
+            config,
+            evidence,
+            if continuous {
+                Arc::clone(&self.held.continuity)
+            } else {
+                self.held.continuity.store(false, Ordering::Release);
+                Arc::new(AtomicBool::new(true))
+            },
+        );
+        if !replacement.is_current() {
+            replacement.held.continuity.store(false, Ordering::Release);
+        }
+        replacement
+    }
+
+    pub(crate) fn controls_continuous_with(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.held.continuity, &other.held.continuity)
+            && self.held.continuity.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn valid(&self) -> bool {
+        self.held.valid.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn retire(&self) {
+        self.held.valid.store(false, Ordering::Release);
     }
 
     pub(crate) fn refresh(&self, evidence: Evidence) {
@@ -115,7 +248,8 @@ impl Permit {
     }
 
     pub(crate) fn revoke(&self) {
-        self.held.valid.store(false, Ordering::Release);
+        self.retire();
+        self.held.continuity.store(false, Ordering::Release);
     }
 
     pub(crate) fn resources_allowed(&self) -> bool {
@@ -152,30 +286,33 @@ impl Permit {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .clone();
-        if !held.valid.load(Ordering::Acquire)
-            || !matches!(
-                crate::cluster::membership::execution_hold(&held.store),
-                Ok(None)
-            )
-        {
+        if !self.valid() && !held.continuity.load(Ordering::Acquire) {
+            return false;
+        }
+        if !matches!(
+            crate::cluster::membership::execution_hold(&held.store),
+            Ok(None)
+        ) {
+            self.revoke();
             return false;
         }
         let Ok(snapshot) = held.settings.load() else {
+            self.revoke();
             return false;
         };
         let current = Identity::of(&snapshot);
-        if current.config != held.identity.config
-            || current.membership != held.identity.membership
+        if current.membership != held.identity.membership
             || current.local_membership != held.identity.local_membership
-            || (!writing && current != held.identity)
         {
+            self.revoke();
             return false;
         }
-        if snapshot.profile_pending && !writing {
-            return false;
-        }
-        if self.assistant
-            && (snapshot
+        let identity_current = self.valid()
+            && current.config == held.identity.config
+            && (writing || current == held.identity)
+            && (writing || !snapshot.profile_pending);
+        let assistant_current = !self.assistant
+            || !(snapshot
                 .bot_profile
                 .as_ref()
                 .is_none_or(|meta| !crate::notify::bot_profile::supported_schema(meta.schema))
@@ -186,12 +323,11 @@ impl Permit {
                         .is_some_and(|meta| meta.text_pending))
                 || !snapshot.config.0.enabled
                 || !snapshot.config.0.llm.enabled
-                || !crate::notify::llm::ready(&snapshot.config.0.llm, &snapshot.llm_providers))
-        {
-            return false;
-        }
+                || !crate::notify::llm::ready(&snapshot.config.0.llm, &snapshot.llm_providers));
         let Some(config) = held.config.as_ref().filter(|cfg| cfg.cluster.enabled) else {
-            return (writing || evidence.capable || evidence.gateway)
+            return identity_current
+                && assistant_current
+                && (writing || evidence.capable || evidence.gateway)
                 && (!self.assistant || evidence.profile.text_data_current);
         };
         let now = evidence
@@ -199,7 +335,9 @@ impl Permit {
             .saturating_add(evidence.observed_at.elapsed().as_secs());
         let digest = super::read_digest(config, now);
         if let Some(last_authority_seen) = evidence.fallback_since {
-            return !writing
+            return identity_current
+                && assistant_current
+                && !writing
                 && !self.assistant
                 && super::decide(&super::DecideInput {
                     digest: &digest,
@@ -218,8 +356,7 @@ impl Permit {
             // reply remains valid under the unchanged send revision.
             profile.revision = meta.stamp.revision;
             profile.writer = meta.stamp.writer.clone();
-            profile.schema =
-                Some(meta.schema);
+            profile.schema = Some(meta.schema);
             profile.profile_current = crate::notify::bot_profile::supported_schema(meta.schema)
                 && meta.credentials_generation == current.generation
                 && meta.binding == current.binding
@@ -239,13 +376,21 @@ impl Permit {
             },
             &mut evidence.recovery.clone(),
         );
-        result.writer.as_deref() == Some(digest.local.as_str())
+        if result.writer.as_deref() != Some(digest.local.as_str()) {
+            self.revoke();
+            return false;
+        }
+        if !writing && super::may_identify(&digest).is_err() {
+            held.continuity.store(false, Ordering::Release);
+            return false;
+        }
+        identity_current
+            && assistant_current
             && (writing
                 || (if self.assistant {
                     result.assistant
                 } else {
                     result.send || result.gateway
                 }))
-            && (writing || super::may_identify(&digest).is_ok())
     }
 }

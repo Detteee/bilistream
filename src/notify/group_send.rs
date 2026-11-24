@@ -121,7 +121,6 @@ fn live_text_capture(
 ) -> (
     String,
     Option<super::llm::knowledge::reference_usage::Capture>,
-    Option<super::assistant_transition::activity::Activity>,
 ) {
     let mut text = format!(
         "🟢 {} {}",
@@ -148,28 +147,19 @@ fn live_text_capture(
         text.push_str(command);
     }
     let mut references = None;
-    let mut activity = None;
     if let Some(comment) = notice
         .comment
         .as_ref()
         .filter(|comment| (comment.current)())
     {
         let line = delink(&comment.text);
-        let admitted = comment
-            .references
-            .as_ref()
-            .map(|references| references.activity())
-            .transpose();
-        if let Ok(admitted) = admitted {
-            if !line.trim().is_empty() {
-                text.push_str("\n\n");
-                text.push_str(line.trim());
-                references = comment.references.clone();
-                activity = admitted;
-            }
+        if !line.trim().is_empty() {
+            text.push_str("\n\n");
+            text.push_str(line.trim());
+            references = comment.references.clone();
         }
     }
-    (text, references, activity)
+    (text, references)
 }
 
 fn now_secs() -> u64 {
@@ -372,10 +362,9 @@ impl GroupBody<'_> {
     ) -> (
         String,
         Option<super::llm::knowledge::reference_usage::Capture>,
-        Option<super::assistant_transition::activity::Activity>,
     ) {
         match self {
-            Self::Text(text) => ((*text).to_owned(), None, None),
+            Self::Text(text) => ((*text).to_owned(), None),
             Self::Live(notice, command) => live_text_capture(notice, *command),
         }
     }
@@ -494,7 +483,7 @@ async fn deliver_group(
             if !sender.is_current() {
                 return (api::ApiResult::not_sent(), String::new());
             }
-            let (text, references, _activity) = body.render();
+            let (text, references) = body.render();
             let message = GroupMessage {
                 content: &text,
                 msg_id: None,
@@ -520,7 +509,7 @@ async fn deliver_group(
     if !sender.is_current() {
         return (api::ApiResult::not_sent(), String::new());
     }
-    let (text, references, _activity) = body.render();
+    let (text, references) = body.render();
     let message = GroupMessage {
         content: &text,
         msg_id: None,

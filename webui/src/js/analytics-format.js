@@ -822,9 +822,8 @@ export function letterMark(name) {
 }
 
 /**
- * Holodex's generated channel image. Same fallback 直播与预告 uses
- * (`getHolodexChannelPhotoUrl` in `stream-list.js`); the backend builds the
- * same URL from a YouTube channel id (`public/streams/images.rs`).
+ * Holodex's generated channel image for the analytics fallback.
+ * Stream-list avatar selection is resolved by the backend.
  */
 export function holodexChannelPhoto(channelId) {
   const id = String(channelId ?? '').trim();

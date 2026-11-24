@@ -1039,14 +1039,6 @@ impl Worker {
                     .clone()
                     .with_current(Arc::new(move || original.is_current() && current()));
                 let references = slot.references();
-                let _activity = match references
-                    .as_ref()
-                    .map(|capture| capture.activity())
-                    .transpose()
-                {
-                    Ok(activity) => activity,
-                    Err(_) => continue,
-                };
                 group_send::send_comment(
                     &comment_sender,
                     &targets,

@@ -70,14 +70,15 @@ impl Worker {
         let identity = authority::PermitIdentity::read(&self.settings);
         let allowed = self.writer.as_ref().is_some_and(|writer| writer.is_local)
             || self.authority == Authority::Fallback;
-        if self
-            .owner_permit
-            .as_ref()
-            .is_some_and(|permit| !allowed || Some(permit.identity()) != identity.as_ref())
-        {
-            if let Some(permit) = self.owner_permit.take() {
-                permit.revoke();
-            }
+        let replacing = self.owner_permit.as_ref().is_some_and(|permit| {
+            !allowed || !permit.valid() || Some(permit.identity()) != identity.as_ref()
+        });
+        let previous = if replacing {
+            self.owner_permit.take()
+        } else {
+            None
+        };
+        if replacing {
             // Retired judge futures leave without touching a newer lifecycle.
             self.participation
                 .lock()
@@ -85,6 +86,12 @@ impl Worker {
                 .retire_owner();
             self.follow_ups.clear();
             self.captions = Arc::new(caption::Captions::default());
+        }
+        if !allowed || identity.is_none() {
+            if let Some(permit) = previous {
+                permit.revoke();
+            }
+            return;
         }
         let evidence = authority::PermitEvidence {
             profile: self.bot_profile.clone(),
@@ -101,15 +108,19 @@ impl Worker {
         if let Some(permit) = &self.owner_permit {
             permit.refresh(evidence.clone());
         }
-        if allowed && self.owner_permit.is_none() {
+        if self.owner_permit.is_none() {
             if let Some(identity) = identity {
-                self.owner_permit = Some(authority::Permit::new(
-                    Arc::clone(&self.store),
-                    Arc::clone(&self.settings),
-                    identity,
-                    self.cluster_cfg.clone().map(Arc::new),
-                    evidence,
-                ));
+                let config = self.cluster_cfg.clone().map(Arc::new);
+                self.owner_permit = Some(match previous {
+                    Some(permit) => permit.replace(identity, config, evidence),
+                    None => authority::Permit::new(
+                        Arc::clone(&self.store),
+                        Arc::clone(&self.settings),
+                        identity,
+                        config,
+                        evidence,
+                    ),
+                });
             }
         }
     }
@@ -191,8 +202,8 @@ impl Worker {
         if self.owner_permit.as_ref().is_some_and(|permit| {
             authority::PermitIdentity::read(&self.settings).as_ref() != Some(permit.identity())
         }) {
-            if let Some(permit) = self.owner_permit.take() {
-                permit.revoke();
+            if let Some(permit) = &self.owner_permit {
+                permit.retire();
             }
             // Retired judge futures leave without touching a newer lifecycle.
             self.participation
@@ -590,6 +601,7 @@ impl Worker {
         self.refresh_profile(now).await;
         self.apply_digest(&digest, membership_blocked, now);
         self.ensure_control_baseline(now).await;
+        self.publish_bilibili_context();
         let mut seen = digest.live.clone();
         if let Some(status) = crate::webui::state::get_status_cache() {
             seen.extend(live::observations(&status));

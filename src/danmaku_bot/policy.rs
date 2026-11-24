@@ -4,8 +4,6 @@ use crate::storage::{Document, Store};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, io};
 
-pub(crate) mod transition;
-
 pub(crate) const RECORD: &str = "bilibili-bot-policy-v1";
 const MAX_DOCS: usize = 128;
 const SCHEMA: u8 = 2;
@@ -288,7 +286,7 @@ mod tests {
     }
 
     #[test]
-    fn predecessor_policy_requires_explicit_conversion() {
+    fn predecessor_policy_is_rejected_without_rewriting() {
         for enabled in [false, true] {
             let temporary = TestStore::new("bili-policy-upgrade");
             let legacy = serde_json::json!({
@@ -299,24 +297,7 @@ mod tests {
             assert!(load(&temporary.1).is_err());
             assert_eq!(temporary.1.read(RECORD).unwrap().unwrap().value, legacy);
             assert!(super::super::sync::export(&temporary.1).is_err());
-            let target = transition::prepare(temporary.1.read(RECORD).unwrap().as_ref(), "source")
-                .unwrap()
-                .unwrap();
-            let converted: Record = serde_json::from_value(target.clone()).unwrap();
-            assert_eq!(converted.stamp.sequence, 5);
-            assert_eq!(converted.stamp.writer, "source");
-            assert_eq!(converted.policy.learning_enabled(), enabled);
-            assert_eq!(converted.policy.chat_enabled(), enabled);
-            assert!(target["policy"].get("episodic").is_none());
             assert_eq!(temporary.1.revision(RECORD).unwrap(), Some(revision));
-            assert_eq!(temporary.1.read(RECORD).unwrap().unwrap().value, legacy);
-            temporary.1.write(RECORD, target).unwrap();
-            assert!(load(&temporary.1).is_ok());
-            assert!(
-                transition::prepare(temporary.1.read(RECORD).unwrap().as_ref(), "source")
-                    .unwrap()
-                    .is_none()
-            );
         }
     }
 

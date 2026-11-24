@@ -46,9 +46,10 @@ fn source_value(
         expires_at,
     };
     let pending = super::super::replication::edit_with(store, |tx| {
-        learned::propose_in(tx, &proposal, super::super::now_secs())
+        learned::propose_in(store, tx, &proposal, super::super::now_secs())
     })
     .unwrap()
+    .created()
     .unwrap();
     let receipt = learned::command(
         store,
@@ -922,9 +923,10 @@ fn publication_requires_enabled_fact_or_term_and_keeps_qualifiers() {
         replaces: None,
     };
     let pending = super::super::replication::edit_with(&temp.1, |tx| {
-        learned::propose_in(tx, &term, super::super::now_secs())
+        learned::propose_in(&temp.1, tx, &term, super::super::now_secs())
     })
     .unwrap()
+    .created()
     .unwrap();
     let reference = EntryRef {
         id: pending.id.clone(),

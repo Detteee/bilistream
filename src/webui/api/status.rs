@@ -260,7 +260,7 @@ pub(crate) async fn refresh_youtube_status_cache_with_config(cfg: &Config) -> Re
     }
 
     // Same selection the monitor loop runs on, minus the yt-dlp URL lookup.
-    let source = crate::plugins::get_youtube_channel_status(&cfg.youtube.channel_id)
+    let source = crate::plugins::youtube::get_youtube_target_metadata(cfg)
         .await
         .map_err(|e| e.to_string())?;
 

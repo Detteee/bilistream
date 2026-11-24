@@ -3,7 +3,6 @@
 mod storage;
 #[cfg(test)]
 mod tests;
-mod transition;
 mod types;
 mod validation;
 
@@ -17,9 +16,6 @@ use crate::storage::Store;
 
 pub(crate) use storage::{
     initialize, initialize_in, restore_in, retain_staged_in, state_in, validate_inventory_in,
-};
-pub(crate) use transition::{
-    apply_in as apply_transition_in, preview_in as preview_transition_in, OperationTransition,
 };
 pub(crate) use types::*;
 pub(crate) use validation::validate_receipt;

@@ -6,12 +6,6 @@ use std::io;
 type Current = Arc<dyn Fn() -> bool + Send + Sync>;
 
 pub(crate) fn generation(store: &Store, domain: &Domain) -> io::Result<u64> {
-    if crate::notify::assistant_transition::pending(store)? {
-        return Err(io::Error::new(
-            io::ErrorKind::WouldBlock,
-            "assistant_transition_pending",
-        ));
-    }
     sealed_generation(store, domain)
 }
 

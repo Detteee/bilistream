@@ -3,12 +3,9 @@ use super::super::thumbnails;
 use super::payload::PublicStream;
 use crate::plugins::stream_item::StreamItem;
 use crate::plugins::twitch::channel_id_from_url;
-use std::collections::{HashMap, HashSet};
+use crate::plugins::youtube_avatars::channel_avatar_url;
+use std::collections::HashMap;
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
-
-// Keep the existing failed channels.list retry interval.
-const AVATAR_RETRY: Duration = Duration::from_secs(4 * 60);
 
 /// Holodex omits the thumbnail for plain YouTube streams and for Twitch
 /// placeholders, so derive what the dashboard derives. Done here rather than
@@ -31,48 +28,10 @@ pub(super) fn thumbnail_for(stream: &StreamItem) -> Option<String> {
     (!stream.id.is_empty()).then(|| format!("https://i.ytimg.com/vi/{}/sddefault.jpg", stream.id))
 }
 
-/// Holodex serves a channel image for every YouTube channel id. Discovery items
-/// often have no `channel.photo`, and the page only paints an avatar from that
-/// field. When this host is down, `use_youtube_cdn_avatars` substitutes the
-/// `yt3.ggpht.com` url Holodex stores as `channel.photo`.
-pub(super) fn channel_avatar_url(channel_id: &str) -> Option<String> {
-    // YouTube channel ids are `UC` plus 22 url-safe characters. Anything else
-    // must not be interpolated into a fetch URL.
-    let youtube_id = channel_id.len() == 24
-        && channel_id.starts_with("UC")
-        && channel_id
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'));
-    youtube_id.then(|| format!("https://holodex.net/statics/channelImg/{channel_id}/100.png"))
-}
-
 fn channel_id_from_holodex_image(url: &str) -> Option<&str> {
     let rest = url.strip_prefix("https://holodex.net/statics/channelImg/")?;
     let (id, file) = rest.split_once('/')?;
     (file == "100.png" && channel_avatar_url(id).is_some()).then_some(id)
-}
-
-/// YouTube CDN avatars learned after a Holodex channel-image miss.
-struct CdnAvatars {
-    urls: HashMap<String, String>,
-    /// Channels YouTube answered with no usable thumbnail.
-    missing: HashSet<String>,
-    /// A failed `channels.list`. Don't spend another unit until this passes.
-    retry_at: Option<Instant>,
-}
-
-static CDN_AVATARS: Mutex<Option<CdnAvatars>> = Mutex::new(None);
-
-fn with_cdn_avatars<T>(f: impl FnOnce(&mut CdnAvatars) -> T) -> T {
-    let mut guard = CDN_AVATARS.lock().unwrap_or_else(|poisoned| {
-        tracing::warn!("检测到 Poisoned 锁，已强制恢复 YouTube 频道头像缓存");
-        poisoned.into_inner()
-    });
-    f(guard.get_or_insert_with(|| CdnAvatars {
-        urls: HashMap::new(),
-        missing: HashSet::new(),
-        retry_at: None,
-    }))
 }
 
 /// Replaces a Holodex channel image the node could not fetch with the YouTube
@@ -123,67 +82,13 @@ fn uncached_holodex_channel_ids(streams: &[PublicStream]) -> Vec<String> {
 /// from YouTube's CDN. One `channels.list` unit covers up to 50 channels, and
 /// a hit is remembered so the next rebuild does not ask again.
 async fn use_youtube_cdn_avatars(streams: &mut [PublicStream], cfg: &crate::config::Config) {
-    if crate::cluster::yt_index_role().is_peer() {
-        return;
-    }
-    let now = Instant::now();
-    let mut ask = Vec::new();
-    let known = with_cdn_avatars(|cache| {
-        if cache.retry_at.is_some_and(|at| at <= now) {
-            cache.retry_at = None;
-        }
-        let waiting = cache.retry_at.is_some();
-        for id in uncached_holodex_channel_ids(streams) {
-            if waiting || cache.urls.contains_key(&id) || cache.missing.contains(&id) {
-                continue;
-            }
-            ask.push(id);
-        }
-        cache.urls.clone()
-    });
+    let ids = uncached_holodex_channel_ids(streams);
+    let changed = crate::plugins::youtube_avatars::refresh(&ids, cfg).await;
+    let known = crate::plugins::youtube_avatars::photos();
     apply_cdn_avatars(streams, &known, thumbnails::thumbnail_cached);
-    if ask.is_empty() {
-        return;
-    }
-    let keys = cfg.youtube_api_keys();
-    if keys.is_empty() {
-        return;
-    }
-    match crate::plugins::youtube_data::fetch_channel_thumbnails(
-        &keys,
-        cfg.youtube.proxy.as_deref(),
-        &ask,
-    )
-    .await
-    {
-        Ok(found) => {
-            let accepted = with_cdn_avatars(|cache| {
-                for id in &ask {
-                    match found.get(id).filter(|url| thumbnails::host_is_allowed(url)) {
-                        Some(url) => {
-                            cache.urls.insert(id.clone(), url.clone());
-                        }
-                        None => {
-                            cache.missing.insert(id.clone());
-                        }
-                    }
-                }
-                cache.urls.clone()
-            });
-            apply_cdn_avatars(streams, &accepted, thumbnails::thumbnail_cached);
-        }
-        Err(error) => {
-            let first = with_cdn_avatars(|cache| {
-                let first = cache.retry_at.is_none();
-                cache.retry_at = Some(now + AVATAR_RETRY);
-                first
-            });
-            if first {
-                tracing::warn!("YouTube 频道头像查询失败：{}", error);
-            } else {
-                tracing::debug!("YouTube 频道头像查询失败：{}", error);
-            }
-        }
+    if changed {
+        crate::plugins::youtube_index::publish_discovery();
+        crate::webui::events::publish(crate::webui::events::HOLODEX);
     }
 }
 
@@ -227,7 +132,7 @@ fn rewrite_image(url: &mut Option<String>) {
 /// Use known avatar fallbacks and enqueue missing images without delaying
 /// metadata. Query cards retain upstream URLs for their bounded image loader.
 pub(crate) fn hydrate_query_images(streams: &mut [PublicStream], cfg: &crate::config::Config) {
-    let known = with_cdn_avatars(|cache| cache.urls.clone());
+    let known = crate::plugins::youtube_avatars::photos();
     apply_cdn_avatars(streams, &known, thumbnails::thumbnail_cached);
     schedule_images(ImageRequest {
         streams: streams.to_vec(),

@@ -169,12 +169,6 @@ pub(crate) mod routes {
         crate::webui::api::notify_shared::REQUEST_BYTES,
         crate::webui::api::notify_shared::RESPONSE_BYTES,
     );
-    pub(crate) const ASSISTANT_TRANSITION: RoutePolicy = route(
-        "POST",
-        "/api/cluster/v1/notify/transition",
-        crate::notify::assistant_transition::cluster::REQUEST_BYTES,
-        crate::notify::assistant_transition::cluster::RESPONSE_BYTES,
-    );
     pub(crate) const DANMAKU_BOT_HEAD: RoutePolicy =
         route("GET", "/api/cluster/v1/danmaku-bot", 0, 4096);
     pub(crate) const DANMAKU_BOT_PULL: RoutePolicy = route(
@@ -238,7 +232,6 @@ const TABLE: &[(RoutePolicy, RouteClass)] = &[
     (routes::YT_INDEX, RouteClass::PeerOnly),
     (routes::HISTORY, RouteClass::PeerOnly),
     (routes::NOTIFY_SHARED, RouteClass::PeerOnly),
-    (routes::ASSISTANT_TRANSITION, RouteClass::PeerOnly),
     (routes::HISTORY_CLEAN, RouteClass::PeerOnly),
     (routes::APPLY_NODE_MODE, RouteClass::PeerOnly),
     (routes::SYNC_CONFIG, RouteClass::PeerOnly),

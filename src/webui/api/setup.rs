@@ -380,6 +380,7 @@ pub(crate) async fn save_setup_config(
                 enable_monitor: false,
                 channel_name: String::new(),
                 channel_id: String::new(),
+                video_id: None,
                 area_v2: 235,
                 quality: "best".to_string(),
                 cookies_file: None,

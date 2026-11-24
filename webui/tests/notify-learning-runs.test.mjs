@@ -9,6 +9,7 @@ const shared_edit={version:1,writable:true,writer:'ny',binding};
 const ok=data=>({success:true,data,shared_edit});
 const origin={kind:'qq_group',local_id:1,binding:'a'.repeat(64)};
 const base={id:'run1',origin,domain:origin,audience:{kind:'community',domain:origin},started_at:100,finished_at:120,outcome:'empty',pending_ids:[],accepted_ids:[],received:20,admitted:12,dropped:8,model_attempts:1,search_requests:0,page_requests:0};
+const diagnostic={candidates:0,validated:0,rejected:{},lookup:'not_requested',skipped:{},proposed:0};
 function harness(read=async()=>ok({available:true,items:[base],next_cursor:null})){
   const doc=controllerDocument();for(const id of ['panel','list','message','summary','empty','refresh','prev','next','candidates'])doc.node(`notify-learning-${id}`);
   let view={shared_edit};const calls=[];const controller=createLearningActivity({doc,getView:()=>view,read:async(...args)=>{calls.push(args);return read(...args);}});controller.wire();
@@ -42,4 +43,29 @@ test('unchanged readiness and activity reads preserve the exact focused content 
   link.focus();env.controller.availabilityChanged();
   assert.equal(env.doc.activeElement,link);assert.equal(list.contains(link),true);
   await env.controller.refresh();assert.equal(env.doc.activeElement,link);assert.equal(list.contains(link),true);
+});
+
+test('grouped empty runs distinguish unknown, zero candidates, validation rejection and writeback skips',async()=>{
+  const items=[base,{...base,id:'zero',diagnostics:diagnostic},{...base,id:'rejected',diagnostics:{...diagnostic,candidates:2,rejected:{shape:1,quote:1}}},{...base,id:'skipped',diagnostics:{...diagnostic,candidates:4,validated:4,skipped:{existing:1,duplicate:1,denied:1,expired:1},lookup:'disabled'}}];
+  const env=harness(async()=>ok({available:true,items,next_cursor:null}));await env.controller.refresh();
+  const rows=env.doc.getElementById('notify-learning-list').children;assert.equal(rows.length,1);
+  const sections=rows[0].children.at(-1).children[1].children;assert.equal(sections.length,4);
+  assert.match(sections[0].textContent,/候选与落库诊断：未知/);assert.doesNotMatch(sections[0].textContent,/模型候选0/);
+  assert.match(sections[1].textContent,/模型候选0校验通过0校验拒绝0落库跳过0新增提案0/);assert.match(sections[1].textContent,/未请求查词/);
+  assert.match(sections[2].textContent,/模型候选2校验通过0校验拒绝2/);assert.match(sections[2].textContent,/候选格式不符1引文无法核验1/);
+  assert.match(sections[3].textContent,/落库跳过4/);for(const label of ['相同提案已存在','同范围事实重复','该提案已被拒绝','提交时已到期','查词已关闭'])assert.ok(sections[3].textContent.includes(label));
+  for(const section of sections)assert.match(section.textContent,/未纳入的输入消息8/);
+});
+
+test('lookup candidates from cached search and immutable proposal counts remain distinct from review links',async()=>{
+  const item={...base,outcome:'proposed',pending_ids:['new'],accepted_ids:['reviewed'],model_attempts:2,search_requests:0,diagnostics:{...diagnostic,lookup:'proposed',proposed:1}};
+  const env=harness(async()=>ok({available:true,items:[item],next_cursor:null}));await env.controller.refresh();
+  const text=env.doc.getElementById('notify-learning-list').textContent;assert.match(text,/模型候选0校验通过0校验拒绝0落库跳过0新增提案1/);assert.match(text,/已形成查词候选/);assert.equal(env.controller.state.stale,false);
+});
+
+test('invalid or incomplete diagnostics cannot replace a previously valid activity page',async()=>{
+  let item={...base,diagnostics:diagnostic};const env=harness(async()=>ok({available:true,items:[item],next_cursor:null}));await env.controller.refresh();
+  const mutations=[{candidates:9},{candidates:1},{rejected:{shape:0}},{rejected:{invented:1}},{skipped:{duplicate:-1}},{skipped:{denied:'1'}},{lookup:'invented'},{lookup:'proposed'},{proposed:1},{validated:undefined},{unexpected:1}];
+  for(const change of mutations){item={...base,diagnostics:{...diagnostic,...change}};await env.controller.refresh();assert.equal(env.controller.state.stale,true,JSON.stringify(change));assert.deepEqual(env.controller.state.items[0].diagnostics,diagnostic);}
+  item={...base,outcome:'failed',diagnostics:diagnostic};await env.controller.refresh();assert.equal(env.controller.state.stale,true);
 });

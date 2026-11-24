@@ -388,6 +388,8 @@ pub struct ChannelTargetState {
     #[serde(default)]
     pub youtube_channel_id: String,
     #[serde(default)]
+    pub youtube_video_id: Option<String>,
+    #[serde(default)]
     pub twitch_channel_name: String,
     #[serde(default)]
     pub twitch_channel_id: String,
@@ -482,6 +484,7 @@ pub fn channel_target_state_from_config(cfg: &Config) -> ChannelTargetState {
     ChannelTargetState {
         youtube_channel_name: cfg.youtube.channel_name.clone(),
         youtube_channel_id: cfg.youtube.channel_id.clone(),
+        youtube_video_id: cfg.youtube.video_id.clone(),
         twitch_channel_name: cfg.twitch.channel_name.clone(),
         twitch_channel_id: cfg.twitch.channel_id.clone(),
         priority_channel_name: cfg.priority_channel.channel_name.clone(),
@@ -494,6 +497,7 @@ pub fn channel_target_state_from_monitored_config(payload: &MonitoredConfig) -> 
     ChannelTargetState {
         youtube_channel_name: payload.youtube.channel_name.clone(),
         youtube_channel_id: payload.youtube.channel_id.clone(),
+        youtube_video_id: payload.youtube.video_id.clone(),
         twitch_channel_name: payload.twitch.channel_name.clone(),
         twitch_channel_id: payload.twitch.channel_id.clone(),
         priority_channel_name: payload.priority_channel.channel_name.clone(),
@@ -505,6 +509,7 @@ pub fn channel_target_state_from_monitored_config(payload: &MonitoredConfig) -> 
 pub fn apply_channel_target_state_to_config(cfg: &mut Config, payload: &ChannelTargetState) {
     cfg.youtube.channel_name = payload.youtube_channel_name.clone();
     cfg.youtube.channel_id = payload.youtube_channel_id.clone();
+    cfg.youtube.video_id = payload.youtube_video_id.clone();
     cfg.twitch.channel_name = payload.twitch_channel_name.clone();
     cfg.twitch.channel_id = payload.twitch_channel_id.clone();
     cfg.priority_channel.channel_name = payload.priority_channel_name.clone();

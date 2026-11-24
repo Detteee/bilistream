@@ -800,6 +800,32 @@ fn monitored_config_version_changes_for_channel_targets() {
 }
 
 #[test]
+fn video_targets_survive_shared_config_and_execution_handoff() {
+    let mut cfg = config("source", 0);
+    let before = monitored_config_version(&cfg);
+    cfg.youtube.video_id = Some("SM4HBbF7kBY".into());
+    assert_ne!(before, monitored_config_version(&cfg));
+    let payload = monitored_config_from_config(&cfg);
+    assert_eq!(
+        monitored_config_version(&cfg),
+        monitored_config_version_from_payload(&payload)
+    );
+    let targets = channel_target_state_from_monitored_config(&payload);
+    assert_eq!(targets.youtube_video_id, cfg.youtube.video_id);
+    let mut destination = config("destination", 0);
+    apply_channel_target_state_to_config(&mut destination, &targets);
+    assert_eq!(destination.youtube.video_id, cfg.youtube.video_id);
+    cfg.youtube.video_id = Some("4s6dVkahNzM".into());
+    assert_ne!(
+        monitored_config_version(&cfg),
+        monitored_config_version(&destination)
+    );
+    cfg.youtube.video_id = None;
+    apply_channel_target_state_to_config(&mut destination, &channel_target_state_from_config(&cfg));
+    assert!(destination.youtube.video_id.is_none());
+}
+
+#[test]
 fn applying_monitored_config_syncs_channels_and_preserves_runtime_toggles() {
     let mut local = config("local", 0);
     local.bililive.enable_danmaku_command = false;

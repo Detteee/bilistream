@@ -1,7 +1,5 @@
 use super::*;
 use crate::notify::llm::knowledge;
-#[cfg(test)]
-use std::sync::Arc;
 
 #[derive(Debug, Serialize)]
 pub(crate) struct MemberReadiness {
@@ -25,45 +23,6 @@ fn current_members(store: &Store) -> io::Result<Vec<MemberReadiness>> {
     current_members_from(&|name| Ok(records.get(name).cloned()))
 }
 
-/// Conversion can start while old data is fenced. It requires every committed
-/// member to run the new reader; prior data's active schema is not readiness.
-pub(crate) fn transition_members_ready(store: &Store) -> io::Result<bool> {
-    if crate::cluster::membership::execution_hold(store)?.is_some() {
-        return Ok(false);
-    }
-    let Some(document) = store.read("config.json")? else {
-        return Ok(true);
-    };
-    let config: crate::config::Config =
-        serde_json::from_value(document.value).map_err(|_| invalid())?;
-    if !config.cluster.enabled {
-        return Ok(true);
-    }
-    use crate::cluster::membership::{Manifest, MANIFEST_RECORD};
-    let manifest: Manifest =
-        serde_json::from_value(store.read(MANIFEST_RECORD)?.ok_or_else(invalid)?.value)
-            .map_err(|_| invalid())?;
-    manifest.validate()?;
-    let state = crate::cluster::cluster_state_read();
-    let now = crate::storage::now();
-    Ok(manifest
-        .members
-        .iter()
-        .filter(|member| member.node_id != config.cluster.node_id)
-        .all(|member| {
-            state.nodes.get(&member.node_id).is_some_and(|node| {
-                node.notify_bot_profile_sync_version == Some(SUPPORTED_SCHEMA)
-                    && node.health.healthy
-                    && !node.health.stale
-                    && !node.draining
-                    && !node.network_unstable
-                    && node.last_seen.is_some_and(|seen| {
-                        now.saturating_sub(seen) <= config.cluster.failover_timeout_secs.max(1)
-                    })
-            })
-        }))
-}
-
 fn current_members_from(
     read: &dyn Fn(&str) -> io::Result<Option<Document>>,
 ) -> io::Result<Vec<MemberReadiness>> {
@@ -82,9 +41,7 @@ fn current_members_from(
     else {
         return Ok(vec![local]);
     };
-    use crate::cluster::membership::{
-        Lifecycle, LocalState, Manifest, LOCAL_RECORD, MANIFEST_RECORD,
-    };
+    use crate::cluster::membership::{Lifecycle, LocalState, Manifest, LOCAL_RECORD, MANIFEST_RECORD};
     let local_state: LocalState =
         serde_json::from_value(read(LOCAL_RECORD)?.ok_or_else(invalid)?.value)
             .map_err(|_| invalid())?;
@@ -163,84 +120,6 @@ pub(crate) fn plugin_readiness(store: &Store) -> io::Result<Readiness> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[tokio::test]
-    async fn transition_requires_current_healthy_members() {
-        use crate::cluster::membership::{Manifest, Membership, SetupRequest, MANIFEST_RECORD};
-        use crate::cluster::peer_auth::random_id;
-        let writer = super::super::tests::configured("route-readiness-writer");
-        let peer = super::super::tests::configured("route-readiness-peer");
-        let mut descriptors = Vec::new();
-        for (fixture, name) in [(&writer, "ny"), (&peer, "ca")] {
-            let mut config = crate::test_support::config(name, 0);
-            config.cluster.enabled = false;
-            fixture
-                .1
-                .write("config.json", serde_json::to_value(config).unwrap())
-                .unwrap();
-            let membership = Membership::new(Arc::clone(&fixture.1));
-            membership
-                .setup(
-                    SetupRequest {
-                        operation_id: random_id().unwrap(),
-                        expected_local_revision: 0,
-                        node_id: name.into(),
-                        name: name.into(),
-                        api_url: format!("https://{name}.example.test"),
-                        priority: 0,
-                    },
-                    true,
-                    || async { Ok(()) },
-                )
-                .await
-                .unwrap();
-            descriptors.push(membership.local().unwrap().descriptor.unwrap());
-        }
-        let membership = Membership::new(Arc::clone(&writer.1));
-        let original = membership.manifest().unwrap().unwrap();
-        let manifest = Manifest::new(
-            original.cluster_id,
-            original.revision + 1,
-            descriptors,
-            original.public_member_id,
-        )
-        .unwrap();
-        writer
-            .1
-            .write(MANIFEST_RECORD, serde_json::to_value(manifest).unwrap())
-            .unwrap();
-        let _guard = crate::cluster::tests::ClusterStateGuard::new();
-        crate::cluster::cluster_state_write().nodes.clear();
-        let profile = status(&writer.1).unwrap();
-        let now = crate::storage::now();
-        let mut snapshot =
-            crate::cluster::empty_node("ca", "ca", "https://ca.example.test", 0, false, now);
-        snapshot.health = crate::cluster::ClusterHealth::healthy();
-        snapshot.last_seen = Some(now);
-        snapshot.notify_bot_profile_sync_version = Some(SCHEMA);
-        snapshot.notify_bot_profile = Some(profile);
-        snapshot.danmaku_bot_version = Some(crate::danmaku_bot::PROTOCOL_VERSION);
-        crate::cluster::cluster_state_write()
-            .nodes
-            .insert("ca".into(), snapshot.clone());
-        assert!(transition_members_ready(&writer.1).unwrap());
-        snapshot.notify_bot_profile_sync_version = Some(7);
-        crate::cluster::cluster_state_write()
-            .nodes
-            .insert("ca".into(), snapshot.clone());
-        assert!(!transition_members_ready(&writer.1).unwrap());
-        snapshot.notify_bot_profile_sync_version = Some(SCHEMA);
-        snapshot.last_seen = Some(now.saturating_sub(10_000));
-        crate::cluster::cluster_state_write()
-            .nodes
-            .insert("ca".into(), snapshot.clone());
-        assert!(!transition_members_ready(&writer.1).unwrap());
-        snapshot.last_seen = Some(now);
-        crate::cluster::cluster_state_write()
-            .nodes
-            .insert("ca".into(), snapshot);
-        assert!(transition_members_ready(&writer.1).unwrap());
-    }
 
     #[test]
     fn fresh_domains_stay_current_across_configuration_edits() {

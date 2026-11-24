@@ -24,6 +24,7 @@ pub(crate) mod violation_notice;
 pub mod warning_exempt;
 pub mod wbi;
 pub mod youtube;
+pub(crate) mod youtube_avatars;
 pub(crate) mod youtube_channel;
 pub mod youtube_cookies;
 pub mod youtube_data;

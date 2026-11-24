@@ -763,7 +763,7 @@ fn record_learning_attempt(store: &Store, now: u64) {
     };
     let origin = memory_binding::origin_for_scope(store, memory::Scope::Group(1)).unwrap();
     knowledge::replication::edit_accounting_with(store, |tx| {
-        learner::storage::import_budget_in(
+        learner::storage::seed_budget_in(
             tx,
             vec![learner::storage::Attempt {
                 kind: learner::storage::AttemptKind::Model,
@@ -1222,9 +1222,10 @@ async fn only_accepted_expression_samples_from_this_community_reach_generation()
             expires_at: None,
         };
         let item = knowledge::replication::edit_with_guarded(&store, &|| true, |tx| {
-            learned::propose_in(tx, &proposal, now_secs())
+            learned::propose_in(&store, tx, &proposal, now_secs())
         })
         .unwrap()
+        .created()
         .unwrap();
         if accept {
             let receipt = learned::command(

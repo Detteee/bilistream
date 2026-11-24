@@ -46,6 +46,7 @@ pub(crate) struct Context {
 }
 
 static CONTEXT: Mutex<Option<Context>> = Mutex::new(None);
+
 static INPUT: Mutex<Option<mpsc::Sender<ObservedEvent>>> = Mutex::new(None);
 static DROPPED: AtomicU64 = AtomicU64::new(0);
 static VIEW: LazyLock<Mutex<serde_json::Value>> = LazyLock::new(|| {
@@ -205,6 +206,41 @@ struct Candidate {
 }
 
 impl Room {
+    fn control(
+        &self,
+        memory: &Arc<Mutex<llm::memory::Memory>>,
+        at: u64,
+    ) -> llm::memory::bilibili::Control {
+        llm::memory::bilibili::Control {
+            room_id: self.id,
+            at,
+            tasks: self.tasks.control(at),
+            judge: self.judge.control(at),
+            social: self.book.control(&group(self.id), at),
+            asked: llm::memory::lock(memory)
+                .control_asked(llm::memory::Scope::Bilibili(self.id), at),
+            unknown_until: self.unknown_until,
+        }
+    }
+
+    fn restore_control(
+        &mut self,
+        control: &llm::memory::bilibili::Control,
+        memory: &Arc<Mutex<llm::memory::Memory>>,
+        at: u64,
+    ) {
+        self.tasks.restore_control(&control.tasks, at);
+        self.judge.restore_control(&control.judge, at);
+        self.book
+            .restore_control(&group(self.id), &control.social, at);
+        llm::memory::lock(memory).restore_asked(
+            llm::memory::Scope::Bilibili(self.id),
+            &control.asked,
+            at,
+        );
+        self.unknown_until = self.unknown_until.max(control.unknown_until);
+    }
+
     fn replace_memory_binding(
         &mut self,
         binding: Option<llm::memory_binding::MemoryBinding>,

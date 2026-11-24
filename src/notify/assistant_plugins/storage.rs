@@ -14,9 +14,7 @@ use knowledge::replication::valid_receipt as digest;
 mod records;
 mod replication;
 use records::enforce_caps;
-pub(crate) use records::{
-    initialize, record_in, records_in, restore_in, retain_staged_in, save_in,
-};
+pub(crate) use records::{initialize, record_in, records_in, restore_in, retain_staged_in, save_in};
 pub(super) use records::{metadata, remove_sources_in, sources_in};
 pub(crate) use replication::{adopt_pristine_in, baseline_in, pristine_in, validate_transition_in};
 
@@ -42,15 +40,6 @@ pub(crate) fn initialize_fresh_in(tx: &rusqlite::Transaction<'_>) -> Result<(), 
 }
 
 pub(crate) fn registry_in(conn: &Connection) -> Result<Option<PluginRegistry>, Error> {
-    let predecessor_exists: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='learning_records')",
-        [],
-        |row| row.get(0),
-    )?;
-    let legacy: bool = predecessor_exists && conn.query_row("SELECT EXISTS(SELECT 1 FROM learning_records WHERE kind IN ('plugin_registry','plugin_source','plugin_artwork','character_design','design_default'))", [], |row| row.get(0))?;
-    if legacy {
-        return Err(Error::Invalid("plugin_transition_required"));
-    }
     match record_in(conn, "plugin_registry")? {
         Some(PluginRecord::Registry(registry)) => Ok(Some(registry)),
         None => Ok(None),

@@ -21,7 +21,7 @@ test('crop apply-and-restart still restarts after a pending 裁剪切换', () =>
 
 test('crop save binds the pending or configured channel', () => {
   assert.equal(
-    cropTargetChannelId('twitch', { twitchChannelId: 'example_channel_103', channelId: 'UCother' }),
+    cropTargetChannelId('twitch', { twitchId: 'example_channel_103', channelId: 'UCother' }),
     'example_channel_103'
   );
   assert.equal(
@@ -40,4 +40,12 @@ test('crop save binds the pending or configured channel', () => {
     createCropUpdatePayload('twitch', false),
     { platform: 'twitch', enabled: false }
   );
+});
+
+test('YouTube crop writes preserve the specific video episode', () => {
+  assert.deepEqual(createCropUpdatePayload('youtube', true, { x: 0, y: 0, width: 320, height: 180 }, 'UCexample', 'SM4HBbF7kBY'), {
+    platform: 'youtube', enabled: true, x: 0, y: 0, width: 320, height: 180,
+    channel_id: 'UCexample', episode_id: 'SM4HBbF7kBY',
+  });
+  assert.deepEqual(createCropUpdatePayload('youtube', false, {}, 'UCexample', 'SM4HBbF7kBY'), { platform: 'youtube', enabled: false });
 });

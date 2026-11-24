@@ -145,8 +145,104 @@ fn background_can_support_new_information_but_cannot_be_learned_alone() {
     .to_string();
     let parsed = extract::parse(&raw, &material, &audience, 130).unwrap();
     assert_eq!(parsed.proposals.len(), 1);
-    assert_eq!(parsed.rejected, 3);
+    assert_eq!(parsed.diagnostics.rejected_count(), 3);
     assert_eq!(parsed.proposals[0].evidence[1].excerpt, "周末，仅本届");
+}
+
+#[test]
+fn known_question_reply_requires_both_sources_and_a_new_non_question() {
+    let question = "LTK正赛什么时候？";
+    let answer = "周末，仅本届";
+    let mut material = prepared(vec![
+        at(0, question, 100),
+        at(1, answer, 105).with_reply_to(Some("message_0".into())),
+        at(2, "现在还没有公布下一届什么时候开打", 106),
+    ]);
+    let audience = Audience::Community {
+        domain: crate::notify::scope::Domain::BiliRoom { room_id: 1 },
+    };
+    let with_sources = |sources: Value| {
+        let mut draft = proposal(answer);
+        draft["sources"] = sources;
+        draft
+    };
+    let question_source = json!({"id":"m0","quote":question});
+    let answer_source = json!({"id":"m1","quote":"周末"});
+    let raw = json!({"proposals":[
+        with_sources(json!([question_source])),
+        with_sources(json!([answer_source])),
+        with_sources(json!([question_source,answer_source])),
+        {"kind":"fact", "content":{"subject":"下一届比赛","statement":"截至记录时未公布开赛时间",
+            "qualifiers":[],"retrieval_phrases":[]},
+            "sources":[{"id":"m2","quote":"没有公布"}]}
+    ]})
+    .to_string();
+    let parsed = extract::parse(&raw, &material, &audience, 110).unwrap();
+    assert_eq!(parsed.diagnostics.rejected_count(), 2);
+    assert_eq!(parsed.proposals.len(), 2);
+    let evidence = &parsed.proposals[0].evidence;
+    assert_eq!(evidence[0].excerpt, question);
+    assert_eq!(evidence[0].observed_at, 100);
+    assert_eq!(evidence[1].excerpt, answer);
+    assert_eq!(evidence[1].observed_at, 105);
+    assert!(
+        matches!(&evidence[1].source, learned::Source::Message { reply_to: Some(parent), .. } if parent == "message_0")
+    );
+
+    let prior = material.lines.remove(0);
+    material.background.push(prior);
+    let parsed = extract::parse(&raw, &material, &audience, 110).unwrap();
+    assert_eq!(parsed.diagnostics.rejected_count(), 2);
+    assert_eq!(parsed.proposals.len(), 2);
+
+    let prior = material.lines.remove(0);
+    material.background.push(prior);
+    let parsed = extract::parse(&raw, &material, &audience, 110).unwrap();
+    assert_eq!(parsed.diagnostics.rejected_count(), 3);
+    assert_eq!(parsed.proposals.len(), 1);
+}
+
+#[test]
+fn automatic_deadline_requires_a_future_timestamp_in_the_cited_excerpt() {
+    let future = "2030-07-21T21:30:00+08:00";
+    let past = "2030-07-20T21:30:00+08:00";
+    let fractional = "2030-07-21T21:30:00.500+08:00";
+    let expiry = chrono::DateTime::parse_from_rfc3339(future)
+        .unwrap()
+        .timestamp() as u64;
+    let now = expiry - 60;
+    let material = prepared(vec![
+        at(0, &format!("活动安排有效至 {future}"), now - 1),
+        at(1, &format!("旧活动安排有效至 {past}"), now - 1),
+        at(2, &format!("活动安排有效至 {fractional}"), now - 1),
+        at(3, "活动安排今晚到期", now - 1),
+    ]);
+    let audience = Audience::Community {
+        domain: crate::notify::scope::Domain::BiliRoom { room_id: 1 },
+    };
+    let draft = |source: &str, deadline: Option<&str>| {
+        let mut draft = proposal("活动安排");
+        draft["sources"][0]["id"] = json!(source);
+        draft["expires_at"] = json!(deadline);
+        draft
+    };
+    let raw = json!({"proposals":[
+        draft("m0", Some(future)),
+        draft("m3", Some(future)),
+        draft("m1", Some(past)),
+        draft("m2", Some(fractional)),
+        draft("m3", None)
+    ]})
+    .to_string();
+    let parsed = extract::parse(&raw, &material, &audience, now).unwrap();
+    assert_eq!(parsed.diagnostics.rejected_count(), 3);
+    let deadlines: Vec<_> = parsed
+        .proposals
+        .iter()
+        .map(|item| item.expires_at)
+        .collect();
+    assert_eq!(deadlines, [Some(expiry), None]);
+    assert!(parsed.proposals[0].evidence[0].excerpt.contains(future));
 }
 
 #[test]

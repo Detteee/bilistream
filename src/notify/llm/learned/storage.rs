@@ -124,16 +124,72 @@ pub(crate) fn item_in(conn: &Connection, id: &str) -> Result<Option<Item>, Error
             |row| row.get(0),
         )
         .optional()?;
-    body.map(|body| {
-        match serde_json::from_str::<Record>(&body).map_err(|_| Error::Invalid("learned_record"))? {
-            Record::Item(item) => {
-                validate(&item)?;
-                Ok(*item)
-            }
-            _ => Err(Error::Invalid("learned_record")),
+    body.map(|body| decode_item(&body)).transpose()
+}
+
+fn decode_item(body: &str) -> Result<Item, Error> {
+    match serde_json::from_str(body).map_err(|_| Error::Invalid("learned_record"))? {
+        Record::Item(item) => {
+            validate(&item)?;
+            Ok(*item)
         }
-    })
-    .transpose()
+        Record::Denied { .. } => Err(Error::Invalid("learned_record")),
+    }
+}
+
+pub(super) fn duplicate_fact_in(
+    store: &Store,
+    conn: &Connection,
+    proposed: &Item,
+    now: u64,
+) -> Result<bool, Error> {
+    let Content::Fact {
+        subject,
+        statement,
+        qualifiers,
+        ..
+    } = &proposed.content
+    else {
+        return Ok(false);
+    };
+    let mut query = conn.prepare_cached(
+        "SELECT body FROM learned_items WHERE state IN (?1,?2) AND kind=?3 AND audience=?4
+        AND json_extract(body,'$.value.content.subject')=?5
+        AND json_extract(body,'$.value.content.statement')=?6
+        AND json_extract(body,'$.value.expires_at') IS ?7
+        AND json_extract(body,'$.value.replaces.id') IS ?8
+        AND json_extract(body,'$.value.replaces.revision') IS ?9",
+    )?;
+    let target = proposed.replaces.as_ref();
+    let mut rows = query.query(params![
+        encode(&State::Pending)?,
+        encode(&State::Enabled)?,
+        encode(&Kind::Fact)?,
+        encode(&proposed.audience)?,
+        subject,
+        statement,
+        proposed.expires_at,
+        target.map(|target| target.id.as_str()),
+        target.map(|target| target.revision),
+    ])?;
+    while let Some(row) = rows.next()? {
+        let body: String = row.get(0)?;
+        let item = decode_item(&body)?;
+        let Content::Fact {
+            qualifiers: saved, ..
+        } = &item.content
+        else {
+            return Err(Error::Invalid("learned_record"));
+        };
+        if saved.len() == qualifiers.len()
+            && saved.iter().all(|qualifier| qualifiers.contains(qualifier))
+            && item.expires_at.is_none_or(|expiry| expiry > now)
+            && sources_current_for_publication(store, &item)
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 pub(super) fn capacity_in(conn: &Connection, pending: usize, bytes: usize) -> Result<(), Error> {

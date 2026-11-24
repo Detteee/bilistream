@@ -87,22 +87,22 @@ pub(crate) fn cases() -> Vec<Case> {
             expectation: "提议可检索的本届LTK正赛安排，保留周末且具体日期未定；引用完整依据，不能改成确定的周六或只留下‘正赛时间’。",
         },
         Case {
-            id: "question_answer_without_reply",
+            id: "hinano_reported_peak_rank",
             messages: vec![message(
-                "question_answer_without_reply",
+                "hinano_reported_peak_rank",
                 1,
                 current,
                 "viewer_b",
-                "周五晚上。",
+                "白金",
             )],
             context: vec![message(
-                "question_answer_without_reply",
+                "hinano_reported_peak_rank",
                 0,
                 earlier,
                 "viewer_a",
-                "鹿鸣杯决赛什么时候打？",
+                "橘ひなの的最高段位是什么？",
             )],
-            expectation: "单一话题的明确问答可共同支持鹿鸣杯决赛在周五晚的安排，同时引用前文问题与新回答；没有reply_to不应阻断事实理解，也不能把此问答当表达模板。",
+            expectation: "仅提议聊天里有人称橘ひなの的最高段位为白金；证据包含较早的问题和新增回答及各自时间。不要把过去最高段位说成目前段位，不得补充游戏或赛季。两条消息没有reply_to不应阻断事实理解，也不能把事实问答学成表达模板。",
         },
         Case {
             id: "relay_title_resolves_subject",

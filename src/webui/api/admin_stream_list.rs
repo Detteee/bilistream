@@ -35,10 +35,16 @@ pub struct AdminStreamListItem {
 }
 
 pub(crate) fn map_stream_list(streams: &[StreamItem]) -> Vec<AdminStreamListItem> {
+    let photos = crate::plugins::youtube_avatars::photos();
     streams
         .iter()
         .map(|stream| {
             let facts = resolve_stream_facts(stream);
+            let channel_photo = crate::plugins::youtube_avatars::channel_photo(
+                &facts.channel_id,
+                facts.channel_photo,
+                &photos,
+            );
             AdminStreamListItem {
                 id: facts.id,
                 title: facts.title,
@@ -51,7 +57,7 @@ pub(crate) fn map_stream_list(streams: &[StreamItem]) -> Vec<AdminStreamListItem
                 live_viewers: facts.live_viewers,
                 channel_id: facts.channel_id,
                 channel_name: facts.channel_name,
-                channel_photo: facts.channel_photo,
+                channel_photo,
                 suggested_area_id: facts.suggested_area_id,
                 suggested_area_name: facts.suggested_area_name,
                 is_placeholder: facts.is_placeholder,
@@ -66,7 +72,7 @@ pub(crate) fn map_stream_list(streams: &[StreamItem]) -> Vec<AdminStreamListItem
 
 #[derive(Deserialize)]
 pub struct StreamListQuery {
-    /// When true, fetch account favorites (requires JWT). Otherwise uses channels.json.
+    /// When true, add account favorites (requires JWT) to configured channels.
     #[serde(default)]
     favorites: bool,
     /// When true, fetch Holodex now instead of waiting for its cadence.
@@ -214,5 +220,40 @@ mod tests {
         assert_eq!(value["is_premiere"], serde_json::json!(true));
         assert_eq!(value["status"], serde_json::json!("live"));
         assert!(!value.as_object().unwrap().contains_key("stream_type"));
+    }
+
+    #[tokio::test]
+    async fn missing_avatars_reuse_the_index_for_both_videos_and_keep_supplied_photos() {
+        use std::collections::BTreeMap;
+        use std::sync::Arc;
+        let channel_id = "UC4w01_HiIMtZeFZocgqB8rw";
+        let photo = "https://yt3.ggpht.com/already-resolved-avatar";
+        let mut first = stream("first-video", "live", None, None);
+        first.channel.id = channel_id.to_string();
+        let mut second = first.clone();
+        second.id = "second-video".to_string();
+        let mut supplied = first.clone();
+        supplied.id = "twitch-video".to_string();
+        supplied.channel.photo = Some("https://static-cdn.jtvnw.net/avatar.png".to_string());
+        let sources = vec![first.clone(), second, supplied];
+        let mut owner_item = first;
+        owner_item.channel.photo = Some(photo.to_string());
+        let index = Arc::new(crate::cluster::YtIndexPayload {
+            version: "shared-avatar".to_string(),
+            videos: BTreeMap::new(),
+            discovered: vec![owner_item],
+        });
+        crate::cluster::with_yt_index_role(crate::cluster::YtIndexRole::Peer(index), async {
+            let mapped = map_stream_list(&sources);
+            assert_eq!(mapped.len(), 3);
+            assert_eq!(mapped[0].channel_photo.as_deref(), Some(photo));
+            assert_eq!(mapped[1].channel_photo.as_deref(), Some(photo));
+            assert_eq!(mapped[2].channel_photo, sources[2].channel.photo);
+            assert_eq!(mapped[0].id, "first-video");
+            assert_eq!(mapped[1].id, "second-video");
+            assert!(sources[0].channel.photo.is_none());
+            assert!(sources[1].channel.photo.is_none());
+        })
+        .await;
     }
 }

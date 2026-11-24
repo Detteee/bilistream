@@ -16,6 +16,7 @@ pub(crate) enum Decision {
     Reject,
     MarkSeen,
     Edit,
+    SetExpiry,
 }
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -213,7 +214,9 @@ pub(crate) fn command(
             return Err(Error::Revoked);
         }
         let at = crate::storage::now();
-        if !matches!(request.action, Decision::Edit) && request.content.is_some() {
+        if !matches!(request.action, Decision::Edit | Decision::SetExpiry)
+            && request.content.is_some()
+        {
             return Err(Error::Invalid("learned_command_content"));
         }
         match request.action {
@@ -230,15 +233,47 @@ pub(crate) fn command(
                 );
             }
             Decision::Edit => {
-                retain_prior(&mut item);
-                item.content = Content::from_payload(
+                let review_again = item.is_chat_fact();
+                let content = Content::from_payload(
                     item.content.kind(),
                     request
                         .content
                         .clone()
                         .ok_or(Error::Invalid("learned_content"))?,
                 )?;
-                item.evidence = authored(&item.audience, &request.operation, at);
+                retain_prior(&mut item);
+                item.content = content;
+                if review_again {
+                    item.state = State::Pending;
+                } else {
+                    item.evidence = authored(&item.audience, &request.operation, at);
+                }
+                item.revision = advance(item.revision)?;
+                item.updated_at = at;
+            }
+            Decision::SetExpiry => {
+                if item.content.kind() != Kind::Fact {
+                    return Err(Error::Invalid("learned_expiry_kind"));
+                }
+                let value = request
+                    .content
+                    .as_ref()
+                    .and_then(serde_json::Value::as_object)
+                    .filter(|fields| fields.len() == 1)
+                    .and_then(|fields| fields.get("expires_at"))
+                    .ok_or(Error::Invalid("learned_expiry"))?;
+                let expiry = match value {
+                    serde_json::Value::Null => None,
+                    value => Some(
+                        value
+                            .as_u64()
+                            .filter(|when| {
+                                *when > at.max(item.created_at) && *when <= i64::MAX as u64
+                            })
+                            .ok_or(Error::Invalid("learned_expiry"))?,
+                    ),
+                };
+                item.expires_at = expiry;
                 item.revision = advance(item.revision)?;
                 item.updated_at = at;
             }
@@ -258,7 +293,10 @@ pub(crate) fn command(
                     if old.revision != target.revision {
                         return Err(Error::Conflict(old.revision));
                     }
-                    if old.audience != item.audience || old.content.kind() != item.content.kind() {
+                    if old.audience != item.audience
+                        || old.content.kind() != item.content.kind()
+                        || old.state != State::Enabled
+                    {
                         return Err(Error::Invalid("learned_replacement"));
                     }
                     storage::deny_in(tx, &item, at)?;
@@ -298,35 +336,46 @@ pub(crate) fn command(
     })
 }
 
+#[derive(Debug)]
+pub(crate) enum ProposalWrite {
+    Created(Box<Item>),
+    Existing,
+    Duplicate,
+    Denied,
+}
+
+#[cfg(test)]
+impl ProposalWrite {
+    pub(crate) fn created(self) -> Option<Item> {
+        match self {
+            Self::Created(item) => Some(*item),
+            _ => None,
+        }
+    }
+}
+
 /// Called within the learner's reserved output transaction. Proposals remain
 /// pending until an explicit decision; item validation is independent per result.
 pub(crate) fn propose_in(
+    store: &Store,
     tx: &Transaction<'_>,
     proposal: &Proposal,
     at: u64,
-) -> Result<Option<Item>, Error> {
-    let id = format!("li_{}", operations::hash_json(proposal));
-    if storage::denied_in(tx, &id)? || storage::item_in(tx, &id)?.is_some() {
-        return Ok(None);
-    }
-    let item = Item {
-        id,
-        revision: 1,
-        content: proposal.content.clone(),
-        audience: proposal.audience.clone(),
-        state: State::Pending,
-        seen_at: None,
-        created_at: at,
-        updated_at: at,
-        expires_at: proposal.expires_at,
-        evidence: proposal.evidence.clone(),
-        replaces: proposal.replaces.clone(),
-        prior: vec![],
-    };
+) -> Result<ProposalWrite, Error> {
+    let item = proposal_item(proposal, at);
     validate(&item)?;
+    if storage::denied_in(tx, &item.id)? {
+        return Ok(ProposalWrite::Denied);
+    }
+    if storage::item_in(tx, &item.id)?.is_some() {
+        return Ok(ProposalWrite::Existing);
+    }
+    if item.is_chat_fact() && storage::duplicate_fact_in(store, tx, &item, at)? {
+        return Ok(ProposalWrite::Duplicate);
+    }
     storage::capacity_in(tx, 1, encode(&item)?.len() + 128)?;
     storage::write_in(tx, &item)?;
-    Ok(Some(item))
+    Ok(ProposalWrite::Created(Box::new(item)))
 }
 
 pub(crate) fn item_for_receipt(

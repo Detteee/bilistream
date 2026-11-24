@@ -32,10 +32,23 @@ export function createLearnedFixture() {
     }else{
       const index=items.findIndex(item=>item.id===payload.id);item=items[index];
       if(!item||item.revision!==payload.expected_revision)return fail('revision_conflict','内容已经变化');
-      if(payload.action==='accept')item.state='enabled';
+      if(payload.action==='accept'){
+        if(item.expires_at!=null&&item.expires_at<=now())return fail('assistant_revoked','已过召回截止时间');
+        item.state='enabled';
+      }
       else if(payload.action==='disable')item.state='disabled';
       else if(payload.action==='mark_seen')item.seen_at=now();
-      else if(payload.action==='edit')item.content=structuredClone(payload.content);
+      else if(payload.action==='edit'){
+        item.content=structuredClone(payload.content);
+        if(item.kind==='fact'&&item.evidence.some(evidence=>evidence.source.kind==='message'))item.state='pending';
+      }
+      else if(payload.action==='set_expiry'){
+        const expiry=payload.content?.expires_at;
+        if(item.kind!=='fact'||expiry!==null&&(!Number.isSafeInteger(expiry)||expiry<=now())){
+          return [400,{success:false,message:'召回截止时间无效'}];
+        }
+        item.expires_at=expiry;
+      }
       else if(payload.action==='reject'){items.splice(index,1);item=null;}
       else return fail('invalid_action','不支持此操作');
       if(item){item.revision++;item.updated_at=now();}

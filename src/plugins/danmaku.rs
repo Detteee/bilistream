@@ -8,9 +8,7 @@ use super::twitch::get_twitch_status;
 use super::youtube::{get_youtube_area_topic, get_youtube_status};
 use crate::config::{load_config, Config};
 use crate::logging::{safe_diagnostic, safe_text};
-use crate::plugins::banned_keywords::{
-    banned_keyword_hit, danmaku_banned_keywords, danmaku_haystack,
-};
+use crate::plugins::banned_keywords::{banned_keyword_hit, danmaku_banned_keywords, danmaku_haystack};
 use crate::plugins::bilibili;
 use crate::plugins::source_status::SourceStatus;
 use lazy_static::lazy_static;
@@ -403,6 +401,7 @@ fn apply_danmaku_target(
     channel_id: &str,
     area_id: u64,
 ) -> io::Result<bool> {
+    let cleared_video = platform == "YT" && config.youtube.video_id.take().is_some();
     let (current_name, current_id, current_area) = match platform {
         "YT" => (
             &mut config.youtube.channel_name,
@@ -424,12 +423,25 @@ fn apply_danmaku_target(
     // This comparison receives the corrected area, after live metadata has
     // been checked. A repeated command can therefore repair a saved wrong area.
     if current_name == channel_name && current_id == channel_id && *current_area == area_id {
-        return Ok(false);
+        return Ok(cleared_video);
     }
     *current_name = channel_name.to_owned();
     *current_id = channel_id.to_owned();
     *current_area = area_id;
     Ok(true)
+}
+
+#[cfg(test)]
+#[test]
+fn a_channel_danmaku_clears_an_existing_exact_video_target() {
+    let mut cfg = crate::test_support::config("channel-command", 0);
+    cfg.youtube.video_id = Some("SM4HBbF7kBY".into());
+    let name = cfg.youtube.channel_name.clone();
+    let channel = cfg.youtube.channel_id.clone();
+    let area = cfg.youtube.area_v2;
+    assert!(apply_danmaku_target(&mut cfg, "YT", &name, &channel, area).unwrap());
+    assert!(cfg.youtube.video_id.is_none());
+    assert!(!apply_danmaku_target(&mut cfg, "YT", &name, &channel, area).unwrap());
 }
 
 /// The stored areas document; one read per caller.

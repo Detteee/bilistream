@@ -135,6 +135,7 @@ fn config_response(cfg: &Config) -> serde_json::Value {
             "enable_monitor": cfg.youtube.enable_monitor,
             "channel_name": cfg.youtube.channel_name,
             "channel_id": cfg.youtube.channel_id,
+            "video_id": cfg.youtube.video_id,
             "area_v2": cfg.youtube.area_v2,
             "proxy": proxy_display(cfg.youtube.proxy.as_deref()),
             "proxy_configured": cfg.youtube.proxy.as_ref().is_some_and(|s| !s.is_empty()),
@@ -584,7 +585,7 @@ pub(crate) fn youtube_monitor_reload_needed(previous: &Config, current: &Config)
         &current.youtube.channel_name,
         &previous.youtube.channel_id,
         &current.youtube.channel_id,
-    )
+    ) || (current.youtube.enable_monitor && previous.youtube.video_id != current.youtube.video_id)
 }
 
 pub(crate) fn twitch_monitor_reload_needed(previous: &Config, current: &Config) -> bool {
@@ -1448,7 +1449,10 @@ mod tests {
         assert_eq!(entries.len(), 2, "duplicate identities collapse");
         assert_eq!(entries[0].platform, "YT");
         assert_eq!(entries[0].name, "示例甲频道", "the roster name wins");
-        assert_eq!(entries[1].channel_id, "example_channel_a", "TW ids canonicalize");
+        assert_eq!(
+            entries[1].channel_id, "example_channel_a",
+            "TW ids canonicalize"
+        );
         assert_eq!(
             validated_exempt_reasons(vec!["idle_recording".into(), "idle_recording".into()]),
             Ok(vec!["idle_recording".to_string()])

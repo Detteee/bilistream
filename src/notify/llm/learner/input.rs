@@ -70,7 +70,7 @@ fn informative(line: &LogLine) -> bool {
                     >= 8)
 }
 
-fn question(text: &str) -> bool {
+pub(super) fn question(text: &str) -> bool {
     let text = text.trim();
     text.ends_with(['?', '？'])
         || !text.contains(['，', ',', '。', '.', '；', ';', '\n'])

@@ -48,6 +48,7 @@ pub(crate) fn config(node_id: &str, priority: i32) -> Config {
             enable_monitor: true,
             channel_name: "yt".to_string(),
             channel_id: "ytid".to_string(),
+            video_id: None,
             area_v2: 235,
             quality: "best".to_string(),
             cookies_file: None,

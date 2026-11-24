@@ -29,7 +29,7 @@ import { MISSING, QUALITY_MAPPINGS, formatHlsCacheStatus, getQualityDisplayText 
 
 import { setNcChannelDisplay } from './status-cards.js';
 import { PLATFORM_EDIT_ROWS, channelEditPayload, fieldEditIds } from './platform-edit-model.js';
-import { STREAM_LIST_STATUS_STATE_CLASSES, addHolodexChannelToCache, applyStreamListConfig, applyStreamListSectionVisibility, closeHolodexLoginModal, confirmHolodexAddChannel, createHolodexAddChannelControls, createHolodexChannelAddIcon, createHolodexChannelAddedIndicator, createStreamActionButton, createStreamSvg, createStreamCard, cropAndSwitchToStream, getHolodexChannelPhotoUrl, getHolodexChannelUrl, hideStreamListStatus, streamListKeepAliveCheckMs, streamListKeepAliveDue, streamListState, holodexStreamHasConfiguredChannel, initStreamListFold, initHolodexLoginModalControls, isStreamListPanelOpen, loadHolodexAuthStatus, logoutHolodexJwt, markHolodexChannelAdded, maybeLoadStreamList, openHolodexLogin, openHolodexLoginModal, readHolodexAddChannelData, readStreamActionData, refreshChannelsData, refreshStreamList, renderStreamListCards, saveHolodexApiKey, saveHolodexJwt, setHolodexAddChannelButtonsDisabled, setHolodexAddChannelConfirmVisible, setStreamListCollapsed, setStreamListStatus, startStreamListDurationTicker, stopStreamListDurationTicker, testHolodexApiKey, toggleHolodexFavoritesMode, toggleStreamListFold, toggleHolodexSkipJwtVerify, updateHolodexAuthBar, updateHolodexLoginButton, updateHolodexModalHint } from './stream-list.js';
+import { STREAM_LIST_STATUS_STATE_CLASSES, addHolodexChannelToCache, applyStreamListConfig, applyStreamListSectionVisibility, closeHolodexLoginModal, confirmHolodexAddChannel, createHolodexAddChannelControls, createHolodexChannelAddIcon, createHolodexChannelAddedIndicator, createStreamActionButton, createStreamSvg, createStreamCard, cropAndSwitchToStream, getHolodexChannelUrl, hideStreamListStatus, streamListKeepAliveCheckMs, streamListKeepAliveDue, streamListState, holodexStreamHasConfiguredChannel, initStreamListFold, initHolodexLoginModalControls, isStreamListPanelOpen, loadHolodexAuthStatus, logoutHolodexJwt, markHolodexChannelAdded, maybeLoadStreamList, openHolodexLogin, openHolodexLoginModal, readHolodexAddChannelData, readStreamActionData, refreshChannelsData, refreshStreamList, renderStreamListCards, saveHolodexApiKey, saveHolodexJwt, setHolodexAddChannelButtonsDisabled, setHolodexAddChannelConfirmVisible, setStreamListCollapsed, setStreamListStatus, startStreamListDurationTicker, stopStreamListDurationTicker, testHolodexApiKey, toggleHolodexFavoritesMode, toggleStreamListFold, toggleHolodexSkipJwtVerify, updateHolodexAuthBar, updateHolodexLoginButton, updateHolodexModalHint } from './stream-list.js';
 
 let statusRefreshInterval = 60000; // Default 60 seconds
 const networkRefreshInterval = 1000;
@@ -273,6 +273,7 @@ function setOnAir(next) {
       platform: next.platform || '',
       channel_name: next.channel_name || '',
       title: next.title || '',
+      ...(next.stream_id ? { stream_id: next.stream_id } : {}),
     }
     : null;
   if (JSON.stringify(streamListState.onAir) === JSON.stringify(normalized)) return;
@@ -1158,32 +1159,14 @@ document.addEventListener('click', function (e) {
   const switchButton = e.target.closest('.switch-button');
   if (switchButton) {
     const action = readStreamActionData(switchButton);
-    switchToStream(
-      action.channelId,
-      action.suggestedAreaId,
-      action.title,
-      action.topicId,
-      action.status,
-      action.platform,
-      action.twitchChannelId,
-      action.externalLink
-    );
+    switchToStream(action);
     return;
   }
 
   const cropSwitchButton = e.target.closest('.crop-switch-button');
   if (cropSwitchButton) {
     const action = readStreamActionData(cropSwitchButton);
-    cropAndSwitchToStream(
-      action.channelId,
-      action.suggestedAreaId,
-      action.title,
-      action.topicId,
-      action.status,
-      action.platform,
-      action.twitchChannelId,
-      action.externalLink
-    );
+    cropAndSwitchToStream(action);
     return;
   }
 });
@@ -1261,7 +1244,6 @@ export {
   startStreamListDurationTicker,
   setOnAir,
   getHolodexChannelUrl,
-  getHolodexChannelPhotoUrl,
   refreshChannelsData,
   holodexStreamHasConfiguredChannel,
   createHolodexChannelAddIcon,

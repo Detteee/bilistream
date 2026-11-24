@@ -675,6 +675,8 @@ pub struct Youtube {
     #[serde(default)]
     pub channel_id: String,
     #[serde(default)]
+    pub video_id: Option<String>,
+    #[serde(default)]
     pub area_v2: u64,
     #[serde(default = "default_quality")]
     pub quality: String,
@@ -714,6 +716,7 @@ impl std::fmt::Debug for Youtube {
             .field("enable_monitor", &self.enable_monitor)
             .field("channel_name", &self.channel_name)
             .field("channel_id", &self.channel_id)
+            .field("video_id", &self.video_id)
             .field("area_v2", &self.area_v2)
             .field("quality", &self.quality)
             .field("cookies_file", &self.cookies_file)
@@ -1348,8 +1351,6 @@ where
     managed_document_committed();
     Ok(result)
 }
-
-
 
 fn managed_document_committed() {
     let _publication = CONFIG_PUBLICATION_LOCK

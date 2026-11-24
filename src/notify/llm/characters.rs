@@ -8,7 +8,6 @@ mod runtime;
 pub(crate) mod storage;
 #[cfg(test)]
 mod tests;
-pub(crate) mod transition;
 
 use std::sync::{Arc, LazyLock};
 

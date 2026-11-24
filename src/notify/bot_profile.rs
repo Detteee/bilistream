@@ -13,7 +13,7 @@ use std::io;
 
 mod lifecycle;
 mod resources;
-pub(crate) use lifecycle::{plugin_readiness, transition_members_ready};
+pub(crate) use lifecycle::plugin_readiness;
 pub(crate) use resources::changed as resources_changed;
 pub(crate) use resources::changed_locked as resources_changed_locked;
 pub(crate) use resources::changing as resources_changing;
@@ -34,15 +34,15 @@ pub(crate) fn active_schema(store: &Store) -> io::Result<u8> {
         super::llm::knowledge::open(store).map_err(|error| io::Error::other(error.to_string()))?;
     super::assistant_operations::state_in(&conn)
         .map_err(|error| io::Error::other(error.to_string()))?
-        .ok_or_else(|| write_refused("assistant_transition_required"))?;
+        .ok_or_else(|| write_refused("assistant_state_incomplete"))?;
     if !super::llm::characters::profiles::initialized(store)
         .map_err(|error| io::Error::other(error.to_string()))?
     {
-        return Err(write_refused("assistant_transition_required"));
+        return Err(write_refused("assistant_state_incomplete"));
     }
     super::assistant_plugins::registry_in(&conn)
         .map_err(|error| io::Error::other(error.to_string()))?
-        .ok_or_else(|| write_refused("assistant_transition_required"))?;
+        .ok_or_else(|| write_refused("assistant_state_incomplete"))?;
     Ok(SCHEMA)
 }
 
@@ -118,12 +118,6 @@ pub fn status(store: &Store) -> io::Result<Status> {
             .map(|stamp| stamp.revision),
         ..Default::default()
     };
-    if super::assistant_transition::pending_document(
-        snapshot.get(super::assistant_transition::RECORD).cloned(),
-    )? {
-        result.reason = Some("assistant_transition_pending".into());
-        return Ok(result);
-    }
     let Some(meta) = parse_meta(snapshot.get(RECORD).cloned())? else {
         result.reason = Some("profile_missing".into());
         return Ok(result);
@@ -310,16 +304,9 @@ pub(crate) fn valid_receipt(receipt: &str) -> bool {
 }
 
 pub(crate) fn parse_meta(doc: Option<Document>) -> io::Result<Option<Meta>> {
-    parse_meta_with(doc, false)
-}
-pub(crate) fn transition_meta(doc: Option<Document>) -> io::Result<Option<Meta>> {
-    parse_meta_with(doc, true)
-}
-
-fn parse_meta_with(doc: Option<Document>, transition: bool) -> io::Result<Option<Meta>> {
     doc.map(|doc| {
         let meta: Meta = serde_json::from_value(doc.value).map_err(|_| invalid())?;
-        if !(supported_schema(meta.schema) || transition && (3..=7).contains(&meta.schema))
+        if !supported_schema(meta.schema)
             || !meta.stamp.valid()
             || meta.send_revision == 0
             || meta.send_revision > meta.stamp.revision
@@ -358,29 +345,10 @@ pub(crate) struct WriteGuard {
     cluster: bool,
     revisions: Vec<(&'static str, Option<u64>)>,
     base: Option<Stamp>,
-    transition: bool,
-    transition_epoch: Option<u64>,
 }
 
 impl WriteGuard {
     pub(crate) fn capture(store: &Store) -> io::Result<Self> {
-        Self::capture_with(store, false, None)
-    }
-
-    pub(crate) fn capture_for_transition(store: &Store) -> io::Result<Self> {
-        let writer = super::assistant_transition::cluster::authority::writer(store)?;
-        Self::capture_for_transition_as(store, &writer)
-    }
-
-    pub(crate) fn capture_for_transition_as(store: &Store, writer: &str) -> io::Result<Self> {
-        Self::capture_with(store, true, Some(writer))
-    }
-
-    fn capture_with(store: &Store, transition: bool, selected: Option<&str>) -> io::Result<Self> {
-        if !transition && super::assistant_transition::pending(store)? {
-            return Err(write_refused("assistant_transition_pending"));
-        }
-        let epoch = crate::cluster::execution_epoch();
         let names = [
             "config.json",
             crate::cluster::membership::LOCAL_RECORD,
@@ -393,23 +361,14 @@ impl WriteGuard {
         }
         let config = records.get("config.json").map(|doc| &doc.value);
         let cluster = config.is_some_and(|cfg| cfg["cluster"]["enabled"] == true);
-        if cluster && !transition {
+        if cluster {
             super::check_writer("保存机器人设置").map_err(write_denied)?;
         }
-        let writer = selected
-            .or_else(|| {
-                config
-                    .and_then(|cfg| cfg["cluster"]["node_id"].as_str())
-                    .filter(|id| !id.is_empty())
-            })
+        let writer = config
+            .and_then(|cfg| cfg["cluster"]["node_id"].as_str())
+            .filter(|id| !id.is_empty())
             .unwrap_or("local")
             .to_string();
-        if transition {
-            super::assistant_transition::cluster::authority::check_read(
-                &|name| Ok(records.get(name).cloned()),
-                &writer,
-            )?;
-        }
         Ok(Self {
             writer,
             cluster,
@@ -417,32 +376,12 @@ impl WriteGuard {
                 .iter()
                 .map(|name| (*name, records.get(*name).map(|doc| doc.revision)))
                 .collect(),
-            base: parse_meta_with(records.get(RECORD).cloned(), transition)?.map(|meta| meta.stamp),
-            transition,
-            transition_epoch: (transition && cluster).then_some(epoch),
+            base: parse_meta(records.get(RECORD).cloned())?.map(|meta| meta.stamp),
         })
     }
 
     pub(crate) fn check(&self, tx: &Transaction<'_>) -> io::Result<()> {
-        if !self.transition
-            && super::assistant_transition::pending_document(
-                tx.read(super::assistant_transition::RECORD)?,
-            )?
-        {
-            return Err(write_refused("assistant_transition_pending"));
-        }
-        if self.transition {
-            if self
-                .transition_epoch
-                .is_some_and(|epoch| crate::cluster::execution_epoch() != epoch)
-            {
-                return Err(write_refused("execution_changed"));
-            }
-            super::assistant_transition::cluster::authority::check_read(
-                &|name| tx.read(name),
-                &self.writer,
-            )?;
-        } else if self.cluster {
+        if self.cluster {
             super::check_writer("保存机器人设置").map_err(write_denied)?;
         }
         for (name, expected) in &self.revisions {
@@ -450,7 +389,7 @@ impl WriteGuard {
                 return Err(write_refused("membership_changed"));
             }
         }
-        if parse_meta_with(tx.read(RECORD)?, self.transition)?.map(|meta| meta.stamp) != self.base {
+        if parse_meta(tx.read(RECORD)?)?.map(|meta| meta.stamp) != self.base {
             return Err(write_refused("profile_conflict"));
         }
         if pending_stamp(tx.read(PENDING_META_RECORD)?)?.is_some() {
@@ -458,24 +397,6 @@ impl WriteGuard {
         }
         Ok(())
     }
-
-    pub(crate) fn writer(&self) -> &str {
-        &self.writer
-    }
-}
-
-/// The one-time converter already holds publication and exact Store CAS.
-/// Preserve the predecessor profile while fencing use of its incomplete data.
-pub(crate) fn mark_transition_pending(
-    tx: &mut Transaction<'_>,
-    old_receipt: &str,
-) -> io::Result<()> {
-    let mut meta = transition_meta(tx.read(RECORD)?)?.ok_or_else(invalid)?;
-    if meta.knowledge_receipt != old_receipt {
-        return Err(write_refused("knowledge_changed"));
-    }
-    meta.text_pending = true;
-    write_meta(tx, &meta)
 }
 
 #[derive(Debug)]
@@ -865,47 +786,6 @@ pub(crate) fn publish_text(store: &Store, receipt: &str) -> io::Result<()> {
     Ok(())
 }
 
-/// Publish only the completed exact conversion. Ordinary writes and readers
-/// accept schema 8; predecessor metadata is decoded solely on this path.
-pub(crate) fn publish_transition(store: &Store, receipt: &str) -> io::Result<()> {
-    if !super::assistant_transition::pending(store)?
-        || !transition_members_ready(store)?
-        || active_schema(store)? != SCHEMA
-    {
-        return Err(write_refused("assistant_transition_required"));
-    }
-    let guard = WriteGuard::capture_for_transition(store)?;
-    let behavior = super::assistant_rules::fingerprints(store)
-        .map_err(|error| io::Error::other(error.to_string()))?;
-    let receipt = receipt.to_owned();
-    if !valid_receipt(&receipt) {
-        return Err(invalid());
-    }
-    store.transaction(move |tx| {
-        guard.check(tx)?;
-        let mut meta = transition_meta(tx.read(RECORD)?)?.ok_or_else(invalid)?;
-        if !meta.text_pending {
-            return Err(write_refused("assistant_transition_required"));
-        }
-        meta.schema = SCHEMA;
-        meta.stamp.revision = meta.stamp.revision.checked_add(1).ok_or_else(invalid)?;
-        meta.stamp.writer = guard.writer.clone();
-        meta.send_revision = meta.stamp.revision;
-        meta.credentials_generation = credentials::load_meta_tx(tx)?.generation;
-        let binding = store::parse_openid(tx.read(store::OPENID_RECORD)?)?;
-        meta.binding = Stamp {
-            revision: binding.revision,
-            writer: binding.writer,
-        };
-        meta.knowledge_receipt = receipt;
-        meta.behavior_fingerprints = behavior;
-        meta.text_pending = false;
-        write_meta(tx, &meta)
-    })?;
-    schedule_push(store);
-    Ok(())
-}
-
 /// Only the selected writer seeds existing installations. A never-saved empty
 /// standby cannot invent the canonical bot while waiting for its first copy.
 pub fn seed(store: &Store) -> io::Result<bool> {
@@ -935,11 +815,6 @@ pub fn seed(store: &Store) -> io::Result<bool> {
 }
 
 pub(crate) fn export_snapshot(snapshot: &HashMap<String, Document>) -> io::Result<Option<Copy>> {
-    if super::assistant_transition::pending_document(
-        snapshot.get(super::assistant_transition::RECORD).cloned(),
-    )? {
-        return Ok(None);
-    }
     let Some(meta) = parse_meta(snapshot.get(RECORD).cloned())? else {
         return Ok(None);
     };
@@ -1160,10 +1035,6 @@ impl Copy {
 /// Stage before changing any live record. Newer explicit empties win over old
 /// positive values; a stale or duplicate copy never resurrects removed state.
 pub(crate) fn stage_tx(tx: &mut Transaction<'_>, copy: &Copy) -> io::Result<bool> {
-    if super::assistant_transition::pending_document(tx.read(super::assistant_transition::RECORD)?)?
-    {
-        return Err(write_refused("assistant_transition_pending"));
-    }
     copy.validate()?;
     let current = parse_meta(tx.read(RECORD)?)?;
     if current
@@ -1209,10 +1080,6 @@ pub(crate) fn apply_tx(
     copy: &Copy,
     knowledge_receipt: &str,
 ) -> io::Result<bool> {
-    if super::assistant_transition::pending_document(tx.read(super::assistant_transition::RECORD)?)?
-    {
-        return Err(write_refused("assistant_transition_pending"));
-    }
     copy.validate()?;
     if copy.meta.knowledge_receipt != knowledge_receipt {
         return Ok(false);

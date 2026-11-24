@@ -79,6 +79,195 @@ fn install_view(cfg: &crate::config::Config, nodes: &[ClusterNodeSnapshot]) {
 }
 
 #[test]
+fn permit_continuity_rejects_observed_loss_epoch_changes_and_stale_evidence() {
+    let _cluster = crate::cluster::tests::ClusterStateGuard::new();
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        for change in [
+            "source",
+            "loss",
+            "retired_loss",
+            "epoch",
+            "stale",
+            "gateway",
+        ] {
+            crate::install_crypto_provider();
+            let mock = MockQq::start().await;
+            let relay = Relay::start([]).await;
+            let (_temporary, store) = store();
+            configure(&store, &mock, OPENID);
+            configure_assistant(&store, &relay, true);
+            tick_the_assistant(&store);
+            let mut config = config_for("a");
+            store
+                .write("config.json", serde_json::to_value(&config).unwrap())
+                .unwrap();
+            store
+                .write(
+                    crate::cluster::membership::LOCAL_RECORD,
+                    serde_json::to_value(crate::cluster::membership::LocalState {
+                        lifecycle: crate::cluster::membership::Lifecycle::Managed,
+                        ..Default::default()
+                    })
+                    .unwrap(),
+                )
+                .unwrap();
+            let mut worker = ready_worker(&store, "a").await;
+            worker.cluster_cfg = Some(config.clone());
+            let at = now_secs();
+            let nodes: Vec<_> = ["a", "b", "c"]
+                .into_iter()
+                .map(|identity| {
+                    let mut node = snapshot(&worker, at, false);
+                    node.node_id = identity.into();
+                    node.notify_gateway_held = Some(false);
+                    node.notify_authority = false;
+                    node
+                })
+                .collect();
+            install_view(&config, &nodes);
+            worker.apply_digest(&worker.digest(at), false, at);
+            let original = worker.owner_permit.clone().unwrap();
+            assert!(original.assistant().is_current(), "{change}");
+            match change {
+                "loss" | "retired_loss" => {
+                    if change == "retired_loss" {
+                        original.retire();
+                    }
+                    crate::cluster::cluster_state_write().pending_handoff_source = Some("b".into());
+                    assert!(!original.assistant().is_current());
+                    crate::cluster::cluster_state_write().pending_handoff_source = None;
+                    assert!(!original.assistant().is_current());
+                }
+                "epoch" => {
+                    let mut state = crate::cluster::cluster_state_write();
+                    state.set_active_owner(Some("c".into()));
+                    state.set_active_owner(Some("b".into()));
+                }
+                "gateway" => {
+                    let mut conflicting = nodes.clone();
+                    let peer = conflicting
+                        .iter_mut()
+                        .find(|node| node.node_id == "c")
+                        .unwrap();
+                    peer.notify_capable = false;
+                    peer.notify_gateway_held = Some(true);
+                    pulse(&config, "c", &conflicting);
+                    assert!(!original.is_current());
+                    assert!(original.publication_current());
+                }
+                "stale" => original.refresh(authority::PermitEvidence {
+                    profile: worker.bot_profile.clone(),
+                    recovery: worker.owner_recovery.clone(),
+                    capable: true,
+                    credentials_ready: true,
+                    gateway: true,
+                    recovery_secs: GATEWAY_HYSTERESIS_SECS,
+                    fallback_since: None,
+                    now: at,
+                    observed_at: std::time::Instant::now()
+                        - Duration::from_secs(
+                            crate::cluster::source_fence_deadline_secs(&config.cluster, None) + 1,
+                        ),
+                }),
+                "source" => {}
+                _ => unreachable!(),
+            }
+            config.youtube.channel_id = "synthetic-next-source".into();
+            store
+                .write("config.json", serde_json::to_value(&config).unwrap())
+                .unwrap();
+            worker.reload_settings();
+            worker.cluster_cfg = Some(config);
+            worker.apply_digest(&worker.digest(at), false, at);
+            let current = worker.owner_permit.as_ref().unwrap();
+            assert_eq!(
+                current.assistant().is_current(),
+                change != "gateway",
+                "{change}"
+            );
+            assert!(current.publication_current(), "{change}");
+            assert!(!original.is_current(), "{change}");
+            assert_eq!(
+                original.controls_continuous_with(current),
+                change == "source",
+                "{change}"
+            );
+            assert!(relay.seen.lock().unwrap().is_empty());
+            assert!(mock.messages().is_empty());
+        }
+    });
+}
+
+#[test]
+fn refreshed_bilibili_context_is_visible_while_notification_http_is_blocked() {
+    if std::env::var_os("BILISTREAM_CONTEXT_PUBLICATION_FIXTURE").is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "notify::worker::tests::llm::bot_failover::refreshed_bilibili_context_is_visible_while_notification_http_is_blocked",
+                "--nocapture",
+            ])
+            .env("BILISTREAM_CONTEXT_PUBLICATION_FIXTURE", "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+    let _cluster = crate::cluster::tests::ClusterStateGuard::new();
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        let mock = MockQq::start().await;
+        let relay = Relay::start([]).await;
+        let (_temporary, store) = store();
+        configure(&store, &mock, OPENID);
+        configure_assistant(&store, &relay, true);
+        tick_the_assistant(&store);
+        let mut config = crate::test_support::config("solo", 0);
+        config.cluster.enabled = false;
+        store.write("config.json", serde_json::to_value(&config).unwrap()).unwrap();
+        let mut worker = ready_worker(&store, "solo").await;
+        worker.cluster_cfg = Some(config.clone());
+        worker.apply_digest(&single_node(), false, now_secs());
+        worker.running = true;
+        worker.publish_bilibili_context();
+        let previous = crate::notify::bilibili::holder_guard().unwrap();
+        assert!(previous());
+        config.youtube.channel_id = "synthetic-next-source".into();
+        store.write("config.json", serde_json::to_value(&config).unwrap()).unwrap();
+        worker.cluster_cfg = Some(config);
+        worker.reload_settings();
+        assert!(!previous());
+        let at = now_secs();
+        worker.on_live_signal(crate::notify::live_events::LiveSignal::Source(
+            crate::notify::live_events::LiveSource {
+                stream_key: "youtube:synthetic-next-source".into(),
+                platform: "YouTube".into(),
+                channel: "synthetic".into(),
+                title: "fixture".into(),
+            }
+        ), at);
+        let gate = mock.hold_next_message();
+        let step = worker.step_with(at, single_node(), false);
+        tokio::pin!(step);
+        tokio::select! {
+            _ = &mut step => panic!("step must wait for its notification HTTP"),
+            entered = tokio::time::timeout(Duration::from_secs(10), gate.entered.notified()) => entered.unwrap(),
+        }
+        let current = crate::notify::bilibili::holder_guard().expect("new context already published");
+        assert!(current());
+        assert!(!previous());
+        gate.release.notify_one();
+        tokio::time::timeout(Duration::from_secs(10), &mut step).await.unwrap();
+        assert_eq!(mock.messages().len(), 1);
+        assert!(relay.seen.lock().unwrap().is_empty());
+    });
+}
+
+#[test]
 fn synchronized_backup_keeps_model_persona_and_controls_while_old_nodes_cannot_send() {
     let _guard = crate::cluster::tests::ClusterStateGuard::new();
     tokio::runtime::Runtime::new().unwrap().block_on(async {

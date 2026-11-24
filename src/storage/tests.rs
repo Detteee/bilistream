@@ -2,6 +2,44 @@ use super::*;
 use serde_json::json;
 
 #[test]
+fn committed_predecessor_survives_unrelated_writes_but_not_rollback_or_restart() {
+    let directory = Directory::new();
+    let store = directory.open().unwrap();
+    let first = store.write("source", json!(1)).unwrap();
+    store.write("unrelated", json!(2)).unwrap();
+    let second = store.write("source", json!(3)).unwrap();
+    let document = store.read("source").unwrap().unwrap();
+    assert_eq!(document.predecessor, Some(first));
+    assert!(second > first + 1);
+    assert!(serde_json::to_value(&document)
+        .unwrap()
+        .get("predecessor")
+        .is_none());
+    let result: io::Result<()> = store.transaction(|transaction| {
+        transaction.write("source", json!(4))?;
+        Err(io::Error::other("synthetic rollback"))
+    });
+    assert!(result.is_err());
+    let unchanged = store.read("source").unwrap().unwrap();
+    assert_eq!(unchanged.revision, second);
+    assert_eq!(unchanged.predecessor, Some(first));
+    store
+        .transaction(|transaction| {
+            transaction.write("source", json!(5))?;
+            transaction.write("source", json!(6))?;
+            Ok(())
+        })
+        .unwrap();
+    let latest = store.read("source").unwrap().unwrap();
+    assert_eq!(latest.predecessor, Some(second));
+    drop(store);
+    let reopened = directory.open().unwrap();
+    let restored = reopened.read("source").unwrap().unwrap();
+    assert_eq!(restored.revision, latest.revision);
+    assert_eq!(restored.predecessor, None);
+}
+
+#[test]
 fn selective_snapshot_observes_one_generation_and_skips_unchanged_bodies() {
     let dir = Directory::new();
     let store = dir.open().unwrap();
@@ -664,6 +702,7 @@ fn a_28a20792_backup_with_a_niconico_cookie_document_restores_without_it() {
                 value: config_with_niconico_cookie_file(),
                 revision: 3,
                 updated_at: 1_791_702_240,
+                predecessor: None,
             },
         ),
         (
@@ -672,6 +711,7 @@ fn a_28a20792_backup_with_a_niconico_cookie_document_restores_without_it() {
                 value: json!(SYNTHETIC_NETSCAPE),
                 revision: 1,
                 updated_at: 1_791_702_240,
+                predecessor: None,
             },
         ),
     ]);

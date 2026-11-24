@@ -9,7 +9,6 @@ mod storage;
 mod test_support;
 #[cfg(test)]
 mod tests;
-mod transition;
 mod types;
 
 pub(crate) use operations::{
@@ -24,15 +23,9 @@ use storage::{advance, check_revision, default_in, design_in, remove_sources_in,
 pub(crate) use storage::{artwork_in, source_in};
 pub(crate) use storage::{baseline_in, validate_record, validate_transition_in};
 pub(crate) use storage::{initialize, restore_in, retain_staged_in};
-pub(crate) use storage::{
-    record_in, records_in, registry, registry_in, save_in, validate_inventory_in,
-};
+pub(crate) use storage::{record_in, records_in, registry, registry_in, save_in, validate_inventory_in};
 #[cfg(test)]
 pub(crate) use test_support::impact;
-pub(crate) use transition::{
-    apply_in as apply_transition_in, prepare_image as prepare_image_transition,
-    preview_in as preview_transition_in, PluginTransition,
-};
 pub(crate) use types::*;
 
 use crate::notify::assistant_error::Error;

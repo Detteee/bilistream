@@ -127,14 +127,7 @@ pub(crate) fn export(store: &Store) -> io::Result<Copy> {
         policy::RECORD,
         notices::RECORD,
         crate::notify::bot_profile::RECORD,
-        crate::notify::assistant_transition::RECORD,
     ])?;
-    if crate::notify::assistant_transition::pending_document(
-        docs.get(crate::notify::assistant_transition::RECORD)
-            .cloned(),
-    )? {
-        return Err(account::conflict());
-    }
     crate::notify::bot_profile::parse_meta(docs.get(crate::notify::bot_profile::RECORD).cloned())?;
     Ok(Copy {
         version: super::PROTOCOL_VERSION,
@@ -222,11 +215,6 @@ pub(crate) fn accept(
     // Signed sender membership and current-role admission are rechecked in COMMIT.
     // Absence never clears a local copy; clears travel as stamped tombstones.
     store.transaction(move |tx| {
-        if crate::notify::assistant_transition::pending_document(
-            tx.read(crate::notify::assistant_transition::RECORD)?,
-        )? {
-            return Err(account::conflict());
-        }
         membership.check(tx)?;
         crate::notify::bot_profile::parse_meta(tx.read(crate::notify::bot_profile::RECORD)?)?;
         if tx.revision("config.json")? != config_revision

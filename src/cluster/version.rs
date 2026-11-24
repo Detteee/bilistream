@@ -82,6 +82,7 @@ pub(crate) fn monitored_sync_value(payload: &MonitoredConfig) -> serde_json::Val
         "youtube": {
             "channel_name": payload.youtube.channel_name,
             "channel_id": payload.youtube.channel_id,
+            "video_id": payload.youtube.video_id,
         },
         "twitch": {
             "channel_name": payload.twitch.channel_name,
@@ -113,6 +114,7 @@ pub(crate) fn monitored_sync_value_from_config(cfg: &Config) -> serde_json::Valu
         "youtube": {
             "channel_name": cfg.youtube.channel_name,
             "channel_id": cfg.youtube.channel_id,
+            "video_id": cfg.youtube.video_id,
         },
         "twitch": {
             "channel_name": cfg.twitch.channel_name,

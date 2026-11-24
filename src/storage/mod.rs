@@ -60,6 +60,8 @@ pub struct Document {
     pub value: Value,
     pub revision: u64,
     pub updated_at: u64,
+    #[serde(skip)]
+    pub(crate) predecessor: Option<u64>,
 }
 
 /// One atomic observation of a fixed set of committed document revisions.
@@ -151,6 +153,7 @@ fn read_row(
         value,
         revision,
         updated_at,
+        predecessor: None,
     }))
 }
 
@@ -255,6 +258,7 @@ impl Transaction<'_> {
                 value,
                 revision,
                 updated_at,
+                predecessor: None,
             },
         );
         Ok(revision)
@@ -402,7 +406,9 @@ impl Store {
             // Materialize the initial identity once, before the new database
             // becomes visible. Ordinary reads never create or repair it.
             store.transaction(|tx| crate::notify::persona::initialize_tx(tx, now()))?;
-            crate::notify::assistant_transition::initialize_fresh(&store)?;
+            crate::notify::assistant_state::initialize_fresh(&store)?;
+        } else {
+            crate::notify::assistant_state::validate_existing(&store)?;
         }
         Ok(store)
     }
@@ -507,7 +513,8 @@ impl Store {
                     let mut published = cache
                         .write()
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    for (name, doc) in changed {
+                    for (name, mut doc) in changed {
+                        doc.predecessor = published.get(&name).map(|previous| previous.revision);
                         if let Some(old) = published.insert(name, doc) {
                             retired.push(old);
                         }

@@ -413,8 +413,6 @@ async fn load_reference(
 }
 
 pub(crate) async fn run(input: Run<'_>, current: live::Guard) -> Result<ResultImage, Error> {
-    let _activity = crate::notify::assistant_transition::activity::enter(input.request.store)
-        .map_err(|_| Error::Revoked)?;
     let Run {
         mut request,
         configuration,

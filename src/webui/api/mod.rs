@@ -70,7 +70,6 @@ pub use crop::*;
 pub use manage::*;
 pub(crate) use notify::get_notify;
 pub(crate) mod notify_assistant;
-pub(crate) mod notify_transition;
 pub(crate) mod notify_character_profiles;
 pub(crate) mod notify_domain;
 mod notify_learned;
@@ -541,6 +540,7 @@ mod tests {
         ChannelTargetState {
             youtube_channel_name: format!("yt-{}", label),
             youtube_channel_id: format!("ytid-{}", label),
+            youtube_video_id: None,
             twitch_channel_name: format!("tw-{}", label),
             twitch_channel_id: format!("twid-{}", label),
             priority_channel_name: format!("priority-{}", label),

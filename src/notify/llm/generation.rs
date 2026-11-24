@@ -120,8 +120,6 @@ async fn run_with(
     current: impl Fn() -> bool + Send + Sync + Clone + 'static,
     planning: Option<(&str, complete::AttemptAdmission, characters::Snapshot)>,
 ) -> Result<Output, Error> {
-    let _activity = crate::notify::assistant_transition::activity::enter(job.store)
-        .map_err(|_| Error::Revoked)?;
     let scope = job.lease.scope();
     if !current() {
         return Err(Error::Revoked);

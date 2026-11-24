@@ -113,6 +113,10 @@ async function main() {
     }
     if (process.env.MOCK_CHECKS !== 'analytics') {
     await checkStreamActions({ base, context, command, evaluate, waitFor });
+    if (process.env.MOCK_CHECKS === 'streams') {
+      await command('session.end', {});
+      return;
+    }
     await checkPlatformEditors({ base, evaluate, waitFor });
     assert.equal(await evaluate("document.querySelector('.card[data-platform=\"cluster\"]').classList.contains('hidden')"), true);
     assert.equal(await evaluate("getComputedStyle(document.querySelector('.dashboard')).gridTemplateColumns.split(' ').length"), 3);

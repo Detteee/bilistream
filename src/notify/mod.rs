@@ -7,11 +7,13 @@
 
 #[cfg(test)]
 pub(crate) mod architecture_tests;
+#[cfg(test)]
+mod current_data_tests;
 pub(crate) mod assistant_error;
 pub(crate) mod assistant_operations;
 pub(crate) mod assistant_rules;
 pub(crate) mod assistant_plugins;
-pub(crate) mod assistant_transition;
+pub(crate) mod assistant_state;
 pub mod authority;
 pub(crate) mod bilibili;
 pub mod bind;

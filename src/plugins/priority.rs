@@ -1,4 +1,4 @@
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use crate::config::Config;
@@ -8,7 +8,7 @@ use super::danmaku::warning::{
     canonical_channel_id, BroadcastSource, SourceObservation, WarningSnapshot,
 };
 use super::twitch::{get_twitch_status, Twitch};
-use super::youtube::{get_youtube_channel_metadata, get_youtube_status_ytdlp};
+use super::youtube::{Youtube, YoutubeTarget};
 use crate::plugins::source_status::SourceStatus;
 
 /// How long the URL confirmed at switch time may be reused by the main loop.
@@ -142,6 +142,7 @@ pub fn store_prefetched_playable_stream(stream: PrefetchedPlayableStream, config
 pub fn take_prefetched_playable_stream(
     platform: PriorityChannelPlatform,
     channel_id: &str,
+    video_id: Option<&str>,
 ) -> Option<PrefetchedPlayableStream> {
     let mut slot = prefetched_slot();
     if slot
@@ -155,6 +156,7 @@ pub fn take_prefetched_playable_stream(
         &mut slot.value,
         platform,
         channel_id,
+        video_id,
         Instant::now(),
         PREFETCH_TTL,
     )
@@ -164,6 +166,7 @@ fn take_matching_prefetch(
     slot: &mut Option<(Instant, PrefetchedPlayableStream)>,
     platform: PriorityChannelPlatform,
     channel_id: &str,
+    video_id: Option<&str>,
     now: Instant,
     ttl: Duration,
 ) -> Option<PrefetchedPlayableStream> {
@@ -176,6 +179,9 @@ fn take_matching_prefetch(
         || canonical_channel_id(platform.code(), &stream.channel_id)
             != canonical_channel_id(platform.code(), channel_id)
     {
+        return None;
+    }
+    if video_id.is_some_and(|expected| stream.stream_id.as_deref() != Some(expected)) {
         return None;
     }
     slot.take().map(|(_, stream)| stream)
@@ -193,7 +199,13 @@ fn take_matching_prefetch(
 /// did before.
 pub async fn resolve_priority_channel_liveness(cfg: &Config) -> PriorityChannelLiveness {
     if !cfg.priority_channel.youtube_channel_id.is_empty() {
-        match get_youtube_channel_metadata(&cfg.priority_channel.youtube_channel_id).await {
+        match async {
+            Youtube::new(YoutubeTarget::priority(cfg)?, Arc::new(cfg.clone()))
+                .metadata()
+                .await
+        }
+        .await
+        {
             Ok(status) if status.is_live => {
                 return PriorityChannelLiveness {
                     platform: Some(PriorityChannelPlatform::Youtube),
@@ -276,7 +288,13 @@ fn playable_liveness(
 pub async fn resolve_playable_priority_channel(cfg: &Config) -> PriorityChannelLiveness {
     let keywords = super::banned_keywords::streaming_banned_keywords();
     if !cfg.priority_channel.youtube_channel_id.is_empty() {
-        match get_youtube_status_ytdlp(&cfg.priority_channel.youtube_channel_id).await {
+        match async {
+            Youtube::new(YoutubeTarget::priority(cfg)?, Arc::new(cfg.clone()))
+                .get_status_ytdlp()
+                .await
+        }
+        .await
+        {
             Ok(SourceStatus {
                 is_live,
                 topic,
@@ -351,10 +369,11 @@ pub(crate) async fn observe_priority_sources(
             &cfg.priority_channel.youtube_channel_id,
             None,
         );
-        match super::youtube::get_youtube_warning_status(
-            &cfg.priority_channel.youtube_channel_id,
-            warning.episode_id_for(&source),
-        )
+        match async {
+            Youtube::new(YoutubeTarget::priority(cfg)?, Arc::new(cfg.clone()))
+                .warning_status(warning.episode_id_for(&source))
+                .await
+        }
         .await
         {
             Ok(status) => observations.push(SourceObservation::new(
@@ -365,7 +384,7 @@ pub(crate) async fn observe_priority_sources(
                     status.video_id.as_deref(),
                 ),
                 status.is_live,
-                status.scheduled_start.is_some()
+                status.start_time.is_some()
                     || status.video_id.as_ref().is_some_and(|id| !id.is_empty()),
             )),
             Err(error) => tracing::warn!(
@@ -402,6 +421,42 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_video_pin_never_consumes_a_different_prefetched_episode() {
+        let now = Instant::now();
+        let mut slot = Some((
+            now,
+            PrefetchedPlayableStream {
+                platform: PriorityChannelPlatform::Youtube,
+                channel_id: "UCexample".into(),
+                topic: None,
+                title: None,
+                m3u8_url: "https://example.invalid/a.m3u8".into(),
+                stream_id: Some("SM4HBbF7kBY".into()),
+            },
+        ));
+        assert!(take_matching_prefetch(
+            &mut slot,
+            PriorityChannelPlatform::Youtube,
+            "UCexample",
+            Some("4s6dVkahNzM"),
+            now,
+            PREFETCH_TTL
+        )
+        .is_none());
+        assert!(slot.is_some());
+        assert!(take_matching_prefetch(
+            &mut slot,
+            PriorityChannelPlatform::Youtube,
+            "UCexample",
+            Some("SM4HBbF7kBY"),
+            now,
+            PREFETCH_TTL
+        )
+        .is_some());
+        assert!(slot.is_none());
+    }
+
+    #[test]
     fn twitch_prefetch_uses_canonical_id_and_is_consumed_only_once() {
         let liveness = playable_liveness(
             PriorityChannelPlatform::Twitch,
@@ -420,6 +475,7 @@ mod tests {
             &mut slot,
             PriorityChannelPlatform::Youtube,
             "somelogin",
+            None,
             now,
             PREFETCH_TTL
         )
@@ -428,6 +484,7 @@ mod tests {
             &mut slot,
             PriorityChannelPlatform::Twitch,
             "SOMELOGIN",
+            None,
             now,
             PREFETCH_TTL
         )
@@ -436,6 +493,7 @@ mod tests {
             &mut slot,
             PriorityChannelPlatform::Twitch,
             "somelogin",
+            None,
             now,
             PREFETCH_TTL
         )
@@ -459,6 +517,7 @@ mod tests {
             &mut slot,
             PriorityChannelPlatform::Youtube,
             "UCab",
+            None,
             now,
             PREFETCH_TTL
         )
@@ -467,6 +526,7 @@ mod tests {
             &mut slot,
             PriorityChannelPlatform::Youtube,
             "UCAb",
+            None,
             now + PREFETCH_TTL + Duration::from_secs(1),
             PREFETCH_TTL
         )

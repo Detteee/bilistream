@@ -1,8 +1,8 @@
 use super::*;
-use crate::ai_usage::{AttemptFinished, Purpose, Scene, Stage, UsageContext};
-use crate::events::{Bus, Event, EventKind};
-use crate::notify::llm::complete::flow_probe::{Batch, Response as ObservedResponse};
-use tokio::sync::mpsc;
+use crate::ai_usage::{Purpose, Scene, Stage, UsageContext};
+use crate::notify::llm::complete::flow_probe::{
+    usage_bus, usage_report, Batch, Response as ObservedResponse,
+};
 
 mod fixtures;
 mod image_fallback;
@@ -17,43 +17,6 @@ fn bounded_client() -> reqwest::Client {
         .retry(reqwest::retry::never())
         .build()
         .unwrap()
-}
-
-fn usage_bus() -> (Arc<Bus>, mpsc::Receiver<Arc<Event>>) {
-    let bus = Arc::new(Bus::new());
-    let receiver = bus.register("knowledge-flow-usage", 64, |kind| {
-        matches!(
-            kind,
-            EventKind::AiUsageStarted(_) | EventKind::AiUsageFinished(_)
-        )
-    });
-    bus.seal();
-    (bus, receiver)
-}
-
-fn usage_report(receiver: &mut mpsc::Receiver<Arc<Event>>, expected: usize) -> Value {
-    let mut starts = Vec::new();
-    let mut attempts = Vec::<AttemptFinished>::new();
-    while let Ok(event) = receiver.try_recv() {
-        match &event.kind {
-            EventKind::AiUsageStarted(started) => {
-                starts.push((started.meter_boot, started.sequence));
-            }
-            EventKind::AiUsageFinished(finished) => attempts.push((**finished).clone()),
-            _ => {}
-        }
-    }
-    let paired = attempts
-        .iter()
-        .all(|attempt| starts.contains(&(attempt.started.meter_boot, attempt.started.sequence)));
-    json!({
-        "state": if expected == 0 && starts.is_empty() && attempts.is_empty() { "no_attempts" }
-            else if starts.len() == expected && attempts.len() == expected && paired { "complete" }
-            else if attempts.is_empty() { "missing" } else { "partial" },
-        "started": starts.len(),
-        "receipts_complete": !attempts.is_empty() && attempts.iter().all(|attempt| attempt.usage.state == crate::ai_usage::UsageState::Complete),
-        "attempts": attempts,
-    })
 }
 
 #[tokio::test]

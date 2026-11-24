@@ -61,14 +61,6 @@ impl MemberGuard {
     }
 
     pub(crate) fn check(&self, tx: &crate::storage::Transaction<'_>) -> io::Result<()> {
-        if super::assistant_transition::pending_document(
-            tx.read(super::assistant_transition::RECORD)?,
-        )? {
-            return Err(io::Error::new(
-                io::ErrorKind::WouldBlock,
-                "assistant_transition_pending",
-            ));
-        }
         if tx
             .read(crate::cluster::membership::MANIFEST_RECORD)?
             .map(|doc| doc.revision)
@@ -384,12 +376,6 @@ enum TextReply {
 
 pub(crate) fn serve_text(store: &Store, request: &TextRequest) -> io::Result<serde_json::Value> {
     let _publication = text::publication(store)?;
-    if super::assistant_transition::pending(store)? {
-        return Err(io::Error::new(
-            io::ErrorKind::WouldBlock,
-            "assistant_transition_pending",
-        ));
-    }
     let (stamp, receipt) = match request {
         TextRequest::Manifest { stamp, receipt, .. } | TextRequest::Body { stamp, receipt, .. } => {
             (stamp, receipt)

@@ -2,7 +2,6 @@
 
 #[cfg(test)]
 mod tests;
-pub(crate) mod transition;
 
 use crate::storage::{Document, Store, Transaction};
 use serde::{Deserialize, Serialize};
@@ -161,26 +160,32 @@ pub fn default_card(store: &Store) -> io::Result<String> {
     Ok(personas.selected()?.content.clone())
 }
 
-/// Called at the explicit fresh-install boundary, never by a read. An existing
-/// old-format record must pass through the separately fenced transition.
 pub(crate) fn initialize_tx(tx: &mut Transaction<'_>, at: u64) -> io::Result<u64> {
     if let Some(document) = tx.read(PERSONA_RECORD)? {
         let revision = document.revision;
         persona_copy(Some(document))?;
         return Ok(revision);
     }
-    let prepared = transition::prepare(
-        None,
-        &super::config::DEFAULT_ALIASES
-            .iter()
-            .map(|alias| (*alias).to_string())
-            .collect::<Vec<_>>(),
-        &[],
-        None,
-        "initialize",
-        at,
-    )?;
-    tx.write(PERSONA_RECORD, prepared.document.into_value()?)
+    let document = PersonaDoc {
+        schema: SCHEMA,
+        revision: 1,
+        updated_by: "initialize".into(),
+        updated_at: at,
+        default_id: BUILTIN_CARD_ID.into(),
+        cards: vec![PersonaCard {
+            id: BUILTIN_CARD_ID.into(),
+            name: "大肥鱼".into(),
+            content: super::llm::prompt::DEFAULT_PERSONA.into(),
+            aliases: super::config::DEFAULT_ALIASES
+                .iter()
+                .map(|alias| (*alias).into())
+                .collect(),
+            depiction: None,
+            updated_at: at,
+        }],
+    };
+    validate_persona_copy(&document)?;
+    tx.write(PERSONA_RECORD, document.into_value()?)
 }
 
 pub fn save_personas(

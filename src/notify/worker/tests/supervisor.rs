@@ -47,6 +47,8 @@ mod control;
 
 mod llm;
 
+mod permit_continuity;
+
 struct Temp(std::path::PathBuf);
 impl Drop for Temp {
     fn drop(&mut self) {

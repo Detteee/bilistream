@@ -1,4 +1,4 @@
-import { learnedText, learnedTitle, learnedRelayContext, validLearnedContent } from './notify-learned-model.js';
+import { learnedText, learnedTitle, learnedDeadlineLabel, learnedRelayContext, validLearnedContent } from './notify-learned-model.js';
 import { formatUtc8 } from './notify-state.js';
 
 function node(doc, tag, text, className) {
@@ -46,6 +46,8 @@ function contentSection(doc, item, heading) {
   const section = node(doc, 'section', null, 'notify-learned-revision');
   section.append(node(doc, 'h5', heading), node(doc, 'strong', learnedTitle(item)),
     node(doc, 'p', learnedText(item), 'notify-learned-text'));
+  const deadline = learnedDeadlineLabel(item);
+  if (deadline) section.append(node(doc, 'p', deadline, 'settings-help-text'));
   if (item.kind === 'term' && item.content.aliases.length) {
     section.append(node(doc, 'p', `同义称呼：${item.content.aliases.join('、')}`, 'settings-help-text'));
   }
@@ -57,7 +59,8 @@ export function replacementReady(item, replacement) {
   const target = replacement?.item;
   return Boolean(item?.replaces && target && !replacement.loading && !replacement.error
     && target.id === item.replaces.id && target.revision === item.replaces.revision
-    && target.kind === item.kind && JSON.stringify(target.audience) === JSON.stringify(item.audience));
+    && target.state === 'enabled' && target.kind === item.kind
+    && JSON.stringify(target.audience) === JSON.stringify(item.audience));
 }
 
 export function learnedReplacement(doc, item, replacement) {

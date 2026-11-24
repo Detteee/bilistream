@@ -35,7 +35,7 @@ pub const OPENID_RECORD: &str = "notify-openid";
 pub const STATE_RECORD: &str = "notify-state";
 pub const MAX_SECRET_LEN: usize = 256;
 
-const SETTINGS_RECORDS: [&str; 11] = [
+const SETTINGS_RECORDS: [&str; 10] = [
     CONFIG_RECORD,
     SECRETS_RECORD,
     OPENID_RECORD,
@@ -46,12 +46,11 @@ const SETTINGS_RECORDS: [&str; 11] = [
     super::bot_profile::RECORD,
     super::bot_profile::PENDING_META_RECORD,
     PERSONA_RECORD,
-    super::assistant_transition::RECORD,
 ];
 
 // Permit identity already depends on these three revisions. Observe them in
 // the same committed generation as the bot, rather than reading them later.
-const SETTINGS_AND_AUTHORITY: [&str; 14] = [
+const SETTINGS_AND_AUTHORITY: [&str; 13] = [
     SETTINGS_RECORDS[0],
     SETTINGS_RECORDS[1],
     SETTINGS_RECORDS[2],
@@ -62,7 +61,6 @@ const SETTINGS_AND_AUTHORITY: [&str; 14] = [
     SETTINGS_RECORDS[7],
     SETTINGS_RECORDS[8],
     SETTINGS_RECORDS[9],
-    SETTINGS_RECORDS[10],
     "config.json",
     crate::cluster::membership::MANIFEST_RECORD,
     crate::cluster::membership::LOCAL_RECORD,
@@ -93,21 +91,7 @@ pub(crate) const EXPORT_RECORDS: &[&str] = &[
 ];
 
 fn export_records(store: &Store) -> io::Result<std::collections::HashMap<String, Document>> {
-    let records = EXPORT_RECORDS
-        .iter()
-        .copied()
-        .chain(std::iter::once(super::assistant_transition::RECORD))
-        .collect::<Vec<_>>();
-    let mut snapshot = store.read_many(&records)?;
-    if super::assistant_transition::pending_document(
-        snapshot.remove(super::assistant_transition::RECORD),
-    )? {
-        return Err(io::Error::new(
-            io::ErrorKind::WouldBlock,
-            "assistant_transition_pending",
-        ));
-    }
-    Ok(snapshot)
+    store.read_many(EXPORT_RECORDS)
 }
 
 #[derive(Clone)]
@@ -188,16 +172,8 @@ impl SettingsReader {
     }
 }
 
-fn parse_settings(snapshot: crate::storage::DocumentSnapshot<14>) -> io::Result<SettingsSnapshot> {
+fn parse_settings(snapshot: crate::storage::DocumentSnapshot<13>) -> io::Result<SettingsSnapshot> {
     let mut records = snapshot.documents;
-    if super::assistant_transition::pending_document(
-        records.remove(super::assistant_transition::RECORD),
-    )? {
-        return Err(io::Error::new(
-            io::ErrorKind::WouldBlock,
-            "assistant_transition_pending",
-        ));
-    }
     let secrets = records.remove(SECRETS_RECORD);
     let secret_revision = secrets.as_ref().map(|doc| doc.revision);
     let sealed = SecretDocState::from_doc(secrets)?;
@@ -809,12 +785,6 @@ where
         profile.validate()?;
     }
     let _publication = super::llm::knowledge::replication::publication(store)?;
-    if super::assistant_transition::pending(store)? {
-        return Err(io::Error::new(
-            io::ErrorKind::WouldBlock,
-            "assistant_transition_pending",
-        ));
-    }
     let receipt = super::llm::knowledge::replication::receipt(store)?;
     super::bot_profile::preserve_resource_binding(store)?;
     if copy
@@ -834,14 +804,6 @@ where
     }
     let copy = copy.clone();
     store.transaction(move |tx| {
-        if super::assistant_transition::pending_document(
-            tx.read(super::assistant_transition::RECORD)?,
-        )? {
-            return Err(io::Error::new(
-                io::ErrorKind::WouldBlock,
-                "assistant_transition_pending",
-            ));
-        }
         let current = parse_openid(tx.read(OPENID_RECORD)?)?;
         let current_appid = super::credentials::binding_appid_tx(tx)?;
         // Addendum F: the set rides in the same transaction, so the openid

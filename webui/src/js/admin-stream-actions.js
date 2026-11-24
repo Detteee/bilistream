@@ -23,6 +23,7 @@ export function toAdminStreamAction(model) {
       ? (kind === 'twitch' ? 'twitch' : kind === 'niconico' ? 'niconico' : 'external')
       : 'youtube',
     channelId: model.channelId,
+    videoId: model.isPlaceholder ? '' : model.id,
     twitchId: model.isPlaceholder ? parseTwitchLoginFromLink(model.link) : '',
     externalLink: model.link,
     suggestedAreaId: model.suggestedAreaId || '',
@@ -36,6 +37,7 @@ export function toAdminStreamAction(model) {
 export function createSwitchPayload(action, areaId) {
   return {
     channel_id: action.channelId,
+    video_id: action.videoId || null,
     area_id: areaId,
     title: action.title || null,
     topic_id: action.topicId || null,

@@ -116,7 +116,7 @@ function setCropStatusLabel(platform, label) {
 function cropTargetChannelId(platform, pending, config = window.configData) {
   if (pending) {
     if (platform === 'twitch') {
-      return pending.twitchChannelId || '';
+      return pending.twitchId || '';
     }
     return pending.channelId || '';
   }
@@ -128,7 +128,7 @@ function cropTargetChannelId(platform, pending, config = window.configData) {
   }
   return config?.twitch?.channel_id || '';
 }
-function createCropUpdatePayload(platform, enabled, rect = {}, channelId = '') {
+function createCropUpdatePayload(platform, enabled, rect = {}, channelId = '', episodeId = '') {
   const payload = {
     platform,
     enabled,
@@ -137,6 +137,7 @@ function createCropUpdatePayload(platform, enabled, rect = {}, channelId = '') {
   if (enabled && channelId) {
     payload.channel_id = channelId;
   }
+  if (enabled && episodeId) payload.episode_id = episodeId;
   return payload;
 }
 function postCropUpdate(payload) {
@@ -643,16 +644,7 @@ async function switchPendingStream(pending) {
   if (typeof switchFn !== 'function') {
     throw new Error('频道切换不可用');
   }
-  await switchFn(
-    pending.channelId,
-    pending.suggestedAreaId,
-    pending.title,
-    pending.topicId,
-    pending.status,
-    pending.platform,
-    pending.twitchChannelId,
-    pending.externalLink
-  );
+  await switchFn(pending);
   return true;
 }
 
@@ -690,7 +682,8 @@ async function saveCropSelection(restart) {
       platform,
       true,
       { x, y, width, height },
-      cropTargetChannelId(platform, session.pendingSwitch)
+      cropTargetChannelId(platform, session.pendingSwitch),
+      platform === 'youtube' ? (session.pendingSwitch ? session.pendingSwitch.videoId || '' : window.configData?.youtube?.video_id || '') : ''
     ));
     if (!isCropSessionCurrent(session)) return;
 

@@ -1,5 +1,6 @@
 //! Durable admission, output reservations and actual-attempt budgets. This is
 //! workflow accounting, separate from the learned content catalogue.
+use super::diagnostics::{Diagnostics, LookupOutcome, StorageSkip};
 use crate::notify::assistant_error::Error;
 use crate::notify::assistant_operations::hash_json;
 use crate::notify::config::LlmLearning;
@@ -42,6 +43,8 @@ pub(crate) struct Run {
     pub model_attempts: u32,
     pub search_requests: u32,
     pub page_requests: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diagnostics: Option<Diagnostics>,
     pub revision: u64,
     pub epoch: u64,
     pub generation: u64,
@@ -165,6 +168,21 @@ fn validate(record: &Record) -> Result<(), Error> {
                     && (run.reserved_slots != 0 || run.finished_at.is_none()))
             {
                 return Err(Error::Invalid("learning_run"));
+            }
+            if let Some(diagnostics) = &run.diagnostics {
+                if !diagnostics.valid()
+                    || diagnostics.proposed as usize != run.pending_ids.len()
+                    || run.model_attempts == 0
+                    || (diagnostics.lookup == LookupOutcome::Proposed && run.model_attempts != 2)
+                    || run.outcome
+                        != if diagnostics.proposed == 0 {
+                            Outcome::Empty
+                        } else {
+                            Outcome::Proposed
+                        }
+                {
+                    return Err(Error::Invalid("learning_diagnostics"));
+                }
             }
         }
         Record::State {
@@ -496,7 +514,7 @@ pub(super) fn finish(
     store: &Store,
     id: &str,
     proposals: &[learned::Proposal],
-    outcome: Outcome,
+    mut diagnostics: Diagnostics,
     current: &dyn Fn() -> bool,
 ) -> Result<Run, Error> {
     knowledge::replication::edit_with_guarded(store, current, |tx| {
@@ -510,22 +528,44 @@ pub(super) fn finish(
         if proposals.len() > run.reserved_slots {
             return Err(Error::Capacity("learning_output"));
         }
+        if !diagnostics.valid_extraction()
+            || diagnostics.write_candidates() as usize != proposals.len()
+            || !diagnostics.skipped.is_empty()
+            || diagnostics.proposed != 0
+        {
+            return Err(Error::Invalid("learning_diagnostics"));
+        }
         let reserved_bytes = run.reserved_bytes;
         run.reserved_slots = 0;
         run.reserved_bytes = 0;
         run.revision += 1;
-        run.finished_at = Some(crate::storage::now());
-        run.outcome = outcome;
+        let finished_at = crate::storage::now();
+        run.finished_at = Some(finished_at);
+        run.outcome = Outcome::Empty;
         write(tx, &Record::Run(Box::new(run.clone())))?;
         let mut bytes = 0;
         for proposal in proposals {
+            if proposal
+                .expires_at
+                .is_some_and(|expiry| expiry <= finished_at)
+            {
+                *diagnostics.skipped.entry(StorageSkip::Expired).or_default() += 1;
+                continue;
+            }
             if !learned::proposal_current_for_publication(store, proposal) {
                 return Err(Error::Revoked);
             }
-            if let Some(item) = learned::propose_in(tx, proposal, crate::storage::now())? {
-                bytes += encode(&item)?.len() + 128;
-                run.pending_ids.push(item.id);
-            }
+            let reason = match learned::propose_in(store, tx, proposal, finished_at)? {
+                learned::ProposalWrite::Created(item) => {
+                    bytes += encode(&item)?.len() + 128;
+                    run.pending_ids.push(item.id);
+                    continue;
+                }
+                learned::ProposalWrite::Existing => StorageSkip::Existing,
+                learned::ProposalWrite::Duplicate => StorageSkip::Duplicate,
+                learned::ProposalWrite::Denied => StorageSkip::Denied,
+            };
+            *diagnostics.skipped.entry(reason).or_default() += 1;
         }
         if bytes > reserved_bytes {
             return Err(Error::Capacity("learning_output_bytes"));
@@ -533,6 +573,8 @@ pub(super) fn finish(
         if !run.pending_ids.is_empty() {
             run.outcome = Outcome::Proposed;
         }
+        diagnostics.proposed = run.pending_ids.len() as u8;
+        run.diagnostics = Some(diagnostics);
         write(tx, &Record::Run(Box::new(run.clone())))?;
         Ok(run)
     })
@@ -664,6 +706,13 @@ pub(crate) fn restore_in(
             {
                 return Err(Error::Invalid("learning_run_identity_changed"))
             }
+            (Record::Run(before), Record::Run(after))
+                if (before.diagnostics.is_some()
+                    || (before.outcome != Outcome::Running && before.model_attempts > 0))
+                    && after.diagnostics != before.diagnostics =>
+            {
+                return Err(Error::Invalid("learning_diagnostics_changed"))
+            }
             (
                 Record::Budget {
                     attempts: before, ..
@@ -732,24 +781,17 @@ pub(crate) fn validate_inventory_in(conn: &Connection) -> Result<(), Error> {
     }
     Ok(())
 }
-/// One-time current-format conversion. Actual spend survives content reset.
-pub(crate) fn import_budget_in(
+#[cfg(test)]
+pub(crate) fn seed_budget_in(
     tx: &Transaction<'_>,
     attempts: Vec<Attempt>,
     at: u64,
 ) -> Result<(), Error> {
     if read(tx, "learning_run_budget")?.is_some() {
-        return Err(Error::Invalid("learning_budget_already_converted"));
+        return Err(Error::Invalid("learning_budget_already_seeded"));
     }
     if read(tx, "learning_run_state")?.is_none() {
-        write(
-            tx,
-            &Record::State {
-                revision: 1,
-                epoch: 1,
-                at,
-            },
-        )?;
+        return Err(Error::LifecycleInactive);
     }
     write(
         tx,
@@ -760,12 +802,10 @@ pub(crate) fn import_budget_in(
         },
     )
 }
+
 #[cfg(test)]
 pub(crate) fn reset_in(tx: &Transaction<'_>) -> Result<(), Error> {
-    reset_at_in(tx, crate::storage::now())
-}
-
-pub(crate) fn reset_at_in(tx: &Transaction<'_>, at: u64) -> Result<(), Error> {
+    let at = crate::storage::now();
     let Some(Record::State {
         revision, epoch, ..
     }) = read(tx, "learning_run_state")?
@@ -973,6 +1013,7 @@ mod tests {
             model_attempts: 1,
             search_requests: 0,
             page_requests: 0,
+            diagnostics: None,
             revision: 2,
             epoch: 1,
             generation: 0,

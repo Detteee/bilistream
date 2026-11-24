@@ -30,6 +30,7 @@ test('toCardModel maps admin field vocabulary', () => {
   assert.equal(model.status, 'LIVE');
   assert.equal(model.suggestedAreaId, 371);
   assert.equal(model.channelId, 'UC123');
+  assert.equal(model.channelPhoto, '/t/avatar');
   assert.equal(model.command, null);
 });
 

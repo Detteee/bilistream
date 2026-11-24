@@ -504,6 +504,7 @@ pub(crate) fn load_for_doc(
     }
 }
 
+#[cfg(test)]
 pub(crate) fn validate_corpus(conn: &Connection) -> Result<(), Error> {
     let publications = publication::list_in(conn).map_err(domain_error)?;
     if publications.len() > MAX_PUBLICATIONS

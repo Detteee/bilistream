@@ -255,7 +255,7 @@ impl QqSink {
         if !self.is_current() {
             return Some(ApiResult::not_sent());
         }
-        let (body, references, _activity) = message.body_capture(false);
+        let (body, references) = message.body_capture(false);
         let caption = crate::notify::format::with_cta(&body, cta, false);
         let result = api::send_c2c_image(
             &self.http,
@@ -289,23 +289,13 @@ impl QqSink {
         if !self.is_current() {
             return ApiResult::not_sent();
         }
-        let _standalone_activity = match message
-            .references
-            .as_ref()
-            .map(|references| references.activity())
-            .transpose()
-        {
-            Ok(activity) => activity,
-            Err(_) => return ApiResult::not_sent(),
-        };
-        let (content, references, _activity) = if style.minimal {
-            (message.minimal.clone(), message.references.clone(), None)
+        let (content, references) = if style.minimal {
+            (message.minimal.clone(), message.references.clone())
         } else {
-            let (body, references, activity) = message.body_capture(style.markdown);
+            let (body, references) = message.body_capture(style.markdown);
             (
                 crate::notify::format::with_cta(&body, style.cta, style.markdown),
                 references,
-                activity,
             )
         };
         let result = api::send_c2c(

@@ -1,6 +1,6 @@
 //! Server-side stream lists for the 直播与预告 panel.
 //!
-//! Each list (the roster's channels, or the Holodex account's favorites) is
+//! Each list (configured channels, optionally extended with Holodex favorites) is
 //! rebuilt from the last backstop items, the items discovery found and recently
 //! live items, corrected by the `videos.list` store, Twitch GQL, and Niconico
 //! channel listing pages. YouTube, Twitch GQL and Niconico listings drive the
@@ -191,13 +191,11 @@ async fn holodex_inputs(kind: ListKind, cfg: &Config) -> Option<u64> {
     let key = holodex_key(cfg)?;
     let mut hasher = DefaultHasher::new();
     key.hash(&mut hasher);
-    match kind {
-        ListKind::Channels => {
-            let mut roster = crate::plugins::youtube_discovery::roster_channel_ids(cfg).await;
-            roster.sort();
-            roster.hash(&mut hasher);
-        }
-        ListKind::Favorites => holodex_jwt(cfg)?.hash(&mut hasher),
+    let mut roster = crate::plugins::youtube_discovery::roster_channel_ids(cfg).await;
+    roster.sort();
+    roster.hash(&mut hasher);
+    if kind == ListKind::Favorites {
+        holodex_jwt(cfg)?.hash(&mut hasher);
     }
     Some(hasher.finish())
 }
@@ -233,16 +231,15 @@ async fn holodex_items(
     let has_yt = crate::plugins::youtube_data::youtube_configured(cfg);
     let usable_yt = crate::plugins::youtube_data::youtube_answers_available(cfg);
     let now = Instant::now();
-    let roster = match kind {
+    let roster = crate::plugins::youtube_discovery::roster_channel_ids(cfg).await;
+    match kind {
         ListKind::Channels => {
-            let roster = crate::plugins::youtube_discovery::roster_channel_ids(cfg).await;
             if roster.is_empty() {
                 return Err("尚未配置 YouTube 频道".to_string());
             }
             if holodex_key(cfg).is_none() && !has_yt {
                 return Err("尚未配置 Holodex API Key".to_string());
             }
-            roster
         }
         ListKind::Favorites => {
             if holodex_key(cfg).is_none() {
@@ -251,9 +248,8 @@ async fn holodex_items(
             if holodex_jwt(cfg).is_none() {
                 return Err("收藏模式需要先登录 Holodex".to_string());
             }
-            Vec::new()
         }
-    };
+    }
 
     match holodex_inputs(kind, cfg).await {
         Some(inputs) if holodex_due(state.attempt, inputs, force, usable_yt, now) => {
@@ -268,7 +264,7 @@ async fn holodex_items(
                         })
                         .map_err(|e| format!("从 Holodex 获取失败：{e}"))
                 }
-                ListKind::Favorites => fetch_favorites(cfg).await,
+                ListKind::Favorites => fetch_favorites(cfg, &roster).await,
             };
             match fetched {
                 Ok(items) => note_success(state, items),
@@ -293,21 +289,19 @@ async fn holodex_items(
         .as_ref()
         .map(|holodex| (holodex.items.clone(), holodex.favorites.clone()))
         .unwrap_or_default();
-    let allowed = match kind {
-        ListKind::Channels => roster.into_iter().collect(),
-        ListKind::Favorites => favorites,
-    };
+    let allowed = roster.into_iter().chain(favorites).collect();
     Ok((items, allowed))
 }
 
-async fn fetch_favorites(cfg: &mut Config) -> Result<HolodexFetch, String> {
+async fn fetch_favorites(cfg: &mut Config, roster: &[String]) -> Result<HolodexFetch, String> {
     let key = holodex_key(cfg).unwrap_or_default();
     let (jwt, _) = crate::plugins::holodex_account::apply_holodex_jwt_sync(cfg)
         .await
         .map_err(|e| format!("Failed to refresh Holodex JWT: {e}"))?;
-    let (favorites, items) = crate::plugins::holodex::get_holodex_favorites_live(&key, &jwt)
-        .await
-        .map_err(|e| format!("Failed to fetch Holodex favorites: {e}"))?;
+    let (favorites, items) =
+        crate::plugins::holodex::get_holodex_streams_with_favorites(&key, &jwt, roster)
+            .await
+            .map_err(|e| format!("Failed to fetch Holodex favorites: {e}"))?;
     Ok(HolodexFetch { items, favorites })
 }
 
@@ -331,7 +325,9 @@ async fn build(kind: ListKind, force: bool) -> Result<Arc<StreamListSnapshot>, S
     let items = crate::plugins::youtube_data::apply_youtube_overlay(items).await;
     let items = crate::plugins::twitch_live::overlay(items);
     let items = crate::plugins::niconico_live::overlay(items);
-    let items = filter_streams(items, allowed);
+    let mut items = filter_streams(items, allowed);
+    let photos = crate::plugins::youtube_avatars::photos();
+    crate::plugins::youtube_avatars::fill_missing_photos(&mut items, &photos);
 
     let panel = list_content(&items);
     if replace_if_changed(&mut state.published, panel) {
@@ -542,4 +538,132 @@ mod tests {
         assert_eq!(state.holodex_ok_at, ok_at);
     }
 
+    #[test]
+    fn favorites_keep_discovered_roster_streams_and_follow_roster_edits() {
+        const CHILD: &str = "BILISTREAM_FAVORITES_ROSTER_TEST";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "webui::stream_list::tests::favorites_keep_discovered_roster_streams_and_follow_roster_edits", "--nocapture"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            let mut cfg = crate::test_support::config("favorites-test", 0);
+            cfg.youtube.channel_id.clear();
+            cfg.holodex_api_key = Some("test-key".into());
+            cfg.holodex_jwt = Some("test-jwt".into());
+            let save_roster = |channel: &str| {
+                crate::storage::write_document(
+                    "channels.json",
+                    &serde_json::json!({
+                        "channels": [{"name":"Local", "platforms":{"youtube":channel}}]
+                    }),
+                )
+                .unwrap();
+            };
+            save_roster("UClocal");
+            let inputs = holodex_inputs(ListKind::Favorites, &cfg).await.unwrap();
+            let item = |id: &str, channel: &str| -> StreamItem {
+                serde_json::from_value(serde_json::json!({
+                    "id":id, "title":id, "type":"stream", "status":"live",
+                    "channel":{"id":channel}
+                }))
+                .unwrap()
+            };
+            let mut state = ListState {
+                holodex: Some(HolodexFetch {
+                    items: vec![item("favorite-live", "UCfavorite")],
+                    favorites: ["UCfavorite".to_string()].into(),
+                }),
+                attempt: Some((Instant::now(), inputs)),
+                ..Default::default()
+            };
+            let index = crate::cluster::YtIndexPayload {
+                version: "test".into(),
+                videos: Default::default(),
+                discovered: vec![
+                    item("local-live", "UClocal"),
+                    item("local-watchparty", "UClocal"),
+                    item("favorite-live", "UCfavorite"),
+                    item("new-live", "UCnew"),
+                    item("unrelated-live", "UCunrelated"),
+                ],
+            };
+            crate::cluster::with_yt_index_role(
+                crate::cluster::YtIndexRole::Peer(Arc::new(index)),
+                async {
+                    let (items, allowed) =
+                        holodex_items(ListKind::Favorites, &mut state, &mut cfg, false)
+                            .await
+                            .unwrap();
+                    let items = crate::plugins::youtube_discovery::merge_discovered(items);
+                    let items = filter_streams(items, allowed);
+                    assert_eq!(
+                        items
+                            .iter()
+                            .map(|item| item.id.as_str())
+                            .collect::<Vec<_>>(),
+                        ["favorite-live", "local-live", "local-watchparty"]
+                    );
+
+                    save_roster("UCnew");
+                    let changed = holodex_inputs(ListKind::Favorites, &cfg).await.unwrap();
+                    assert_ne!(inputs, changed);
+                    assert!(!holodex_due(
+                        state.attempt,
+                        changed,
+                        false,
+                        true,
+                        Instant::now()
+                    ));
+                    let (items, allowed) =
+                        holodex_items(ListKind::Favorites, &mut state, &mut cfg, false)
+                            .await
+                            .unwrap();
+                    let items = crate::plugins::youtube_discovery::merge_discovered(items);
+                    let items = filter_streams(items, allowed);
+                    assert_eq!(
+                        items
+                            .iter()
+                            .map(|item| item.id.as_str())
+                            .collect::<Vec<_>>(),
+                        ["favorite-live", "new-live"]
+                    );
+
+                    let channels_inputs = holodex_inputs(ListKind::Channels, &cfg).await.unwrap();
+                    let mut channels_state = ListState {
+                        holodex: Some(HolodexFetch {
+                            items: Vec::new(),
+                            favorites: HashSet::new(),
+                        }),
+                        attempt: Some((Instant::now(), channels_inputs)),
+                        ..Default::default()
+                    };
+                    let (items, allowed) =
+                        holodex_items(ListKind::Channels, &mut channels_state, &mut cfg, false)
+                            .await
+                            .unwrap();
+                    let items = crate::plugins::youtube_discovery::merge_discovered(items);
+                    let items = filter_streams(items, allowed);
+                    assert_eq!(
+                        items
+                            .iter()
+                            .map(|item| item.id.as_str())
+                            .collect::<Vec<_>>(),
+                        ["new-live"]
+                    );
+                },
+            )
+            .await;
+        });
+    }
 }

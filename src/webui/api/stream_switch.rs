@@ -19,6 +19,8 @@ use serde::Deserialize;
 #[derive(Deserialize)]
 pub struct SwitchStreamRequest {
     pub channel_id: String,
+    #[serde(default)]
+    pub video_id: Option<String>,
     pub area_id: Option<u64>,
     pub title: Option<String>,
     pub topic_id: Option<String>,
@@ -131,7 +133,7 @@ async fn save_stream_switch_config(cfg: &mut Config) -> Result<(), ApiResponse<(
 }
 
 pub async fn switch_stream(
-    Json(payload): Json<SwitchStreamRequest>,
+    Json(mut payload): Json<SwitchStreamRequest>,
 ) -> Result<ApiResponse<()>, StatusCode> {
     tracing::debug!(
         "收到频道切换请求 channel={} area={}",
@@ -167,6 +169,33 @@ pub async fn switch_stream(
     let previous_cfg = cfg.clone();
     let old_monitored_config_version = monitored_config_version(&cfg);
 
+    let target = match crate::plugins::youtube::YoutubeTarget::new(
+        &payload.channel_id,
+        payload.video_id.as_deref(),
+    ) {
+        Ok(target) => target,
+        Err(message) => {
+            return Ok(ApiResponse {
+                success: false,
+                data: None,
+                message: Some(message),
+            })
+        }
+    };
+    payload.channel_id = target.channel_id().to_owned();
+    if let Some(video) = target
+        .video_id()
+        .and_then(crate::plugins::youtube_index::cached_video)
+    {
+        if let Err(message) = target.validate_video(&video.snippet.channel_id, &video.id) {
+            return Ok(ApiResponse {
+                success: false,
+                data: None,
+                message: Some(message),
+            });
+        }
+    }
+
     let channels_json: serde_json::Value = crate::storage::read_document("channels.json")
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     if let Err(error) = crate::storage::reject_legacy_channels(&channels_json) {
@@ -201,14 +230,25 @@ pub async fn switch_stream(
         if let Some(ref api_key) = cfg.holodex_api_key {
             if !api_key.is_empty() {
                 let url = format!("https://holodex.net/api/v2/channels/{}", payload.channel_id);
-                let client = reqwest::Client::new();
-                if let Ok(response) = client.get(&url).header("X-APIKEY", api_key).send().await {
-                    if response.status().is_success() {
-                        if let Ok(channel_data) = response.json::<serde_json::Value>().await {
-                            channel_name = channel_data
-                                .get("name")
-                                .and_then(|v| v.as_str())
-                                .map(|s| s.to_string());
+                if let Ok(client) = crate::plugins::http::pooled_client(None) {
+                    if let Ok(response) = client
+                        .get(&url)
+                        .header("X-APIKEY", api_key)
+                        .timeout(std::time::Duration::from_secs(15))
+                        .send()
+                        .await
+                    {
+                        if response.status().is_success() {
+                            if let Ok(channel_data) = crate::plugins::http::response_json_limited::<
+                                serde_json::Value,
+                            >(response)
+                            .await
+                            {
+                                channel_name = channel_data
+                                    .get("name")
+                                    .and_then(|v| v.as_str())
+                                    .map(|s| s.to_string());
+                            }
                         }
                     }
                 }
@@ -236,6 +276,14 @@ pub async fn switch_stream(
             .as_deref()
             .and_then(channel_id_from_url)
             .is_some();
+
+    if (is_twitch || is_niconico) && target.video_id().is_some() {
+        return Ok(ApiResponse {
+            success: false,
+            data: None,
+            message: Some("只有 YouTube 支持指定视频 ID".into()),
+        });
+    }
 
     if is_niconico {
         let niconico_channel_id =
@@ -434,8 +482,8 @@ pub async fn switch_stream(
         });
     }
 
-    // Update config
-    cfg.youtube.channel_id = payload.channel_id.clone();
+    cfg.youtube.channel_id = target.channel_id().to_owned();
+    cfg.youtube.video_id = target.video_id().map(str::to_string);
     cfg.youtube.channel_name = channel_name;
 
     if let Some(area_id) = payload.area_id {
@@ -444,9 +492,9 @@ pub async fn switch_stream(
     crate::crop::on_target_change(
         &mut cfg.youtube.crop,
         &previous_cfg.youtube.channel_id,
-        None,
+        previous_cfg.youtube.video_id.as_deref(),
         &cfg.youtube.channel_id,
-        None,
+        cfg.youtube.video_id.as_deref(),
     );
 
     // Save config as JSON
@@ -510,8 +558,13 @@ pub async fn switch_stream(
         success: true,
         data: Some(()),
         message: Some(format!(
-            "已切换到 {} (分区：{}) - {}{}",
+            "已设置 YouTube {} 的转播目标{} (分区：{}) - {}{}",
             cfg.youtube.channel_name,
+            cfg.youtube
+                .video_id
+                .as_deref()
+                .map(|id| format!("，视频：{id}"))
+                .unwrap_or_default(),
             cfg.youtube.area_v2,
             if is_live { "直播中" } else { "预定直播" },
             sync_message
@@ -522,6 +575,57 @@ pub async fn switch_stream(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn youtube_switch_persists_video_identity_and_rejects_wrong_channel() {
+        const CHILD: &str = "BILISTREAM_VIDEO_SWITCH_STORE_TEST";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "webui::api::stream_switch::tests::youtube_switch_persists_video_identity_and_rejects_wrong_channel", "--nocapture"])
+                .env(CHILD, "1").output().unwrap();
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let mut cfg = crate::test_support::config("switch", 0);
+            cfg.cluster.enabled = false;
+            cfg.youtube.channel_id = "UCexample".into();
+            cfg.youtube.video_id = Some("SM4HBbF7kBY".into());
+            crate::storage::write_document("config.json", &cfg).unwrap();
+            crate::storage::write_document("channels.json", &serde_json::json!({
+                "channels":[{"name":"Local","aliases":[],"platforms":{"youtube":"UCexample"}}]
+            })).unwrap();
+            let request = |video: &str| -> SwitchStreamRequest {
+                serde_json::from_value(serde_json::json!({"channel_id":"UCexample","video_id":video,"platform":"youtube","area_id":86,"status":"live","title":"Selected"})).unwrap()
+            };
+            let response = switch_stream(Json(request("4s6dVkahNzM"))).await.unwrap();
+            assert!(response.success);
+            let saved = load_config().await.unwrap();
+            assert_eq!(saved.youtube.video_id.as_deref(), Some("4s6dVkahNzM"));
+            assert!(youtube_monitor_reload_needed(&cfg, &saved));
+            let before = crate::storage::read_document::<serde_json::Value>("config.json").unwrap();
+            assert!(!switch_stream(Json(request("invalid"))).await.unwrap().success);
+            assert_eq!(crate::storage::read_document::<serde_json::Value>("config.json").unwrap(), before);
+            let index = crate::cluster::YtIndexPayload { version: "wrong-channel".into(), videos: [
+                ("SM4HBbF7kBY".into(), Some(crate::plugins::youtube_data::YtVideo {
+                    id: "SM4HBbF7kBY".into(), snippet: crate::plugins::youtube_data::YtSnippet { channel_id: "UCother".into(), ..Default::default() },
+                    live_streaming_details: None, content_details: None,
+                })),
+            ].into(), discovered: Vec::new() };
+            crate::cluster::with_yt_index_role(crate::cluster::YtIndexRole::Peer(std::sync::Arc::new(index)), async {
+                assert!(!switch_stream(Json(request("SM4HBbF7kBY"))).await.unwrap().success);
+            }).await;
+            assert_eq!(crate::storage::read_document::<serde_json::Value>("config.json").unwrap(), before);
+            let channel_request = serde_json::from_value(serde_json::json!({"platform":"youtube","channel_id":"UCexample"})).unwrap();
+            assert!(super::super::stream_control::update_channel(Json(channel_request)).await.unwrap().success);
+            assert!(load_config().await.unwrap().youtube.video_id.is_none());
+        });
+    }
     #[test]
     fn niconico_ids_and_names_are_read_from_the_youtube_channel() {
         let json = serde_json::json!({

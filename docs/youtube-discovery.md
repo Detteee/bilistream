@@ -21,6 +21,17 @@ RSS and WebSub find potential streams; the YouTube Data API checks their live st
 
 Each usable key has a 9,000-unit application budget per Pacific day. Protected work and target checks reserve quota before roster polling. Polling cadence also adapts to learned go-live hours and remaining quota. RSS has no API request quota cost, but confirming discovered IDs does.
 
+## Multiple streams / 同频道多路直播
+
+在管理端 **直播与预告** 选择某张 YouTube 卡片时，转播目标会指定该视频；
+裁剪也使用同一路。设置目标不会自动中断正在推流的会话，需要立即换路时，
+设置后使用 **重启流**。
+
+所选视频结束或暂不可用时，不会悄悄改播该频道的另一视频。重新在频道编辑器
+选择频道，或发送 YouTube 频道转播请求，可恢复频道自动选择。索引可用时，
+自动选择优先已知开播时间较早的一路，同时间按视频 ID 稳定排序；它不按标题
+猜测哪一路是正赛或 watchparty。既有优先频道与平台排序仍适用。
+
 ## Shared index / 多节点共享索引
 
 When the cluster has a selected public-status node with usable keys, that node supplies the YouTube index. Other nodes fetch its answers instead of making duplicate discovery calls. Configure RSS, keys and WebSub on the index node; these settings are node-local.

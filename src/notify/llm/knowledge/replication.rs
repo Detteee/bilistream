@@ -709,12 +709,6 @@ pub(crate) fn apply(store: &Store, expected: &str) -> io::Result<bool> {
 /// The notifier has already acquired publication and checked its pending
 /// profile/membership. Keep that check and the corpus replacement indivisible.
 pub(crate) fn apply_locked(store: &Store, expected: &str) -> io::Result<bool> {
-    if crate::notify::assistant_transition::pending(store)? {
-        return Err(io::Error::new(
-            io::ErrorKind::WouldBlock,
-            "assistant_transition_pending",
-        ));
-    }
     if !valid_receipt(expected) {
         return Err(invalid("knowledge_receipt_invalid"));
     }

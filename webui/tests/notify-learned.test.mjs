@@ -101,6 +101,90 @@ test('editing retains exact ID and revision, while accepted response alone confi
   const call=env.calls.find(call=>call.write);assert.equal(call.payload.action,'edit');assert.equal(call.payload.id,'fact1');assert.equal(call.payload.expected_revision,2);assert.equal(call.payload.content.statement,'人工修正');assert.equal('evidence' in call.payload,false);
 });
 
+test('sets and clears the UTC+8 recall deadline through exact revisions', async () => {
+  let current = {...fact};
+  const env = harness({
+    read: async operation => ok(operation === 'learned_item' ? {...page([current]), item:current} : page([current])),
+    write: async (_, payload) => {
+      current = {...current, revision:current.revision + 1, expires_at:payload.content.expires_at};
+      return ok({receipt:receiptFor(payload, current.id, current.revision), item:current});
+    },
+  });
+  await env.controller.refresh();
+  await env.controller.open(fact.id);
+  await env.find('编辑截止时间').dispatch('click');
+  const field = () => env.doc.getElementById('notify-learned-field-expiry');
+  assert.equal(env.doc.activeElement, field());
+  assert.equal(field().type, 'datetime-local');
+  field().value = '2099-11-19T23:25:07';
+  await field().dispatch('input');
+  await env.find('保存截止时间').dispatch('click');
+  const writes = () => env.calls.filter(call => call.write);
+  assert.equal(writes()[0].write, 'learned_command');
+  assert.equal(writes()[0].payload.action, 'set_expiry');
+  assert.equal(writes()[0].payload.id, fact.id);
+  assert.equal(writes()[0].payload.expected_revision, 2);
+  assert.deepEqual(writes()[0].payload.content, {expires_at:Date.parse('2099-11-19T15:25:07Z') / 1000});
+  assert.deepEqual(writes()[0].bound, binding);
+  assert.match(env.doc.getElementById('notify-learned-detail').textContent, /召回截止 2099-11-19 23:25:07（UTC\+8）/);
+
+  await env.find('编辑截止时间').dispatch('click');
+  assert.equal(field().value, '2099-11-19T23:25:07');
+  field().value = '';
+  await field().dispatch('input');
+  await env.find('保存截止时间').dispatch('click');
+  assert.deepEqual(writes()[1].payload.content, {expires_at:null});
+  assert.equal(writes()[1].payload.expected_revision, 3);
+  assert.doesNotMatch(env.doc.getElementById('notify-learned-detail').textContent, /召回截止 2099/);
+  assert.deepEqual(env.controller.state.reference.evidence, fact.evidence);
+});
+
+test('deadline editor refuses invalid dates, past dates, and partial input', async () => {
+  const env = harness();
+  await env.controller.refresh();
+  await env.controller.open(fact.id);
+  await env.find('编辑截止时间').dispatch('click');
+  const field = env.doc.getElementById('notify-learned-field-expiry');
+  for (const [value, badInput] of [['2099-02-30T15:25',false], ['2000-01-01T08:00',false], ['',true]]) {
+    field.value = value;
+    field.validity = {badInput};
+    await field.dispatch('input');
+    await env.find('保存截止时间').dispatch('click');
+    assert.match(env.doc.getElementById('notify-learned-message').textContent, /有效的未来截止时间/);
+  }
+  assert.equal(env.calls.some(call => call.write), false);
+});
+
+test('a deadline revision conflict preserves the draft and blocks a retry', async () => {
+  const env = harness({write:async () => {
+    throw Object.assign(new Error('内容已变化'), {status:409});
+  }});
+  await env.controller.refresh();
+  await env.controller.open(fact.id);
+  await env.find('编辑截止时间').dispatch('click');
+  const field = env.doc.getElementById('notify-learned-field-expiry');
+  field.value = '2099-11-19T23:25';
+  await field.dispatch('input');
+  await env.find('保存截止时间').dispatch('click');
+  assert.equal(env.controller.state.draft.expiry, '2099-11-19T23:25');
+  assert.equal(env.controller.state.draft.conflict, true);
+  assert.equal(env.find('保存截止时间').disabled, true);
+  await env.controller.save();
+  assert.equal(env.calls.filter(call => call.write).length, 1);
+});
+
+test('expired proposals show their deadline and cannot send an accept command', async () => {
+  const expired = {...fact, expires_at:Date.parse('2000-01-01T00:00:00Z') / 1000};
+  const env = harness({read:async operation => ok(operation === 'learned_item' ? {...page([expired]), item:expired} : page([expired]))});
+  await env.controller.refresh();
+  await env.controller.open(fact.id);
+  assert.equal(env.find('确认并使用').disabled, true);
+  assert.match(env.doc.getElementById('notify-learned-detail').textContent, /已过召回截止 2000-01-01 08:00:00/);
+  await env.controller.command('accept');
+  assert.equal(env.calls.some(call => call.write), false);
+  assert.match(learnedMarkdown([expired]), /已过召回截止 2000-01-01 08:00:00/);
+});
+
 test('late catalogue and failed refresh cannot replace a newer accepted page',async()=>{
   const held=deferred();let mode='normal';const env=harness({read:async()=>mode==='slow'?held.promise:mode==='fail'?Promise.reject(new Error('offline')):ok(page())});
   await env.controller.refresh();mode='slow';const slow=env.controller.refresh();mode='normal';env.controller.state.filters.q='new';await env.controller.refresh();held.resolve(ok(page([])));await slow;assert.equal(env.controller.state.items.length,1);

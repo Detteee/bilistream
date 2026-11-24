@@ -262,6 +262,13 @@ impl ResumedRelay {
         };
         let selected = rt::StreamCandidate {
             platform: relay.selected.platform,
+            requested_video_id: if relay.selected.platform == rt::StreamPlatform::Youtube
+                && relay.selected.channel_id == cfg.youtube.channel_id
+            {
+                cfg.youtube.video_id.clone()
+            } else {
+                None
+            },
             is_live: true,
             topic: relay.selected.topic,
             title: relay.selected.title,
@@ -273,22 +280,38 @@ impl ResumedRelay {
             area_v2: relay.selected.area,
             is_priority: relay.selected.priority,
         };
-        let youtube = crate::plugins::Youtube::new(
-            &selected.channel_name,
-            &selected.channel_id,
-            cfg.youtube.proxy.clone(),
-        );
-        let twitch = crate::plugins::Twitch::new(
-            &selected.channel_id,
-            cfg.twitch.proxy_region.clone(),
-            cfg.twitch.proxy.clone(),
-        );
-        let niconico = crate::plugins::Niconico::new(&cfg.niconico);
-        let source_client = Some(match selected.platform {
-            rt::StreamPlatform::Youtube => rt::SourceClient::Youtube(&youtube),
-            rt::StreamPlatform::Twitch => rt::SourceClient::Twitch(&twitch),
-            rt::StreamPlatform::Niconico => rt::SourceClient::Niconico(&niconico),
-        });
+        let youtube = if selected.platform == rt::StreamPlatform::Youtube {
+            Some(crate::plugins::Youtube::new(
+                crate::plugins::youtube::YoutubeTarget::new(
+                    &selected.channel_id,
+                    if selected.channel_id == cfg.youtube.channel_id {
+                        cfg.youtube.video_id.as_deref()
+                    } else {
+                        None
+                    },
+                )
+                .map_err(std::io::Error::other)?,
+                std::sync::Arc::new(cfg.clone()),
+            ))
+        } else {
+            None
+        };
+        let twitch = if selected.platform == rt::StreamPlatform::Twitch {
+            Some(crate::plugins::Twitch::new(
+                &selected.channel_id,
+                cfg.twitch.proxy_region.clone(),
+                cfg.twitch.proxy.clone(),
+            ))
+        } else {
+            None
+        };
+        let niconico = (selected.platform == rt::StreamPlatform::Niconico)
+            .then(|| crate::plugins::Niconico::new(&cfg.niconico));
+        let source_client = match selected.platform {
+            rt::StreamPlatform::Youtube => youtube.as_ref().map(rt::SourceClient::Youtube),
+            rt::StreamPlatform::Twitch => twitch.as_ref().map(rt::SourceClient::Twitch),
+            rt::StreamPlatform::Niconico => niconico.as_ref().map(rt::SourceClient::Niconico),
+        };
         let log = FfmpegStreamIdentity::new(
             &cfg.cluster.node_id,
             selected.platform.code(),

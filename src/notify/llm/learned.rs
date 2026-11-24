@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 
 pub(crate) use commands::{
     command, correct, create, item_for_receipt, proposal_current_for_publication, propose_in,
-    validate_proposal, Command, Correction, Create, Proposal,
+    validate_proposal, Command, Correction, Create, Proposal, ProposalWrite,
 };
 pub(crate) use references::{
     candidate_rows, comparison_references_current, comparison_rows, references_current,
@@ -231,6 +231,16 @@ pub(crate) struct Item {
     pub prior: Vec<PriorRevision>,
 }
 
+impl Item {
+    fn is_chat_fact(&self) -> bool {
+        self.content.kind() == Kind::Fact
+            && self
+                .evidence
+                .iter()
+                .any(|evidence| matches!(evidence.source, Source::Message { .. }))
+    }
+}
+
 fn valid_id(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 128
@@ -270,7 +280,10 @@ fn validate(item: &Item) -> Result<(), Error> {
             .expires_at
             .is_some_and(|at| at <= item.created_at || at > i64::MAX as u64)
         || item.replaces.as_ref().is_some_and(|target| {
-            !valid_id(&target.id) || target.id == item.id || target.revision == 0
+            !valid_id(&target.id)
+                || target.id == item.id
+                || target.revision == 0
+                || target.revision > i64::MAX as u64
         })
     {
         return Err(Error::Invalid("learned_item"));

@@ -9,24 +9,6 @@ pub struct CaptureFrameRequest {
 /// yt-dlp command that resolves a YouTube live URL for the crop still.
 /// Cookies stay out of this command: `youtube_cookies::run` attaches the
 /// managed jar or the configured browser after this returns.
-fn youtube_crop_ytdlp_command(
-    executable: &str,
-    quality: &str,
-    channel_url: &str,
-    proxy: Option<&str>,
-    deno_path: &Option<String>,
-) -> std::process::Command {
-    let mut cmd = std::process::Command::new(executable);
-    crate::plugins::subprocess::configure_no_window(&mut cmd);
-    crate::plugins::youtube::apply_deno_js_runtime(&mut cmd, deno_path);
-    if let Some(proxy_url) = proxy {
-        cmd.arg("--proxy").arg(proxy_url);
-    }
-    crate::plugins::youtube::add_youtube_extractor_args(&mut cmd);
-    cmd.arg("-f").arg(quality).arg("-g").arg(channel_url);
-    cmd
-}
-
 const CAPTURE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(55);
 const EXTRACTOR_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(45);
 static CAPTURE_SLOT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
@@ -78,9 +60,11 @@ async fn capture_frame_owned(
     use crate::plugins::subprocess::{
         command_output_cancellable, configure_no_window, executable_command,
     };
-    let cfg = load_config()
-        .await
-        .map_err(|e| format!("配置读取失败：{e}"))?;
+    let cfg = std::sync::Arc::new(
+        load_config()
+            .await
+            .map_err(|e| format!("配置读取失败：{e}"))?,
+    );
     let extractor_deadline = deadline.min(tokio::time::Instant::now() + EXTRACTOR_TIMEOUT);
     let (m3u8_url, proxy) = match platform {
         "youtube" => {
@@ -88,13 +72,21 @@ async fn capture_frame_owned(
                 .get("channel_id")
                 .map(String::as_str)
                 .unwrap_or(&cfg.youtube.channel_id);
-            let channel_url = format!("https://www.youtube.com/channel/{channel_id}/live");
-            let cmd = youtube_crop_ytdlp_command(
+            let video_id = params.get("video_id").map(String::as_str).or_else(|| {
+                (channel_id == cfg.youtube.channel_id)
+                    .then_some(cfg.youtube.video_id.as_deref())
+                    .flatten()
+            });
+            let target = crate::plugins::youtube::YoutubeTarget::new(channel_id, video_id)?;
+            let client = crate::plugins::Youtube::new(target, std::sync::Arc::clone(&cfg));
+            let target = tokio::select! {
+                _ = sender.closed() => return Err("画面请求已取消".into()),
+                result = tokio::time::timeout_at(extractor_deadline, client.playback_target()) => result.map_err(|_| "视频选择超时")??,
+            };
+            let cmd = crate::plugins::youtube::playback_command(
                 &executable_command("yt-dlp.exe", "yt-dlp"),
-                &cfg.youtube.quality,
-                &channel_url,
-                cfg.youtube.proxy.as_deref(),
-                &cfg.youtube.deno_path,
+                &target,
+                &cfg.youtube,
             );
             let output = crate::plugins::youtube_cookies::run_cancellable(
                 cmd,
@@ -109,26 +101,16 @@ async fn capture_frame_owned(
                     crate::logging::safe_diagnostic(&e.to_string())
                 )
             })?;
-            if !output.status.success() {
-                let stderr = String::from_utf8_lossy(&output.stderr);
-                return Err(
-                    if stderr.contains("will begin in")
-                        || stderr.contains("not live")
-                        || stderr.contains("Premieres in")
-                    {
-                        "该频道未在直播".into()
-                    } else {
-                        format!(
-                            "获取直播流失败：{}",
-                            crate::logging::safe_diagnostic(&stderr)
-                        )
-                    },
-                );
-            }
-            let url = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-            if url.is_empty() {
-                return Err("未取到 YouTube 直播流地址，请确认正在直播".into());
-            }
+            let status = crate::plugins::youtube::playback_status(
+                &output.stdout,
+                &output.stderr,
+                output.status.success(),
+                &target,
+            )?;
+            let url = status
+                .m3u8_url
+                .filter(|_| status.is_live)
+                .ok_or("所选视频未在直播")?;
             (url, cfg.youtube.proxy.clone())
         }
         "twitch" => {
@@ -463,13 +445,12 @@ mod tests {
 
     #[test]
     fn crop_ytdlp_passes_the_configured_deno_runtime() {
-        let command = youtube_crop_ytdlp_command(
-            "yt-dlp",
-            "best",
-            "https://www.youtube.com/channel/UCtest/live",
-            Some("http://127.0.0.1:9"),
-            &Some("/usr/bin/deno".into()),
-        );
+        let mut cfg = crate::test_support::config("crop", 0);
+        cfg.youtube.proxy = Some("http://127.0.0.1:9".into());
+        cfg.youtube.deno_path = Some("/usr/bin/deno".into());
+        let target =
+            crate::plugins::youtube::YoutubeTarget::new("UCtest", Some("SM4HBbF7kBY")).unwrap();
+        let command = crate::plugins::youtube::playback_command("yt-dlp", &target, &cfg.youtube);
         let args = args(&command);
         assert!(args
             .windows(2)
@@ -484,23 +465,18 @@ mod tests {
             ]
         }));
         assert!(args.ends_with(&[
-            "-f".into(),
-            "best".into(),
             "-g".into(),
-            "https://www.youtube.com/channel/UCtest/live".into(),
+            "https://www.youtube.com/watch?v=SM4HBbF7kBY".into()
         ]));
         assert!(!args.iter().any(|arg| arg.starts_with("--cookies")));
     }
 
     #[test]
     fn crop_ytdlp_omits_deno_and_proxy_when_unset() {
-        let command = youtube_crop_ytdlp_command(
-            "yt-dlp",
-            "720p",
-            "https://www.youtube.com/channel/UCtest/live",
-            None,
-            &None,
-        );
+        let mut cfg = crate::test_support::config("crop", 0);
+        cfg.youtube.quality = "720p".into();
+        let target = crate::plugins::youtube::YoutubeTarget::new("UCtest", None).unwrap();
+        let command = crate::plugins::youtube::playback_command("yt-dlp", &target, &cfg.youtube);
         let args = args(&command);
         assert!(!args
             .iter()
@@ -510,8 +486,11 @@ mod tests {
             [
                 "--extractor-args",
                 "youtube:formats=duplicate;player-client=default,web_embedded",
+                "--no-playlist",
                 "-f",
                 "720p",
+                "--print",
+                "%(.{id,title,channel_id,live_status})j",
                 "-g",
                 "https://www.youtube.com/channel/UCtest/live"
             ]

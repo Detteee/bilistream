@@ -91,11 +91,14 @@ fn relay_proposal(store: &Store) -> Proposal {
     }
 }
 fn pending(store: &Store, proposal: &Proposal) -> Item {
+    submit(store, proposal).unwrap()
+}
+fn submit(store: &Store, proposal: &Proposal) -> Option<Item> {
     knowledge::replication::edit_with_guarded(store, &|| true, |tx| {
-        propose_in(tx, proposal, crate::storage::now())
+        propose_in(store, tx, proposal, crate::storage::now())
     })
     .unwrap()
-    .unwrap()
+    .created()
 }
 fn decide(
     store: &Store,
@@ -131,15 +134,16 @@ fn pending_items_require_review_and_rejected_sources_cannot_replay() {
     .unwrap()
     .is_empty());
     decide(&fixture.1, &item, Decision::Reject, "reject").unwrap();
-    assert!(
+    assert!(matches!(
         knowledge::replication::edit_with_guarded(&fixture.1, &|| true, |tx| propose_in(
+            &fixture.1,
             tx,
             &proposal("安排尚未公开"),
             crate::storage::now()
         ))
-        .unwrap()
-        .is_none()
-    );
+        .unwrap(),
+        ProposalWrite::Denied
+    ));
     let item = pending(&fixture.1, &proposal("新安排需要核实"));
     let receipt = decide(&fixture.1, &item, Decision::Accept, "accept").unwrap();
     let current = item_for_receipt(&fixture.1, &receipt).unwrap().unwrap();
@@ -183,11 +187,30 @@ fn replacement_requires_exact_target_revision_and_keeps_prior_evidence() {
         revision: old.revision,
     });
     let candidate = pending(&fixture.1, &correction);
+    let old_uses = knowledge::SourcePlan::default();
+    let old_lines = old_uses.reply(&fixture.1, "比赛", None, Vec::new());
+    assert_eq!(old_lines.len(), 1);
+    assert!(old_lines[0].contains("旧安排"));
+    assert_eq!(
+        old_uses.tool_search(&fixture.1, "比赛", None).unwrap(),
+        old_lines
+    );
+    assert!(old_uses.tracker().current(&fixture.1));
     let receipt = decide(&fixture.1, &candidate, Decision::Accept, "replace").unwrap();
     let current = item_for_receipt(&fixture.1, &receipt).unwrap().unwrap();
     assert_eq!(current.id, old.id);
     assert_eq!(current.prior[0].content, old.content);
     assert_eq!(current.revision, old.revision + 1);
+    assert!(!old_uses.tracker().current(&fixture.1));
+    let fresh = knowledge::SourcePlan::default();
+    let new_lines = fresh.reply(&fixture.1, "比赛", None, Vec::new());
+    assert_eq!(new_lines.len(), 1);
+    assert!(new_lines[0].contains("新安排"));
+    assert!(!new_lines[0].contains("旧安排"));
+    assert_eq!(
+        fresh.tool_search(&fixture.1, "比赛", None).unwrap(),
+        new_lines
+    );
     assert!(
         storage::item_in(&knowledge::open(&fixture.1).unwrap(), &candidate.id)
             .unwrap()
@@ -212,12 +235,13 @@ fn malformed_proposal_does_not_commit_or_erase_another_supported_item() {
     let fixture = fixture("learned-per-item");
     let conn = &mut knowledge::open(&fixture.1).unwrap();
     let tx = conn.transaction().unwrap();
-    let first = propose_in(&tx, &proposal("有来源"), crate::storage::now())
+    let first = propose_in(&fixture.1, &tx, &proposal("有来源"), crate::storage::now())
         .unwrap()
+        .created()
         .unwrap();
     let mut bad = proposal("无来源");
     bad.evidence.clear();
-    assert!(propose_in(&tx, &bad, crate::storage::now()).is_err());
+    assert!(propose_in(&fixture.1, &tx, &bad, crate::storage::now()).is_err());
     tx.commit().unwrap();
     assert!(storage::item_in(conn, &first.id).unwrap().is_some());
     assert_eq!(
@@ -289,23 +313,58 @@ fn relay_background_requires_matching_human_room_and_observation_time() {
 #[test]
 fn relay_background_survives_storage_and_review_history_without_backfill() {
     let fixture = fixture("learned-relay-history");
-    let proposal = relay_proposal(&fixture.1);
+    let mut proposal = relay_proposal(&fixture.1);
+    proposal.evidence[0].observed_at =
+        chrono::DateTime::parse_from_rfc3339("2026-11-17T23:59:59+08:00")
+            .unwrap()
+            .timestamp() as u64;
+    proposal.evidence[0].context.as_mut().unwrap().observed_at = proposal.evidence[0].observed_at;
+    let mut corroboration = proposal.evidence[0].clone();
+    let Source::Message { message_id, .. } = &mut corroboration.source else {
+        unreachable!();
+    };
+    *message_id = "schedule_confirmation".into();
+    corroboration.observed_at += 2;
+    proposal.evidence.push(corroboration);
     let original = pending(&fixture.1, &proposal);
     let stored = storage::item_in(&knowledge::open(&fixture.1).unwrap(), &original.id)
         .unwrap()
         .unwrap();
     assert_eq!(stored.evidence, proposal.evidence);
     assert!(sources_current(&fixture.1, &stored));
+    let receipt = decide(&fixture.1, &original, Decision::Accept, "review_relay_fact").unwrap();
+    let approved = item_for_receipt(&fixture.1, &receipt).unwrap().unwrap();
+    assert_eq!(approved.state, State::Enabled);
+    let community = Domain::BiliRoom { room_id: 370627 };
+    let same_room = || knowledge::SourcePlan::default().with_community(Some(&community));
+    let plan = same_room();
+    let lines = plan.reply(&fixture.1, "LTK正赛", None, Vec::new());
+    assert_eq!(lines.len(), 1);
+    assert!(lines[0].contains("聊天室说法 · 记录于 2026-11-17 至 2026-11-18"));
+    assert!(lines[0].contains("观众提供的安排"));
+    assert_eq!(
+        plan.tool_search(&fixture.1, "LTK正赛", None).unwrap(),
+        lines
+    );
+    let other_room =
+        knowledge::SourcePlan::default().with_community(Some(&Domain::BiliRoom { room_id: 7 }));
+    assert!(other_room
+        .reply(&fixture.1, "LTK正赛", None, Vec::new())
+        .is_empty());
+    assert!(other_room
+        .tool_search(&fixture.1, "LTK正赛", None)
+        .unwrap()
+        .is_empty());
     let receipt = command(
         &fixture.1,
         &Command {
             operation: operation("edit_relay_fact"),
-            id: original.id.clone(),
-            expected_revision: original.revision,
+            id: approved.id.clone(),
+            expected_revision: approved.revision,
             action: Decision::Edit,
             content: Some(serde_json::json!({
                 "subject":"LTK正赛",
-                "statement":"周日举行，时间以官方公告为准",
+                "statement":"主播间观众称正赛安排在周末",
                 "qualifiers":[],
                 "retrieval_phrases":[]
             })),
@@ -314,8 +373,18 @@ fn relay_background_survives_storage_and_review_history_without_backfill() {
     )
     .unwrap();
     let current = item_for_receipt(&fixture.1, &receipt).unwrap().unwrap();
+    assert_eq!(current.revision, approved.revision + 1);
     assert_eq!(current.prior[0].evidence, original.evidence);
-    assert!(current.evidence[0].context.is_none());
+    assert_eq!(current.evidence, original.evidence);
+    assert_eq!(current.state, State::Pending);
+    assert!(!plan.tracker().current(&fixture.1));
+    assert!(same_room()
+        .reply(&fixture.1, "LTK正赛", None, Vec::new())
+        .is_empty());
+    assert!(same_room()
+        .tool_search(&fixture.1, "LTK正赛", None)
+        .unwrap()
+        .is_empty());
 
     let mut invalid_history = current.clone();
     invalid_history.prior[0].evidence[0]
@@ -336,6 +405,139 @@ fn relay_background_survives_storage_and_review_history_without_backfill() {
         .unwrap()
         .get("context")
         .is_none());
+}
+
+#[test]
+fn exact_chat_restatements_are_suppressed_within_the_same_scope_and_conditions() {
+    let fixture = fixture("learned-duplicate-chat-fact");
+    let store = &fixture.1;
+    let mut proposal = relay_proposal(store);
+    let Content::Fact { qualifiers, .. } = &mut proposal.content else {
+        unreachable!();
+    };
+    qualifiers.push("仅本届".into());
+    let original = pending(store, &proposal);
+
+    let mut repeated = proposal;
+    let evidence = &mut repeated.evidence[0];
+    let Source::Message { message_id, .. } = &mut evidence.source else {
+        unreachable!();
+    };
+    *message_id = "another_source_message".into();
+    evidence.observed_at += 1;
+    let Content::Fact {
+        qualifiers,
+        retrieval_phrases,
+        ..
+    } = &mut repeated.content
+    else {
+        unreachable!();
+    };
+    qualifiers.reverse();
+    retrieval_phrases.push("LTK什么时候".into());
+    assert!(submit(store, &repeated).is_none());
+
+    let reviewed = decide(store, &original, Decision::Accept, "accept_original_fact").unwrap();
+    let reviewed = item_for_receipt(store, &reviewed).unwrap().unwrap();
+    assert!(submit(store, &repeated).is_none());
+
+    let mut qualified = repeated.clone();
+    let Content::Fact { qualifiers, .. } = &mut qualified.content else {
+        unreachable!();
+    };
+    qualifiers.push("雨天延期".into());
+    assert!(submit(store, &qualified).is_some());
+
+    let mut later_observation = repeated.clone();
+    let Content::Fact { qualifiers, .. } = &mut later_observation.content else {
+        unreachable!();
+    };
+    qualifiers.push("下一届赛事另有同样安排".into());
+    assert!(submit(store, &later_observation).is_some());
+
+    let mut time_limited = repeated.clone();
+    time_limited.expires_at = Some(crate::storage::now() + 3600);
+    assert!(submit(store, &time_limited).is_some());
+
+    let mut correction = time_limited;
+    correction.replaces = Some(Target {
+        id: reviewed.id.clone(),
+        revision: reviewed.revision,
+    });
+    assert!(submit(store, &correction).is_some());
+
+    decide(store, &reviewed, Decision::Disable, "disable_original_fact").unwrap();
+    assert!(submit(store, &repeated).is_some());
+}
+
+#[test]
+fn editing_recall_deadline_requires_an_explicit_value_and_preserves_provenance() {
+    use serde_json::json;
+
+    let fixture = fixture("learned-deadline-review");
+    let store = &fixture.1;
+    let original = pending(store, &relay_proposal(store));
+    let at = crate::storage::now();
+    let set = |item: &Item, operation_id, content| {
+        command(
+            store,
+            &Command {
+                operation: operation(operation_id),
+                id: item.id.clone(),
+                expected_revision: item.revision,
+                action: Decision::SetExpiry,
+                content,
+            },
+            &|| true,
+        )
+    };
+    for invalid in [
+        None,
+        Some(json!({})),
+        Some(json!({"expires_at": at - 1})),
+        Some(json!({"expires_at": "tomorrow"})),
+        Some(json!({"expires_at": u64::MAX})),
+    ] {
+        assert!(matches!(
+            set(&original, "try_deadline", invalid),
+            Err(Error::Invalid("learned_expiry"))
+        ));
+    }
+    let body = Some(json!({"expires_at": at + 3600}));
+    let receipt = set(&original, "set_deadline", body.clone()).unwrap();
+    assert_eq!(set(&original, "set_deadline", body).unwrap(), receipt);
+    let current = item_for_receipt(store, &receipt).unwrap().unwrap();
+    assert_eq!(current.expires_at, Some(at + 3600));
+    assert_eq!(current.revision, original.revision + 1);
+    assert_eq!(current.evidence, original.evidence);
+    assert_eq!(current.content, original.content);
+    assert_eq!(current.audience, original.audience);
+    assert_eq!(current.state, State::Pending);
+
+    let clear = Some(json!({"expires_at": null}));
+    assert!(
+        matches!(set(&original, "clear_stale", clear.clone()), Err(Error::Conflict(revision)) if revision == current.revision)
+    );
+    let receipt = set(&current, "clear_deadline", clear).unwrap();
+    let cleared = item_for_receipt(store, &receipt).unwrap().unwrap();
+    assert_eq!(cleared.expires_at, None);
+    assert_eq!(cleared.revision, current.revision + 1);
+    assert_eq!(cleared.evidence, original.evidence);
+
+    let expired = Proposal {
+        expires_at: Some(at - 1),
+        ..relay_proposal(store)
+    };
+    let expired = knowledge::replication::edit_with_guarded(store, &|| true, |tx| {
+        propose_in(store, tx, &expired, at - 2)
+    })
+    .unwrap()
+    .created()
+    .unwrap();
+    assert!(matches!(
+        decide(store, &expired, Decision::Accept, "accept_expired"),
+        Err(Error::Revoked)
+    ));
 }
 
 #[test]
@@ -431,11 +633,14 @@ fn expression_requires_an_actual_reply_link_and_private_evidence_cannot_become_g
     };
     let mut conn = knowledge::open(&fixture.1).unwrap();
     let tx = conn.transaction().unwrap();
-    assert!(propose_in(&tx, &p, 2).is_err());
+    assert!(propose_in(&fixture.1, &tx, &p, 2).is_err());
     p.evidence[1] = source("two", Some("one"), "记得添衣服");
-    assert!(propose_in(&tx, &p, 2).unwrap().is_some());
+    assert!(matches!(
+        propose_in(&fixture.1, &tx, &p, 2).unwrap(),
+        ProposalWrite::Created(_)
+    ));
     p.audience = Audience::Global;
-    assert!(propose_in(&tx, &p, 2).is_err());
+    assert!(propose_in(&fixture.1, &tx, &p, 2).is_err());
 }
 
 #[test]
@@ -821,13 +1026,16 @@ fn expired_or_revoked_first_page_cannot_hide_a_later_usable_reference() {
             assert_eq!(rows.len(), 1);
             assert_eq!(rows[0].id, current.id);
         }
-        let selected = knowledge::SourcePlan::default()
-            .with_community(Some(&domain))
-            .reply_measured(&fixture.1, "比赛", None, Vec::new());
+        let plan = knowledge::SourcePlan::default().with_community(Some(&domain));
+        let selected = plan.reply_measured(&fixture.1, "比赛", None, Vec::new());
         assert_eq!(selected.lines.len(), 1);
         assert!(selected.lines[0].contains("当前有效的比赛安排"));
         assert_eq!(selected.learned_uses.len(), 1);
         assert_eq!(selected.learned_uses[0].1.id, current.id);
+        assert_eq!(
+            plan.tool_search(&fixture.1, "比赛", None).unwrap(),
+            selected.lines
+        );
     }
 }
 

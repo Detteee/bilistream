@@ -20,7 +20,8 @@ export async function checkStreamActions({ base, context, command, evaluate, wai
     return (await writes()).slice(before).find(row => row.path === path);
   };
   const expectedSwitch = (number, platform, link, area = 235) => ({
-    channel_id: `UC${String(number).padStart(22, '0')}`,
+    channel_id: `UC${String(number >= 109 ? 105 : number).padStart(22, '0')}`,
+    video_id: platform === 'youtube' ? ({ 105: 'YT000000105', 109: 'SM4HBbF7kBY', 110: '4s6dVkahNzM' }[number] || null) : null,
     area_id: area,
     title: `示例直播 ${number}`,
     topic_id: number === 105 ? null : `Example topic ${number}`,
@@ -38,8 +39,19 @@ export async function checkStreamActions({ base, context, command, evaluate, wai
     for (const vocabulary of ['current', 'legacy']) {
       await mode(vocabulary);
       await reload();
-      await waitFor("document.documentElement.classList.contains('app-ready') && document.querySelectorAll('#streams-list .stream-card').length === 8");
+      await waitFor("document.documentElement.classList.contains('app-ready') && document.querySelectorAll('#streams-list .stream-card').length === 10");
       const initialWriteCount = (await writes()).length;
+      assert.equal(await evaluate(`${card(105)}.querySelector('.stream-avatar') === null`), true, `${vocabulary}: absent server photo does not invent a Holodex request`);
+      assert.equal(await evaluate(`${card(109)}.querySelector('.stream-avatar img').getAttribute('src')`), '/icon.png?avatar=shared', `${vocabulary}: first video uses the resolved server avatar`);
+      assert.equal(await evaluate(`${card(110)}.querySelector('.stream-avatar img').getAttribute('src')`), '/icon.png?avatar=shared', `${vocabulary}: second video shares the resolved avatar`);
+      assert.equal(await evaluate("document.getElementById('holodex-use-favorites-toggle').getAttribute('aria-label')"), '追加 Holodex 收藏');
+      assert.equal(await evaluate(`${card(105)}.querySelector('.holodex-add-channel-start') === null`), true, `${vocabulary}: configured YouTube remains in the combined list`);
+      await evaluate("document.getElementById('holodex-use-favorites-toggle').click()");
+      await waitFor("document.getElementById('streams-list').getAttribute('aria-busy') === 'false' && document.querySelectorAll('#streams-list .stream-card').length === 4");
+      assert.equal(await evaluate(`!!${card(105)} && !!${card(108)}`), true, `${vocabulary}: disabling favorites keeps configured channels`);
+      await evaluate("document.getElementById('holodex-use-favorites-toggle').click()");
+      await waitFor("document.getElementById('streams-list').getAttribute('aria-busy') === 'false' && document.querySelectorAll('#streams-list .stream-card').length === 10");
+      assert.equal(await evaluate(`${card(103)}.querySelector('.holodex-add-channel-start') !== null`), true, `${vocabulary}: favorite-only channel can still be added`);
       assert.equal(await evaluate(`${card(101)}.querySelector('.switch-button').checkVisibility()`), true);
       // Both same-ID rows must survive rendering and viewer-only reconciliation.
       assert.equal(await evaluate(`${card(106)} !== ${card(107)}`), true, `${vocabulary}: same ID retains two cards`);
@@ -51,10 +63,17 @@ export async function checkStreamActions({ base, context, command, evaluate, wai
 
       await switchAndCheck(101, expectedSwitch(101, 'twitch', 'https://www.twitch.tv/example_channel_101?view=live#now'), `${vocabulary}: direct Twitch switch`);
       await switchAndCheck(105, expectedSwitch(105, 'youtube', null), `${vocabulary}: YouTube switch and null optionals`);
+      await switchAndCheck(109, expectedSwitch(109, 'youtube', null), `${vocabulary}: exact first video on a shared YouTube channel`);
       await switchAndCheck(106, expectedSwitch(106, 'twitch', 'https://twitch.tv/example_channel_106'), `${vocabulary}: first same-ID action`);
       await switchAndCheck(107, expectedSwitch(107, 'twitch', 'https://twitch.tv/example_channel_107'), `${vocabulary}: second same-ID action`);
 
       let before = (await writes()).length;
+      await click(110, '.switch-button');
+      await waitFor("document.getElementById('area-modal').checkVisibility()");
+      await evaluate("document.querySelector('#modal-area-list [data-id=\"329\"]').click(); document.getElementById('confirm-area-selection-btn').click()");
+      assert.deepEqual((await nextWrite('/api/holodex/switch', before)).patch, expectedSwitch(110, 'youtube', null, 329), `${vocabulary}: second video survives the area picker`);
+
+      before = (await writes()).length;
       await click(102, '.switch-button');
       await waitFor("document.getElementById('area-modal').checkVisibility()");
       assert.equal(await evaluate("document.getElementById('confirm-area-selection-btn').disabled"), true);
@@ -71,6 +90,15 @@ export async function checkStreamActions({ base, context, command, evaluate, wai
       await evaluate("document.getElementById('cropX').value='16'; document.getElementById('cropY').value='8'; document.getElementById('cropWidth').value='320'; document.getElementById('cropHeight').value='180'; document.getElementById('crop-apply-btn').click()");
       assert.deepEqual((await nextWrite('/api/crop/update', before)).patch, { platform: 'twitch', enabled: true, x: 16, y: 8, width: 320, height: 180, channel_id: 'example_channel_103' }, `${vocabulary}: crop rectangle`);
       assert.deepEqual((await nextWrite('/api/holodex/switch', before)).patch, expectedSwitch(103, 'twitch', 'http://twitch.tv/example_channel_103?crop=1'), `${vocabulary}: crop completion retains topic/link/IDs`);
+      await waitFor("!document.getElementById('cropModal').classList.contains('active')");
+
+      before = (await writes()).length;
+      await click(109, '.crop-switch-button');
+      await waitFor("document.getElementById('cropModal').classList.contains('active') && document.getElementById('cropCanvas').width === 640");
+      assert.deepEqual((await nextWrite('/api/crop/capture/youtube', before)).query, { channel_id: 'UC0000000000000000000105', video_id: 'SM4HBbF7kBY' }, `${vocabulary}: crop captures the selected video`);
+      await evaluate("document.getElementById('cropX').value='16'; document.getElementById('cropY').value='8'; document.getElementById('cropWidth').value='320'; document.getElementById('cropHeight').value='180'; document.getElementById('crop-apply-btn').click()");
+      assert.deepEqual((await nextWrite('/api/crop/update', before)).patch, { platform: 'youtube', enabled: true, x: 16, y: 8, width: 320, height: 180, channel_id: 'UC0000000000000000000105', episode_id: 'SM4HBbF7kBY' }, `${vocabulary}: crop is bound to the selected episode`);
+      assert.deepEqual((await nextWrite('/api/holodex/switch', before)).patch, expectedSwitch(109, 'youtube', null), `${vocabulary}: exact video survives crop completion`);
       await waitFor("!document.getElementById('cropModal').classList.contains('active')");
 
       before = (await writes()).length;
@@ -99,13 +127,14 @@ export async function checkStreamActions({ base, context, command, evaluate, wai
       await refresh();
       assert.equal(await evaluate(`${card(103)}.querySelector('.holodex-add-channel-start') === null`), true, `${vocabulary}: saved favorite stays suppressed after refresh`);
       assert.deepEqual((await writes()).slice(initialWriteCount).map(row => row.path), [
-        ...Array(5).fill('/api/holodex/switch'),
+        ...Array(7).fill('/api/holodex/switch'),
         '/api/crop/capture/twitch', '/api/crop/update', '/api/holodex/switch',
+        '/api/crop/capture/youtube', '/api/crop/update', '/api/holodex/switch',
         '/api/crop/capture/twitch', '/api/crop/update', '/api/holodex/switch', '/api/restart',
         '/api/holodex/switch', '/api/manage/channels',
       ], `${vocabulary}: each click writes once; crop saves before switching; apply-and-restart still restarts`);
     }
-    console.log('Stream action checks passed: current/legacy YT/TW/NC switch bodies, area selection, crop completion, favorites add/suppression, duplicate-ID cards and viewer-only retention.');
+    console.log('Stream action checks passed: exact YouTube video selection and crop binding, YT/TW/NC switch bodies, favorites add/suppression, duplicate-ID cards and viewer-only retention.');
   } finally {
     // Fixture state is scoped to this helper; leave the existing harness intact.
     await mode('reset');

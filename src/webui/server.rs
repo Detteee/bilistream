@@ -231,9 +231,6 @@ pub(crate) fn build_app(state: AppState, auth: std::sync::Arc<super::listen::Aut
             )),
         )
         .route("/notify/groups", put(api::update_notify_groups))
-        .route("/cluster/v1/notify/transition",post(api::notify_transition::peer).layer(axum::extract::DefaultBodyLimit::max(
-            crate::notify::assistant_transition::cluster::REQUEST_BYTES,
-        )))
         .route("/notify/llm/providers", put(api::update_llm_providers))
         .route(
             "/notify/llm/providers/models",
@@ -292,8 +289,6 @@ pub(crate) fn build_app(state: AppState, auth: std::sync::Arc<super::listen::Aut
         .route("/notify/llm/packs/import", post(api::import_llm_pack))
         .route("/notify/llm/packs/install", post(api::install_llm_pack))
         .route("/notify/llm/packs/community", get(api::community_llm_packs))
-        .route("/notify/llm/transition", get(api::notify_transition::status).post(api::notify_transition::apply))
-        .route("/notify/llm/transition/preview", get(api::notify_transition::preview))
         .route("/notify/llm/memory", delete(api::delete_llm_memory))
         .route("/notify/llm/members", delete(api::delete_llm_member))
         .route(

@@ -145,9 +145,6 @@ async fn answer(
     judge: Option<llm::decide::Judge>,
     lease: llm::memory::Lease,
 ) {
-    let Ok(_activity) = crate::notify::assistant_transition::activity::enter(&ctx.store) else {
-        return;
-    };
     if !(guard)() {
         return;
     }

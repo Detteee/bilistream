@@ -42,6 +42,7 @@ export function streamIsOnAir(model, onAir) {
   if (!platform || cardPlatform(model) !== platform) {
     return false;
   }
+  if (platform === 'YT' && onAir.stream_id) return model.id === onAir.stream_id;
   const names = [model.channelName, model.command?.name, model.command?.short]
     .map(norm)
     .filter(Boolean);
@@ -85,5 +86,6 @@ export function activeRestream(nodes) {
     platform: stream.platform || '',
     channel_name: stream.channel_name || '',
     title: stream.title || '',
+    ...(stream.stream_id ? { stream_id: stream.stream_id } : {}),
   };
 }

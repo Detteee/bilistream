@@ -73,11 +73,12 @@ for (const legacy of [false, true]) {
       const action = readStreamActionData(card.querySelector('.switch-button'));
       const expected = {
         channel_id: 'UC_EXAMPLE_001', area_id: 371, title: '示例直播 001',
+        video_id: platform === 'youtube' ? 'example_video_001' : null,
         topic_id: 'singing', status: 'live', platform,
         twitch_channel_id: twitchId, external_link: link,
       };
       assert.deepEqual(createSwitchPayload(toAdminStreamAction(model), 371), expected);
-      assert.deepEqual(createSwitchPayload({ ...action, twitchId: action.twitchChannelId }, action.suggestedAreaId), expected);
+      assert.deepEqual(createSwitchPayload(action, action.suggestedAreaId), expected);
       const crop = card.querySelector('.crop-switch-button');
       if (platform === 'niconico') assert.equal(crop, null);
       else assert.deepEqual(readStreamActionData(crop), action);
@@ -98,6 +99,7 @@ for (const legacy of [false, true]) {
     assert.equal(readStreamActionData(card.querySelector('.switch-button')).suggestedAreaId, null);
     assert.deepEqual(createSwitchPayload(action, 235), {
       channel_id: 'UC_EXAMPLE_001', area_id: 235, title: null,
+      video_id: null,
       topic_id: 'singing', status: 'upcoming', platform: 'twitch',
       twitch_channel_id: 'example_channel_001',
       external_link: ' https://WWW.TWITCH.TV/Example_Channel_001/videos?x=1#live ',
@@ -125,6 +127,7 @@ for (const legacy of [false, true]) {
 test('absent action fields serialize as the existing optional POST values', () => {
   assert.deepEqual(createSwitchPayload(toAdminStreamAction(toCardModel({})), 235), {
     channel_id: '', area_id: 235, title: null, topic_id: null, status: null,
+    video_id: null,
     platform: 'youtube', twitch_channel_id: null, external_link: null,
   });
   const missing = toAdminChannelCandidate(toCardModel({}));
@@ -139,6 +142,18 @@ test('YouTube and Niconico candidates retain the Holodex channel ID, without a T
     assert.deepEqual(buildHolodexAddChannelPayload(toAdminChannelCandidate(model)), {
       name: '示例频道 001', aliases: [], platforms: { youtube: 'UC_EXAMPLE_001' }, riot_puuid: null,
     });
+  }
+});
+
+test('two YouTube videos on one channel retain distinct identity through card actions', () => {
+  for (const id of ['SM4HBbF7kBY', '4s6dVkahNzM']) {
+    const model = toCardModel({ ...rowFor('youtube', false, null, false), id });
+    const card = createStreamCard(model);
+    const action = readStreamActionData(card.querySelector('.switch-button'));
+    assert.equal(action.videoId, id);
+    assert.equal(createSwitchPayload(action, 86).video_id, id);
+    assert.equal(createSwitchPayload(action, 86).channel_id, 'UC_EXAMPLE_001');
+    assert.equal(readStreamActionData(card.querySelector('.crop-switch-button')).videoId, id);
   }
 });
 

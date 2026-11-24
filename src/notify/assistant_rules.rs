@@ -2,7 +2,6 @@
 mod storage;
 #[cfg(test)]
 mod tests;
-mod transition;
 
 use std::collections::BTreeMap;
 
@@ -19,9 +18,6 @@ use crate::notify::{
 use crate::storage::Store;
 
 pub(crate) use storage::{initialize, restore_in, retain_staged_in, validate_inventory_in};
-pub(crate) use transition::{
-    apply_in as apply_transition_in, preview_in as preview_transition_in, RuleTransition,
-};
 
 const MAX_RULES: usize = 256;
 const MAX_TEXT_BYTES: usize = 8192;

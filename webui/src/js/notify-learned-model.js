@@ -10,6 +10,35 @@ export const LEARNED_FIELDS = {
   expression:[['cue','实际场景 / 对方的话','textarea'],['reply','回应示例','textarea'],['scene','使用场景','textarea']],
 };
 const stringList = value => Array.isArray(value) && value.every(item => typeof item === 'string');
+const UTC8_SECONDS = 8 * 60 * 60;
+
+export function learnedDeadlineInput(seconds) {
+  if (!Number.isSafeInteger(seconds) || seconds <= 0) return '';
+  const time = new Date((seconds + UTC8_SECONDS) * 1000);
+  if (!Number.isFinite(time.getTime())) return '';
+  const iso = time.toISOString();
+  return iso.length === 24 ? iso.slice(0, 19) : '';
+}
+
+export function parseLearnedDeadline(value) {
+  if (value === '') return null;
+  const timestamp = value.length === 16 ? `${value}:00` : value;
+  if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}$/.test(timestamp)) return NaN;
+  const seconds = Date.parse(`${timestamp}+08:00`) / 1000;
+  return learnedDeadlineInput(seconds) === timestamp ? seconds : NaN;
+}
+
+export function learnedExpired(item) {
+  return Number.isSafeInteger(item.expires_at) && item.expires_at <= Date.now() / 1000;
+}
+
+export function learnedDeadlineLabel(item) {
+  const value = learnedDeadlineInput(item.expires_at);
+  if (!value) return '';
+  const time = value.replace('T', ' ');
+  return `${learnedExpired(item) ? '已过召回截止' : '召回截止'} ${time}（UTC+8）`;
+}
+
 export function validLearnedContent(kind, value) {
   if (!value || typeof value !== 'object') return false;
   return (LEARNED_FIELDS[kind] || []).every(([key,,type]) => type === 'lines' ? stringList(value[key]) : typeof value[key] === 'string')
@@ -55,11 +84,15 @@ function evidenceMarkdown(source) {
   return `${quote}\n\n${context.label}\n\n${title}`;
 }
 export function learnedMarkdown(items) {
-  return items.map(item=>[
-    `### ${learnedTitle(item)}`, '', learnedText(item), '',
-    `范围：${contentAudience(item.audience)} · ${LEARNED_STATES[item.state]}`,
-    ...(item.evidence || []).map(evidenceMarkdown),
-  ].join('\n')).join('\n\n');
+  return items.map(item => {
+    const scope = `范围：${contentAudience(item.audience)} · ${LEARNED_STATES[item.state]}`;
+    const deadline = learnedDeadlineLabel(item);
+    return [
+      `### ${learnedTitle(item)}`, '', learnedText(item), '',
+      deadline ? `${scope}\n${deadline}` : scope,
+      ...(item.evidence || []).map(evidenceMarkdown),
+    ].join('\n');
+  }).join('\n\n');
 }
 export function learnedQuery({kind,state='',q='',audience=null},cursor=null) {
   if (!LEARNED_KINDS[kind]) throw new Error('请选择事实、术语或表达示例。');

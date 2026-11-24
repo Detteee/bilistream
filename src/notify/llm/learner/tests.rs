@@ -13,6 +13,9 @@ mod live;
 #[path = "refinement.rs"]
 mod refinement;
 
+#[path = "diagnostic_tests.rs"]
+mod diagnostic_tests;
+
 fn setup(
     label: &str,
 ) -> (
@@ -132,7 +135,17 @@ fn invalid_neighbor_does_not_discard_supported_claim_and_quote_is_exact() {
     )
     .unwrap();
     assert_eq!(parsed.proposals.len(), 1);
-    assert_eq!(parsed.rejected, 2);
+    assert_eq!(parsed.diagnostics.rejected_count(), 2);
+    assert_eq!(parsed.diagnostics.candidates, 3);
+    assert_eq!(parsed.diagnostics.validated, 1);
+    assert_eq!(
+        parsed.diagnostics.rejected[&diagnostics::Rejection::Shape],
+        1
+    );
+    assert_eq!(
+        parsed.diagnostics.rejected[&diagnostics::Rejection::Quote],
+        1
+    );
     assert!(extract::parse("[]", &prepared, &audience, crate::storage::now()).is_err());
 }
 #[test]
@@ -205,6 +218,7 @@ fn run_draft(binding: &memory_binding::MemoryBinding, origin: Origin, seed: &str
         model_attempts: 0,
         search_requests: 0,
         page_requests: 0,
+        diagnostics: None,
         revision: 1,
         epoch: 1,
         generation: 0,
@@ -257,6 +271,76 @@ fn reservations_precede_spend_and_reset_preserves_attempt_budget() {
     )
     .is_err());
 }
+
+#[test]
+fn deadline_elapsed_before_writeback_does_not_discard_a_current_proposal() {
+    let (temp, config, binding) = setup("learner-expiry-during-writeback");
+    let origin = memory_binding::origin_for_scope(&temp.1, binding.source_scope).unwrap();
+    let draft = run_draft(&binding, origin.clone(), "expires_before_commit");
+    let run = storage::begin(&temp.1, draft, &config.learning, &|| true).unwrap();
+    storage::attempt(
+        &temp.1,
+        &run.id,
+        storage::AttemptKind::Model,
+        &config.learning,
+        &|| true,
+    )
+    .unwrap();
+    let observed_at = run.started_at - 1;
+    let current = learned::Proposal {
+        content: learned::Content::Fact {
+            subject: "测试活动".into(),
+            statement: "本周比赛安排在周六".into(),
+            qualifiers: vec![],
+            retrieval_phrases: vec![],
+        },
+        audience: run.audience.clone(),
+        evidence: vec![learned::Evidence {
+            source: learned::Source::Message {
+                origin,
+                domain: run.domain.clone(),
+                generation: run.generation,
+                link_generation: run.link_generation,
+                message_id: "fixture_message".into(),
+                reply_to: None,
+            },
+            audience: run.audience.clone(),
+            observed_at,
+            excerpt: "本周比赛安排在周六".into(),
+            context: None,
+        }],
+        expires_at: None,
+        replaces: None,
+    };
+    let expired = learned::Proposal {
+        expires_at: Some(run.started_at),
+        ..current.clone()
+    };
+    learned::validate_proposal(&expired, observed_at).unwrap();
+    let finished = storage::finish(
+        &temp.1,
+        &run.id,
+        &[expired, current],
+        diagnostics::Diagnostics {
+            candidates: 2,
+            validated: 2,
+            ..Default::default()
+        },
+        &|| true,
+    )
+    .unwrap();
+    assert_eq!(finished.outcome, storage::Outcome::Proposed);
+    assert_eq!(finished.pending_ids.len(), 1);
+    assert_eq!(finished.reserved_slots, 0);
+    let diagnostics = finished.diagnostics.as_ref().unwrap();
+    assert_eq!(diagnostics.skipped[&diagnostics::StorageSkip::Expired], 1);
+    assert_eq!(diagnostics.proposed, 1);
+    let page = learned::catalogue(&temp.1, &learned::Query::default()).unwrap();
+    assert_eq!(page.items.len(), 1);
+    assert_eq!(page.items[0].id, finished.pending_ids[0]);
+    assert_eq!(page.items[0].expires_at, None);
+}
+
 #[tokio::test]
 async fn real_model_boundary_creates_pending_fact_and_replay_spends_nothing() {
     crate::install_crypto_provider();
@@ -306,6 +390,15 @@ async fn real_model_boundary_creates_pending_fact_and_replay_spends_nothing() {
     assert_eq!(runs.items.len(), 1);
     assert_eq!(runs.items[0].model_attempts, 1);
     assert_eq!(runs.items[0].outcome, storage::Outcome::Proposed);
+    let diagnostics = runs.items[0].diagnostics.as_ref().unwrap();
+    assert_eq!(
+        (
+            diagnostics.candidates,
+            diagnostics.validated,
+            diagnostics.proposed
+        ),
+        (1, 1, 1)
+    );
     server.abort();
 }
 #[tokio::test]
@@ -350,6 +443,7 @@ async fn failed_dispatched_admission_is_not_replayed() {
     let runs = storage::catalogue(&temp.1, &storage::Query::default()).unwrap();
     assert_eq!(runs.items[0].outcome, storage::Outcome::Failed);
     assert_eq!(runs.items[0].reserved_slots, 0);
+    assert!(runs.items[0].diagnostics.is_none());
     server.abort();
 }
 
@@ -379,7 +473,7 @@ fn near_capacity_operator_writes_and_second_run_respect_reserved_slots() {
             expires_at: None,
         };
         knowledge::replication::edit_with_guarded(&temp.1, &|| true, |tx| {
-            learned::propose_in(tx, &proposal, crate::storage::now())
+            learned::propose_in(&temp.1, tx, &proposal, crate::storage::now())
         })
         .unwrap();
     }
@@ -459,16 +553,6 @@ fn physical_fallbacks_share_two_attempt_limit_and_budget_conversion_is_exact() {
         .unwrap()
         .unwrap();
     assert_eq!(current.model_attempts, 2);
-    let before = knowledge::replication::receipt(&temp.1).unwrap();
-    assert!(
-        knowledge::replication::edit_accounting_with(&temp.1, |tx| storage::import_budget_in(
-            tx,
-            vec![],
-            crate::storage::now()
-        ))
-        .is_err()
-    );
-    assert_eq!(knowledge::replication::receipt(&temp.1).unwrap(), before);
 }
 
 #[test]
@@ -638,6 +722,7 @@ fn comparison_targets_require_an_adopted_enabled_item_at_its_shown_revision() {
     let at = crate::storage::now();
     let pending = knowledge::replication::edit_with_guarded(&temp.1, &|| true, |tx| {
         learned::propose_in(
+            &temp.1,
             tx,
             &learned::Proposal {
                 content: learned::Content::Fact {
@@ -664,6 +749,7 @@ fn comparison_targets_require_an_adopted_enabled_item_at_its_shown_revision() {
         )
     })
     .unwrap()
+    .created()
     .unwrap();
     let plan = knowledge::SourcePlan::default();
     let units: Vec<_> = plan

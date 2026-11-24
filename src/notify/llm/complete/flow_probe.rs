@@ -3,9 +3,11 @@ use std::future::Future;
 use std::sync::{Arc, Mutex};
 
 use serde::Serialize;
-use serde_json::Value;
+use serde_json::{json, Value};
+use tokio::sync::mpsc;
 
 use super::{Fail, Protocol, Reply};
+use crate::events::{Bus, Event, EventKind};
 
 #[derive(Clone)]
 pub(crate) struct Batch(Arc<Mutex<BatchState>>);
@@ -179,6 +181,43 @@ impl Probe {
             .cases[&self.case_id]
             .clone()
     }
+}
+
+pub(crate) fn usage_bus() -> (Arc<Bus>, mpsc::Receiver<Arc<Event>>) {
+    let bus = Arc::new(Bus::new());
+    let receiver = bus.register("flow-probe-usage", 64, |kind| {
+        matches!(
+            kind,
+            EventKind::AiUsageStarted(_) | EventKind::AiUsageFinished(_)
+        )
+    });
+    bus.seal();
+    (bus, receiver)
+}
+
+pub(crate) fn usage_report(receiver: &mut mpsc::Receiver<Arc<Event>>, expected: usize) -> Value {
+    let mut starts = Vec::new();
+    let mut attempts = Vec::new();
+    while let Ok(event) = receiver.try_recv() {
+        match &event.kind {
+            EventKind::AiUsageStarted(started) => {
+                starts.push((started.meter_boot, started.sequence));
+            }
+            EventKind::AiUsageFinished(finished) => attempts.push((**finished).clone()),
+            _ => {}
+        }
+    }
+    let paired = attempts
+        .iter()
+        .all(|attempt| starts.contains(&(attempt.started.meter_boot, attempt.started.sequence)));
+    json!({
+        "state": if expected == 0 && starts.is_empty() && attempts.is_empty() { "no_attempts" }
+            else if starts.len() == expected && attempts.len() == expected && paired { "complete" }
+            else if attempts.is_empty() { "missing" } else { "partial" },
+        "started": starts.len(),
+        "receipts_complete": !attempts.is_empty() && attempts.iter().all(|attempt| attempt.usage.state == crate::ai_usage::UsageState::Complete),
+        "attempts": attempts,
+    })
 }
 
 pub(super) fn record_request(protocol: Protocol, body: &Value) -> Result<(), Fail> {

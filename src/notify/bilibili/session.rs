@@ -19,13 +19,19 @@ pub(super) async fn prepare(
         source_binding,
     )
     .ok();
-    let (source_changed, memory_changed) = {
+    let (source_changed, memory_changed, controls_continuous) = {
         let held = room.lock().unwrap_or_else(|error| error.into_inner());
+        let same_source = held.id == account.room_id && held.binding == source_binding;
+        let same_memory = held.memory_binding.as_ref() == memory_binding.as_ref();
         (
-            held.id != account.room_id
-                || held.binding != source_binding
-                || held.owner.as_ref() != Some(&ctx.permit),
-            held.memory_binding.as_ref() != memory_binding.as_ref(),
+            !same_source || held.owner.as_ref() != Some(&ctx.permit),
+            !same_memory,
+            same_source
+                && same_memory
+                && held
+                    .owner
+                    .as_ref()
+                    .is_some_and(|owner| owner.controls_continuous_with(&ctx.permit)),
         )
     };
     if memory_binding.is_none() {
@@ -65,35 +71,35 @@ pub(super) async fn prepare(
     {
         return false;
     }
+    let retained = (source_changed && controls_continuous).then(|| held.control(&ctx.memory, at));
     if source_changed {
+        let baseline = controls_continuous && held.baseline;
+        let saved_at = if controls_continuous {
+            held.saved_at
+        } else {
+            0
+        };
         held.abort();
         *held = Room {
             id: account.room_id,
             binding: source_binding,
             owner: Some(ctx.permit.clone()),
+            baseline,
+            saved_at,
             ..Room::default()
         };
     }
     held.replace_memory_binding(memory_binding, &ctx.memory, at);
+    if let Some(control) = retained {
+        held.restore_control(&control, &ctx.memory, at);
+    }
     held.restored_revision = revision;
     if let Some(record) = restored.filter(|record| record.control.room_id == account.room_id) {
         let control = record.control;
-        held.tasks.restore_control(&control.tasks, at);
-        held.judge.restore_control(&control.judge, at);
-        held.book
-            .restore_control(&group(account.room_id), &control.social, at);
-        llm::memory::lock(&ctx.memory).restore_asked(
-            llm::memory::Scope::Bilibili(account.room_id),
-            &control.asked,
-            at,
-        );
-        held.unknown_until = held.unknown_until.max(control.unknown_until.max(
-            if at.saturating_sub(control.at) > 2 * CHECKPOINT_SECS {
-                control.at.saturating_add(3600)
-            } else {
-                0
-            },
-        ));
+        held.restore_control(&control, &ctx.memory, at);
+        if !controls_continuous && at.saturating_sub(control.at) > 2 * CHECKPOINT_SECS {
+            held.unknown_until = held.unknown_until.max(control.at.saturating_add(3600));
+        }
     }
     true
 }
@@ -474,6 +480,19 @@ mod tests {
         let room = Arc::new(Mutex::new(Room::default()));
         let current: Guard = Arc::new(|| true);
         assert!(prepare(&room, &ctx, &account, &current).await);
+        let saved_at = now() - 45;
+        llm::memory::bilibili::mutate(
+            &temporary.1,
+            "bili-link-window",
+            Arc::clone(&current),
+            move |record| {
+                record.control.room_id = 42;
+                record.control.at = saved_at;
+                record.control.tasks = vec![saved_at];
+                Ok(())
+            },
+        )
+        .unwrap();
         let original_id = room.lock().unwrap().local_message_id().unwrap();
         for local_id in [Some(1), Some(2), None] {
             let at = now();
@@ -521,6 +540,8 @@ mod tests {
             assert!(prepare(&room, &ctx, &account, &current).await);
             assert!(!old_lease.is_current());
             let mut held = room.lock().unwrap();
+            assert_eq!(held.unknown_until, saved_at + 3600);
+            assert_eq!(held.tasks.control(now()), vec![saved_at]);
             assert!(held.book.take_consolidation(&group(42), at + 601).is_none());
             assert!(held
                 .book

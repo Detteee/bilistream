@@ -464,6 +464,7 @@ fn restart_process() {
                 .unwrap()
                 .attach(guard.seq(), session.id());
             let selected = rt::StreamCandidate {
+                requested_video_id: None,
                 platform: rt::StreamPlatform::Youtube,
                 is_live: true,
                 topic: None,

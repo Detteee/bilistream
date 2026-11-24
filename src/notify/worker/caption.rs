@@ -67,8 +67,6 @@ impl Caption {
 
     /// The one line itself. Bounded by the caller's deadline, never here.
     async fn render(&self, now: u64, deadline: tokio::time::Instant) -> Result<String, Miss> {
-        let _activity = crate::notify::assistant_transition::activity::enter(&self.store)
-            .map_err(|_| Miss::Unusable)?;
         let card = self.card.as_deref().ok_or(Miss::Unusable)?;
         // What this streamer has been doing lately and who with. Both are
         // context, not a dependency: an empty answer means the caption is

@@ -119,12 +119,6 @@ impl Capture {
         }
     }
 
-    pub(crate) fn activity(
-        &self,
-    ) -> std::io::Result<crate::notify::assistant_transition::activity::Activity> {
-        crate::notify::assistant_transition::activity::enter(&self.store)
-    }
-
     /// Called only after a platform reports acceptance. Each destination counts
     /// once even when a reply has several chunks or a sender callback repeats.
     pub(crate) fn delivered(&self, destination: &str) {

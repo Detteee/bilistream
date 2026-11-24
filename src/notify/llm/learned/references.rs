@@ -107,7 +107,25 @@ pub(crate) fn comparison_rows(
 }
 
 fn attribution(item: &Item) -> String {
-    if item
+    if item.is_chat_fact() {
+        let messages = item.evidence.iter().filter_map(|evidence| {
+            matches!(evidence.source, Source::Message { .. }).then_some(evidence.observed_at)
+        });
+        let (first, last) = messages.fold((u64::MAX, 0), |(first, last), at| {
+            (first.min(at), last.max(at))
+        });
+        let day = |at: u64| {
+            let timestamp = crate::notify::live_events::rfc3339(at);
+            timestamp.split('T').next().unwrap_or(&timestamp).to_owned()
+        };
+        let first = day(first);
+        let last = day(last);
+        if first == last {
+            format!("聊天室说法 · 记录于 {last}")
+        } else {
+            format!("聊天室说法 · 记录于 {first} 至 {last}")
+        }
+    } else if item
         .evidence
         .iter()
         .all(|evidence| matches!(evidence.source, Source::Operator { .. }))

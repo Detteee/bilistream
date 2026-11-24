@@ -653,7 +653,7 @@ impl Worker {
         status
     }
 
-    fn publish_status(&self, status: serde_json::Value) {
+    fn publish_bilibili_context(&self) {
         if self.running {
             super::bilibili::publish_context(
                 self.owner_permit.clone(),
@@ -665,6 +665,10 @@ impl Worker {
                 self.cluster_cfg.clone(),
             );
         }
+    }
+
+    fn publish_status(&self, status: serde_json::Value) {
+        self.publish_bilibili_context();
         let signature = format!(
             "{}|{:?}|{}|{}|{}|{:?}|{:?}|{}|{}|{}|{:?}|{}",
             self.gateway_state.0,

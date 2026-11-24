@@ -1,4 +1,5 @@
 use super::*;
+use crate::notify::llm::complete::flow_probe::{usage_bus, usage_report};
 use std::io::Write;
 
 #[path = "semantic_cases.rs"]
@@ -140,6 +141,7 @@ fn seed_semantic_comparison(
     let at = crate::storage::now();
     knowledge::replication::edit_with_guarded(store, &|| true, |tx| {
         learned::propose_in(
+            store,
             tx,
             &learned::Proposal {
                 content,
@@ -161,6 +163,7 @@ fn seed_semantic_comparison(
         )
     })
     .unwrap()
+    .created()
 }
 
 fn semantic_setup() -> (
@@ -330,6 +333,12 @@ async fn learning_refinement_bounded_live() {
         .into_iter()
         .next()
         .expect("current reply route required")];
+    let route_metadata = json!({
+        "provider_id": routes[0].provider.id,
+        "model_id": routes[0].model.id,
+        "protocol": format!("{:?}", routes[0].protocol),
+        "reasoning": routes[0].model.reasoning
+    });
     let http = reqwest::Client::builder()
         .retry(reqwest::retry::never())
         .redirect(reqwest::redirect::Policy::none())
@@ -337,36 +346,33 @@ async fn learning_refinement_bounded_live() {
         .timeout(Duration::from_secs(120))
         .build()
         .unwrap();
-    let case_ids: Vec<_> = semantic_cases::cases()
-        .into_iter()
-        .map(|case| case.id)
-        .collect();
-    assert_eq!(case_ids.len(), 12);
+    let cases = semantic_cases::cases();
+    assert_eq!(cases.len(), 12);
+    let case_ids: Vec<_> = cases.iter().map(|case| case.id).collect();
     let budget = complete::flow_probe::Batch::new(12);
     let mut result = json!({
         "status": "running",
         "case_group": "learning_refinement",
         "semantic_accuracy": null,
         "revision": revision,
+        "route": route_metadata,
         "case_order": case_ids,
         "cases": [],
         "budget": budget.snapshot(),
         "evaluation_boundary": "synthetic_bili_room_1_no_search_gateway_or_delivery"
     });
     write_semantic_report(&mut report, &result);
-    for case_id in case_ids {
-        let case = semantic_cases::cases()
-            .into_iter()
-            .find(|case| case.id == case_id)
-            .unwrap();
+    for case in cases {
         let probe = budget.case(case.id, 1).unwrap();
         let (temp, config, binding) = semantic_setup();
         let comparison = seed_semantic_comparison(&temp.1, case.id, &binding.domain);
         let (buffer, window, at) = semantic_window(&temp.1, &binding, &case);
+        let (bus, mut usage) = usage_bus();
         let outcome = match window.as_ref() {
             Some(window) => Some(
-                probe
-                    .scope(run(Request {
+                crate::events::with_test_bus(
+                    bus,
+                    probe.scope(run(Request {
                         store: Arc::clone(&temp.1),
                         http: &http,
                         routes: &routes,
@@ -378,8 +384,9 @@ async fn learning_refinement_bounded_live() {
                         publication_current: Arc::new(|| true),
                         accounting_current: Arc::new(|| true),
                         window,
-                    }))
-                    .await,
+                    })),
+                )
+                .await,
             ),
             None => None,
         };
@@ -408,6 +415,7 @@ async fn learning_refinement_bounded_live() {
             .collect();
         let runs = storage::catalogue(&temp.1, &storage::Query::default()).unwrap();
         let snapshot = probe.snapshot();
+        let usage = usage_report(&mut usage, snapshot.admitted);
         let observation = json!({
             "id": case.id,
             "status": status,
@@ -434,6 +442,7 @@ async fn learning_refinement_bounded_live() {
             },
             "counts": counts,
             "probe": snapshot,
+            "usage": usage,
             "runs": runs,
             "proposals": proposals
         });
@@ -442,6 +451,11 @@ async fn learning_refinement_bounded_live() {
         write_semantic_report(&mut report, &result);
         assert!(snapshot.admitted <= 1);
         assert_eq!(snapshot.admitted, snapshot.requests.len());
+        assert_eq!(usage["started"].as_u64(), Some(snapshot.admitted as u64));
+        assert_eq!(
+            usage["attempts"].as_array().map(Vec::len),
+            Some(snapshot.admitted)
+        );
         assert!(runs.items.iter().all(|run| {
             run.search_requests == 0 && run.page_requests == 0 && run.finished_at.is_some()
         }));

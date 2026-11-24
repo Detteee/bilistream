@@ -150,25 +150,48 @@ async fn favorite_channels_from(
         .map_err(|_| "Holodex 收藏响应无效或过大，请稍后重试".into())
 }
 
-/// Live/upcoming streams for Holodex account favorites (YouTube + Twitch placeholders).
-pub async fn get_holodex_favorites_live(
+/// Live/upcoming streams for configured channels plus Holodex account favorites.
+pub async fn get_holodex_streams_with_favorites(
     api_key: &str,
     jwt: &str,
+    channel_ids: &[String],
 ) -> Result<(HashSet<String>, Vec<StreamItem>), Box<dyn Error>> {
     let client = pooled_client(None)?;
-
-    let favorites = get_holodex_favorite_channels(api_key, jwt).await?;
-    let fav_ids: HashSet<String> = favorites.into_iter().map(|c| c.id).collect();
-
-    let live_resp = holodex_get(
+    streams_with_favorites_from(
         &client,
-        "https://holodex.net/api/v2/users/live?includePlaceholder=true",
+        "https://holodex.net/api/v2",
         api_key,
         jwt,
+        channel_ids,
     )
-    .send()
     .await
-    .map_err(reqwest::Error::without_url)?;
+}
+
+async fn streams_with_favorites_from(
+    client: &reqwest::Client,
+    base: &str,
+    api_key: &str,
+    jwt: &str,
+    channel_ids: &[String],
+) -> Result<(HashSet<String>, Vec<StreamItem>), Box<dyn Error>> {
+    let favorites =
+        favorite_channels_from(client, &format!("{base}/users/favorites"), api_key, jwt).await?;
+    let fav_ids: HashSet<String> = favorites.into_iter().map(|c| c.id).collect();
+    let allowed: HashSet<_> = channel_ids.iter().chain(&fav_ids).cloned().collect();
+    if allowed.is_empty() {
+        return Ok((fav_ids, Vec::new()));
+    }
+    let mut requested: Vec<_> = allowed.iter().map(String::as_str).collect();
+    requested.sort_unstable();
+
+    let mut url = reqwest::Url::parse(&format!("{base}/users/live"))?;
+    url.query_pairs_mut()
+        .append_pair("channels", &requested.join(","))
+        .append_pair("includePlaceholder", "true");
+    let live_resp = holodex_get(client, url.as_str(), api_key, jwt)
+        .send()
+        .await
+        .map_err(reqwest::Error::without_url)?;
 
     if !live_resp.status().is_success() {
         return Err(format!("Holodex favorites live error: {}", live_resp.status()).into());
@@ -177,7 +200,7 @@ pub async fn get_holodex_favorites_live(
     let streams: Vec<StreamItem> = response_json_limited(live_resp).await?;
     let filtered = streams
         .into_iter()
-        .filter(|s| fav_ids.contains(&s.channel.id))
+        .filter(|s| allowed.contains(&s.channel.id))
         .collect();
 
     Ok((fav_ids, filtered))
@@ -621,6 +644,116 @@ mod tests {
         );
         assert!(live_mentions(&serde_json::json!([])).is_empty());
         assert!(live_mentions(&serde_json::json!([{"title": "x"}])).is_empty());
+    }
+
+    #[tokio::test]
+    async fn favorites_extend_configured_channels_in_one_live_request() {
+        use axum::extract::Query;
+        use axum::http::HeaderMap;
+        use axum::{routing::get, Json, Router};
+        use std::collections::HashMap;
+        use std::sync::{Arc, Mutex};
+
+        crate::install_crypto_provider();
+        let observed = Arc::new(Mutex::new(Vec::new()));
+        let requests = observed.clone();
+        let app = Router::new()
+            .route(
+                "/users/favorites",
+                get(|headers: HeaderMap| async move {
+                    assert_eq!(headers["x-apikey"], "test-key");
+                    Json(if headers["authorization"] == "BEARER empty" {
+                        serde_json::json!([])
+                    } else {
+                        serde_json::json!([
+                            {"id": "UCfavorite"}, {"id": "UCshared"}, {"id": "UCshared"}
+                        ])
+                    })
+                }),
+            )
+            .route(
+                "/users/live",
+                get(move |Query(query): Query<HashMap<String, String>>| {
+                    requests.lock().unwrap().push(query);
+                    async {
+                        Json(serde_json::json!([
+                            {"id":"configured-live", "title":"Configured", "type":"stream", "status":"live", "channel":{"id":"UCconfigured"}},
+                            {"id":"configured-watchparty", "title":"Watchparty", "type":"stream", "status":"live", "channel":{"id":"UCconfigured"}},
+                            {"id":"favorite-live", "title":"Favorite", "type":"stream", "status":"live", "channel":{"id":"UCfavorite"}},
+                            {"id":"shared-live", "title":"Shared", "type":"stream", "status":"live", "channel":{"id":"UCshared"}},
+                            {"id":"unrelated-live", "title":"Unrelated", "type":"stream", "status":"live", "channel":{"id":"UCunrelated"}}
+                        ]))
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let base = format!("http://{address}");
+        let roster = ["UCconfigured", "UCshared"].map(str::to_string);
+        let (favorites, items) =
+            streams_with_favorites_from(&client, &base, "test-key", "test-jwt", &roster)
+                .await
+                .unwrap();
+        assert_eq!(
+            favorites,
+            ["UCfavorite", "UCshared"].map(str::to_string).into()
+        );
+        assert_eq!(
+            items
+                .iter()
+                .map(|item| item.id.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "configured-live",
+                "configured-watchparty",
+                "favorite-live",
+                "shared-live"
+            ]
+        );
+        assert_eq!(
+            observed.lock().unwrap().as_slice(),
+            [HashMap::from([
+                ("channels".into(), "UCconfigured,UCfavorite,UCshared".into()),
+                ("includePlaceholder".into(), "true".into()),
+            ])]
+        );
+
+        let (favorites, items) =
+            streams_with_favorites_from(&client, &base, "test-key", "empty", &roster)
+                .await
+                .unwrap();
+        assert!(favorites.is_empty());
+        assert_eq!(
+            items
+                .iter()
+                .map(|item| item.id.as_str())
+                .collect::<Vec<_>>(),
+            ["configured-live", "configured-watchparty", "shared-live"]
+        );
+        assert_eq!(
+            observed.lock().unwrap()[1]["channels"],
+            "UCconfigured,UCshared"
+        );
+
+        let (_, items) = streams_with_favorites_from(&client, &base, "test-key", "test-jwt", &[])
+            .await
+            .unwrap();
+        assert_eq!(
+            items
+                .iter()
+                .map(|item| item.id.as_str())
+                .collect::<Vec<_>>(),
+            ["favorite-live", "shared-live"]
+        );
+        let (_, items) = streams_with_favorites_from(&client, &base, "test-key", "empty", &[])
+            .await
+            .unwrap();
+        assert!(items.is_empty());
+        assert_eq!(observed.lock().unwrap().len(), 3);
+        server.abort();
+        let _ = server.await;
     }
 
     #[tokio::test]

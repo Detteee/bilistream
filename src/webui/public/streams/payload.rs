@@ -1,5 +1,5 @@
 //! Explicit viewer payload and command/switchability policy.
-use super::images::{channel_avatar_url, thumbnail_for};
+use super::images::thumbnail_for;
 use crate::config::Channel;
 use crate::plugins::banned_keywords::banned_keyword_hits;
 use crate::plugins::stream_item::StreamItem;
@@ -345,6 +345,7 @@ pub(super) fn build_public_streams(
     banned: &[String],
 ) -> Vec<PublicStream> {
     let channels = ChannelIndex::new(channels);
+    let photos = crate::plugins::youtube_avatars::photos();
     let group_keys: Vec<String> = streams.iter().map(switch_group_key).collect();
     let mut public: Vec<PublicStream> = streams
         .into_iter()
@@ -359,6 +360,11 @@ pub(super) fn build_public_streams(
 
             let facts = resolve_stream_facts(&stream);
             let thumbnail = thumbnail_for(&stream);
+            let channel_photo = crate::plugins::youtube_avatars::channel_photo(
+                &facts.channel_id,
+                facts.channel_photo,
+                &photos,
+            );
 
             PublicStream {
                 id: facts.id,
@@ -374,9 +380,7 @@ pub(super) fn build_public_streams(
                 published_at: facts.published_at,
                 live_viewers: facts.live_viewers,
                 channel_name: facts.channel_name,
-                channel_photo: facts
-                    .channel_photo
-                    .or_else(|| channel_avatar_url(&facts.channel_id)),
+                channel_photo,
                 thumbnail,
                 link: facts.link,
                 suggested_area_id: facts.suggested_area_id,
