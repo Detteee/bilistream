@@ -78,6 +78,19 @@ function showTalkNotice() {
   try { return typeof window === 'undefined' || window.localStorage?.getItem(TALK_NOTICE_KEY) !== '1'; } catch { return true; }
 }
 
+/// 判定测试失败提示：沿用后端已消毒文案，并分别标出管理接口 HTTP 与判定服务 HTTP（无效或缺失时为「未知」）。
+export function decideTestErrorHint(error) {
+  const data = error?.body?.data && typeof error.body.data === 'object' ? error.body.data : null;
+  const rawCode = data?.code ?? error?.body?.code;
+  const code = typeof rawCode === 'string' ? rawCode : '';
+  const message = String(error?.body?.message || error?.message || '').trim();
+  if (error?.invalidResponse || !code.startsWith('judge_')) return message;
+  const raw = data?.upstream_status;
+  const upstream = Number.isInteger(raw) && raw >= 100 && raw <= 599 ? String(raw) : '未知';
+  const management = Number.isInteger(error?.status) ? `管理接口 HTTP ${error.status}` : null;
+  return [message || '判定未完成', management, `判定服务 HTTP ${upstream}`].filter(Boolean).join('；');
+}
+
 export function createLlmPanel({ onReload } = {}) {
   const state = {
     ...createCardsState(),
@@ -2087,16 +2100,8 @@ async function testDecide() {
       `判定服务可用：${data?.spoke === true ? '接' : '不接'}（概率 ${percent}%，${intent}，${Number(data?.elapsed_ms ?? 0)}ms）`,
     );
   } catch (error) {
-    const code = error?.body?.data?.code ?? error?.body?.code ?? '';
-    const hint = code === 'judge_busy'
-      ? '判定服务说密钥这一分钟用满了'
-      : code === 'judge_unreachable'
-        ? '连不上判定服务：地址写错、证书问题或被墙'
-        : code === 'judge_rejected'
-          ? '判定服务有回应，但不是我们约定的 JSON 形状（检查接口类型选对没有）'
-          : String(error?.body?.message ?? error?.message ?? '');
     setText(els.decideTestResult, '');
-    showError(els.decideError, `判定不可用：${hint}`);
+    showError(els.decideError, `判定不可用：${decideTestErrorHint(error)}`);
   } finally {
     state.decideBusy = false;
   }

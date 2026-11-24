@@ -3234,7 +3234,7 @@
                     <div class="control-group notify-llm-decide-wide">
                       <label for="notify-llm-decide-endpoint">判定服务地址</label>
                       <input type="text" id="notify-llm-decide-endpoint" placeholder="https://api.example.com/v1" autocomplete="off" spellcheck="false">
-                      <small class="settings-help-text">OpenAI 兼容填到 <code>/v1</code> 即可；TypeSafe 填到 <code>/v1/systemone</code>。必须是 https。</small>
+                      <small class="settings-help-text">OpenAI 兼容填到 <code>/v1</code> 即可，会自动补 <code>/chat/completions</code>；TypeSafe 可填完整 <code>/v1/decisions</code> 或旧的 <code>/v1/systemone</code>（按原路径使用），只填到 <code>/v1</code> 时仍会补 <code>/systemone</code>。必须是 https。</small>
                     </div>
                     <div class="control-group">
                       <label for="notify-llm-decide-model">判定模型</label>

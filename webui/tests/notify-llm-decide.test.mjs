@@ -7,7 +7,7 @@ import { readFile } from 'node:fs/promises';
 // dom.js / dialog.js 在模块加载时就挂 document 监听，所以先给个空壳再动态 import。
 if (!globalThis.document) globalThis.document = { addEventListener() {} };
 
-const { createLlmPanel } = await import('../src/js/notify-llm-forms.js');
+const { createLlmPanel, decideTestErrorHint } = await import('../src/js/notify-llm-forms.js');
 const {
   IDS,
   LLM_DECIDE_PATH,
@@ -573,4 +573,136 @@ test('Jev revision refresh retains limit toggle, threshold and write-only key un
     reloadData,
     respond: () => jsonResponse(409, { success: false, data: { code: 'revision_conflict', current_revision: 99 } }),
   });
+});
+
+
+function judgeProbeError(code, message, upstream_status, status = 502) {
+  return {
+    status,
+    body: {
+      success: false,
+      message,
+      data: { code, upstream_status },
+    },
+  };
+}
+
+const OLD_DECIDE_TEST_HINTS = [
+  '判定服务说密钥这一分钟用满了',
+  '连不上判定服务：地址写错、证书问题或被墙',
+  '判定服务有回应，但不是我们约定的 JSON 形状（检查接口类型选对没有）',
+];
+
+test('decideTestErrorHint：已映射与未映射的 judge_* 都保留后端文案，并分开管理/判定 HTTP', () => {
+  const cases = [
+    ['judge_busy', '判定服务返回 HTTP 429；请核对接口地址、模型和服务状态', 429],
+    ['judge_unreachable', '连不上判定服务：检查地址、证书与出网', null],
+    ['judge_rejected', '判定服务返回 HTTP 404；请核对接口地址、模型和服务状态', 404],
+    ['judge_blocked', '判定服务返回 HTTP 401；请核对接口地址、模型和服务状态', 401],
+    ['judge_upstream', '判定服务返回 HTTP 503；请核对接口地址、模型和服务状态', 503],
+  ];
+  for (const [code, message, upstream] of cases) {
+    const hint = decideTestErrorHint(judgeProbeError(code, message, upstream));
+    assert.match(hint, new RegExp(message.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
+    assert.match(hint, /管理接口 HTTP 502/);
+    if (upstream === null) {
+      assert.match(hint, /判定服务 HTTP 未知/);
+      assert.doesNotMatch(hint, /判定服务 HTTP null/);
+      assert.doesNotMatch(hint, /已拒绝/);
+    } else {
+      assert.match(hint, new RegExp(`判定服务 HTTP ${upstream}`));
+    }
+    for (const old of OLD_DECIDE_TEST_HINTS) {
+      assert.doesNotMatch(hint, new RegExp(old.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
+    }
+  }
+});
+
+test('decideTestErrorHint：404/401/403/429/5xx 用真实状态，null 为未知，缺 message 用安全提示', () => {
+  for (const status of [404, 401, 403, 429, 500, 502, 503]) {
+    const hint = decideTestErrorHint(judgeProbeError(
+      'judge_upstream',
+      `判定服务返回 HTTP ${status}；请核对接口地址、模型和服务状态`,
+      status,
+    ));
+    assert.match(hint, new RegExp(`判定服务 HTTP ${status}`));
+    assert.match(hint, /管理接口 HTTP 502/);
+    assert.doesNotMatch(hint, /判定服务 HTTP 未知/);
+  }
+  const unknown = decideTestErrorHint(judgeProbeError('judge_unreachable', '连不上判定服务：检查地址、证书与出网', null));
+  assert.match(unknown, /判定服务 HTTP 未知/);
+  assert.doesNotMatch(unknown, /已拒绝/);
+  const missing = decideTestErrorHint({ status: 502, body: { data: { code: 'judge_rejected', upstream_status: null } } });
+  assert.match(missing, /判定未完成/);
+  assert.match(missing, /判定服务 HTTP 未知/);
+  assert.doesNotMatch(missing, /已拒绝/);
+  const invalidStatus = decideTestErrorHint(judgeProbeError('judge_upstream', '判定未完成', 0));
+  assert.match(invalidStatus, /判定服务 HTTP 未知/);
+});
+
+test('decideTestErrorHint：非 JSON invalidResponse 保持通用提示，不编造判定服务状态', () => {
+  const message = '服务或代理返回了非 JSON 错误响应（HTTP 502），请检查服务与代理状态；操作结果尚未确认，请刷新确认后再重试';
+  const hint = decideTestErrorHint({
+    status: 502,
+    invalidResponse: true,
+    message,
+    body: { data: { code: 'judge_rejected', upstream_status: 502 } },
+  });
+  assert.equal(hint, message);
+  assert.doesNotMatch(hint, /判定服务 HTTP/);
+  assert.doesNotMatch(hint, /管理接口 HTTP/);
+});
+
+test('测试按钮：成功文案不变；JSON 502 展示后端文案与状态；非 JSON 502 不误报成功', async () => {
+  await withPanel(DECIDE, async ({ els, calls }) => {
+    await els.decideTest.click();
+    assert.match(calls[0].url, /\/api\/notify\/llm\/decide\/test$/);
+    assert.equal(els.decideTestResult.textContent, '判定服务可用：接（概率 84%，addressed，42ms）');
+    assert.equal(els.decideError.hidden, true);
+    assert.equal(els.decideError.textContent, '');
+  }, {
+    respond: () => jsonResponse(200, {
+      success: true,
+      data: { spoke: true, probability: 835, intent: 'addressed', elapsed_ms: 42, line: 'kept', brief: 'kept' },
+    }),
+  });
+
+  await withPanel(DECIDE, async ({ els }) => {
+    await els.decideTest.click();
+    assert.equal(els.decideTestResult.textContent, '');
+    assert.equal(els.decideError.hidden, false);
+    assert.equal(
+      els.decideError.textContent,
+      '判定不可用：判定服务返回 HTTP 404；请核对接口地址、模型和服务状态；管理接口 HTTP 502；判定服务 HTTP 404',
+    );
+    assert.doesNotMatch(els.decideError.textContent, /判定服务可用/);
+  }, {
+    respond: () => jsonResponse(502, {
+      success: false,
+      message: '判定服务返回 HTTP 404；请核对接口地址、模型和服务状态',
+      data: { code: 'judge_rejected', upstream_status: 404 },
+    }),
+  });
+
+  await withPanel(DECIDE, async ({ els }) => {
+    await els.decideTest.click();
+    assert.equal(els.decideTestResult.textContent, '');
+    assert.equal(els.decideError.hidden, false);
+    assert.match(els.decideError.textContent, /判定不可用：服务或代理返回了非 JSON 错误响应（HTTP 502）/);
+    assert.match(els.decideError.textContent, /操作结果尚未确认/);
+    assert.doesNotMatch(els.decideError.textContent, /判定服务可用/);
+    assert.doesNotMatch(els.decideError.textContent, /判定服务 HTTP/);
+    assert.doesNotMatch(els.decideError.textContent, /<html|Bad Gateway/);
+  }, {
+    respond: () => ({ status: 502, ok: false, text: async () => '<html>Bad Gateway</html>' }),
+  });
+});
+
+test('接话判定地址说明同时写出 /v1/decisions、旧 /v1/systemone 与 /v1 回退', async () => {
+  const html = await readFile(new URL('../src/index.html', import.meta.url), 'utf8');
+  assert.match(html, /TypeSafe 可填完整 <code>\/v1\/decisions<\/code>/);
+  assert.match(html, /或旧的 <code>\/v1\/systemone<\/code>（按原路径使用）/);
+  assert.match(html, /只填到 <code>\/v1<\/code> 时仍会补 <code>\/systemone<\/code>/);
+  assert.match(html, /会自动补 <code>\/chat\/completions<\/code>/);
+  assert.doesNotMatch(html, /TypeSafe 填到 <code>\/v1\/systemone<\/code>。必须是 https。/);
 });

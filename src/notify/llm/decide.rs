@@ -67,12 +67,16 @@ mod metering_tests {
     use crate::ai_usage::{AttemptFinished, CaptureState, UsageState};
     use crate::events::{Bus, Event, EventKind};
     use axum::{http::StatusCode, routing::post, Json, Router};
-    use std::sync::{Arc, Mutex};
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, Mutex,
+    };
     use tokio::sync::{mpsc, oneshot};
 
     struct Server {
         endpoint: String,
         seen: oneshot::Receiver<Value>,
+        hits: Arc<AtomicUsize>,
         task: tokio::task::JoinHandle<()>,
     }
 
@@ -92,7 +96,10 @@ mod metering_tests {
         let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
         let (sender, seen) = oneshot::channel();
         let sender = Arc::new(Mutex::new(Some(sender)));
+        let hits = Arc::new(AtomicUsize::new(0));
+        let handler_hits = Arc::clone(&hits);
         let handler = move |Json(request): Json<Value>| {
+            handler_hits.fetch_add(1, Ordering::SeqCst);
             let sender = Arc::clone(&sender);
             let body = body.clone();
             async move {
@@ -114,6 +121,7 @@ mod metering_tests {
         Server {
             endpoint,
             seen,
+            hits,
             task,
         }
     }
@@ -396,6 +404,190 @@ mod metering_tests {
                 assert_eq!(recorded.usage.total_tokens, Some(100));
             }
         }
+    }
+
+    #[tokio::test]
+    async fn decisions_probe_posts_to_the_exact_full_path() {
+        crate::install_crypto_provider();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}/v1/decisions", listener.local_addr().unwrap());
+        let (sender, seen) = oneshot::channel();
+        let sender = Arc::new(Mutex::new(Some(sender)));
+        let hits = Arc::new(AtomicUsize::new(0));
+        let handler_hits = Arc::clone(&hits);
+        let handler = move |headers: axum::http::HeaderMap, Json(body): Json<Value>| {
+            handler_hits.fetch_add(1, Ordering::SeqCst);
+            assert!(
+                headers
+                    .get(axum::http::header::AUTHORIZATION)
+                    .and_then(|header| header.to_str().ok())
+                    == Some("Bearer synthetic-key")
+            );
+            let sender = Arc::clone(&sender);
+            async move {
+                if let Some(sender) = sender.lock().unwrap().take() {
+                    let _ = sender.send(body);
+                }
+                Json(json!({"answers": {
+                    "should_reply": {"noul": 0.95},
+                    "intent": {"choice": "asking_the_bot"}
+                }}))
+            }
+        };
+        let routes = Router::new().route("/v1/decisions", post(handler));
+        let task = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+        let mut server = Server {
+            endpoint,
+            seen,
+            hits,
+            task,
+        };
+        let mut config = cfg(&server.endpoint);
+        config.style = DecideStyle::Typesafe;
+        config.enabled = false;
+        config.model = "neohorse/jev-4b".into();
+        let judge = Judge::probe(&config, "synthetic-key").unwrap();
+        let (bus, mut receiver) = bus();
+        let verdict = crate::events::with_test_bus(bus, judge.ask(&situation())).await;
+        assert!(
+            verdict
+                .expect("full decisions endpoint must not become decisions/systemone")
+                .speak
+        );
+        let body = (&mut server.seen).await.unwrap();
+        assert_eq!(server.hits.load(Ordering::SeqCst), 1);
+        assert_eq!(body["model"], "neohorse/jev-4b");
+        assert!(body["state"].is_object());
+        assert_eq!(body["questions"]["should_reply"]["type"], "noul");
+        assert_eq!(body["questions"]["intent"]["type"], "choice");
+        assert_eq!(finished(&mut receiver).outcome, Outcome::Success);
+    }
+
+    #[tokio::test]
+    async fn detailed_probe_keeps_real_status_without_retrying_or_leaking_body() {
+        for (status, content_type, body, error) in [
+            (
+                StatusCode::NOT_FOUND,
+                "application/json",
+                "{\"error\":\"private upstream text\"}",
+                Error::Rejected,
+            ),
+            (
+                StatusCode::NOT_FOUND,
+                "text/plain",
+                "private upstream text",
+                Error::Rejected,
+            ),
+            (
+                StatusCode::BAD_GATEWAY,
+                "application/json",
+                "{\"error\":\"private upstream text\"}",
+                Error::Upstream,
+            ),
+            (
+                StatusCode::BAD_GATEWAY,
+                "text/html",
+                "<html>private upstream text</html>",
+                Error::Blocked,
+            ),
+            (
+                StatusCode::OK,
+                "application/json",
+                "invalid json",
+                Error::Blocked,
+            ),
+            (StatusCode::OK, "application/json", "{}", Error::Rejected),
+        ] {
+            let server = server(status, content_type, body.into(), Duration::ZERO).await;
+            let judge = Judge::probe(&cfg(&server.endpoint), "synthetic-key").unwrap();
+            let context = UsageContext::new(UsagePurpose::Probe, Scene::Admin, None);
+            let (bus, mut receiver) = bus();
+            let (result, observed) = crate::events::with_test_bus(
+                bus,
+                judge.ask_metered_with_status(&situation(), &context),
+            )
+            .await;
+            assert!(!format!("{result:?}").contains("private upstream text"));
+            assert!(!error.describe().contains("private upstream text"));
+            assert!(!serde_json::json!({
+                "code": error.code(),
+                "message": error.describe(),
+                "upstream_status": observed,
+            })
+            .to_string()
+            .contains("private upstream text"));
+            assert_eq!(result, Err(error));
+            assert_eq!(observed, Some(status.as_u16()));
+            assert_eq!(server.hits.load(Ordering::SeqCst), 1);
+            let recorded = finished(&mut receiver);
+            assert!(!serde_json::to_string(&recorded)
+                .unwrap()
+                .contains("private upstream text"));
+            assert_eq!(recorded.http_status, observed);
+            assert!(
+                receiver.try_recv().is_err(),
+                "one attempt must emit only one start/finish pair"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn detailed_probe_timeout_and_preflight_do_not_invent_status() {
+        let server = server(
+            StatusCode::OK,
+            "application/json",
+            receipt(true).to_string(),
+            JUDGE_TIMEOUT * 2,
+        )
+        .await;
+        let judge = Judge::probe(&cfg(&server.endpoint), "synthetic-key").unwrap();
+        let context = UsageContext::new(UsagePurpose::Probe, Scene::Admin, None);
+        let (bus, mut receiver) = bus();
+        let mut oversized = situation();
+        oversized.line = "x".repeat(JUDGE_BODY_LIMIT + 1);
+        let (result, observed) = crate::events::with_test_bus(
+            Arc::clone(&bus),
+            judge.ask_metered_with_status(&oversized, &context),
+        )
+        .await;
+        assert_eq!(result, Err(Error::Rejected));
+        assert_eq!(observed, None);
+        assert_eq!(server.hits.load(Ordering::SeqCst), 0);
+        assert!(receiver.try_recv().is_err());
+        let (result, observed) = crate::events::with_test_bus(
+            bus,
+            judge.ask_metered_with_status(&situation(), &context),
+        )
+        .await;
+        assert_eq!(result, Err(Error::Unreachable));
+        assert_eq!(observed, None);
+        assert_eq!(server.hits.load(Ordering::SeqCst), 1);
+        assert_eq!(finished(&mut receiver).http_status, None);
+        assert!(receiver.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn detailed_probe_keeps_headers_when_body_is_too_large() {
+        let server = server(
+            StatusCode::OK,
+            "application/json",
+            "x".repeat(JUDGE_BODY_LIMIT + 1),
+            Duration::ZERO,
+        )
+        .await;
+        let judge = Judge::probe(&cfg(&server.endpoint), "synthetic-key").unwrap();
+        let context = UsageContext::new(UsagePurpose::Probe, Scene::Admin, None);
+        let (bus, mut receiver) = bus();
+        let (result, observed) = crate::events::with_test_bus(
+            bus,
+            judge.ask_metered_with_status(&situation(), &context),
+        )
+        .await;
+        assert_eq!(result, Err(Error::Blocked));
+        assert_eq!(observed, Some(200));
+        assert_eq!(server.hits.load(Ordering::SeqCst), 1);
+        assert_eq!(finished(&mut receiver).http_status, Some(200));
+        assert!(receiver.try_recv().is_err());
     }
 
     #[tokio::test]
@@ -717,6 +909,30 @@ impl Judge {
         situation: &Situation,
         context: &UsageContext,
     ) -> Result<Verdict, Error> {
+        self.ask_metered_with_status(situation, context).await.0
+    }
+
+    /// Probe diagnostics retain only an observed HTTP status, never a response
+    /// body. Every invocation owns fresh metadata and shares the same request
+    /// and metering implementation as ordinary judging.
+    pub(crate) async fn ask_metered_with_status(
+        &self,
+        situation: &Situation,
+        context: &UsageContext,
+    ) -> (Result<Verdict, Error>, Option<u16>) {
+        let mut upstream_status = None;
+        let result = self
+            .ask_metered_inner(situation, context, &mut upstream_status)
+            .await;
+        (result, upstream_status)
+    }
+
+    async fn ask_metered_inner(
+        &self,
+        situation: &Situation,
+        context: &UsageContext,
+        upstream_status: &mut Option<u16>,
+    ) -> Result<Verdict, Error> {
         let (url, body) = match self.style {
             DecideStyle::Typesafe => (
                 typesafe_url(&self.endpoint),
@@ -790,6 +1006,7 @@ impl Judge {
             }
         };
         let status = reply.status();
+        *upstream_status = Some(status.as_u16());
         // A wall announces itself as HTML, whatever the status says. Saying
         // "the judge rejected us" here would send the operator hunting for a
         // model name when the fix is on the network side.
@@ -1035,14 +1252,15 @@ pub(crate) fn request(model: &str, situation: &Situation) -> Value {
     })
 }
 
-/// Where a chat-completions endpoint lives. Operators paste the base (`…/v1`)
-/// far more often than the full path, and some paste the full path anyway.
-/// Where a relay keeps the System One endpoint. `/v1/systemone` is what the
-/// new-api style gateways expose, and operators paste `…/v1` far more often
-/// than the full path; the vendor's own URL already ends with it.
+/// Keep explicit System One or Decisions endpoints as supplied. A base URL
+/// retains the legacy System One default; never guess a switch to Decisions.
 fn typesafe_url(endpoint: &str) -> String {
     let base = endpoint.trim().trim_end_matches('/');
-    if base.ends_with("/systemone") || base.ends_with("/v1/systemone") {
+    let complete = reqwest::Url::parse(base).is_ok_and(|url| {
+        let path = url.path().trim_end_matches('/');
+        path.ends_with("/systemone") || path.ends_with("/decisions")
+    });
+    if complete {
         base.to_string()
     } else {
         format!("{base}/systemone")
@@ -1622,6 +1840,25 @@ mod tests {
         assert_eq!(
             chat_url("https://r.example/v1/chat/completions"),
             "https://r.example/v1/chat/completions"
+        );
+    }
+
+    #[test]
+    fn decisions_full_endpoint_is_not_given_a_systemone_suffix() {
+        for endpoint in [
+            "https://relay.example/v1/decisions",
+            "https://relay.example/v1/decisions/",
+            "https://relay.example/v1/decisions?route=judge",
+        ] {
+            assert_eq!(typesafe_url(endpoint), endpoint.trim_end_matches('/'));
+        }
+        assert_eq!(
+            typesafe_url("https://relay.example/v1/systemone?route=judge"),
+            "https://relay.example/v1/systemone?route=judge"
+        );
+        assert_eq!(
+            typesafe_url("https://relay.example/v1/decisions-extra"),
+            "https://relay.example/v1/decisions-extra/systemone"
         );
     }
 

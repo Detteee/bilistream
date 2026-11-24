@@ -1203,15 +1203,30 @@ pub(crate) async fn test_llm_decide(
         crate::ai_usage::Scene::Admin,
         None,
     );
-    match judge.ask_metered(&situation, &usage).await {
+    let (result, upstream_status) = judge.ask_metered_with_status(&situation, &usage).await;
+    decide_probe_response(
+        result,
+        upstream_status,
+        started.elapsed().as_millis() as u64,
+        &situation.line,
+    )
+}
+
+fn decide_probe_response(
+    result: Result<crate::notify::llm::decide::Verdict, crate::notify::llm::decide::Error>,
+    upstream_status: Option<u16>,
+    elapsed_ms: u64,
+    line: &str,
+) -> Response {
+    match result {
         Ok(verdict) => reply(
             StatusCode::OK,
             Some(json!({
                 "spoke": verdict.speak,
                 "probability": verdict.probability,
                 "intent": verdict.intent,
-                "elapsed_ms": started.elapsed().as_millis() as u64,
-                "line": situation.line,
+                "elapsed_ms": elapsed_ms,
+                "line": line,
                 // Only a chat-shaped judge can suggest a reply, so `None` here
                 // is information: the operator can see whether the endpoint
                 // honours the optional `brief` object.
@@ -1228,11 +1243,96 @@ pub(crate) async fn test_llm_decide(
             })),
             "",
         ),
-        Err(error) => reply(
-            StatusCode::BAD_GATEWAY,
-            Some(json!({ "code": error.code() })),
-            error.describe().to_string(),
-        ),
+        Err(error) => {
+            let message = match upstream_status {
+                Some(status) if status >= 400 => {
+                    format!("判定服务返回 HTTP {status}；请核对接口地址、模型和服务状态")
+                }
+                Some(status) => {
+                    format!("判定服务返回 HTTP {status}，但未取得可用判定；响应格式或读取异常")
+                }
+                None => error.describe().to_string(),
+            };
+            reply(
+                StatusCode::BAD_GATEWAY,
+                Some(json!({ "code": error.code(), "upstream_status": upstream_status })),
+                message,
+            )
+        }
+    }
+}
+
+#[cfg(test)]
+mod decide_response_tests {
+    use super::*;
+    use crate::notify::llm::decide::{self, Error};
+
+    async fn body(response: Response, status: StatusCode) -> Value {
+        assert_eq!(response.status(), status);
+        assert!(response.headers()[axum::http::header::CONTENT_TYPE]
+            .to_str()
+            .unwrap()
+            .starts_with("application/json"));
+        let bytes = axum::body::to_bytes(response.into_body(), 65536)
+            .await
+            .unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    #[tokio::test]
+    async fn judge_json_error_preserves_code_and_observed_status_or_null() {
+        for (error, status) in [
+            (Error::Rejected, Some(404)),
+            (Error::Upstream, Some(502)),
+            (Error::Blocked, Some(200)),
+            (Error::Unreachable, None),
+        ] {
+            let view = body(
+                decide_probe_response(Err(error), status, 12, "synthetic"),
+                StatusCode::BAD_GATEWAY,
+            )
+            .await;
+            assert!(!view["message"]
+                .as_str()
+                .unwrap()
+                .contains("private upstream text"));
+            assert!(!serde_json::to_string(&view)
+                .unwrap()
+                .contains("private upstream text"));
+            assert_eq!(view["data"]["code"], error.code());
+            assert_eq!(view["data"]["upstream_status"], json!(status));
+            assert!(view["data"].get("upstream_status").is_some());
+            if let Some(status) = status {
+                assert!(view["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains(&status.to_string()));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn judge_json_success_keeps_the_existing_probe_fields() {
+        let verdict = decide::read(
+            &json!({"answers": {
+                "should_reply": {"noul": 0.95},
+                "intent": {"choice": "asking_the_bot"}
+            }}),
+            700,
+        )
+        .unwrap();
+        let view = body(
+            decide_probe_response(Ok(verdict), Some(200), 12, "synthetic"),
+            StatusCode::OK,
+        )
+        .await;
+        assert_eq!(
+            view["data"],
+            json!({
+                "spoke": true, "probability": 950, "intent": "asking_the_bot",
+                "elapsed_ms": 12, "line": "synthetic", "brief": null
+            })
+        );
     }
 }
 
