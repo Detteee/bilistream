@@ -2,7 +2,7 @@ import { sharedRead, sharedBinding, sameSharedBinding } from './notify-shared.js
 import { contentAudience } from './notify-assistant-common.js';
 import { revealNotifyTarget } from './notify-navigation.js';
 import { openLearned } from './notify-learned.js';
-import { formatUtc8 } from './notify-state.js';
+import { formatUtc8Seconds } from './notify-state.js';
 
 export const RUN_OUTCOMES = {running:'正在整理',empty:'本次无新增',proposed:'有内容待确认',failed:'整理未完成',revoked:'范围或授权已变化',capacity:'本次达到容量上限'};
 const COUNTERS = [['received','收到消息'],['admitted','纳入整理'],['dropped','未纳入的输入消息'],['model_attempts','模型调用'],['search_requests','搜索请求'],['page_requests','读页请求']];
@@ -44,6 +44,43 @@ export function learningRunScope(run) {
   const source=run.origin?.kind==='qq_group'?`QQ 群 ${run.origin.local_id}`:run.origin?.kind==='bili_room'?`Bili 直播间 ${run.origin.room_id}`:run.origin?.kind==='direct'?'原私聊':'来源未提供';
   return `${source} · ${contentAudience(run.audience)}`;
 }
+
+export function learningRunTrace(run, { readerWriter } = {}) {
+  const reader = String(readerWriter ?? '').trim();
+  const hasUsage = run && run.usage != null && typeof run.usage === 'object' && !Array.isArray(run.usage);
+  const usageState = hasUsage ? run.usage.state : null;
+  const usageKnown = hasUsage && usageState === 'complete'
+    && Number.isFinite(Number(run.usage.total_tokens ?? run.usage.total));
+  const execute = run?.execute_node || run?.executed_on || run?.executor_node || run?.execution_node;
+  return {
+    id: run?.id ? String(run.id) : '',
+    started: formatUtc8Seconds(run?.started_at),
+    finished: run?.finished_at == null ? '尚未结束' : formatUtc8Seconds(run.finished_at),
+    reader: reader
+      ? `读取节点：${reader}。这是当前页面读取共用设置的节点，不是这次整理的执行节点。`
+      : '读取节点：未知（尚未取得当前读取节点）。',
+    executor: execute
+      ? `执行节点：${execute}`
+      : '执行节点：未记录（此列表未提供实际执行节点，不能把读取节点当作执行节点）。',
+    usage: usageKnown
+      ? `模型用量：${Number(run.usage.total_tokens ?? run.usage.total)} Token（${usageState}）。`
+      : '模型用量：未知（未记录），不能把缺失值显示为零。',
+    reservation: run?.outcome === 'running'
+      ? (Number.isSafeInteger(run.reserved_slots) && run.reserved_slots > 0
+        ? `当前预约：${run.reserved_slots} 槽 / ${run.reserved_bytes ?? '未记录'} 字节。`
+        : '当前预约：未记录或尚未占用；不能把缺失值显示为零。')
+      : '当前预约已释放。历史预约变化未随此列表提供，不能把现在的 0 当作从未预约。',
+    failure: run?.outcome !== 'failed'
+      ? ''
+      : (run.failure_reason || run.error?.message
+        ? `失败原因：${run.failure_reason || run.error.message}`
+        : '失败原因：未知（未记录）。'),
+    pendingNote: run?.pending_ids?.length
+      ? `有 ${run.pending_ids.length} 项待确认，尚未作为已学习内容生效；需审核通过后才会采用。`
+      : '',
+  };
+}
+
 export function createLearningActivity({doc=document,read=sharedRead,getView=()=>null}={}) {
   const state={items:[],loaded:false,available:false,loading:false,stale:false,binding:null,page:0,cursors:[null],next:null};
   let sequence=0;let listSignature='';const disclosures=new Map();
@@ -75,20 +112,23 @@ export function createLearningActivity({doc=document,read=sharedRead,getView=()=
   }
   function paint() {
     const list=el('list');if(!list)return;
-    const signature=JSON.stringify(state.items);
+    const readerWriter=sharedBinding(getView())?.writer||state.binding?.writer||'';
+    const signature=JSON.stringify([state.items,readerWriter]);
     if(signature!==listSignature){
       listSignature=signature;
       const focus=list.contains?.(doc.activeElement)?doc.activeElement?.id:null;
       const rows=learningRunGroups(state.items).map(group=>{
       const run=group.items[0];const row=node('article',null,'notify-learning-run');
-      const head=node('div',null,'notify-learning-run-head');head.append(node('strong',group.items.length>1?`连续 ${group.items.length} 次无新增`:RUN_OUTCOMES[run.outcome]),node('time',formatUtc8(run.started_at)));
+      const head=node('div',null,'notify-learning-run-head');head.append(node('strong',group.items.length>1?`连续 ${group.items.length} 次无新增`:RUN_OUTCOMES[run.outcome]),node('time',formatUtc8Seconds(run.started_at)));
       row.append(head,node('p',learningRunScope(run),'settings-help-text'));
-      if(run.pending_ids.length||run.accepted_ids.length)row.append(node('p',`${run.pending_ids.length} 项待确认 · ${run.accepted_ids.length} 项已保存`),links(run));
+      if(run.id){const idLine=node('p',null,'settings-help-text');const code=node('code',run.id);code.id=`notify-learning-run-id-${run.id}`;idLine.append('批次 ID：',code,' ');const copy=node('button','复制批次 ID','btn-ghost compact-btn');copy.type='button';copy.addEventListener('click',()=>{if(typeof navigator!=='undefined'&&navigator.clipboard?.writeText)navigator.clipboard.writeText(run.id);});idLine.append(copy);row.append(idLine);}
+      if(run.pending_ids.length||run.accepted_ids.length)row.append(node('p',`${run.pending_ids.length} 项待确认 · ${run.accepted_ids.length} 项已保存。待确认尚未作为已学习内容生效。`, 'settings-help-text'),links(run));
+
       let detail=disclosures.get(run.id);
       if(!detail){detail=node('details',null,'disclosure-panel disclosure-panel--detail');disclosures.set(run.id,detail);}
-      const summary=node('summary','查看过程、诊断与用量');summary.id=`notify-learning-run-${run.id}`;
+      const summary=node('summary','查看过程、诊断、用量与来源');summary.id=`notify-learning-run-${run.id}`;
       const body=node('div',null,'notify-learning-run-detail');
-      for(const item of group.items){const section=node('section');section.append(node('p',`${formatUtc8(item.started_at)}${item.finished_at?` → ${formatUtc8(item.finished_at)}`:' · 尚未结束'}`,'settings-help-text'),metrics(item),diagnostics(item));body.append(section);}
+      for(const item of group.items){const section=node('section');const trace=learningRunTrace(item,{readerWriter});section.append(node('p',`${trace.started}${item.finished_at?` → ${trace.finished}`:' · 尚未结束'}`,'settings-help-text'),metrics(item),diagnostics(item),node('p',trace.usage,'settings-help-text'),node('p',trace.reservation,'settings-help-text'),node('p',trace.reader,'settings-help-text'),node('p',trace.executor,'settings-help-text'));if(trace.failure)section.append(node('p',trace.failure,'settings-help-text'));if(trace.pendingNote)section.append(node('p',trace.pendingNote,'settings-help-text'));body.append(section);}
       detail.replaceChildren(summary,body);row.append(detail);return row;
     });
       list.replaceChildren(...rows);

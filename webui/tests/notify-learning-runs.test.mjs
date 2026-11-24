@@ -2,7 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {controllerDocument,deferred} from './helpers/controller-dom.mjs';
 globalThis.document??={addEventListener(){}};
-const {learningRunGroups,createLearningActivity}=await import('../src/js/notify-learning-runs.js');
+const {learningRunGroups,createLearningActivity,learningRunTrace}=await import('../src/js/notify-learning-runs.js');
+const {formatUtc8Seconds}=await import('../src/js/notify-state.js');
 const {changeDiff}=await import('../src/js/notify-text-diff.js');
 const binding={writer:'ny',namespace:'a'.repeat(64)};
 const shared_edit={version:1,writable:true,writer:'ny',binding};
@@ -68,4 +69,65 @@ test('invalid or incomplete diagnostics cannot replace a previously valid activi
   const mutations=[{candidates:9},{candidates:1},{rejected:{shape:0}},{rejected:{invented:1}},{skipped:{duplicate:-1}},{skipped:{denied:'1'}},{lookup:'invented'},{lookup:'proposed'},{proposed:1},{validated:undefined},{unexpected:1}];
   for(const change of mutations){item={...base,diagnostics:{...diagnostic,...change}};await env.controller.refresh();assert.equal(env.controller.state.stale,true,JSON.stringify(change));assert.deepEqual(env.controller.state.items[0].diagnostics,diagnostic);}
   item={...base,outcome:'failed',diagnostics:diagnostic};await env.controller.refresh();assert.equal(env.controller.state.stale,true);
+});
+
+test('learningRunTrace：未知用量不显示 0，读取节点不当执行节点，待确认不等于已生效',()=>{
+  const failed={...base,outcome:'failed',reserved_slots:0,reserved_bytes:0};
+  const trace=learningRunTrace(failed,{readerWriter:'jp'});
+  assert.match(trace.usage,/模型用量：未知（未记录）/);
+  assert.doesNotMatch(trace.usage,/0 Token|0 次/);
+  assert.match(trace.reservation,/当前预约已释放/);
+  assert.doesNotMatch(trace.reservation,/当前预约：0/);
+  assert.match(trace.reader,/读取节点：jp/);
+  assert.match(trace.reader,/不是这次整理的执行节点/);
+  assert.match(trace.executor,/执行节点：未记录/);
+  assert.match(trace.executor,/不能把读取节点当作执行节点/);
+  assert.match(trace.failure,/失败原因：未知（未记录）/);
+  assert.equal(trace.pendingNote,'');
+
+  const pending=learningRunTrace({...base,outcome:'proposed',pending_ids:['fact-1'],accepted_ids:[]},{readerWriter:'ny'});
+  assert.match(pending.pendingNote,/待确认/);
+  assert.match(pending.pendingNote,/尚未作为已学习内容生效/);
+  assert.match(pending.reader,/读取节点：ny/);
+
+  const invented=learningRunTrace({...base,usage:{state:'missing',total_tokens:0},reserved_slots:0},{readerWriter:''});
+  assert.match(invented.usage,/未知（未记录）/);
+  assert.doesNotMatch(invented.usage,/0 Token/);
+});
+
+test('activity row shows copyable run id, second-level time, unknown usage, reader vs executor and pending caveat',async()=>{
+  const item={...base,id:'lr_'+'ab'.repeat(32),outcome:'proposed',pending_ids:['fact-other-page'],accepted_ids:[],reserved_slots:0,reserved_bytes:0,started_at:1_700_000_000,finished_at:1_700_000_030};
+  const env=harness(async()=>ok({available:true,items:[item],next_cursor:null}));
+  await env.controller.refresh();
+  const row=env.doc.getElementById('notify-learning-list').children[0];
+  const text=row.textContent;
+  assert.equal(text.includes(item.id),true);
+  assert.match(text,/批次 ID/);
+  assert.match(text,/复制批次 ID/);
+  assert.equal(text.includes(formatUtc8Seconds(item.started_at)),true);
+  assert.equal(text.includes(formatUtc8Seconds(item.finished_at)),true);
+  assert.match(formatUtc8Seconds(item.started_at),/\d{2}-\d{2} \d{2}:\d{2}:\d{2}/);
+  assert.match(text,/模型用量：未知（未记录）/);
+  assert.doesNotMatch(text,/模型用量：0/);
+  assert.match(text,/读取节点：ny/);
+  assert.match(text,/执行节点：未记录/);
+  assert.doesNotMatch(text,/执行节点：ny/);
+  assert.match(text,/待确认尚未作为已学习内容生效/);
+  env.move();
+  const moved=env.doc.getElementById('notify-learning-list').textContent;
+  assert.match(moved,/读取节点：jp/);
+  assert.doesNotMatch(moved,/执行节点：jp/);
+  assert.doesNotMatch(moved,/执行节点：ny/);
+});
+
+test('running reservation can be shown; finished zero reservation is not treated as history',async()=>{
+  const running={...base,id:'run-running',outcome:'running',finished_at:null,reserved_slots:8,reserved_bytes:67584};
+  const finished={...base,id:'run-finished',outcome:'failed',reserved_slots:0,reserved_bytes:0};
+  const env=harness(async()=>ok({available:true,items:[running,finished],next_cursor:null}));
+  await env.controller.refresh();
+  const [runRow,failRow]=[...env.doc.getElementById('notify-learning-list').children];
+  assert.match(runRow.textContent,/当前预约：8 槽 \/ 67584 字节/);
+  assert.match(failRow.textContent,/当前预约已释放/);
+  assert.match(failRow.textContent,/失败原因：未知（未记录）/);
+  assert.doesNotMatch(failRow.textContent,/当前预约：0/);
 });

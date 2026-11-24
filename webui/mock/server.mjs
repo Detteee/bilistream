@@ -10,7 +10,8 @@ import { createBiliEmoteFixture } from './bili-emote-fixtures.mjs';
 import { createCharacterAssociationFixture } from './character-association-fixtures.mjs';
 import { createSharedFixture } from './shared-fixtures.mjs';
 
-const root = resolve(fileURLToPath(new URL('../dist/', import.meta.url)));
+const distOverride = process.env.BILISTREAM_MOCK_DIST;
+const root = resolve(distOverride || fileURLToPath(new URL('../dist/', import.meta.url)));
 const ok = data => ({ success: true, data });
 
 // Both wire vocabularies represent identical synthetic streams. Keep expected
@@ -577,5 +578,5 @@ export function createMockServer({ publicPage = false } = {}) {
   return server;
 }
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
-  createMockServer().listen(8765, '127.0.0.1', () => console.log('Mock UI: http://127.0.0.1:8765'));
+  createMockServer().listen(8765, '127.0.0.1', () => console.log(`Mock UI: http://127.0.0.1:8765\nAssets: ${root}`));
 }

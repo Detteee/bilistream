@@ -82,11 +82,22 @@ export function middleTruncate(text, max = 16) {
 const UTC8 = new Intl.DateTimeFormat('zh-CN', {
   timeZone: 'Asia/Shanghai', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false,
 });
+const UTC8_SECONDS = new Intl.DateTimeFormat('zh-CN', {
+  timeZone: 'Asia/Shanghai', month: '2-digit', day: '2-digit',
+  hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false,
+});
 
 export function formatUtc8(seconds) {
   if (!seconds) return '—';
   const parts = Object.fromEntries(UTC8.formatToParts(new Date(seconds * 1000)).map(p => [p.type, p.value]));
   return `${parts.month}-${parts.day} ${parts.hour}:${parts.minute}`;
+}
+
+// Asia/Singapore and Asia/Shanghai share UTC+8 year-round; keep the existing zone.
+export function formatUtc8Seconds(seconds) {
+  if (!Number.isSafeInteger(seconds) || seconds <= 0) return '—';
+  const parts = Object.fromEntries(UTC8_SECONDS.formatToParts(new Date(seconds * 1000)).map(p => [p.type, p.value]));
+  return `${parts.month}-${parts.day} ${parts.hour}:${parts.minute}:${parts.second ?? '00'}`;
 }
 
 export function formatDuration(secs) {
