@@ -872,7 +872,8 @@ fn real_detail(detail: &str) -> bool {
 /// (linked to it, or on its node within `[started_at, ended_at]`, because a
 /// restart can desync the id): a cut wins; otherwise a `bili.warning.stop`
 /// row within [`WARNING_STOP_WINDOW_SECS`] of the end marks the session.
-/// `end_detail` is the latest row with a real reason.
+/// `end_detail` is the latest real reason, preferring a labelled
+/// 「违规原因（处罚结果）」 inside that row's 60 s window.
 fn session_end_state(
     conn: &Connection,
     id: i64,
@@ -910,11 +911,8 @@ fn session_end_state(
     if !cut_rows.is_empty() {
         return Ok((true, false, cut_off_detail(&cut_rows)));
     }
-    let detail = stop_rows
-        .iter()
-        .find(|(_, d)| real_detail(d))
-        .map(|(_, d)| d.clone());
-    Ok((false, !stop_rows.is_empty(), detail))
+    // Same preference as a cut: a labelled reason beats a later mask title.
+    Ok((false, !stop_rows.is_empty(), cut_off_detail(&stop_rows)))
 }
 
 /// The session's reason among its `bili.cut_off` rows (newest first): the
@@ -1271,28 +1269,78 @@ fn event_branch(
         .iter()
         .filter(|group| EVENT_GROUPS.contains(&group.as_str()))
         .collect();
-    let mut statement = conn.prepare_cached(&format!("{source} {EVENT_PAGE_SELECT}"))?;
-    let rows = statement.query_map(
-        params![
-            query.from,
-            query.to,
-            query.subject,
-            query.cursor.as_ref().map(|cursor| cursor.0),
-            query.cursor.as_ref().map(|cursor| cursor.1.as_str()),
-            serde_json::json!(&query.kinds).to_string(),
-            serde_json::json!(&query.severities).to_string(),
-            serde_json::json!(groups).to_string(),
-            CUT_OFF_END_LABEL,
-            WARNING_STOP_END_LABEL,
-            WARNING_STOP_WINDOW_SECS,
-            (query.limit + 1) as i64,
-            query
-                .to
-                .min(query.cursor.as_ref().map_or(query.to, |cursor| cursor.0)),
-        ],
-        render,
-    )?;
-    rows.collect()
+    let mut events = {
+        let mut statement = conn.prepare_cached(&format!("{source} {EVENT_PAGE_SELECT}"))?;
+        let rows = statement.query_map(
+            params![
+                query.from,
+                query.to,
+                query.subject,
+                query.cursor.as_ref().map(|cursor| cursor.0),
+                query.cursor.as_ref().map(|cursor| cursor.1.as_str()),
+                serde_json::json!(&query.kinds).to_string(),
+                serde_json::json!(&query.severities).to_string(),
+                serde_json::json!(groups).to_string(),
+                CUT_OFF_END_LABEL,
+                WARNING_STOP_END_LABEL,
+                WARNING_STOP_WINDOW_SECS,
+                (query.limit + 1) as i64,
+                query
+                    .to
+                    .min(query.cursor.as_ref().map_or(query.to, |cursor| cursor.0)),
+            ],
+            render,
+        )?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    attach_end_reason(conn, &mut events)?;
+    Ok(events)
+}
+
+/// The 转播结束 line keeps its fixed label at the end (the feed filter matches
+/// that suffix) and names the session's real reason in front of it.
+fn attach_end_reason(conn: &Connection, events: &mut [EventItem]) -> rusqlite::Result<()> {
+    for event in events
+        .iter_mut()
+        .filter(|event| event.kind == "stream.ended")
+    {
+        let Some(eid) = event.session_id.as_deref() else {
+            continue;
+        };
+        let Some((id, node, started_at, ended_at, end_reason)) = conn
+            .query_row(
+                "SELECT id,node,started_at,ended_at,end_reason FROM sessions WHERE eid=?1",
+                [eid],
+                |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, i64>(2)?,
+                        row.get::<_, Option<i64>>(3)?,
+                        row.get::<_, Option<String>>(4)?,
+                    ))
+                },
+            )
+            .optional()?
+        else {
+            continue;
+        };
+        let Some(text) =
+            session_end_state(conn, id, &node, started_at, ended_at, end_reason.as_deref())?
+                .2
+                .filter(|text| !text.is_empty())
+        else {
+            continue;
+        };
+        for label in [WARNING_STOP_END_LABEL, CUT_OFF_END_LABEL] {
+            let suffix = format!(" · {label}");
+            if let Some(head) = event.detail.strip_suffix(&suffix) {
+                event.detail = format!("{head} · {text} · {label}");
+                break;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn event_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<EventItem> {
@@ -1495,7 +1543,51 @@ fn event_candidates(conn: &Connection, query: &Query) -> rusqlite::Result<Vec<Ev
             },
         )?);
     }
+    suppress_paired_echoes(&mut candidates);
     Ok(candidates)
+}
+
+/// A mask title and a dialog title are one incident. Drop the generic echo
+/// when its partner in the same minute is a labelled reason, or when both
+/// are generic and this one is the older. A plain warning next to either stays.
+fn suppress_paired_echoes(events: &mut Vec<EventItem>) {
+    let violation =
+        |kind: &str| matches!(kind, "bili.warning" | "bili.warning.stop" | "bili.cut_off");
+    let generic = |detail: &str| super::is_stock_detail(detail) || detail == "当前直播间涉嫌违规";
+    let labelled = |detail: &str| detail.ends_with('）') && detail.contains('（');
+    let indexes: Vec<usize> = events
+        .iter()
+        .enumerate()
+        .filter(|(_, event)| violation(&event.kind))
+        .map(|(index, _)| index)
+        .collect();
+    let mut drop = Vec::new();
+    for index in &indexes {
+        let event = &events[*index];
+        let echo = indexes.iter().any(|other_index| {
+            if *index == *other_index {
+                return false;
+            }
+            let other = &events[*other_index];
+            let same_session = event.session_id.is_some() && event.session_id == other.session_id;
+            if !same_session || (event.at - other.at).abs() > super::VIOLATION_WINDOW_SECS {
+                return false;
+            }
+            generic(&event.detail)
+                && (labelled(&other.detail)
+                    || (generic(&other.detail)
+                        && (other.at > event.at
+                            || (other.at == event.at && *other_index > *index))))
+        });
+        if echo {
+            drop.push(*index);
+        }
+    }
+    drop.sort_unstable_by(|a, b| b.cmp(a));
+    drop.dedup();
+    for index in drop {
+        events.remove(index);
+    }
 }
 
 pub(crate) fn events(conn: &Connection, q: &Query) -> rusqlite::Result<EventsPage> {

@@ -4,7 +4,8 @@
 pub mod event;
 pub use event::{
     BiliLiveRecord, BiliSummaryPhase, BiliTotals, BroadcastEndCause, EndDetail, EndReason, Event,
-    EventKind, NodeState, Severity,
+    EventKind, NodeState, Severity, VIOLATION_PAIR_LEADER, VIOLATION_PAIR_NONE,
+    VIOLATION_PAIR_REFINE,
 };
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};

@@ -149,6 +149,8 @@ pub(crate) struct Writer {
     secrets: Vec<String>,
     /// (cut, room) → the row recorded for the current Bilibili 警告/切断.
     violations: HashMap<(bool, u64), ViolationRow>,
+    /// (cut, room) → the mask/dialog leader still open for a partner refine.
+    pairs: HashMap<(bool, u64), ViolationRow>,
     lifecycle: LifecycleSnapshot,
     pending_lifecycle: Vec<Arc<Event>>,
     reconcile_lifecycle: Option<LifecycleIdentity>,
@@ -195,6 +197,7 @@ impl Writer {
             open_session: None,
             secrets: Vec::new(),
             violations: HashMap::new(),
+            pairs: HashMap::new(),
             lifecycle: LifecycleSnapshot::default(),
             pending_lifecycle: Vec::new(),
             reconcile_lifecycle: None,
@@ -212,6 +215,7 @@ impl Writer {
         self.runs.clear();
         self.open_session = None;
         self.violations.clear();
+        self.pairs.clear();
         self.lifecycle = LifecycleSnapshot::default();
         self.pending_lifecycle.clear();
         self.reconcile_lifecycle = None;
@@ -385,6 +389,7 @@ impl Writer {
         let saved_open = self.open_session;
         let saved_counter = self.counter;
         let saved_violations = self.violations.clone();
+        let saved_pairs = self.pairs.clone();
         let saved_lifecycle = self.lifecycle.clone();
         let pending = self.pending_lifecycle.clone();
         let result = (|| {
@@ -424,6 +429,7 @@ impl Writer {
                 self.open_session = saved_open;
                 self.counter = saved_counter;
                 self.violations = saved_violations;
+                self.pairs = saved_pairs;
                 self.lifecycle = saved_lifecycle;
                 Err(error)
             }
@@ -432,6 +438,99 @@ impl Writer {
 
     fn session_row(&self, seq: u64) -> Option<i64> {
         self.sessions.get(&seq).copied()
+    }
+
+    /// One mask/dialog incident. A more detailed partner rewrites the leader's
+    /// row; a title or a repeat does not open another. A cut partner turns the
+    /// warning row into a cut. With no leader still in the window, the reason
+    /// is kept as its own row.
+    fn refine_pair(
+        &mut self,
+        at: i64,
+        cut: bool,
+        room: u64,
+        msg: &str,
+        rank: u8,
+        kind: &str,
+        seq: Option<u64>,
+    ) -> rusqlite::Result<()> {
+        let detail = self.scrub(msg);
+        let open = |prev: &ViolationRow| (prev.at..=prev.at + VIOLATION_WINDOW_SECS).contains(&at);
+        let mut keys = vec![(cut, room)];
+        if cut {
+            keys.push((false, room));
+        }
+        for key in keys {
+            let Some(prev) = self.pairs.get(&key).cloned().filter(open) else {
+                continue;
+            };
+            let prev_cut = key.0;
+            let improves = (rank, cut) > (prev.rank, prev_cut)
+                || (rank == prev.rank
+                    && cut == prev_cut
+                    && super::is_stock_detail(&prev.detail)
+                    && !super::is_stock_detail(&detail));
+            if !improves {
+                return Ok(());
+            }
+            let changed = if cut && !prev_cut {
+                self.conn.execute(
+                    "UPDATE events SET detail=?2, kind=?3, title=?4, severity=?5 WHERE id=?1",
+                    params![
+                        prev.id,
+                        detail,
+                        "bili.cut_off",
+                        "B站 切断直播",
+                        Severity::Error.as_str()
+                    ],
+                )?
+            } else {
+                self.conn.execute(
+                    "UPDATE events SET detail=?2 WHERE id=?1 AND kind=?3",
+                    params![prev.id, detail, kind],
+                )?
+            };
+            if changed == 0 {
+                break;
+            }
+            self.pairs.remove(&key);
+            self.pairs.insert(
+                (cut, room),
+                ViolationRow {
+                    id: prev.id,
+                    at: prev.at,
+                    rank,
+                    detail,
+                },
+            );
+            return Ok(());
+        }
+        if !cut && self.pairs.get(&(true, room)).is_some_and(|prev| open(prev)) {
+            return Ok(());
+        }
+        self.record_event(EventRecord {
+            at,
+            kind,
+            subject: Some(&room.to_string()),
+            severity: if cut { Severity::Error } else { Severity::Warn },
+            title: if cut {
+                "B站 切断直播"
+            } else {
+                "B站 房间警告"
+            },
+            detail: msg,
+            sid: seq.and_then(|s| self.session_row(s)),
+        })?;
+        self.pairs.insert(
+            (cut, room),
+            ViolationRow {
+                id: self.conn.last_insert_rowid(),
+                at,
+                rank,
+                detail: self.scrub(msg),
+            },
+        );
+        Ok(())
     }
 
     fn captured_session(&self, seq: u64, room: u64, at: i64) -> rusqlite::Result<Option<i64>> {
@@ -811,6 +910,7 @@ impl Writer {
                 rank,
                 merge,
                 stop: _,
+                pair,
             }
             | EventKind::BiliCutOff {
                 seq,
@@ -818,6 +918,7 @@ impl Writer {
                 msg,
                 rank,
                 merge,
+                pair,
             } => {
                 let cut = matches!(&event.kind, EventKind::BiliCutOff { .. });
                 // A stopping warning is a sub-kind: the session derives
@@ -830,8 +931,13 @@ impl Writer {
                     "bili.warning"
                 };
                 let key = (cut, *room);
+                if *pair == crate::events::VIOLATION_PAIR_REFINE {
+                    return self.refine_pair(at, cut, *room, msg, *rank, kind, *seq);
+                }
                 // Only CUT_OFF/CUT_OFF_V2 merge, and a WARNING repeated
                 // verbatim is dropped; every other frame keeps its own row.
+                // A mask/dialog partner does not use this window: it refines
+                // the leader above, and an unrelated frame still keeps its row.
                 let window = self
                     .violations
                     .get(&key)
@@ -879,11 +985,22 @@ impl Writer {
                     detail: msg,
                     sid: seq.and_then(|s| self.session_row(s)),
                 })?;
+                let id = self.conn.last_insert_rowid();
+                let detail = self.scrub(msg);
+                if *pair == crate::events::VIOLATION_PAIR_LEADER {
+                    self.pairs.insert(
+                        key,
+                        ViolationRow {
+                            id,
+                            at,
+                            rank: *rank,
+                            detail: detail.clone(),
+                        },
+                    );
+                }
                 if !*merge {
                     return Ok(());
                 }
-                let id = self.conn.last_insert_rowid();
-                let detail = self.scrub(msg);
                 self.violations.insert(
                     key,
                     ViolationRow {

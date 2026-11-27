@@ -118,6 +118,14 @@ pub struct EndDetail {
     pub cut: bool,
 }
 
+/// The frame is not one half of a mask/dialog pair. The writer uses `merge` only.
+pub const VIOLATION_PAIR_NONE: u8 = 0;
+/// This frame owns the incident's history row. Its partner may refine it.
+pub const VIOLATION_PAIR_LEADER: u8 = 1;
+/// The paired partner. Upgrade the leader when this reason is more detailed;
+/// do not insert a second row while that leader is still in the 60 s window.
+pub const VIOLATION_PAIR_REFINE: u8 = 2;
+
 /// StopLiveData totals after the allowlist. No revenue field exists.
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct BiliTotals {
@@ -322,11 +330,15 @@ pub enum EventKind {
     /// `rank` orders how detailed it is (see [`EndDetail::rank`]) so the
     /// writer keeps one row per warning or cut.
     /// `merge`: the frame takes part in the writer's 60 s window (CUT_OFF
-    /// with CUT_OFF_V2; an identical repeated WARNING). Others always get a row.
+    /// with CUT_OFF_V2; an identical repeated WARNING). Others always get a row
+    /// unless `pair` says this frame only refines its mask/dialog partner.
     /// `stop`: the frame stopped the room. A stopping warning is stored as
     /// `bili.warning.stop` (the session then derives `end_warning_stop`); a
     /// warning that did not stop stays `bili.warning`. Every warning frame
     /// today stops the room.
+    /// `pair`: [`VIOLATION_PAIR_NONE`], [`VIOLATION_PAIR_LEADER`], or
+    /// [`VIOLATION_PAIR_REFINE`]. A refine never opens a second row while its
+    /// leader is still inside the 60 s window.
     BiliWarning {
         seq: Option<u64>,
         room: u64,
@@ -334,6 +346,7 @@ pub enum EventKind {
         rank: u8,
         merge: bool,
         stop: bool,
+        pair: u8,
     },
     BiliCutOff {
         seq: Option<u64>,
@@ -341,6 +354,7 @@ pub enum EventKind {
         msg: String,
         rank: u8,
         merge: bool,
+        pair: u8,
     },
     RoomLocked {
         room: u64,

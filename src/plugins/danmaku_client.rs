@@ -687,13 +687,35 @@ fn link_end(orig: &[char], norm: &[char], mut k: usize) -> usize {
 
 /// The `content` of the first row whose `label` is exactly `label` and whose
 /// content is a non-empty string after cleaning. Absent label: `None`.
+/// A row's text: a string, one `{content}` segment, or several segments joined
+/// in order. A bare string array and an object without `content` stay absent,
+/// so an unlabelled blob cannot become the reason.
+fn row_content(value: &Value) -> Option<String> {
+    if let Some(text) = value.as_str() {
+        return Some(text.to_owned());
+    }
+    if let Some(text) = value.get("content").and_then(Value::as_str) {
+        return Some(text.to_owned());
+    }
+    let mut joined = String::new();
+    let mut any = false;
+    for part in value.as_array()? {
+        let Some(text) = part.get("content").and_then(Value::as_str) else {
+            continue;
+        };
+        any = true;
+        joined.push_str(text);
+    }
+    any.then_some(joined)
+}
+
 fn labelled_row(rows: Option<&Value>, label: &str) -> Option<String> {
     rows?
         .as_array()?
         .iter()
         .filter(|row| row.get("label").and_then(Value::as_str) == Some(label))
-        .filter_map(|row| row.get("content").and_then(Value::as_str))
-        .map(clean_bili_text)
+        .filter_map(|row| row.get("content").and_then(row_content))
+        .map(|text| clean_bili_text(&text))
         .find(|text| !text.is_empty())
 }
 
@@ -860,10 +882,29 @@ fn records_as_cut_off(message: &DanmakuMessage) -> bool {
     }
 }
 
+fn pair_code(warning: &WarningEvent) -> u8 {
+    use crate::events::{VIOLATION_PAIR_LEADER, VIOLATION_PAIR_NONE, VIOLATION_PAIR_REFINE};
+    use crate::plugins::mask_pairing::PairRole;
+    match warning.pair() {
+        Some(PairRole::MaskLeader(_)) | Some(PairRole::DialogLeader) => VIOLATION_PAIR_LEADER,
+        Some(role) if role.is_follower() => VIOLATION_PAIR_REFINE,
+        _ => VIOLATION_PAIR_NONE,
+    }
+}
+
 fn room_history_event(
     message: &DanmakuMessage,
     room: u64,
     seq: Option<u64>,
+) -> Option<crate::history::EventKind> {
+    violation_history(message, room, seq, crate::events::VIOLATION_PAIR_NONE)
+}
+
+fn violation_history(
+    message: &DanmakuMessage,
+    room: u64,
+    seq: Option<u64>,
+    pair: u8,
 ) -> Option<crate::history::EventKind> {
     use crate::history::EventKind;
     let (msg, rank) = match message.cmd.as_str() {
@@ -901,6 +942,7 @@ fn room_history_event(
             rank,
             merge,
             stop,
+            pair,
         }
     } else {
         EventKind::BiliCutOff {
@@ -909,6 +951,7 @@ fn room_history_event(
             msg,
             rank,
             merge,
+            pair,
         }
     })
 }
@@ -1267,15 +1310,6 @@ impl BilibiliDanmakuClient {
         if !crate::cluster::local_monitoring_allowed(&self.app_config) {
             return Ok(());
         }
-        if self.safety {
-            self.record_history_messages(
-                &messages,
-                seq,
-                at,
-                observed_at,
-                crate::history::bili_sample_secs(),
-            );
-        }
         let warnings = warning_tracker();
         let warning_events: Vec<_> = messages
             .iter()
@@ -1285,6 +1319,18 @@ impl BilibiliDanmakuClient {
                     .flatten()
             })
             .collect();
+        // Pairing is known only after capture. History then writes the leader
+        // and lets the partner refine that one row.
+        if self.safety {
+            self.record_history_messages(
+                &messages,
+                seq,
+                at,
+                observed_at,
+                crate::history::bili_sample_secs(),
+                &warning_events,
+            );
+        }
         for (message, warning) in messages.into_iter().zip(warning_events) {
             let chat = message.cmd.split(':').next() == Some("DANMU_MSG");
             if (chat && self.chat) || (!chat && self.safety) {
@@ -1331,8 +1377,9 @@ impl BilibiliDanmakuClient {
         at: u64,
         observed_at: Instant,
         sample_secs: u64,
+        captured: &[Option<WarningEvent>],
     ) {
-        for message in messages {
+        for (index, message) in messages.iter().enumerate() {
             match message.cmd.as_str() {
                 "LIVE" => crate::history::bili::observe_room_status_at(self.room_id, true, at),
                 "PREPARING" => {
@@ -1353,7 +1400,16 @@ impl BilibiliDanmakuClient {
                         observed_at,
                     );
                 }
-                room_history_event(message, self.room_id, seq)
+                violation_history(
+                    message,
+                    self.room_id,
+                    seq,
+                    captured
+                        .get(index)
+                        .and_then(|warning| warning.as_ref())
+                        .map(pair_code)
+                        .unwrap_or(crate::events::VIOLATION_PAIR_NONE),
+                )
             };
             if let Some(event) = event {
                 crate::history::emit_at(at, event);
@@ -2124,7 +2180,14 @@ mod tests {
         let mut rx = bus.register("captured", 8, |_| true);
         bus.seal();
         crate::events::with_sync_test_bus(bus, || {
-            client.record_history_messages(&messages, Some(7), started_at + 1, Instant::now(), 5);
+            client.record_history_messages(
+                &messages,
+                Some(7),
+                started_at + 1,
+                Instant::now(),
+                5,
+                &[],
+            );
         });
         let observation = rx.try_recv().unwrap();
         assert_eq!(observation.at, started_at + 1);
@@ -2213,16 +2276,16 @@ mod tests {
             ),
         ];
         crate::events::with_sync_test_bus(bus, || {
-            client.record_history_messages(&messages, Some(11), 123, Instant::now(), 5)
+            client.record_history_messages(&messages, Some(11), 123, Instant::now(), 5, &[])
         });
         let warning = rx.try_recv().unwrap();
         let dialog = rx.try_recv().unwrap();
         assert!(
-            matches!(&warning.kind, EventKind::BiliWarning { seq: Some(11), room: 1, msg, rank: 4, merge: true, stop: true } if !msg.contains("SYNTHETIC-RTMP") && !msg.contains("rtmp://"))
+            matches!(&warning.kind, EventKind::BiliWarning { seq: Some(11), room: 1, msg, rank: 4, merge: true, stop: true, .. } if !msg.contains("SYNTHETIC-RTMP") && !msg.contains("rtmp://"))
         );
         // Ruling 4: a dialog without a 切断 处罚结果 is a warning.
         assert!(
-            matches!(&dialog.kind, EventKind::BiliWarning { seq: Some(11), room: 1, msg, rank: 2, merge: false, stop: true } if msg=="直播间违规")
+            matches!(&dialog.kind, EventKind::BiliWarning { seq: Some(11), room: 1, msg, rank: 2, merge: false, stop: true, .. } if msg=="直播间违规")
         );
         assert!(rx.try_recv().is_err());
     }
@@ -2625,6 +2688,22 @@ mod tests {
         assert_eq!(history(&rows), (true, "真正的原因".into(), 6));
         let none = v2_with_rows(serde_json::json!([{"label":"违规原因","content":null}]));
         assert_eq!(history(&none), (true, "直播间切断".into(), 0));
+        // The same row as a list of text segments, the shape the tip list uses.
+        let segments = v2_with_rows(serde_json::json!([
+            {"label":"违规原因","content":[
+                {"type":1,"content":"直播内容"},
+                {"type":1,"content":"不适宜"}
+            ]},
+            {"label":"处罚结果","content":{"type":1,"content":"直播间被提醒调整，期间画面及声音暂被屏蔽"}}
+        ]));
+        assert_eq!(
+            history(&segments),
+            (
+                true,
+                "直播内容不适宜（直播间被提醒调整，期间画面及声音暂被屏蔽）".into(),
+                7
+            )
+        );
         let not_a_list = audience_message(
             "CUT_OFF_V2",
             serde_json::json!({"cut_off_data": {"cut_off_message_list": "违规原因"}}),
@@ -2882,7 +2961,7 @@ mod tests {
         bus.seal();
         let messages = [parse(FIX_CUT_OFF), parse(FIX_CUT_OFF_V2)];
         crate::events::with_sync_test_bus(bus, || {
-            client.record_history_messages(&messages, Some(3), 500, Instant::now(), 5)
+            client.record_history_messages(&messages, Some(3), 500, Instant::now(), 5, &[])
         });
         let first = rx.try_recv().unwrap();
         let second = rx.try_recv().unwrap();
@@ -2904,7 +2983,7 @@ mod tests {
         assert!(!records_as_cut_off(&message));
         assert!(matches!(
             room_history_event(&message, 1, Some(2)).unwrap(),
-            EventKind::BiliWarning { seq: Some(2), room: 1, ref msg, rank: 7, merge: false, stop: true } if msg == DIALOG_EXPECTED
+            EventKind::BiliWarning { seq: Some(2), room: 1, ref msg, rank: 7, merge: false, stop: true, .. } if msg == DIALOG_EXPECTED
         ));
     }
 
@@ -2972,7 +3051,7 @@ mod tests {
         let message = parse(FIX_MASK);
         assert!(matches!(
             room_history_event(&message, 1, Some(4)).unwrap(),
-            EventKind::BiliWarning { seq: Some(4), room: 1, ref msg, rank: 2, merge: false, stop: true }
+            EventKind::BiliWarning { seq: Some(4), room: 1, ref msg, rank: 2, merge: false, stop: true, .. }
                 if msg == "当前直播间涉嫌违规"
         ));
         assert_eq!(
@@ -3006,6 +3085,45 @@ mod tests {
             violation_log_line(&parse(r#"{"cmd":"FULL_SCREEN_MASK_OPEN"}"#)).as_deref(),
             Some("Cut off/Warning: Stream cut off")
         );
+    }
+
+    #[test]
+    fn a_dialog_and_its_mask_are_one_leader_and_one_refine() {
+        use crate::events::{VIOLATION_PAIR_LEADER, VIOLATION_PAIR_REFINE};
+        use crate::history::EventKind;
+        use crate::plugins::danmaku::warning::WarningTracker;
+        let tracker = WarningTracker::default();
+        let room = 8_401;
+        let dialog = capture_warning_message(room, &tracker, &parse(FIX_DIALOG)).unwrap();
+        let mask = capture_warning_message(room, &tracker, &parse(FIX_MASK)).unwrap();
+        let client = client_for_messages();
+        let bus = Arc::new(crate::events::Bus::new());
+        let mut rx = bus.register("pair-facts", 8, |_| true);
+        bus.seal();
+        let messages = [parse(FIX_DIALOG), parse(FIX_MASK)];
+        let captured = [Some(dialog), Some(mask)];
+        crate::events::with_sync_test_bus(bus, || {
+            client.record_history_messages(&messages, Some(4), 500, Instant::now(), 5, &captured);
+        });
+        let first = rx.try_recv().unwrap();
+        let second = rx.try_recv().unwrap();
+        assert!(matches!(
+            first.kind,
+            EventKind::BiliWarning {
+                pair: VIOLATION_PAIR_LEADER,
+                rank: 7,
+                ..
+            }
+        ));
+        assert!(matches!(
+            second.kind,
+            EventKind::BiliWarning {
+                pair: VIOLATION_PAIR_REFINE,
+                rank: 2,
+                ..
+            }
+        ));
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]

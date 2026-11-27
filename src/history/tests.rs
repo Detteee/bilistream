@@ -1335,6 +1335,7 @@ fn rtmp_key_never_reaches_db_bytes_or_api_bodies() {
             rank: 4,
             merge: true,
             stop: true,
+            pair: 0,
         },
     ))
     .unwrap();
@@ -3737,6 +3738,7 @@ fn cut(w: &mut Writer, at: i64, seq: Option<u64>, msg: &str, rank: u8) {
             msg: msg.into(),
             rank,
             merge: true,
+            pair: 0,
         },
     ))
     .unwrap();
@@ -3752,6 +3754,7 @@ fn warning(w: &mut Writer, at: i64, msg: &str, rank: u8) {
             rank,
             merge: true,
             stop: true,
+            pair: 0,
         },
     ))
     .unwrap();
@@ -3768,6 +3771,7 @@ fn warning_own_row(w: &mut Writer, at: i64, msg: &str, rank: u8) {
             rank,
             merge: false,
             stop: true,
+            pair: 0,
         },
     ))
     .unwrap();
@@ -3878,6 +3882,7 @@ fn a_rolled_back_batch_forgets_its_violation_row() {
             msg: PLAIN_TEXT.into(),
             rank: 4,
             merge: true,
+            pair: 0,
         },
     );
     assert!(
@@ -4274,6 +4279,7 @@ fn l4_only_cut_off_with_v2_merges_and_a_dialog_cut_keeps_its_row() {
             msg: "存在挂机行为（切断本场直播）".into(),
             rank: 7,
             merge: false,
+            pair: 0,
         },
     ))
     .unwrap();
@@ -4324,6 +4330,106 @@ fn ruling4_a_full_screen_mask_warning_never_sets_the_cut_off_fields() {
     assert!(item.get("end_cut_off").is_none(), "{item}");
     assert_eq!(item["end_warning_stop"], json!(true));
     assert_eq!(item["end_detail"], json!("当前直播间涉嫌违规"));
+}
+
+const MASK_TITLE: &str = "当前直播间涉嫌违规";
+const UNSUITABLE: &str = "直播内容不适宜（直播间被提醒调整，期间画面及声音暂被屏蔽）";
+
+fn paired(w: &mut Writer, at: i64, msg: &str, rank: u8, pair: u8) {
+    w.apply(&ev(
+        at,
+        EventKind::BiliWarning {
+            seq: Some(1),
+            room: 1,
+            msg: msg.into(),
+            rank,
+            merge: false,
+            stop: true,
+            pair,
+        },
+    ))
+    .unwrap();
+}
+
+#[test]
+fn a_mask_leader_takes_the_later_labelled_reason_and_the_end_line_names_it() {
+    use crate::events::{VIOLATION_PAIR_LEADER, VIOLATION_PAIR_REFINE};
+    let (mut w, _) = writer("pair-reason");
+    session(&mut w, 1, T0, None);
+    paired(&mut w, T0 + 100, MASK_TITLE, 2, VIOLATION_PAIR_LEADER);
+    paired(&mut w, T0 + 101, UNSUITABLE, 7, VIOLATION_PAIR_REFINE);
+    end(&mut w, 1, T0 + 105, EndReason::BiliStopped);
+    assert_eq!(
+        violation_rows(&w, "bili.warning.stop"),
+        vec![UNSUITABLE.to_string()]
+    );
+    let item = only_session(&w, T0 + 200);
+    assert_eq!(item["end_detail"], json!(UNSUITABLE));
+    let page = query::events(&w.conn, &q(T0 - 10, T0 + 300)).unwrap();
+    let ended = page
+        .items
+        .iter()
+        .find(|event| event.kind == "stream.ended")
+        .unwrap();
+    assert!(
+        ended.detail.contains(UNSUITABLE) && ended.detail.ends_with(query::WARNING_STOP_END_LABEL),
+        "{}",
+        ended.detail
+    );
+    assert_eq!(
+        page.items
+            .iter()
+            .filter(|event| event.kind == "bili.warning.stop")
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn a_less_detailed_mask_does_not_add_a_second_row() {
+    use crate::events::{VIOLATION_PAIR_LEADER, VIOLATION_PAIR_REFINE};
+    let (mut w, _) = writer("pair-drop-mask");
+    session(&mut w, 1, T0, None);
+    paired(&mut w, T0 + 100, UNSUITABLE, 7, VIOLATION_PAIR_LEADER);
+    paired(&mut w, T0 + 101, MASK_TITLE, 2, VIOLATION_PAIR_REFINE);
+    assert_eq!(
+        violation_rows(&w, "bili.warning.stop"),
+        vec![UNSUITABLE.to_string()]
+    );
+}
+
+#[test]
+fn a_stock_dialog_title_yields_to_the_mask_title() {
+    use crate::events::{VIOLATION_PAIR_LEADER, VIOLATION_PAIR_REFINE};
+    let (mut w, _) = writer("pair-stock-title");
+    session(&mut w, 1, T0, None);
+    paired(&mut w, T0 + 100, "直播间违规", 2, VIOLATION_PAIR_LEADER);
+    paired(&mut w, T0 + 101, MASK_TITLE, 2, VIOLATION_PAIR_REFINE);
+    end(&mut w, 1, T0 + 105, EndReason::BiliStopped);
+    assert_eq!(
+        violation_rows(&w, "bili.warning.stop"),
+        vec![MASK_TITLE.to_string()]
+    );
+    assert_eq!(only_session(&w, T0 + 200)["end_detail"], json!(MASK_TITLE));
+}
+
+#[test]
+fn two_already_stored_generic_rows_show_once_and_a_real_warning_stays() {
+    let (mut w, _) = writer("pair-feed");
+    session(&mut w, 1, T0, None);
+    warning_own_row(&mut w, T0 + 100, "直播间违规", 2);
+    warning_own_row(&mut w, T0 + 101, MASK_TITLE, 2);
+    warning(&mut w, T0 + 102, "图片内容不适宜，请立即调整", 4);
+    end(&mut w, 1, T0 + 105, EndReason::BiliStopped);
+    let page = query::events(&w.conn, &q(T0 - 10, T0 + 300)).unwrap();
+    let mut details: Vec<_> = page
+        .items
+        .iter()
+        .filter(|event| event.kind == "bili.warning.stop")
+        .map(|event| event.detail.as_str())
+        .collect();
+    details.sort_unstable();
+    assert_eq!(details, vec!["图片内容不适宜，请立即调整", MASK_TITLE]);
 }
 
 #[test]
@@ -4387,6 +4493,7 @@ fn a_plain_warning_that_did_not_stop_never_marks_the_session() {
             rank: 4,
             merge: true,
             stop: false,
+            pair: 0,
         },
     ))
     .unwrap();
