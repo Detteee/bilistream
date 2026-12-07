@@ -3,8 +3,8 @@ import assert from 'node:assert/strict';
 import {controllerDocument,deferred} from './helpers/controller-dom.mjs';
 globalThis.document ??= {addEventListener(){}};
 const {createLearnedBrowser,createKnowledgeHub}=await import('../src/js/notify-learned.js');
-const {learnedItem,learnedQuery,learnedMarkdown}=await import('../src/js/notify-learned-model.js');
-const {learnedEvidence,learnedHistory}=await import('../src/js/notify-learned-detail.js');
+const {learnedItem,learnedQuery,learnedMarkdown,learnedSourceReady}=await import('../src/js/notify-learned-model.js');
+const {learnedEvidence,learnedHistory,learnedSourceRecord}=await import('../src/js/notify-learned-detail.js');
 const binding={writer:'ny',namespace:'a'.repeat(64)};
 const shared_edit={version:1,writable:true,writer:'ny',binding};
 const ok=data=>({success:true,data:{...data,shared_edit},shared_edit});
@@ -12,6 +12,15 @@ const fact={id:'fact1',revision:2,kind:'fact',content:{subject:'示例话题',st
 const page=(items=[fact])=>({available:true,operation_epoch:3,items,total:items.length,next_cursor:null,scopes:[{label:'相关公共话题',audience:{kind:'global'}}]});
 const receiptFor=(payload,id=payload.id||fact.id,revision=3)=>({epoch:payload.operation.epoch,
   operation_id:payload.operation.id,result:{kind:'entries',entries:[{id,revision}]}});
+function quotedFact(id = 'quoted_fact') {
+  const text = '可能还没确认。\n只讨论本次活动。';
+  return {...structuredClone(fact),id,
+    content:{...structuredClone(fact.content),source_record:{version:1,window_id:'sw_'+ 'a'.repeat(64),cited_message_ids:['message']}},
+    evidence:[{source:{kind:'message'},excerpt:text,observed_at:1795437967}],
+    source_review:{kind:'quoted_window',accept_allowed:true,text,
+      window:{contexts:[],messages:[{message_id:'message',speaker:'群友#001',display_name:null,text,observed_at:1795437967,role:'new',context:null,reply_to:null}]},
+      capacity:{reply:{chars:4200,limit:3600,fits:false},tool:{chars:4220,limit:3600,fits:false},comparison:{chars:4500,limit:3600,fits:false}}}};
+}
 function harness({read,write,hub=false}={}){
   const doc=controllerDocument();const descendants=node=>node.children.flatMap(child=>[child,...descendants(child)]);
   for(const id of ['panel','scope','state','query','refresh','new','copy','summary','message','recover','end-wait','list','empty','prev','next','detail']){const node=doc.node(`notify-learned-${id}`);doc.body.append(node);}
@@ -28,6 +37,126 @@ test('typed items reject generic Entry/profile JSON and preserve fact qualifiers
   assert.equal(learnedItem({...fact,kind:'character_profile'}),null);
   assert.match(learnedMarkdown([fact]),/仅在周末.*\n依据本周公告/);assert.match(learnedMarkdown([fact]),/> 本周活动/);
   assert.deepEqual(learnedQuery({kind:'term',q:'  术语 ',state:'pending',audience:fact.audience},'next'),{kind:'term',q:'术语',state:'pending',audience:{kind:'global'},cursor:'next',limit:25});
+});
+
+test('historical chat cannot be accepted or exported as an authoritative summary',async()=>{
+  const historical={...fact,evidence:[{...fact.evidence[0],source:{kind:'message'}}]};
+  const env=harness({read:async operation=>ok(operation==='learned_item'?{...page(),item:historical}:page([historical]))});
+  await env.controller.refresh();await env.controller.open(historical.id);
+  assert.equal(env.find('允许引用原文').disabled,true);
+  assert.equal(env.find('编辑').disabled,true);
+  await env.find('编辑').dispatch('click');
+  assert.equal(env.controller.state.draft,null);
+  await env.controller.command('accept');
+  assert.equal(env.calls.filter(call=>call.write).length,0);
+  const markdown=learnedMarkdown([historical]);
+  assert.ok(!markdown.includes(historical.content.statement));
+  assert.match(markdown,/历史材料/);
+});
+
+test('chat acceptance requires nonempty original text and a complete window, independently of capacity',()=>{
+  const item=quotedFact();
+  assert.equal(learnedSourceReady(item),true);
+  for(const replace of [
+    review=>({...review,text:null}),
+    review=>({...review,text:' \n\t'}),
+    review=>({...review,window:null}),
+    review=>({...review,window:{...review.window,messages:[]}}),
+    review=>({...review,window:{...review.window,messages:[{...review.window.messages[0],text:''}]}}),
+    review=>({...review,accept_allowed:false}),
+  ]) {
+    assert.equal(learnedSourceReady({...item,source_review:replace(item.source_review)}),false);
+  }
+});
+
+test('source detail reads cannot replace another selection or leave catalogue loading stuck',async()=>{
+  const item=quotedFact();const summary={...item,source_review:undefined};
+  const catalogue=deferred();const detail=deferred();let calls=0;
+  const env=harness({read:async operation=>operation==='learned_item'?detail.promise:++calls===1?ok(page([summary,fact])):catalogue.promise});
+  await env.controller.refresh();
+  const refreshing=env.controller.refresh();
+  const opening=env.controller.open(summary.id);
+  catalogue.resolve(ok(page([summary,fact])));
+  detail.resolve(ok({...page(),item}));
+  await Promise.all([refreshing,opening]);
+  assert.equal(env.controller.state.loading,false);
+  assert.equal(env.find('允许引用原文').disabled,false);
+
+  const delayed=deferred();
+  const other=harness({read:async operation=>operation==='learned_item'?delayed.promise:ok(page([summary,fact]))});
+  await other.controller.refresh();
+  const reading=other.controller.open(summary.id);
+  assert.equal(other.find('编辑').disabled,true);
+  await other.controller.open(fact.id);
+  await other.find('编辑').dispatch('click');
+  const draft=other.controller.state.draft;draft.content.statement='保留草稿';draft.dirty=true;
+  delayed.reject(new Error('旧来源失败'));
+  await reading;
+  assert.equal(other.controller.state.draft,draft);
+  assert.equal(draft.content.statement,'保留草稿');
+  assert.equal(other.doc.getElementById('notify-learned-message').textContent.includes('旧来源失败'),false);
+});
+
+test('mismatched source readbacks and blank originals cannot authorize acceptance or Markdown copying',async()=>{
+  const item=quotedFact();const summary={...item,source_review:undefined};
+  for(const detailed of [{...item,id:'another_item'},{...item,source_review:{...item.source_review,text:'  '}}]) {
+    const env=harness({read:async operation=>ok(operation==='learned_item'?{...page(),item:detailed}:page([summary]))});
+    await env.controller.refresh();await env.controller.open(item.id);
+    assert.equal(env.find('允许引用原文').disabled,true);
+    await env.controller.command('accept');
+    await env.doc.getElementById('notify-learned-copy').dispatch('click');
+    assert.equal(env.calls.some(call=>call.write),false);
+    assert.equal(env.copies.length,0);
+  }
+});
+
+test('source records retain speaker identity, replies and captured titles outside the original quote',()=>{
+  const doc=controllerDocument();const item=quotedFact();
+  const first=item.source_review.window.messages[0];
+  first.role='earlier';first.display_name='观察昵称';first.context=0;
+  item.source_review.window.contexts=[{title:'当时的示例标题',observed_at:1795437967,room_id:1}];
+  item.source_review.window.messages.push({...first,message_id:'next',speaker:'群友#002',display_name:null,role:'new',reply_to:'message',text:'尚未证实的回复',context:null});
+  const view=learnedSourceRecord(doc,item);
+  assert.match(view.textContent,/群友#001/);
+  assert.match(view.textContent,/观察昵称/);
+  assert.match(view.textContent,/回复第 1 条消息/);
+  assert.match(view.textContent,/当时的示例标题/);
+  const quotes=view.children.flatMap(child=>child.children).filter(child=>child.tagName==='BLOCKQUOTE');
+  assert.ok(quotes.length);
+  assert.equal(quotes.some(quote=>quote.textContent.includes('当时的示例标题')),false);
+  const markdown=learnedMarkdown([item]);
+  assert.match(markdown,/群友#001/);assert.match(markdown,/回复第 1 条消息/);
+  assert.equal(markdown.split(first.text.split('\n')[0]).length-1,1);
+});
+
+test('source-backed acceptance reads full provenance and editing submits only suggestion fields',async()=>{
+  const source={...fact,content:{...fact.content,source_record:{version:1,window_id:'sw_'+ 'a'.repeat(64),cited_message_ids:['message']}},evidence:[{...fact.evidence[0],source:{kind:'message'}}]};
+  const detailed={...source,source_review:{kind:'quoted_window',accept_allowed:true,text:'可能未见过',window:{contexts:[],messages:[{message_id:'message',speaker:'群友',text:'可能未见过',observed_at:1795437967,role:'new',context:null,reply_to:null}]}}};
+  const env=harness({read:async operation=>ok(operation==='learned_item'?{...page(),item:detailed}:page([source]))});
+  await env.controller.refresh();await env.controller.open(source.id);
+  assert.equal(env.find('允许引用原文').disabled,false);
+  const markdown=learnedMarkdown([detailed]);
+  assert.match(markdown,/可能未见过/);
+  assert.ok(!markdown.includes(source.content.statement));
+  await env.find('编辑').dispatch('click');
+  assert.equal('source_record' in env.controller.state.draft.content,false);
+});
+
+test('source review reports backend capacity without promising adoption or hiding full text',()=>{
+  const doc=controllerDocument();
+  const row=(chars,fits)=>({chars,limit:3600,fits});
+  const item=quotedFact();
+  item.source_review.window.messages[0].text='甲可能没有参加。\n但是乙没有来，尚未确认。';
+  item.source_review.text=item.source_review.window.messages[0].text;
+  const oversize=learnedSourceRecord(doc,item).textContent;
+  assert.match(oversize,/完整原文已保存；当前过长，不会自动用于回答/);
+  assert.match(oversize,/回答 4200 \/ 3600 字符（超出）/);
+  assert.match(oversize,/但是乙没有来，尚未确认/);
+  item.source_review.capacity={reply:row(2700,true),tool:row(2720,true),comparison:row(3100,true)};
+  const fitting=learnedSourceRecord(doc,item).textContent;
+  assert.match(fitting,/采用后仍按来源权限和本次检索选择/);
+  assert.match(fitting,/同一窗口多条修订合并后仍按完整材料计算/);
+  assert.doesNotMatch(fitting,/当前过长/);
 });
 
 test('catalogue uses bounded server query and renders content/source without JSON',async()=>{

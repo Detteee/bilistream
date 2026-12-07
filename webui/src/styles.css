@@ -9072,6 +9072,11 @@ html.light-theme .analytics {
 #view-notify .notify-learned-text, #view-notify .notify-learned-detail blockquote { white-space: pre-wrap; line-height: 1.7; }
 #view-notify .notify-learned-detail blockquote { margin: var(--sp-2) 0; border-left: 2px solid var(--line-strong); padding-left: var(--sp-3); color: var(--text-dim); }
 #view-notify .notify-learned-detail blockquote footer { color: var(--text-mute); font-size: var(--fs-xs); margin-top: var(--sp-2); }
+#view-notify .notify-learned-source-record { display: grid; gap: var(--sp-3); min-width: 0; }
+#view-notify .notify-learned-source-message { display: grid; gap: var(--sp-2); min-width: 0; padding: var(--sp-3); border: 1px solid var(--line); border-radius: var(--r-sm); background: var(--surface-1); }
+#view-notify .notify-learned-source-message blockquote { margin: 0; color: var(--text); }
+#view-notify .notify-learned-source-citation { color: var(--text-dim); font-size: var(--fs-xs); }
+#view-notify .notify-learned-source-context { display: grid; gap: var(--sp-1); border-top: 1px solid var(--line); padding-top: var(--sp-2); }
 #view-notify .notify-learned-replacement { display: grid; gap: var(--sp-3); min-width: 0; }
 #view-notify .notify-learned-comparison { display: grid; gap: var(--sp-3); min-width: 0; }
 #view-notify .notify-learned-revision { display: grid; align-content: start; gap: var(--sp-2); min-width: 0; padding: var(--sp-3); border: 1px solid var(--line); border-radius: var(--r-sm); background: var(--surface-1); }

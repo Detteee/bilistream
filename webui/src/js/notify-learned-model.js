@@ -50,12 +50,52 @@ export function learnedItem(raw) {
   return raw;
 }
 export function learnedTitle(item) {
+  if (learnedChatFact(item)) return `${item.content.source_record ? '模型建议' : '历史提案'}：${item.content.subject}`;
   return item.kind === 'fact' ? item.content.subject : item.kind === 'term' ? item.content.term : item.content.scene || item.content.cue;
 }
 export function learnedText(item) {
   const value=item.content;
   return item.kind==='fact' ? [value.statement,...value.qualifiers].filter(Boolean).join('\n')
     : item.kind==='term' ? [value.meaning,value.context].filter(Boolean).join('\n') : `${value.cue}\n→ ${value.reply}`;
+}
+export function learnedChatFact(item) {
+  return item?.kind === 'fact' && item.evidence?.some(evidence => evidence.source?.kind === 'message');
+}
+export function learnedSourceWindow(item) {
+  const review = item?.source_review;
+  const window = review?.window;
+  if (review?.kind !== 'quoted_window' || typeof review.text !== 'string' || !review.text.trim()
+    || !Array.isArray(window?.messages) || !window.messages.length || !Array.isArray(window.contexts)) return null;
+  const ids = new Set();
+  for (const message of window.messages) {
+    if (!message || typeof message.message_id !== 'string' || !message.message_id || ids.has(message.message_id)
+      || typeof message.text !== 'string' || !message.text.trim() || typeof message.speaker !== 'string' || !message.speaker.trim()
+      || !['earlier','new'].includes(message.role) || !learnedDeadlineInput(message.observed_at)
+      || message.display_name != null && typeof message.display_name !== 'string'
+      || message.reply_to != null && typeof message.reply_to !== 'string'
+      || message.context != null && (!Number.isSafeInteger(message.context) || message.context < 0
+        || typeof window.contexts[message.context]?.title !== 'string' || !window.contexts[message.context].title.trim())) return null;
+    ids.add(message.message_id);
+  }
+  const cited = item.content?.source_record?.cited_message_ids;
+  return Array.isArray(cited) && cited.length && cited.every(id => ids.has(id)) ? window : null;
+}
+export function learnedSourceReady(item) {
+  return !learnedChatFact(item) || Boolean(learnedSourceWindow(item) && item.source_review.accept_allowed === true);
+}
+export function learnedSourceMessages(item) {
+  const window = learnedSourceWindow(item);
+  if (!window) return [];
+  const indices = new Map(window.messages.map((message, index) => [message.message_id, index + 1]));
+  const cited = new Set(item.content.source_record.cited_message_ids);
+  return window.messages.map((message, index) => {
+    const name = message.display_name ? `${message.display_name}（观察称呼） · ${message.speaker}` : message.speaker;
+    const label = `第 ${index + 1} 条 · ${message.role === 'earlier' ? '前文' : '新消息'} · ${name} · ${learnedDeadlineInput(message.observed_at).replace('T',' ')} UTC+8`;
+    const parent = indices.get(message.reply_to);
+    const reply = !message.reply_to ? '' : parent ? `回复第 ${parent} 条消息` : '所回复消息不在这个有限窗口中。';
+    return {text:message.text,label,reply,cited:cited.has(message.message_id),
+      context:message.context == null ? null : window.contexts[message.context]};
+  });
 }
 export function learnedContentProblem(kind,value) {
   if (!validLearnedContent(kind,value)) return '请填写完整的内容。';
@@ -83,14 +123,23 @@ function evidenceMarkdown(source) {
   const title = context.title.replace(/[\\`*_{}\[\]<>()#+.!|~-]/g, '\\$&');
   return `${quote}\n\n${context.label}\n\n${title}`;
 }
+function sourceMarkdown(item) {
+  const messages = learnedSourceMessages(item);
+  if (!messages.length) return '历史材料或完整来源尚未读取；模型概括不作为引用。';
+  return ['有限聊天记录；背景仅供理解，原文不表示现实核验。', ...messages.map(message => {
+    const label = [message.label,message.cited ? '提案引用' : '',message.reply].filter(Boolean).join(' · ');
+    return `${label}\n\n${evidenceMarkdown({excerpt:message.text,context:message.context})}`;
+  })].join('\n\n');
+}
 export function learnedMarkdown(items) {
   return items.map(item => {
     const scope = `范围：${contentAudience(item.audience)} · ${LEARNED_STATES[item.state]}`;
     const deadline = learnedDeadlineLabel(item);
     return [
-      `### ${learnedTitle(item)}`, '', learnedText(item), '',
+      `### ${learnedChatFact(item) ? '聊天来源记录' : learnedTitle(item)}`, '',
+      learnedChatFact(item) ? sourceMarkdown(item) : learnedText(item), '',
       deadline ? `${scope}\n${deadline}` : scope,
-      ...(item.evidence || []).map(evidenceMarkdown),
+      ...(!learnedChatFact(item) || !learnedSourceWindow(item) ? item.evidence || [] : []).map(evidenceMarkdown),
     ].join('\n');
   }).join('\n\n');
 }

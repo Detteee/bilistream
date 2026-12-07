@@ -2,10 +2,10 @@ import { sharedRead, sharedWrite, sharedBinding, sameSharedBinding, sharedOutcom
 import { activateNotifyPage } from './notify-navigation.js';
 import { publishNotifyScope } from './notify-scope-status.js';
 import { operationKey, receiptMatches } from './notify-assistant-common.js';
-import { learnedEvidence, learnedReplacement, learnedHistory, replacementReady } from './notify-learned-detail.js';
+import { learnedEvidence, learnedReplacement, learnedHistory, replacementReady, learnedSourceRecord } from './notify-learned-detail.js';
 import { LEARNED_FIELDS, LEARNED_KINDS, LEARNED_STATES, learnedItem, learnedTitle, learnedText, learnedAudience,
   learnedContentProblem, emptyLearnedContent, learnedDeadlineInput, learnedDeadlineLabel, learnedExpired, learnedMarkdown,
-  learnedQuery, parseLearnedDeadline } from './notify-learned-model.js';
+  learnedQuery, parseLearnedDeadline, learnedChatFact, learnedSourceReady, learnedSourceWindow } from './notify-learned-model.js';
 
 export function openLearned(detail={},doc=document) {
   const EventType=doc.defaultView?.CustomEvent || globalThis.CustomEvent;
@@ -15,18 +15,28 @@ export function openLearned(detail={},doc=document) {
 export function createLearnedBrowser({doc=document,prefix='notify-learned',kind='fact',getView=()=>null,canWrite=()=>false,
   read=sharedRead,write=sharedWrite,confirm=text=>window.confirm(text),copy=text=>navigator.clipboard.writeText(text)}={}) {
   const state={kind,items:[],scopes:[],available:false,loaded:false,loading:false,busy:false,stale:false,epoch:0,binding:null,
-    page:0,cursors:[null],next:null,total:0,filters:{state:'',q:'',audience:null},selected:null,reference:null,draft:null,pending:null,readVersion:0,replacement:null};
+    page:0,cursors:[null],next:null,total:0,filters:{state:'',q:'',audience:null},selected:null,reference:null,draft:null,pending:null,readVersion:0,replacement:null,
+    detailLoading:false,detailError:null};
   const element=id=>doc.getElementById(`${prefix}-${id}`);
   const node=(tag,text,className)=>{const value=doc.createElement(tag);if(text!=null)value.textContent=text;if(className)value.className=className;return value;};
   const button=(label,action,kind='btn-secondary')=>{const value=node('button',label,kind);value.type='button';value.addEventListener('click',action);return value;};
   const message=(text,error=false)=>{const value=element('message');if(value){value.textContent=text;value.classList.toggle('is-invalid',error);}};
-  const writable=()=>state.available&&canWrite()&&!state.loading&&!state.busy&&!state.stale&&!state.pending&&sameSharedBinding(state.binding,getView());
+  const writable=()=>state.available&&canWrite()&&!state.loading&&!state.detailLoading&&!state.detailError&&!state.busy&&!state.stale&&!state.pending&&sameSharedBinding(state.binding,getView());
   const selectedItem=()=>state.reference?.id===state.selected?state.reference:state.items.find(item=>item.id===state.selected);
   let timer;
   let detailSignature = '';
+  let detailRead = 0;
   let replacementRead = 0;
   let returnFocus = null;
   const resetReplacement = () => { replacementRead++; state.replacement = null; };
+  const resetDetail = () => { detailRead++; state.detailLoading = false; state.detailError = null; };
+  function detailItem(response, id, binding) {
+    const item = learnedItem(response?.data?.item);
+    if (!response?.success || response.data.available !== true || !item || item.id !== id || !sameSharedBinding(response,binding)) {
+      throw new Error('完整来源读取失败，请重新打开此项。');
+    }
+    return item;
+  }
   function focusDetail(editing = false) {
     const fieldName = state.draft?.expiryOnly ? 'expiry' : LEARNED_FIELDS[state.kind][0][0];
     const field = editing ? element(`field-${fieldName}`) : element('detail-heading');
@@ -72,7 +82,7 @@ export function createLearnedBrowser({doc=document,prefix='notify-learned',kind=
     const host=element('detail');if(!host)return;
     const draft=state.draft;const item=selectedItem();
     host.hidden=!draft&&!item;if(host.hidden){host.replaceChildren();detailSignature='';return;}
-    const signature=JSON.stringify([state.selected,item,draft?.id,draft?.revision,draft?.expiryOnly,draft?.conflict,writable(),state.pending,state.replacement]);
+    const signature=JSON.stringify([state.selected,item,draft?.id,draft?.revision,draft?.expiryOnly,draft?.conflict,writable(),state.pending,state.replacement,state.detailLoading,state.detailError]);
     if(signature===detailSignature)return;detailSignature=signature;
     const focused=host.contains?.(doc.activeElement)?doc.activeElement:null;
     const selection=focused&&Number.isInteger(focused.selectionStart)?[focused.selectionStart,focused.selectionEnd]:null;
@@ -83,6 +93,12 @@ export function createLearnedBrowser({doc=document,prefix='notify-learned',kind=
     heading.id=`${prefix}-detail-heading`;heading.tabIndex=-1;
     host.replaceChildren(heading);
     if(item)host.append(node('p',`${LEARNED_STATES[item.state]} · ${learnedAudience(item.audience)}`,'settings-help-text'));
+    if(state.detailLoading)host.append(node('p','正在读取完整原文…','settings-help-text'));
+    if(state.detailError)host.append(node('p',state.detailError,'settings-help-text is-invalid'));
+    if (learnedChatFact(item)) {
+      host.append(node('p', '模型建议仅用于审核和搜索；允许引用后使用完整原文。', 'settings-help-text'));
+      if(!item.replaces)host.append(learnedSourceRecord(doc,item));
+    }
     if (draft?.expiryOnly) {
       const field = node('label', '召回截止时间（UTC+8，留空表示无截止）', 'control-group');
       const input = node('input');
@@ -101,6 +117,7 @@ export function createLearnedBrowser({doc=document,prefix='notify-learned',kind=
       field.append(input);
       host.append(field);
     } else if(draft){
+      if(learnedChatFact(item))host.append(node('h5','编辑模型建议（原文保持不变）'));
       for(const [key,label,type] of LEARNED_FIELDS[state.kind]){
         const field=node('label',label,'control-group');const input=node(type==='input'?'input':'textarea');
         input.id=`${prefix}-field-${key}`;input.value=type==='lines'?draft.content[key].join('\n'):draft.content[key];
@@ -116,6 +133,7 @@ export function createLearnedBrowser({doc=document,prefix='notify-learned',kind=
         select.addEventListener('change',()=>{draft.audience=select.value?JSON.parse(select.value):null;draft.dirty=true;publish();});label.append(select);host.append(label);
       }
     }else if(!item.replaces){
+      if (learnedChatFact(item)) host.append(node('h5','模型建议（不作为引用）'));
       if(item.kind==='expression'){
         host.append(node('blockquote',item.content.cue),node('blockquote',item.content.reply));
         host.append(node('p',item.content.scene,'settings-help-text'));
@@ -127,7 +145,7 @@ export function createLearnedBrowser({doc=document,prefix='notify-learned',kind=
     if(draft?.conflict)host.append(node('p','当前内容已变化。原草稿保留，请核对后重新编辑。','settings-help-text is-invalid'));
     if(item){
       if(item.replaces)host.append(learnedReplacement(doc,item,state.replacement));
-      else host.append(learnedEvidence(doc,item.evidence));
+      else if(!learnedSourceWindow(item))host.append(learnedEvidence(doc,item.evidence));
       const history=learnedHistory(doc,item);
       if(history){history.open=historyOpen;host.append(history);}
     }
@@ -139,16 +157,17 @@ export function createLearnedBrowser({doc=document,prefix='notify-learned',kind=
     }
     else{
       if(item.state!=='enabled'){
-        const accept=action(item.state==='pending'?'确认并使用':'启用',()=>command('accept'),'btn-primary');
-        accept.disabled ||= Boolean(item.replaces&&!replacementReady(item,state.replacement)) || learnedExpired(item);
+        const accept=action(learnedChatFact(item)?'允许引用原文':item.state==='pending'?'确认并使用':'启用',()=>command('accept'),'btn-primary');
+        accept.disabled ||= Boolean(item.replaces&&!replacementReady(item,state.replacement)) || learnedExpired(item) || !learnedSourceReady(item);
       }
       if(item.state==='enabled')action('停用',()=>command('disable'));
-      action('编辑',()=>edit(item));
+      const editButton=action('编辑',()=>edit(item));
+      editButton.disabled ||= !learnedSourceReady(item);
       if (item.kind === 'fact') action('编辑截止时间', () => edit(item, true), 'btn-ghost');
       if(!item.seen_at)action('标为已看',()=>command('mark_seen'),'btn-ghost');
       if(item.state==='pending')action('拒绝提案',()=>command('reject'),'btn-ghost btn-danger');
       actions.append(button('复制 Markdown',()=>copyText([item]),'btn-ghost'));
-      if(['fact','term'].includes(item.kind)&&item.state==='enabled'&&item.audience.kind==='global'){
+      if(['fact','term'].includes(item.kind)&&!learnedChatFact(item)&&item.state==='enabled'&&item.audience.kind==='global'){
         action('整理至公开文档',()=>doc.dispatchEvent(new (doc.defaultView?.CustomEvent||globalThis.CustomEvent)('bilistream:prepare-publication',{detail:{entries:[{id:item.id,revision:item.revision}],binding:state.binding}})),'btn-ghost');
       }
     }
@@ -158,14 +177,31 @@ export function createLearnedBrowser({doc=document,prefix='notify-learned',kind=
   function close(){
     if(state.busy||state.pending||state.draft?.dirty&&!confirm('放弃这项内容的未保存改动？'))return;
     const selected=state.selected;
-    resetReplacement();state.draft=null;state.selected=null;state.reference=null;paintList();paintDetail();publish();
+    resetReplacement();resetDetail();state.draft=null;state.selected=null;state.reference=null;paintList();paintDetail();publish();
     (element(`item-${selected}`)||doc.getElementById(returnFocus)||element('new')||element('refresh'))?.focus?.({preventScroll:true});
   }
   async function open(id){
     if(state.busy||state.pending||state.draft?.dirty&&!confirm('放弃这项内容的未保存改动？'))return;
     returnFocus=doc.activeElement?.id||null;
-    resetReplacement();state.draft=null;state.selected=id;state.reference=null;
-    paintList();paintDetail();focusDetail();await loadReplacement();
+    resetReplacement();resetDetail();state.draft=null;state.selected=id;state.reference=null;message('');
+    const item=selectedItem();
+    const version=detailRead;const binding=state.binding;
+    state.detailLoading=Boolean(learnedChatFact(item)&&item.content.source_record);
+    paintList();paintDetail();focusDetail();
+    if (state.detailLoading) {
+      try {
+        const response = await read('learned_item', {id}, binding);
+        if (version !== detailRead || state.selected !== id || !sameSharedBinding(binding, state.binding) || !sameSharedBinding(binding, getView())) return;
+        const detailed=detailItem(response,id,binding);
+        if(detailed.kind!==item.kind||detailed.revision<item.revision)throw new Error('内容修订已变化，请重新读取。');
+        state.reference = detailed;
+      } catch (error) {
+        if(version===detailRead&&state.selected===id&&sameSharedBinding(binding,getView())){state.detailError=error.message;message(error.message,true);}
+      } finally {
+        if(version===detailRead){state.detailLoading=false;paintList();paintDetail();}
+      }
+    }
+    if(version===detailRead)await loadReplacement();
   }
   async function loadReplacement(){
     const item=selectedItem();
@@ -175,8 +211,7 @@ export function createLearnedBrowser({doc=document,prefix='notify-learned',kind=
     try{
       const response=await read('learned_item',{id:item.replaces.id},binding);
       if(version!==replacementRead||selectedItem()!==item||!sameSharedBinding(binding,getView()))return;
-      const target=learnedItem(response?.data?.item);
-      if(!response?.success||!target||!sameSharedBinding(response,binding))throw new Error('原内容暂不可读取，请重新读取后核对。');
+      const target=detailItem(response,item.replaces.id,binding);
       state.replacement={loading:false,item:target,error:null};
       if(!replacementReady(item,state.replacement))state.replacement.error='被替换的原修订已变化，请核对新的更正提案。';
     }catch(error){if(version===replacementRead)state.replacement={loading:false,item:null,error:error.message};}
@@ -187,22 +222,23 @@ export function createLearnedBrowser({doc=document,prefix='notify-learned',kind=
     const data=response?.data;
     if(!response?.success||!learnedItem(data?.item)||!Number.isSafeInteger(data.operation_epoch)||!sameSharedBinding(response,getView()))throw new Error('所引用的内容未读取完整。');
     if(state.draft?.dirty&&!confirm('放弃当前未保存编辑并查看这项内容？'))return false;
-    returnFocus=doc.activeElement?.id||null;resetReplacement();state.readVersion++;state.loading=false;state.draft=null;
+    returnFocus=doc.activeElement?.id||null;resetReplacement();resetDetail();state.readVersion++;state.loading=false;state.draft=null;
     if(state.kind!==data.item.kind){state.items=[];state.total=0;state.page=0;state.cursors=[null];state.next=null;}
     state.kind=data.item.kind;state.reference=data.item;state.selected=data.item.id;state.epoch=data.operation_epoch;state.binding=sharedBinding(response);
     state.scopes=Array.isArray(data.scopes)?data.scopes:[];state.available=data.available===true;state.loaded=true;state.stale=false;
     detailSignature='';paintScopes();paintList();paintDetail();message('已读取所引用的当前内容。');focusDetail();void loadReplacement();return true;
   }
   function edit(item, expiryOnly = false) {
+    if(!writable()||!expiryOnly&&!learnedSourceReady(item))return;
     detailSignature = '';
     state.draft = {id:item.id, revision:item.revision, audience:item.audience, binding:state.binding, dirty:false, conflict:false, expiryOnly};
     if (expiryOnly) state.draft.expiry = learnedDeadlineInput(item.expires_at);
-    else state.draft.content = structuredClone(item.content);
+    else state.draft.content = Object.fromEntries(LEARNED_FIELDS[item.kind].map(([name]) => [name,structuredClone(item.content[name])]));
     paintDetail();focusDetail(true);
   }
-  function create(){if(!writable()||state.draft?.dirty&&!confirm('放弃当前编辑，添加新内容？'))return;returnFocus=element('new')?.id;resetReplacement();detailSignature='';state.selected=null;state.reference=null;state.draft={id:null,content:emptyLearnedContent(state.kind),audience:state.filters.audience,binding:state.binding,dirty:false};paintDetail();focusDetail(true);}
+  function create(){if(!writable()||state.draft?.dirty&&!confirm('放弃当前编辑，添加新内容？'))return;returnFocus=element('new')?.id;resetReplacement();resetDetail();detailSignature='';state.selected=null;state.reference=null;state.draft={id:null,content:emptyLearnedContent(state.kind),audience:state.filters.audience,binding:state.binding,dirty:false};paintDetail();focusDetail(true);}
   async function refresh(page=0){
-    if(state.busy)return false;resetReplacement();clearTimeout(timer);const version=++state.readVersion;const observed=sharedBinding(getView());state.loading=true;message('');paintList();
+    if(state.busy)return false;resetReplacement();resetDetail();clearTimeout(timer);const version=++state.readVersion;const observed=sharedBinding(getView());state.loading=true;message('');paintList();paintDetail();
     try{
       const result=await read('learned_catalogue',learnedQuery({kind:state.kind,...state.filters},page?state.cursors[page]:null),page?state.binding:null);
       if(version!==state.readVersion||observed&&!sameSharedBinding(observed,getView()))return;
@@ -214,10 +250,10 @@ export function createLearnedBrowser({doc=document,prefix='notify-learned',kind=
       state.page=page;state.next=data.next_cursor||null;state.cursors[page+1]=state.next;state.cursors.length=page+2;
       state.available=true;state.loaded=true;state.stale=false;
       if(state.selected){
-        const detail=await read('learned_item',{id:state.selected},state.binding);
+        resetDetail();const selected=state.selected;const reading=detailRead;
+        const detail=await read('learned_item',{id:selected},state.binding);
         if(version!==state.readVersion||!sameSharedBinding(state.binding,getView()))return;
-        if(!detail?.success||!learnedItem(detail.data?.item))throw new Error('所引用的内容当前不可读取。');
-        state.reference=detail.data.item;
+        if(reading===detailRead&&selected===state.selected)state.reference=detailItem(detail,selected,state.binding);
       }
       if(state.draft){const held=selectedItem();state.draft.conflict=!sameSharedBinding(state.draft.binding,state.binding)||Boolean(state.draft.id&&held?.revision!==state.draft.revision);}
       await loadReplacement();return version===state.readVersion;
@@ -230,7 +266,7 @@ export function createLearnedBrowser({doc=document,prefix='notify-learned',kind=
     if(!version||typeof version.id!=='string'||!version.id||!Number.isSafeInteger(version.revision)||version.revision<1){
       throw Object.assign(new Error('保存结果未包含完整内容标识，请核对原回执。'),{outcomeUncertain:true});
     }
-    resetReplacement();state.draft=null;
+    resetReplacement();resetDetail();state.draft=null;
     state.selected=payload.action==='reject'?null:version.id;
     state.reference=learnedItem(data?.item)&&data.item.id===state.selected?data.item:null;
   }
@@ -269,6 +305,7 @@ export function createLearnedBrowser({doc=document,prefix='notify-learned',kind=
   }
   async function command(action){
     if(!writable())return;const item=selectedItem();if(!item)return;
+    if (action === 'accept' && !learnedSourceReady(item)) { message('请先完整读取并核对可引用的原文。',true); return; }
     if (action === 'accept' && learnedExpired(item)) {
       message('此事实已过召回截止时间。', true);
       return;
@@ -290,9 +327,24 @@ export function createLearnedBrowser({doc=document,prefix='notify-learned',kind=
     }catch(error){pending.checked=true;message(`原操作结果仍未确认：${error.message}`,true);}
     finally{state.busy=false;paintList();paintDetail();publish();}
   }
-  async function copyText(items){try{await copy(learnedMarkdown(items));message(`已复制 ${items.length} 项 Markdown，保留范围和来源。`);}catch{message('复制未完成，请检查浏览器权限。',true);}}
-  function setKind(next){if(!LEARNED_KINDS[next]||next===state.kind)return true;if(state.busy||state.pending||state.draft?.dirty&&!confirm('切换类型会放弃当前未保存编辑，继续？'))return false;resetReplacement();state.readVersion++;state.kind=next;state.items=[];state.selected=null;state.reference=null;state.draft=null;state.page=0;refresh();return true;}
-  function availabilityChanged(){if(state.binding&&!sameSharedBinding(state.binding,getView())){resetReplacement();state.readVersion++;state.loading=false;state.stale=true;if(state.draft)state.draft.conflict=true;message('保存节点已变化。草稿保留，请重新读取。');}paintList();paintDetail();}
+  async function copyText(items){
+    const binding=state.binding;
+    try{
+      const complete=[];
+      for(const item of items){
+        if(learnedChatFact(item)&&item.content.source_record&&!learnedSourceWindow(item)){
+          const response=await read('learned_item',{id:item.id},binding);
+          const current=detailItem(response,item.id,binding);
+          if(!sameSharedBinding(binding,getView())||current.kind!==item.kind||current.revision!==item.revision||!learnedSourceWindow(current))throw new Error('完整来源或修订已变化，请重新读取后复制。');
+          complete.push(current);
+        }else complete.push(item);
+      }
+      if(!sameSharedBinding(binding,getView()))throw new Error('保存节点已变化，请重新读取后复制。');
+      await copy(learnedMarkdown(complete));message(`已复制 ${items.length} 项 Markdown，保留范围和来源。`);
+    }catch(error){message(error.message||'复制未完成，请检查浏览器权限。',true);}
+  }
+  function setKind(next){if(!LEARNED_KINDS[next]||next===state.kind)return true;if(state.busy||state.pending||state.draft?.dirty&&!confirm('切换类型会放弃当前未保存编辑，继续？'))return false;resetReplacement();resetDetail();state.readVersion++;state.kind=next;state.items=[];state.selected=null;state.reference=null;state.draft=null;state.page=0;refresh();return true;}
+  function availabilityChanged(){if(state.binding&&!sameSharedBinding(state.binding,getView())){resetReplacement();resetDetail();state.readVersion++;state.loading=false;state.stale=true;if(state.draft)state.draft.conflict=true;message('保存节点已变化。草稿保留，请重新读取。');}paintList();paintDetail();}
   function wire(){
     element('refresh')?.addEventListener('click',()=>refresh());element('new')?.addEventListener('click',create);element('copy')?.addEventListener('click',()=>copyText(state.items));
     element('prev')?.addEventListener('click',()=>refresh(state.page-1));element('next')?.addEventListener('click',()=>refresh(state.page+1));element('recover')?.addEventListener('click',recover);

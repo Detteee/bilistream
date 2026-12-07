@@ -14,6 +14,7 @@ import { checkNotifyWatch } from './notify-watch-checks.mjs';
 import { checkNotifyBot } from './notify-bot-checks.mjs';
 import { checkNotifyTalk } from './notify-talk-checks.mjs';
 import { checkRestartFlows } from './restart-checks.mjs';
+import { checkLearnedSources } from './learned-source-checks.mjs';
 // Owner-decided record fixtures (log wording ratchet): session numbers fuse
 // as `频道_N` one tone before the first `：`/`；` separator, platform codes
 // stay bracket tokens for the chip pass, and no ASCII `( )`, `，` chains or
@@ -96,6 +97,11 @@ async function main() {
       await evaluate("document.getElementById('tab-settings').click()");
       await waitFor("document.getElementById('system-config-feedback').dataset.state==='ready'");
       await checkPanelPasswords({ base, context, command, evaluate, waitFor, capture, captureDir });
+      await command('session.end', {});
+      return;
+    }
+    if (process.env.MOCK_CHECKS === 'learned-sources') {
+      await checkLearnedSources({base, context, command, evaluate, waitFor, capture, captureDir});
       await command('session.end', {});
       return;
     }
