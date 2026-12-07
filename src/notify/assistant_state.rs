@@ -86,7 +86,7 @@ mod tests {
     #[test]
     fn reopening_rejects_unsupported_profiles_and_unfinished_conversion() {
         for document in [
-            json!({"schema":8}),
+            json!({"schema": bot_profile::SCHEMA - 1}),
             json!({"schema":bot_profile::SCHEMA + 1}),
         ] {
             reopen_failure(
