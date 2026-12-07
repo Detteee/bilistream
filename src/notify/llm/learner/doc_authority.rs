@@ -118,7 +118,7 @@ fn split_aliases(alias: &str) -> Vec<String> {
 }
 
 fn is_protected(name: &str) -> bool {
-    APPELLATIONS.iter().any(|item| *item == name)
+    APPELLATIONS.contains(&name)
 }
 
 fn conflicts(proposal: &Proposal, anchors: &[Anchor]) -> bool {
@@ -171,11 +171,9 @@ fn contains_appellation(haystack: &str, name: &str) -> bool {
         let before = &haystack[..at];
         let after = &haystack[at + name.len()..];
         // Bare 「林神」 must not fire inside 「善良林神」 or 「邪恶林神」.
-        if name == "林神" {
-            if before.ends_with("善良") || before.ends_with("邪恶") {
-                start = at + name.len();
-                continue;
-            }
+        if name == "林神" && (before.ends_with("善良") || before.ends_with("邪恶")) {
+            start = at + name.len();
+            continue;
         }
         let _ = after;
         return true;
