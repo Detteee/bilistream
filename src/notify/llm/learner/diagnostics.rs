@@ -13,6 +13,7 @@ pub(crate) enum Rejection {
     Replacement,
     Expiry,
     InvalidProposal,
+    DocAuthority,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

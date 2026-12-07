@@ -1,7 +1,13 @@
-use super::*;
 use super::diagnostics::{Diagnostics, LookupOutcome, Rejection};
+use super::*;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+
+#[path = "doc_authority.rs"]
+mod doc_authority;
+#[cfg(test)]
+#[path = "doc_authority_tests.rs"]
+mod doc_authority_tests;
 
 pub(super) const REQUEST_CHARS: usize = 16000;
 const RESPONSE_BYTES: usize = 64 * 1024;
@@ -425,6 +431,87 @@ fn quoted_expiry(timestamp: &str, evidence: &[learned::Evidence], at: u64) -> Op
     .then_some(expiry)
 }
 
+fn authority_doc_texts(prepared: &Prepared) -> Vec<&str> {
+    prepared
+        .comparison
+        .iter()
+        .filter(|unit| unit.item.is_none())
+        .map(|unit| unit.text.as_str())
+        .collect()
+}
+
+#[cfg(test)]
+pub(super) fn authority_fixture(
+    messages: &[(&str, &str)],
+    documents: &[&str],
+    pending: &[&str],
+) -> (Prepared, crate::notify::scope::Audience) {
+    use crate::notify::assistant_operations::hash_json;
+    use crate::notify::scope::{Audience, Origin};
+    let domain = crate::notify::scope::Domain::BiliRoom { room_id: 1 };
+    let audience = Audience::Community {
+        domain: domain.clone(),
+    };
+    let mut comparison = documents
+        .iter()
+        .map(|text| Comparison {
+            text: (*text).to_string(),
+            item: None,
+        })
+        .collect::<Vec<_>>();
+    for (index, text) in pending.iter().enumerate() {
+        comparison.push(Comparison {
+            text: (*text).to_string(),
+            item: Some(knowledge::ComparisonItem {
+                id: format!("li_pending_{index}"),
+                revision: 1,
+                state: learned::State::Pending,
+                content: learned::Content::Fact {
+                    subject: (*text).to_string(),
+                    statement: (*text).to_string(),
+                    qualifiers: vec![],
+                    retrieval_phrases: vec![],
+                },
+            }),
+        });
+    }
+    let lines = messages
+        .iter()
+        .enumerate()
+        .map(|(index, (text, id))| InputLine {
+            id: (*id).to_string(),
+            text: (*text).to_string(),
+            speaker: "viewer".into(),
+            display_name: None,
+            reply_to: None,
+            source: learned::Source::Message {
+                domain: domain.clone(),
+                origin: Origin::BiliRoom {
+                    room_id: 1,
+                    binding: hash_json(&("bilistream-bili-origin-v1", 1u64)),
+                },
+                generation: 0,
+                link_generation: 0,
+                message_id: format!("msg-{index}"),
+                reply_to: None,
+            },
+            at: 100 + index as u64,
+            context: None,
+        })
+        .collect();
+    (
+        Prepared {
+            lines,
+            background: vec![],
+            comparison,
+            maximum: 8,
+            targets: vec![],
+            required: Default::default(),
+        },
+        audience,
+    )
+}
+
 pub(super) fn parse(
     raw: &str,
     prepared: &Prepared,
@@ -542,6 +629,7 @@ pub(super) fn parse(
                 expires_at,
             };
             learned::validate_proposal(&proposal, at).map_err(|_| Rejection::InvalidProposal)?;
+            doc_authority::reject_if_conflict(&proposal, &authority_doc_texts(prepared))?;
             Ok(proposal)
         })();
         match proposal {
