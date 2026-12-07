@@ -31,7 +31,7 @@ This README describes the current source; published releases may contain an earl
 - [Remote access and password](docs/remote-access.md)
 - [Advanced settings and command-line options](docs/advanced-settings.md)
 - [Multi-server mode](docs/advanced-settings.md#before-you-start)
-- [Data, backups and upgrades](docs/data-and-upgrades.md)
+- [Back up and restore](docs/first-run.md#backups--备份)
 - [Build from source and desktop app](docs/build.md)
 - [All documentation](docs/index.md)
 

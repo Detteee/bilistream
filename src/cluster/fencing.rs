@@ -144,8 +144,11 @@ pub(crate) fn state_monitoring_block_reason(
                 .unwrap_or("node_fault_latched")
         ));
     }
-    if state.local_execution_held || state.pending_handoff_source.is_some() {
+    if state.local_execution_held || !state.pending_handoffs.is_empty() {
         return Some("集群节点交接尚未确认，暂停本节点执行".to_string());
+    }
+    if !super::handoff::execution_committed(state, cfg) {
+        return Some("集群交接状态尚未持久化，暂停本节点执行".to_string());
     }
     if !state_has_fresh_quorum(state, cfg, now) {
         return Some("集群心跳多数派已丢失".to_string());
@@ -235,7 +238,8 @@ pub(crate) fn state_has_owner_agreement(state: &ClusterState, cfg: &Config, now:
         // disagreement vetoes execution even if other peers form a majority.
         if view.members.len() != members.len()
             || !members.iter().all(|member| view.members.contains(*member))
-            || view.owner.as_deref().is_some_and(|claim| claim != owner)
+            || (view.owner.as_deref().is_some_and(|claim| claim != owner)
+                && !state.stopped_peers.contains(peer))
         {
             return false;
         }
@@ -247,20 +251,31 @@ pub(crate) fn state_has_owner_agreement(state: &ClusterState, cfg: &Config, now:
 }
 
 pub fn local_may_push(cfg: &Config, stream: Option<ClusterStreamIdentity>) -> bool {
-    {
+    let new_publisher = {
         let mut state = cluster_state_write();
         #[cfg(target_os = "linux")]
         if state.restart_continuation.is_some() {
             return false;
         }
+        let new_publisher = stream.is_some() && state.local_stream != stream;
         state.local_stream = stream.clone();
         if !cfg.cluster.enabled {
             return true;
         }
-    }
+        new_publisher
+    };
 
-    let may_push = local_monitoring_allowed(cfg);
-    if !may_push {
+    let mut may_push = local_monitoring_allowed(cfg);
+    if may_push && new_publisher {
+        let mut state = cluster_state_write();
+        may_push = state.local_stream == stream
+            && state_monitoring_block_reason(&state, cfg, now_secs()).is_none();
+        if may_push {
+            state.publisher_generation = state.publisher_generation.wrapping_add(1);
+        } else if state.local_stream == stream {
+            state.local_stream = None;
+        }
+    } else if !may_push {
         let mut state = cluster_state_write();
         if state.local_stream == stream {
             state.local_stream = None;
@@ -503,6 +518,7 @@ pub(crate) async fn collect_local_snapshot(
     };
 
     ClusterNodeSnapshot {
+        execution: Some(super::handoff::snapshot(cfg)),
         restart: crate::runtime::restart::supported().then(crate::runtime::restart::status),
         self_check,
         node_id: cfg.cluster.node_id.clone(),

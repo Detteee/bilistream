@@ -169,6 +169,7 @@ pub(crate) async fn storage_sync_capabilities(
 ) -> Response {
     let mut capabilities = json!({
         "config_sync": 2,
+        "node_mode_version": crate::cluster::handoff::MODE_PROTOCOL,
         "node_local_credentials": true,
         "danmaku_bot_version": crate::danmaku_bot::PROTOCOL_VERSION,
         "notify_bot_profile_sync_version": crate::notify::bot_profile::SUPPORTED_SCHEMA,

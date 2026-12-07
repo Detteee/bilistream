@@ -488,6 +488,12 @@ async fn restart_idle(candidate: PinnedCandidate) -> io::Result<()> {
     let _capture_pause =
         ffmpeg::frame::pause_for_restart(tokio::time::Instant::now() + REQUEST_BUDGET).await?;
     let store = crate::storage::global()?;
+    let cfg = crate::config::load_config().await.ok();
+    if let Some(cfg) = cfg.as_ref() {
+        crate::cluster::handoff::persist(cfg)
+            .await
+            .map_err(io::Error::other)?;
+    }
     let lock = store.export_restart_lock()?;
     let pause_store = store.clone();
     let _pause = tokio::task::spawn_blocking(move || pause_store.pause_for_restart(STORE_BUDGET))
@@ -509,7 +515,7 @@ async fn restart_idle(candidate: PinnedCandidate) -> io::Result<()> {
     if !idle.valid() {
         return Err(invalid());
     }
-    image.execute()
+    crate::cluster::handoff::at_idle_exec(cfg.as_ref(), || image.execute())
 }
 
 fn cstring(value: &OsStr) -> io::Result<CString> {

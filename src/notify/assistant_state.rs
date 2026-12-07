@@ -85,7 +85,10 @@ mod tests {
 
     #[test]
     fn reopening_rejects_unsupported_profiles_and_unfinished_conversion() {
-        for document in [json!({"schema":7}), json!({"schema":9})] {
+        for document in [
+            json!({"schema":8}),
+            json!({"schema":bot_profile::SCHEMA + 1}),
+        ] {
             reopen_failure(
                 bot_profile::RECORD,
                 document.clone(),
@@ -118,7 +121,7 @@ mod tests {
     fn current_profile_does_not_mask_an_invalid_persona() {
         reopen_failure(
             bot_profile::RECORD,
-            json!({"schema":8}),
+            json!({"schema":bot_profile::SCHEMA}),
             "机器人同步内容无效",
         );
         reopen_failure(
@@ -146,7 +149,10 @@ mod tests {
                 .value
                 == historical
         );
-        assert_eq!(bot_profile::active_schema(&fixture.1).unwrap(), 8);
+        assert_eq!(
+            bot_profile::active_schema(&fixture.1).unwrap(),
+            bot_profile::SCHEMA
+        );
         assert!(initialize_fresh(&fixture.1).is_err());
     }
 }

@@ -97,6 +97,12 @@ pub(crate) fn choose_owner_with_configured(
         .active_owner
         .as_deref()
         .filter(|owner| *owner != cfg.cluster.node_id)
+        .filter(|owner| {
+            state
+                .nodes
+                .get(*owner)
+                .is_some_and(|node| node.is_serviceable() && !is_stale(node, cfg, now))
+        })
         .and_then(|owner| fresh_owner_view(owner).filter(|named| *named != owner));
     if let Some(named) = owner_names_another {
         let claimed = named == cfg.cluster.node_id || fresh_owner_view(named) == Some(named);

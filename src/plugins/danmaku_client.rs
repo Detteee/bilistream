@@ -892,6 +892,7 @@ fn pair_code(warning: &WarningEvent) -> u8 {
     }
 }
 
+#[cfg(test)]
 fn room_history_event(
     message: &DanmakuMessage,
     room: u64,

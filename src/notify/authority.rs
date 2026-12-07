@@ -512,9 +512,8 @@ pub fn read_digest(cfg: &Config, now: u64) -> ClusterDigest {
         // promotion. That standby may still be the QQ delegate. Only an
         // owner awaiting activation, or an actual pending handoff, blocks
         // notification authority; the streaming fence remains unchanged.
-        handoff_pending: state.pending_handoff_source.is_some()
-            || (state.local_execution_held
-                && state.active_owner.as_deref() == Some(cfg.cluster.node_id.as_str())),
+        handoff_pending: state.active_owner.as_deref() == Some(cfg.cluster.node_id.as_str())
+            && (!state.pending_handoffs.is_empty() || state.local_execution_held),
         local_draining: state.local_draining,
         local_fault_latched: state.local_fault_latched,
         owner_agreed: Some(crate::cluster::state_has_owner_agreement(&state, cfg, now)),
@@ -864,6 +863,9 @@ mod tests {
         let mut senders = Vec::new();
         for local in ["ca", "jp", "ny"] {
             let cfg = demoted_cluster(local, now);
+            if local != "ca" {
+                crate::cluster::cluster_state_write().pending_handoffs = vec!["ca".into()];
+            }
             let digest = read_digest(&cfg, now);
             assert!(digest.quorum);
             assert!(!digest.handoff_pending);
@@ -975,16 +977,12 @@ mod tests {
         let _guard = crate::cluster::tests::ClusterStateGuard::new();
         let now = 10_000;
         let cfg = demoted_cluster("jp", now);
-        for (owner, held, source) in [
-            ("jp", true, None),
-            ("jp", false, Some("ca")),
-            ("ca", true, Some("ny")),
-        ] {
+        for (owner, held, source) in [("jp", true, None), ("jp", false, Some("ca"))] {
             {
                 let mut state = crate::cluster::cluster_state_write();
                 state.active_owner = Some(owner.into());
                 state.local_execution_held = held;
-                state.pending_handoff_source = source.map(str::to_string);
+                state.pending_handoffs = source.map(str::to_string).into_iter().collect();
             }
             let digest = read_digest(&cfg, now);
             assert!(digest.quorum);

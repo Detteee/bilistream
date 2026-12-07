@@ -577,9 +577,20 @@ impl Drop for ClusterWorker {
 }
 
 pub fn start_cluster_worker() -> ClusterWorker {
-    super::sync::mark_process_started();
     super::fencing::start_execution_fence_watchdog();
-    let heartbeat = tokio::spawn(supervise_loop("心跳", || async {
+    ClusterWorker {
+        heartbeat: start_heartbeat_worker(),
+        self_check: tokio::spawn(supervise_loop("自检", super::self_check::run_self_checks)),
+        external_api: tokio::spawn(supervise_loop(
+            "外网检测",
+            super::external_api::run_external_api_checks,
+        )),
+        yt_index: tokio::spawn(supervise_loop("索引", super::yt_index::run_yt_index)),
+    }
+}
+
+pub(super) fn start_heartbeat_worker() -> tokio::task::JoinHandle<()> {
+    tokio::spawn(supervise_loop("心跳", || async {
         let mut handoff_report = None;
         loop {
             let cycle_started = Instant::now();
@@ -602,11 +613,26 @@ pub fn start_cluster_worker() -> ClusterWorker {
             }
 
             let config_version = monitored_config_version(&cfg);
+            if cluster_state_read().handoff_checkpoint.is_none() {
+                let restored = async {
+                    super::handoff::initialize().await?;
+                    super::handoff::reconcile_startup().await
+                }
+                .await;
+                if let Err(error) = restored {
+                    tracing::warn!("交接状态恢复失败：{}", safe_diagnostic(&error));
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    continue;
+                }
+            }
             let local = collect_local_snapshot(&cfg, config_version.clone()).await;
             let previous_owner = current_active_owner();
             update_node(local.clone(), &cfg.cluster.node_id);
             send_heartbeats(&cfg, local).await;
             let status = compute_cluster_status_with_version(&cfg, config_version);
+            if let Err(error) = super::handoff::persist(&cfg).await {
+                tracing::warn!("交接状态保存失败：{}", safe_diagnostic(&error));
+            }
             schedule_auto_owner_transition(&cfg, previous_owner, &status, &mut handoff_report);
             schedule_unconfirmed_demotion(&cfg);
             let block_reason = local_monitoring_block_reason(&cfg);
@@ -630,18 +656,7 @@ pub fn start_cluster_worker() -> ClusterWorker {
             ))
             .await;
         }
-    }));
-    // Self-check latency cannot delay heartbeats to healthy peers, and neither
-    // can YouTube index fetches or the owner's Google calls.
-    ClusterWorker {
-        heartbeat,
-        self_check: tokio::spawn(supervise_loop("自检", super::self_check::run_self_checks)),
-        external_api: tokio::spawn(supervise_loop(
-            "外网检测",
-            super::external_api::run_external_api_checks,
-        )),
-        yt_index: tokio::spawn(supervise_loop("索引", super::yt_index::run_yt_index)),
-    }
+    }))
 }
 
 pub(crate) fn heartbeat_cycle_delay(period: Duration, elapsed: Duration) -> Duration {
@@ -678,8 +693,9 @@ fn schedule_auto_owner_transition(
         return;
     }
     let previous_owner = cluster_state_read()
-        .pending_handoff_source
-        .clone()
+        .pending_handoffs
+        .first()
+        .cloned()
         .or(previous_owner);
     let Some(previous_owner) = previous_owner else {
         if handoff_report
@@ -812,7 +828,7 @@ static DEMOTION_RETRY_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 /// Off the heartbeat path: a timeout to a dead source must not delay
 /// heartbeats to healthy peers.
 fn schedule_unconfirmed_demotion(cfg: &Config) {
-    if cluster_state_read().unconfirmed_demotion.is_none() {
+    if cluster_state_read().unconfirmed_demotions.is_empty() {
         return;
     }
     let Some(in_flight) = InFlight::claim(&DEMOTION_RETRY_IN_FLIGHT) else {
@@ -853,6 +869,12 @@ pub(crate) fn record_heartbeat(cfg: &Config, mut node: ClusterNodeSnapshot) -> b
     node.is_local = false;
     let mut state = cluster_state_write();
     state.heartbeat_failures.remove(&node.node_id);
+    state.unconfirmed_waits.remove(&node.node_id);
+    if super::handoff::confirmed_stopped(&node) {
+        state.stopped_peers.insert(node.node_id.clone());
+    } else {
+        state.stopped_peers.remove(&node.node_id);
+    }
     state.nodes.insert(node.node_id.clone(), node);
     true
 }
@@ -1408,7 +1430,7 @@ mod handoff_log_tests {
         };
         *cluster_state_write() = ClusterState {
             active_owner: Some("ca".into()),
-            pending_handoff_source: Some("jp".into()),
+            pending_handoffs: vec!["jp".into()],
             nodes: before
                 .nodes
                 .iter()
@@ -1459,10 +1481,7 @@ mod handoff_log_tests {
         });
 
         assert!(result.unwrap_err().contains("源节点尚未确认停止"));
-        assert_eq!(
-            *calls.lock().unwrap(),
-            ["export", "disable", "disable", "disable"]
-        );
+        assert_eq!(*calls.lock().unwrap(), ["export"]);
         let events = progress.lock().unwrap();
         assert!(events
             .iter()
@@ -1471,8 +1490,11 @@ mod handoff_log_tests {
             .iter()
             .any(|event| matches!(event, HandoffProgress::Stage(HandoffStage::EnableTarget))));
         let state = cluster_state_read();
-        assert_eq!(state.pending_handoff_source.as_deref(), Some("jp"));
-        assert!(state.unconfirmed_demotion.is_none());
+        assert_eq!(
+            state.pending_handoffs.first().map(String::as_str),
+            Some("jp")
+        );
+        assert!(state.unconfirmed_demotions.is_empty());
         drop(state);
         assert!(local_monitoring_block_reason(&cfg).is_some());
         let output = logs.text();
@@ -1507,10 +1529,16 @@ mod handoff_log_tests {
         let calls = Arc::new(AtomicU64::new(0));
         let request_calls = Arc::clone(&calls);
         let app = Router::new().route(
+            "/api/cluster/export-config",
+            axum::routing::get(|| async {
+                Json(serde_json::json!({"success": true, "data": crate::cluster::cluster_sync_config_from_config(&test_config("jp", 50))}))
+            }),
+        ).route(
             "/api/cluster/apply-node-mode",
-            post(move || {
+            post(move |Json(payload): Json<crate::cluster::ClusterApplyNodeModeRequest>| {
                 request_calls.fetch_add(1, Ordering::Relaxed);
-                let reply = reply.clone();
+                let mut reply = reply.clone();
+                crate::cluster::tests::acknowledge_mode(&mut reply, &payload);
                 async move { Json(serde_json::json!({"success": true, "data": reply})) }
             }),
         );
@@ -1526,7 +1554,7 @@ mod handoff_log_tests {
         }];
         *cluster_state_write() = ClusterState {
             active_owner: Some("ca".into()),
-            unconfirmed_demotion: Some("jp".into()),
+            unconfirmed_demotions: vec!["jp".into()],
             ..Default::default()
         };
         let (dispatch, logs) = capture();
@@ -1536,7 +1564,7 @@ mod handoff_log_tests {
                 .await;
         }
         server.abort();
-        assert!(cluster_state_read().unconfirmed_demotion.is_none());
+        assert!(cluster_state_read().unconfirmed_demotions.is_empty());
         assert_eq!(calls.load(Ordering::Relaxed), 1);
         let output = logs.text();
         assert_eq!(

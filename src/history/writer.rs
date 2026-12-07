@@ -447,16 +447,16 @@ impl Writer {
     fn refine_pair(
         &mut self,
         at: i64,
-        cut: bool,
-        room: u64,
+        key: (bool, u64),
         msg: &str,
         rank: u8,
         kind: &str,
         seq: Option<u64>,
     ) -> rusqlite::Result<()> {
+        let (cut, room) = key;
         let detail = self.scrub(msg);
         let open = |prev: &ViolationRow| (prev.at..=prev.at + VIOLATION_WINDOW_SECS).contains(&at);
-        let mut keys = vec![(cut, room)];
+        let mut keys = vec![key];
         if cut {
             keys.push((false, room));
         }
@@ -505,7 +505,7 @@ impl Writer {
             );
             return Ok(());
         }
-        if !cut && self.pairs.get(&(true, room)).is_some_and(|prev| open(prev)) {
+        if !cut && self.pairs.get(&(true, room)).is_some_and(open) {
             return Ok(());
         }
         self.record_event(EventRecord {
@@ -932,7 +932,7 @@ impl Writer {
                 };
                 let key = (cut, *room);
                 if *pair == crate::events::VIOLATION_PAIR_REFINE {
-                    return self.refine_pair(at, cut, *room, msg, *rank, kind, *seq);
+                    return self.refine_pair(at, key, msg, *rank, kind, *seq);
                 }
                 // Only CUT_OFF/CUT_OFF_V2 merge, and a WARNING repeated
                 // verbatim is dropped; every other frame keeps its own row.

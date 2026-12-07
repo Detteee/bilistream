@@ -7,7 +7,7 @@
 - [First-run channels and areas / 首次配置](first-run.md) — 中英同页
 - [Remote access and password](remote-access.md) · [远程访问与密码](remote-access.zh_CN.md) — 双语
 - [Advanced settings](advanced-settings.md) · [高级设置](advanced-settings.zh_CN.md) — 双语
-- [Data, backups and upgrades](data-and-upgrades.md) · [数据、备份与升级](data-and-upgrades.zh_CN.md) — 双语
+- [Back up and restore / 备份与恢复](first-run.md#backups--备份) — 中英同页
 - [Build from source](build.md) · [源码编译](build.zh_CN.md) — 双语
 - [Public status on one computer or multiple servers / 公开状态页](public-status.md) — 中英同页
 - [Niconico session checks / Niconico 登录检查](niconico-session.md) — 中英同页

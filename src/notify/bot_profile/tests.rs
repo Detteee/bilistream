@@ -456,7 +456,11 @@ fn legacy_copies_are_refused_and_legacy_pull_cannot_receive_current_schema() {
         assert!(!pull_sends_bot_profile(false, version, SCHEMA));
     }
     assert!(pull_sends_bot_profile(true, None, SCHEMA));
-    assert!(pull_sends_bot_profile(false, Some("8"), SUPPORTED_SCHEMA));
+    assert!(pull_sends_bot_profile(
+        false,
+        Some(&SUPPORTED_SCHEMA.to_string()),
+        SUPPORTED_SCHEMA
+    ));
     let refused =
         crate::notify::openid_sync::serve_pull(&source.1, "peer", &["peer".into()], false);
     assert!(matches!(

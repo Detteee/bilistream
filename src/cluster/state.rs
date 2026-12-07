@@ -63,6 +63,7 @@ pub(crate) struct ClusterState {
     pub(crate) forced_owner: Option<String>,
     pub(crate) active_owner: Option<String>,
     pub(crate) execution_epoch: u64,
+    pub(crate) publisher_generation: u64,
     pub(crate) lease_until: u64,
     pub(crate) local_stream: Option<ClusterStreamIdentity>,
     pub(crate) local_failed_restarts: u32,
@@ -81,7 +82,13 @@ pub(crate) struct ClusterState {
     pub(crate) execution_fencing_active: bool,
     pub(crate) peer_owner_views: HashMap<String, PeerOwnerView>,
     /// A newly elected local owner cannot execute until handoff completes.
-    pub(crate) pending_handoff_source: Option<String>,
+    pub(crate) pending_handoffs: Vec<String>,
+    pub(crate) handoff_checkpoint: Option<super::handoff::Recovery>,
+    pub(crate) handoff_persistence_required: bool,
+    pub(crate) node_mode_receipt: Option<super::handoff::ModeReceipt>,
+    pub(crate) prepared_handoff: Option<super::handoff::Prepared>,
+    pub(crate) stopped_peers: std::collections::HashSet<String>,
+    pub(crate) unconfirmed_waits: HashMap<String, (u64, Instant)>,
     /// Demotion fences execution before any await, even if persistence fails.
     pub(crate) local_execution_held: bool,
     pub(crate) peer_observations: HashMap<String, HashMap<String, u64>>,
@@ -89,7 +96,7 @@ pub(crate) struct ClusterState {
     pub(crate) last_known_active_channel_targets: Option<ChannelTargetState>,
     /// A source taken over without its confirmation (it was unreachable):
     /// the all-off demotion is still owed to it.
-    pub(crate) unconfirmed_demotion: Option<String>,
+    pub(crate) unconfirmed_demotions: Vec<String>,
 }
 
 impl ClusterState {

@@ -1106,6 +1106,20 @@ where
     Ok(())
 }
 
+pub(crate) async fn save_config_with_channels_if_current<F>(
+    config: &mut Config,
+    channels_changed: bool,
+    edit: F,
+) -> Result<(), Box<dyn Error>>
+where
+    F: FnOnce(&mut crate::storage::Transaction<'_>) -> std::io::Result<()> + Send + 'static,
+{
+    save_config_inner(config, true, channels_changed, Box::new(edit)).await?;
+    crate::plugins::set_config_updated();
+    crate::webui::public::remap_after_areas_change();
+    Ok(())
+}
+
 async fn save_config_inner(
     config: &mut Config,
     require_current: bool,

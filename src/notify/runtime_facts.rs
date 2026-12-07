@@ -317,7 +317,8 @@ fn project(
     let quorum = !cfg.cluster.enabled || crate::cluster::state_has_fresh_quorum(state, cfg, now);
     let agreed = !cfg.cluster.enabled || crate::cluster::state_has_owner_agreement(state, cfg, now);
     let handoff = cfg.cluster.enabled
-        && (state.pending_handoff_source.is_some()
+        && ((!state.pending_handoffs.is_empty()
+            && state.active_owner.as_deref() == Some(cfg.cluster.node_id.as_str()))
             || owner.is_some_and(|owner| owner.relinquish_to.is_some())
             || (state.local_execution_held
                 && state.active_owner.as_deref() == Some(cfg.cluster.node_id.as_str())));

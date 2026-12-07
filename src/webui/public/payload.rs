@@ -307,6 +307,7 @@ mod tests {
 
     fn sample_node() -> ClusterNodeSnapshot {
         ClusterNodeSnapshot {
+            execution: None,
             restart: None,
             self_check: None,
             node_id: "ny".to_string(),

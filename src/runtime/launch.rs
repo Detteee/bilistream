@@ -341,10 +341,12 @@ impl BackendRuntime {
             .map_err(|e| e.to_string())?;
         // Register inherited publishers before routes/membership workers can
         // certify a stopped source. History continuation precedes event sealing.
+        crate::cluster::handoff::initialize().await?;
         #[cfg(target_os = "linux")]
         super::restart::adopt_before_services()
             .await
             .map_err(|error| error.to_string())?;
+        crate::cluster::handoff::reconcile_startup().await?;
         // Register both consumers before allowing any producer to run. Their
         // lifetime belongs to the backend, independently of listener rebinds.
         crate::history::start().await;

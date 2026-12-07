@@ -60,9 +60,12 @@ pub(super) fn verify_current_data(root: &Path) {
     let before = document_digest(&source);
     let records = corpus(&source);
     let receipt = replication::receipt(&source).unwrap();
-    assert_eq!(bot_profile::active_schema(&source).unwrap(), 8);
+    assert_eq!(
+        bot_profile::active_schema(&source).unwrap(),
+        bot_profile::SCHEMA
+    );
     let profile = bot_profile::load(&source).unwrap().unwrap();
-    assert_eq!(profile.schema, 8);
+    assert_eq!(profile.schema, bot_profile::SCHEMA);
     assert_eq!(profile.knowledge_receipt, receipt);
     assert!(!profile.text_pending);
     store::load_settings(&source).unwrap();

@@ -212,6 +212,7 @@ async fn fresh_exchange(cfg: &Config) {
     let local = crate::cluster::collect_local_snapshot(cfg, String::new()).await;
     crate::cluster::update_node(local.clone(), &cfg.cluster.node_id);
     crate::cluster::send_heartbeats(cfg, local).await;
+    crate::cluster::handoff::persist(cfg).await.unwrap();
 }
 
 /// A real peer keeps refreshing quorum while the fixture's encoder warms up.
@@ -272,7 +273,10 @@ pub(crate) async fn exercise_pending(
     assert!(ready_for_completion(cfg, session.id()).is_err());
     let children = media_children();
     let server = serve(cfg).await;
-    if scenario == "cluster-resume" {
+    if matches!(
+        scenario.as_str(),
+        "cluster-resume" | "cluster-resume-checkpoint"
+    ) {
         fresh_exchange(cfg).await;
         ready_for_completion(cfg, session.id()).unwrap();
         assert!(!crate::cluster::local_monitoring_allowed(cfg));
@@ -454,12 +458,36 @@ async fn peer_action(root: &Path, membership: &Membership, action: &str) {
         response
     } else {
         assert_eq!(action, "cluster-demote");
+        let exported = crate::cluster::peer_call::send_ordinary_with(
+            membership,
+            &peer_client().unwrap(),
+            &local.node_id,
+            routes::EXPORT_CONFIG,
+            Vec::new(),
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+        let exported: crate::cluster::PeerApiResponse<crate::cluster::ClusterSyncConfigRequest> =
+            serde_json::from_slice(&exported.body).unwrap();
+        let execution = exported.data.unwrap().execution;
         signed(
             membership,
             local,
             routes::APPLY_NODE_MODE,
             PeerScope::Ordinary,
-            &json!({"active": false, "restart": false}),
+            &crate::cluster::ClusterApplyNodeModeRequest {
+                precondition: crate::cluster::handoff::precondition(execution).unwrap(),
+                confirmed_sources: Vec::new(),
+                monitored_config: None,
+                active: false,
+                restart: false,
+                preserve_drain: true,
+                monitor_toggles: Some(crate::cluster::all_monitor_toggles_off()),
+                channel_targets: None,
+                expected_active_owner: Some(local.node_id.clone()),
+                handoff_target_node_id: Some("restart-peer".into()),
+            },
         )
         .await
     };

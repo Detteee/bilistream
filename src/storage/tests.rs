@@ -237,13 +237,13 @@ fn newer_schema_is_rejected_without_lowering_it() {
     let database = store.data_dir().join("bilistream.db");
     drop(store);
     let connection = Connection::open(&database).unwrap();
-    connection.execute_batch("PRAGMA user_version=4").unwrap();
+    connection.execute_batch("PRAGMA user_version=5").unwrap();
     assert!(dir.open().is_err());
     assert_eq!(
         connection
             .query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))
             .unwrap(),
-        4
+        5
     );
 }
 

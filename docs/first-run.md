@@ -68,8 +68,35 @@ In platform settings, upload or paste a Netscape `cookies.txt` for YouTube. It i
 
 ![YouTube Cookie settings](images/youtube-cookies.png)
 
+## Data location / 数据位置
+
+Settings and login information are stored in the `data/` directory beside the executable. Change settings through the Web UI. `BILISTREAM_DATA_DIR` selects another data directory; `BILISTREAM_KEY_FILE` selects a protected key file outside it. Keep the original key when moving an installation: copying the database alone cannot unlock encrypted settings on another computer.
+
+设置与登录信息保存在程序旁的 `data/` 目录中，日常修改通过 Web UI 完成。`BILISTREAM_DATA_DIR` 可指定其他数据目录，`BILISTREAM_KEY_FILE` 可指定目录之外的受限密钥文件。换机时请保留原密钥，单独复制数据库无法在其他电脑解锁加密设置。
+
+## Backups / 备份
+
+Open **System Settings → 数据与备份** to download a password-protected settings backup. Keep its password separately. A new installation can restore it through **已有备份？直接恢复** in the setup wizard. The backup excludes the panel password and browser sessions; the destination keeps its own password settings.
+
+在「系统设置 → 数据与备份」下载受密码保护的设置备份，并另行保管备份密码。新安装可在设置向导中点击「已有备份？直接恢复」。备份不包含面板密码与网页登录会话，恢复目标保留自己的密码设置。
+
+Cluster identity is not included. A restored installation starts outside any cluster with monitoring off; create or join a cluster afterwards. Leave any existing cluster before restoring a settings backup.
+
+备份不包含集群身份。恢复后不属于任何集群，监控保持关闭；之后可重新新建或加入集群。恢复设置备份前，请先退出当前集群。
+
+The downloaded settings backup does not include analytics history or every local asset. For a complete move, stop the application and copy the entire data directory, its key and required local assets together. Keep matching database `-wal` and `-shm` files. To clear analytics history only, stop the application and remove `history.sqlite` and its matching sidecars; keep the other databases and the key.
+
+下载的设置备份不包含统计历史及全部本地资源。完整换机时，停止程序后一起复制整个数据目录、对应密钥和所需本地资源，保留匹配的数据库 `-wal`、`-shm` 文件。只清空统计历史时，停止程序后删除 `history.sqlite` 及其对应旁路文件，保留其他数据库与密钥。
+
+![Encrypted backup settings / 加密备份设置](images/data-backup.png)
+
+## Updating / 更新
+
+Back up your data before replacing the application and follow the release's upgrade instructions. Stop the old process before a normal binary replacement. On supported Linux installations, use the panel's stream-preserving restart when a stream must continue. If the application reports an unsupported data format, follow the release's migration instructions; do not delete data to bypass the error.
+
+替换程序前备份数据，并按发布版本的升级说明操作。常规替换程序前须停止旧进程；支持保流重启的 Linux 安装在需要保持推流时使用面板提供的保流重启。若提示数据格式不受支持，请按发布版本说明迁移，不要删除数据来绕过错误。
+
 ## Next steps / 后续设置
 
-- [Back up, restore or upgrade](data-and-upgrades.md) · [备份、恢复与升级](data-and-upgrades.zh_CN.md)
 - [Remote access and password](remote-access.md) · [远程访问与密码](remote-access.zh_CN.md)
 - [Advanced settings, danmaku and LoL checks](advanced-settings.md) · [高级设置、弹幕与英雄联盟检查](advanced-settings.zh_CN.md)

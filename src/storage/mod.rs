@@ -24,7 +24,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const MAX_DOCUMENT_BYTES: usize = 32 * 1024 * 1024;
 const MAX_BACKUP_BYTES: usize = 128 * 1024 * 1024;
-const SUPPORTED_SCHEMA_VERSION: u32 = 3;
+const SUPPORTED_SCHEMA_VERSION: u32 = 4;
 // Every first protocol write must exclude binaries which do not enforce its hold.
 const MANAGED_RECORDS: &[&str] = &[
     "cluster-identity",
@@ -243,6 +243,9 @@ impl Transaction<'_> {
         }
         if MANAGED_RECORDS.contains(&name) {
             self.require_managed_schema()?;
+        }
+        if name == "cluster-handoff" {
+            self.require_schema(4)?;
         }
         let revision: u64 = self.sql.query_row("UPDATE meta SET value=CAST(value AS INTEGER)+1 WHERE name='revision' RETURNING CAST(value AS INTEGER)", [], |r| r.get(0)).map_err(sql_error)?;
         let encrypted = sensitive(name);
@@ -704,6 +707,14 @@ impl Drop for Store {
 
 static GLOBAL: OnceLock<Arc<Store>> = OnceLock::new();
 static INITIALIZING: Mutex<()> = Mutex::new(());
+
+#[cfg(test)]
+pub(crate) fn install_test_store(store: Arc<Store>) {
+    assert!(
+        GLOBAL.set(store).is_ok(),
+        "isolated process Store already initialized"
+    );
+}
 
 pub fn global() -> io::Result<Arc<Store>> {
     if let Some(store) = GLOBAL.get() {

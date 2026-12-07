@@ -697,8 +697,8 @@ impl TestCluster {
                     }
                 }
             }
-            if handoff_complete && node.state.pending_handoff_source.is_some() {
-                node.state.pending_handoff_source = None;
+            if handoff_complete && !node.state.pending_handoffs.is_empty() {
+                node.state.pending_handoffs.clear();
                 node.state.local_execution_held = false;
             }
             crate::cluster::build_status_from_state(
@@ -840,7 +840,7 @@ async fn owner_process_failover_reuses_the_delivered_fault_and_linked_watch_ledg
     nodes.nodes.get_mut("a").unwrap().process.stop();
     nodes.pulse(107, false).await;
     nodes.pulse(108, false).await;
-    assert!(nodes.nodes["b"].state.pending_handoff_source.is_some());
+    assert!(!nodes.nodes["b"].state.pending_handoffs.is_empty());
     assert_eq!(nodes.nodes["b"].worker.authority, Authority::None);
     assert_eq!(
         mock.messages().len(),

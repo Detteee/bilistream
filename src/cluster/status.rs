@@ -5,9 +5,7 @@ use super::election::{
     configured_node_ids, is_stale,
 };
 use super::fencing::{collect_local_snapshot, notify_monitoring_changed};
-use super::state::{
-    cluster_state_read, cluster_state_write, now_secs, ClusterState, PeerOwnerView,
-};
+use super::state::{cluster_state_read, cluster_state_write, now_secs, ClusterState, PeerOwnerView};
 use super::types::*;
 use super::version::monitored_config_version;
 use crate::config::Config;
@@ -215,7 +213,7 @@ pub(crate) fn build_status_from_state(
     clear_invalid_forced_owner(state, cfg, now, &configured);
 
     let chosen = choose_owner_with_configured(state, cfg, now, &configured);
-    hold_new_local_owner(state, &chosen, cfg);
+    retain_handoff_obligations(state, &chosen, cfg);
     state.set_active_owner(chosen.clone());
     cache_current_owner_monitor_state(state);
     state.lease_until = if chosen.is_some() {
@@ -349,6 +347,7 @@ pub(crate) fn empty_node(
     now: u64,
 ) -> ClusterNodeSnapshot {
     ClusterNodeSnapshot {
+        execution: None,
         restart: None,
         self_check: None,
         node_id: node_id.to_string(),
@@ -484,6 +483,16 @@ pub(crate) fn merge_direct_peer_status(
     let received_at = now_secs();
     state.heartbeat_failures.remove(peer_node_id);
     if heartbeat_ack {
+        state.unconfirmed_waits.remove(peer_node_id);
+        if status
+            .nodes
+            .iter()
+            .any(|node| node.node_id == peer_node_id && super::handoff::confirmed_stopped(node))
+        {
+            state.stopped_peers.insert(peer_node_id.to_owned());
+        } else {
+            state.stopped_peers.remove(peer_node_id);
+        }
         state.peer_relay.remove(peer_node_id);
         if let Some(own) = status
             .nodes
@@ -496,7 +505,9 @@ pub(crate) fn merge_direct_peer_status(
                         && own.active_stream.as_ref() == Some(&relay.stream)
                         && relay.valid_at(received_at)
                 }) {
-                    state.peer_relay.insert(peer_node_id.to_owned(), relay.clone());
+                    state
+                        .peer_relay
+                        .insert(peer_node_id.to_owned(), relay.clone());
                 }
             }
             state.peer_qq.insert(
@@ -544,6 +555,9 @@ pub(crate) fn merge_direct_peer_status(
         Some(cfg),
         received_at,
     );
+    if !super::fencing::state_has_owner_agreement(&state, cfg, received_at) {
+        state.unconfirmed_waits.clear();
+    }
     let next_gate = owner_danmaku_gate(&state);
     let peer_is_owner = state.active_owner.as_deref() == Some(peer_node_id);
     drop(state);
@@ -610,18 +624,45 @@ pub(crate) fn merge_cluster_status_into(
     let chosen = state.active_owner.clone();
     state.active_owner = previous_owner;
     if let Some(cfg) = cfg {
-        hold_new_local_owner(state, &chosen, cfg);
+        retain_handoff_obligations(state, &chosen, cfg);
     }
     state.set_active_owner(chosen);
     cache_current_owner_monitor_state(state);
 }
 
-fn hold_new_local_owner(state: &mut ClusterState, chosen: &Option<String>, cfg: &Config) {
-    if chosen.as_deref() == Some(cfg.cluster.node_id.as_str())
-        && state.active_owner != *chosen
-        && state.active_owner.is_some()
-    {
-        state.pending_handoff_source = state.active_owner.clone();
+fn retain_handoff_obligations(state: &mut ClusterState, chosen: &Option<String>, cfg: &Config) {
+    if state.active_owner != *chosen {
+        if chosen
+            .as_deref()
+            .is_some_and(|owner| owner != cfg.cluster.node_id)
+            && chosen
+                .as_ref()
+                .and_then(|owner| state.nodes.get(owner))
+                .is_some_and(|node| {
+                    node.ffmpeg_running
+                        || node.execution.as_ref().is_some_and(|execution| {
+                            !execution.held
+                                && execution.stamp.owner.as_deref() == Some(node.node_id.as_str())
+                                && execution.receipt.as_ref().is_some_and(|receipt| {
+                                    receipt.completed
+                                        && receipt.active
+                                        && receipt.completed_epoch == execution.stamp.epoch
+                                })
+                        })
+                })
+            && state.prepared_handoff.as_ref().is_some_and(|prepared| {
+                prepared.target == cfg.cluster.node_id
+                    && prepared.source_mode.is_none()
+                    && prepared.target_mode.is_none()
+            })
+        {
+            state.prepared_handoff = None;
+        }
+        if let Some(source) = state.active_owner.as_ref() {
+            if source != &cfg.cluster.node_id && !state.pending_handoffs.contains(source) {
+                state.pending_handoffs.push(source.clone());
+            }
+        }
     }
 }
 

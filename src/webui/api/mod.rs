@@ -460,6 +460,7 @@ mod tests {
         channel_targets: ChannelTargetState,
     ) -> ClusterNodeSnapshot {
         ClusterNodeSnapshot {
+            execution: None,
             restart: None,
             self_check: None,
             node_id: node_id.to_string(),

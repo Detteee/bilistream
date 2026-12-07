@@ -394,7 +394,9 @@ fn restart_process() {
                 // Keep the new image idle long enough to measure data received while
                 // only the independent guardian drains the original stderr pipes.
                 tokio::time::sleep(Duration::from_millis(900)).await;
+                crate::cluster::handoff::initialize().await.unwrap();
                 adopt_before_services().await.unwrap();
+                crate::cluster::handoff::reconcile_startup().await.unwrap();
                 assert!(matches!(request().await, Err(error) if error.kind() == io::ErrorKind::WouldBlock));
                 assert!(matches!(reserve_update_restart(), Err(error) if error.kind() == io::ErrorKind::WouldBlock));
                 crate::events::seal();
@@ -436,6 +438,10 @@ fn restart_process() {
             }
             let fresh_peer = if scenario.starts_with("cluster-") {
                 crate::cluster::restart::router_tests::prepare_cluster(&mut cfg, &root).await;
+                if scenario == "cluster-resume-checkpoint" {
+                    crate::cluster::handoff::initialize().await.unwrap();
+                    crate::cluster::handoff::persist(&cfg).await.unwrap();
+                }
                 Some(crate::cluster::restart::router_tests::keep_peer_fresh(&cfg))
             } else { None };
             crate::history::start().await;
@@ -628,6 +634,7 @@ fn coordinator_preserves_media_store_and_history_across_installed_update() {
         ("pipe", ""),
         ("pipe-cache", ""),
         ("pipe", "cluster-resume"),
+        ("pipe", "cluster-resume-checkpoint"),
         ("pipe", "cluster-demote"),
         ("pipe", "cluster-prepare"),
         ("pipe", "cluster-owner-change"),
@@ -766,7 +773,9 @@ fn assert_scenario(mode: &str, scenario: &str) {
         cleanup(&root);
         return;
     }
-    if scenario.starts_with("cluster-") && scenario != "cluster-resume" {
+    if scenario.starts_with("cluster-")
+        && !matches!(scenario, "cluster-resume" | "cluster-resume-checkpoint")
+    {
         assert!(root.join("stopped.json").exists());
         for (pid, _) in &before.children {
             assert!(

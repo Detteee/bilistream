@@ -1,22 +1,18 @@
 //! Monitored-config push/apply, node-mode handoff, and toggle cache.
 
 use super::election::{configured_node_ids, node_is_eligible};
-use super::fencing::{clear_local_stream, local_monitoring_allowed};
+use super::fencing::local_monitoring_allowed;
+use super::node_mode::{apply_cluster_node_mode_locally, validate_mode_ack};
 use super::state::{
     cluster_control_timeout, cluster_state_read, cluster_state_write, cluster_switch_lock,
-    node_mode_apply_lock, now_secs, ClusterState,
+    now_secs, ClusterState,
 };
-use super::status::{
-    current_active_owner, force_failover, get_cluster_status,
-    merge_cluster_status_from_direct_peer, set_drain_state, set_local_drain_state_preserving_fault,
-};
+use super::status::{current_active_owner, force_failover, merge_cluster_status_from_direct_peer};
 use super::types::*;
-use super::version::{
-    monitored_config_from_config, monitored_config_integrity_version_from_payload,
-};
+use super::version::{monitored_config_from_config, monitored_config_integrity_version_from_payload};
 use crate::config::{load_config, save_config, Config};
 use crate::logging::{safe_diagnostic, safe_text};
-use crate::plugins::{set_config_updated, set_manual_restart, stop_ffmpeg};
+use crate::plugins::set_config_updated;
 use crate::webui::state::refresh_status_cache_config_from;
 use futures_util::future::join_all;
 use std::sync::Arc;
@@ -52,7 +48,11 @@ fn handoff_membership_store() -> Result<Arc<crate::storage::Store>, String> {
 pub fn cluster_sync_config_from_config(cfg: &Config) -> ClusterSyncConfigRequest {
     let monitored_config = monitored_config_from_config(cfg);
     let config_version = monitored_config_integrity_version_from_payload(&monitored_config);
+    let state = cluster_state_read();
     ClusterSyncConfigRequest {
+        execution: super::handoff::execution_stamp(&state, &cfg.cluster.node_id),
+        mode_receipt: state.node_mode_receipt.clone(),
+        pending_handoffs: state.pending_handoffs.clone(),
         monitored_config,
         config_version,
     }
@@ -419,6 +419,16 @@ async fn require_storage_sync_capability(
     {
         return Err(format!("{} 需要升级后才能同步配置", peer.node_id));
     }
+    if body
+        .get("node_mode_version")
+        .and_then(|value| value.as_u64())
+        != Some(u64::from(super::handoff::MODE_PROTOCOL))
+    {
+        return Err(format!(
+            "{} 不支持当前交接协议，停止交接前请先升级该节点",
+            peer.node_id
+        ));
+    }
     let store = handoff_membership_store().map_err(|_| "弹幕账号状态暂不可用".to_string())?;
     let (bot, _) = crate::danmaku_bot::account::load(&store)
         .map_err(|_| "弹幕账号状态暂不可用".to_string())?;
@@ -600,10 +610,15 @@ async fn finalize_cluster_node_switch_inner_observed(
     observer: Option<&HandoffObserver>,
 ) -> Result<(), String> {
     let _switch_guard = cluster_switch_lock().lock().await;
+    let (mut pending_sources, mut transition_epoch) = {
+        let state = cluster_state_read();
+        (state.pending_handoffs.clone(), state.execution_epoch)
+    };
     let pending_source = (target_node_id == cfg.cluster.node_id)
-        .then(|| cluster_state_read().pending_handoff_source.clone())
+        .then(|| pending_sources.first().cloned())
         .flatten();
     let source_node_id = pending_source.as_deref().unwrap_or(source_node_id);
+    super::handoff::persist(cfg).await?;
     observe_handoff(
         observer,
         HandoffProgress::Source(source_node_id.to_string()),
@@ -617,7 +632,7 @@ async fn finalize_cluster_node_switch_inner_observed(
         } else {
             false
         };
-    let current_owner = current_active_owner();
+    let mut current_owner = current_active_owner();
     if current_owner.as_deref() != Some(source_node_id)
         && current_owner.as_deref() != Some(target_node_id)
     {
@@ -629,6 +644,7 @@ async fn finalize_cluster_node_switch_inner_observed(
         ));
     }
     ensure_handoff_target_is_eligible(cfg, target_node_id)?;
+    let mut obligations = pending_sources.clone();
     if target_node_id != cfg.cluster.node_id {
         let target = cfg
             .cluster
@@ -639,14 +655,51 @@ async fn finalize_cluster_node_switch_inner_observed(
         // Check before source demotion: an old target must not leave the
         // active stream stopped while rejecting the new config protocol.
         require_storage_sync_capability(cfg, target, cluster_control_timeout(cfg)).await?;
+        let target = export_cluster_config_classified(cfg, target_node_id)
+            .await
+            .map_err(|error| error.to_string())?;
+        for source in target.pending_handoffs {
+            if !obligations.contains(&source) {
+                obligations.push(source);
+            }
+        }
     }
-    let source_config = match export_cluster_config_from_node(cfg, source_node_id).await {
-        Ok(payload) => SourceConfigSnapshot {
-            payload,
-            toggle_state_authoritative: true,
-        },
+    if source_node_id != target_node_id
+        && !obligations.iter().any(|source| source == source_node_id)
+    {
+        obligations.push(source_node_id.to_owned());
+    }
+    if let Some(prepared) = cluster_state_read()
+        .prepared_handoff
+        .as_ref()
+        .filter(|prepared| prepared.source == source_node_id && prepared.target == target_node_id)
+    {
+        for source in &prepared.confirmed_sources {
+            if !obligations.contains(source) {
+                obligations.push(source.clone());
+            }
+        }
+    }
+    obligations.retain(|source| source != target_node_id);
+    obligations.sort();
+    let (source_config, source_execution) = match export_cluster_config_classified(
+        cfg,
+        source_node_id,
+    )
+    .await
+    {
+        Ok(payload) => {
+            let execution = Ok((payload.execution.clone(), payload.mode_receipt.clone()));
+            (
+                SourceConfigSnapshot {
+                    payload,
+                    toggle_state_authoritative: true,
+                },
+                execution,
+            )
+        }
         Err(e) => {
-            let error = safe_diagnostic(&e);
+            let error = safe_diagnostic(&e.to_string());
             if observer.is_some() {
                 observe_handoff(observer, HandoffProgress::ConfigFallback(error.clone()));
                 tracing::debug!(
@@ -661,104 +714,179 @@ async fn finalize_cluster_node_switch_inner_observed(
                     error
                 );
             }
-            SourceConfigSnapshot {
-                payload: cluster_sync_config_from_config(cfg),
-                toggle_state_authoritative: false,
-            }
+            (
+                SourceConfigSnapshot {
+                    payload: cluster_sync_config_from_config(cfg),
+                    toggle_state_authoritative: false,
+                },
+                Err(e),
+            )
         }
     };
-    let source_toggles = resolve_source_monitor_toggles(
+    let mut source_toggles = resolve_source_monitor_toggles(
         cfg,
         before,
         source_node_id,
         &source_config.payload.monitored_config,
         source_config.toggle_state_authoritative,
     );
-    let source_channel_targets = resolve_source_channel_targets(
+    let mut source_channel_targets = resolve_source_channel_targets(
         cfg,
         before,
         source_node_id,
         &source_config.payload.monitored_config,
     );
+    let mut monitored_config = source_config.payload.monitored_config;
+    let mut preserve_source_drain = preserve_source_drain;
+    {
+        let mut state = cluster_state_write();
+        if let Some(prepared) = state
+            .prepared_handoff
+            .as_mut()
+            .filter(|prepared| prepared.source == source_node_id)
+        {
+            if prepared.target != target_node_id {
+                prepared.target = target_node_id.to_owned();
+                prepared.source_mode = None;
+                prepared.target_mode = None;
+            }
+            if prepared.confirmed_sources != obligations {
+                prepared.target_mode = None;
+                prepared.confirmed_sources = obligations.clone();
+            }
+            preserve_source_drain = prepared.source_preserve_drain;
+            source_toggles = prepared.toggles.clone();
+            source_channel_targets = prepared.targets.clone();
+            monitored_config = serde_json::from_value(prepared.monitored_config.clone())
+                .map_err(|error| format!("交接配置恢复失败：{error}"))?;
+        } else {
+            state.prepared_handoff = Some(super::handoff::Prepared {
+                source: source_node_id.to_owned(),
+                target: target_node_id.to_owned(),
+                monitored_config: serde_json::to_value(&monitored_config)
+                    .map_err(|error| error.to_string())?,
+                toggles: source_toggles.clone(),
+                targets: source_channel_targets.clone(),
+                source_mode: None,
+                source_preserve_drain: preserve_source_drain,
+                target_mode: None,
+                confirmed_sources: obligations.clone(),
+            });
+        }
+    }
+    super::handoff::persist(cfg).await?;
 
-    // Never enable the replacement until the source confirms persisted all-off
-    // toggles and a stopped process. An automatic failover may take over from a
-    // source that cannot be reached once its self-fence has provably run out
-    // (`may_take_over_unconfirmed`); anything else leaves the handoff pending.
-    if source_node_id != target_node_id && !source_stopped_by_membership {
-        observe_handoff(observer, HandoffProgress::Stage(HandoffStage::StopSource));
-        let disabled = apply_node_mode_with_retry_classified(
+    {
+        let state = cluster_state_read();
+        if state.execution_epoch != transition_epoch || state.active_owner != current_owner {
+            return Err("取消过期集群切换：准备期间所选节点已变化".into());
+        }
+    }
+    stop_handoff_source(
+        cfg,
+        source_node_id,
+        target_node_id,
+        preserve_source_drain,
+        automatic,
+        source_stopped_by_membership,
+        source_execution,
+        observer,
+    )
+    .await?;
+    if source_node_id == cfg.cluster.node_id && source_node_id != target_node_id {
+        accept_local_demotion(
+            target_node_id,
+            &mut transition_epoch,
+            &mut current_owner,
+            &mut pending_sources,
+        )?;
+    }
+    for dependency in obligations
+        .iter()
+        .filter(|source| source.as_str() != source_node_id && source.as_str() != target_node_id)
+    {
+        let stopped_by_membership = if !configured_node_ids(cfg).contains(dependency.as_str()) {
+            super::membership::Membership::new(handoff_membership_store()?)
+                .removed_source_stopped(dependency)
+                .map_err(|error| error.to_string())?
+        } else {
+            false
+        };
+        let execution = export_cluster_config_classified(cfg, dependency)
+            .await
+            .map(|exported| (exported.execution, exported.mode_receipt));
+        stop_handoff_source(
             cfg,
-            source_node_id,
-            ClusterApplyNodeModeRequest {
-                monitored_config: None,
-                active: false,
-                restart: false,
-                preserve_drain: preserve_source_drain,
-                monitor_toggles: Some(all_monitor_toggles_off()),
-                channel_targets: None,
-                expected_active_owner: Some(
-                    if source_node_id == cfg.cluster.node_id {
-                        current_owner.as_deref().unwrap_or(source_node_id)
-                    } else {
-                        source_node_id
-                    }
-                    .to_string(),
-                ),
-                handoff_target_node_id: Some(target_node_id.to_string()),
-            },
-            "disable_previous_active",
+            dependency,
+            target_node_id,
+            true,
+            automatic,
+            stopped_by_membership,
+            execution,
             observer,
         )
-        .await;
-        if let Err(e) = disabled {
-            let source_last_seen = cluster_state_read()
-                .nodes
-                .get(source_node_id)
-                .and_then(|node| node.last_seen);
-            if !(may_take_over_unconfirmed(
-                automatic,
-                &e,
-                source_last_seen,
-                &cfg.cluster,
-                now_secs(),
-                cached_stop_bound(source_node_id),
-            ) && super::fencing::local_has_fresh_quorum(cfg))
-            {
-                return Err(format!("源节点尚未确认停止，取消接管：{e}"));
-            }
-            if observer.is_none() {
-                tracing::warn!(
-                    "源节点 {} 无法连接且已超过自隔离时限，未经确认继续交接：{}",
-                    safe_text(source_node_id, 64),
-                    safe_diagnostic(&e.to_string())
-                );
-            }
-            cluster_state_write().unconfirmed_demotion = Some(source_node_id.to_string());
-            observe_handoff(
-                observer,
-                HandoffProgress::SourceStopped(SourceStopEvidence::Unconfirmed),
-            );
-        } else {
-            observe_handoff(
-                observer,
-                HandoffProgress::SourceStopped(SourceStopEvidence::Confirmed),
-            );
+        .await?;
+        if dependency == &cfg.cluster.node_id {
+            accept_local_demotion(
+                target_node_id,
+                &mut transition_epoch,
+                &mut current_owner,
+                &mut pending_sources,
+            )?;
         }
-    } else if source_stopped_by_membership {
-        observe_handoff(
-            observer,
-            HandoffProgress::SourceStopped(SourceStopEvidence::MembershipProof),
-        );
     }
 
     observe_handoff(observer, HandoffProgress::Stage(HandoffStage::EnableTarget));
+    {
+        let state = cluster_state_read();
+        if state.execution_epoch != transition_epoch
+            || state.active_owner.as_deref() != current_owner.as_deref()
+            || state.pending_handoffs != pending_sources
+        {
+            return Err("取消过期集群切换：交接期间执行代际或所选节点已变化".into());
+        }
+    }
     ensure_handoff_target_is_eligible(cfg, target_node_id)?;
+    let (target_execution, target_receipt) = if target_node_id == cfg.cluster.node_id {
+        let state = cluster_state_read();
+        (
+            super::handoff::execution_stamp(&state, target_node_id),
+            state.node_mode_receipt.clone(),
+        )
+    } else {
+        let exported = export_cluster_config_classified(cfg, target_node_id)
+            .await
+            .map_err(|error| error.to_string())?;
+        (exported.execution, exported.mode_receipt)
+    };
+    {
+        let state = cluster_state_read();
+        if state.execution_epoch != transition_epoch || state.active_owner != current_owner {
+            return Err("取消过期集群切换：启用目标前所选节点已变化".into());
+        }
+    }
+    let target_mode = {
+        let mut state = cluster_state_write();
+        let prepared = state
+            .prepared_handoff
+            .as_mut()
+            .ok_or("交接准备记录已变化")?;
+        let mode = super::handoff::select_precondition(
+            prepared.target_mode.as_ref(),
+            target_execution,
+            target_receipt.as_ref(),
+        )?;
+        prepared.target_mode = Some(mode.clone());
+        mode
+    };
+    super::handoff::persist(cfg).await?;
     apply_node_mode_with_retry_classified(
         cfg,
         target_node_id,
         ClusterApplyNodeModeRequest {
-            monitored_config: Some(source_config.payload.monitored_config),
+            precondition: target_mode,
+            confirmed_sources: obligations,
+            monitored_config: Some(monitored_config),
             active: true,
             restart: false,
             preserve_drain: false,
@@ -775,12 +903,179 @@ async fn finalize_cluster_node_switch_inner_observed(
 
     observe_handoff(observer, HandoffProgress::Stage(HandoffStage::ConfirmOwner));
     if current_active_owner().as_deref() != Some(target_node_id) {
+        if cluster_state_read().execution_epoch != transition_epoch {
+            return Err("取消过期集群切换：目标确认前所选节点已变化".into());
+        }
         let status = force_failover(cfg, Some(target_node_id.to_string()));
         if status.active_owner.as_deref() != Some(target_node_id) {
             return Err(format!("目标节点 {} 当前不可接管", target_node_id));
         }
     }
 
+    cluster_state_write().prepared_handoff = None;
+    super::handoff::persist(cfg).await?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn stop_handoff_source(
+    cfg: &Config,
+    source: &str,
+    target: &str,
+    preserve_drain: bool,
+    automatic: bool,
+    stopped_by_membership: bool,
+    execution: Result<
+        (
+            super::handoff::ExecutionStamp,
+            Option<super::handoff::ModeReceipt>,
+        ),
+        NodeModeError,
+    >,
+    observer: Option<&HandoffObserver>,
+) -> Result<(), String> {
+    if source == target {
+        return Ok(());
+    }
+    if stopped_by_membership {
+        observe_handoff(
+            observer,
+            HandoffProgress::SourceStopped(SourceStopEvidence::MembershipProof),
+        );
+        return Ok(());
+    }
+    observe_handoff(observer, HandoffProgress::Stage(HandoffStage::StopSource));
+    let mode = {
+        let mut state = cluster_state_write();
+        let prepared = state
+            .prepared_handoff
+            .as_mut()
+            .filter(|prepared| prepared.source == source && prepared.target == target);
+        let previous = prepared
+            .as_ref()
+            .and_then(|prepared| prepared.source_mode.as_ref());
+        let mode = match execution {
+            Ok((execution, receipt)) => Ok(super::handoff::select_precondition(
+                previous,
+                execution,
+                receipt.as_ref(),
+            )?),
+            Err(error) => previous.cloned().ok_or(error),
+        };
+        if let (Some(prepared), Ok(mode)) = (prepared, &mode) {
+            prepared.source_mode = Some(mode.clone());
+        }
+        mode
+    };
+    super::handoff::persist(cfg).await?;
+    let result = match mode {
+        Ok(precondition) => {
+            apply_node_mode_with_retry_classified(
+                cfg,
+                source,
+                ClusterApplyNodeModeRequest {
+                    precondition,
+                    confirmed_sources: Vec::new(),
+                    monitored_config: None,
+                    active: false,
+                    restart: false,
+                    preserve_drain,
+                    monitor_toggles: Some(all_monitor_toggles_off()),
+                    channel_targets: None,
+                    expected_active_owner: Some(source.to_owned()),
+                    handoff_target_node_id: Some(target.to_owned()),
+                },
+                "disable_previous_active",
+                observer,
+            )
+            .await
+        }
+        Err(error) => {
+            observe_handoff(observer, HandoffProgress::FailedStage(error.clone()));
+            Err(error)
+        }
+    };
+    if let Err(error) = result {
+        let observed = {
+            let mut state = cluster_state_write();
+            if !super::fencing::state_has_owner_agreement(&state, cfg, now_secs()) {
+                state.unconfirmed_waits.remove(source);
+                return Err(format!(
+                    "源节点尚未确认停止，且目标未获多数节点确认：{error}"
+                ));
+            }
+            let epoch = state.execution_epoch;
+            let now = std::time::Instant::now();
+            let wait = state
+                .unconfirmed_waits
+                .entry(source.to_owned())
+                .or_insert((epoch, now));
+            if wait.0 != epoch {
+                *wait = (epoch, now);
+            }
+            Some(wait.1)
+        };
+        if !may_take_over_unconfirmed(
+            automatic,
+            &error,
+            observed,
+            std::time::Instant::now(),
+            cached_stop_bound(source),
+        ) || !super::fencing::local_has_fresh_quorum(cfg)
+        {
+            return Err(format!("源节点尚未确认停止，取消接管：{error}"));
+        }
+        {
+            let mut state = cluster_state_write();
+            if !state
+                .unconfirmed_demotions
+                .iter()
+                .any(|owed| owed == source)
+            {
+                state.unconfirmed_demotions.push(source.to_owned());
+            }
+        }
+        observe_handoff(
+            observer,
+            HandoffProgress::SourceStopped(SourceStopEvidence::Unconfirmed),
+        );
+    } else {
+        observe_handoff(
+            observer,
+            HandoffProgress::SourceStopped(SourceStopEvidence::Confirmed),
+        );
+    }
+    Ok(())
+}
+
+fn accept_local_demotion(
+    target: &str,
+    epoch: &mut u64,
+    owner: &mut Option<String>,
+    pending: &mut Vec<String>,
+) -> Result<(), String> {
+    let state = cluster_state_read();
+    let receipt = state
+        .node_mode_receipt
+        .as_ref()
+        .filter(|receipt| {
+            receipt.completed
+                && !receipt.active
+                && state.local_execution_held
+                && receipt.completed_epoch == state.execution_epoch
+                && (receipt.precondition.execution.epoch == *epoch
+                    || receipt.completed_epoch == *epoch)
+                && (state.active_owner == *owner || state.active_owner.as_deref() == Some(target))
+        })
+        .ok_or("取消过期集群切换：本机停播确认已被替代")?;
+    if !pending.iter().any(|source| source == target) {
+        pending.push(target.to_owned());
+    }
+    if state.pending_handoffs != *pending {
+        return Err("取消过期集群切换：本机交接义务已变化".into());
+    }
+    *epoch = receipt.completed_epoch;
+    *owner = state.active_owner.clone();
     Ok(())
 }
 
@@ -886,10 +1181,10 @@ pub(crate) fn resolve_source_channel_targets(
     last_known_active_channel_targets().unwrap_or(from_config)
 }
 
-pub(crate) async fn export_cluster_config_from_node(
+async fn export_cluster_config_classified(
     cfg: &Config,
     node_id: &str,
-) -> Result<ClusterSyncConfigRequest, String> {
+) -> Result<ClusterSyncConfigRequest, NodeModeError> {
     if node_id == cfg.cluster.node_id {
         return Ok(cluster_sync_config_from_config(cfg));
     }
@@ -902,42 +1197,44 @@ pub(crate) async fn export_cluster_config_from_node(
         cluster_control_timeout(cfg),
     )
     .await
-    .map_err(|e| format!("读取源节点配置失败：{}", e))?;
+    .map_err(|error| match error {
+        super::peer_call::PeerCallError::Unreachable(message) => {
+            NodeModeError::Unreachable(message)
+        }
+        super::peer_call::PeerCallError::Refused(message) => NodeModeError::Refused(message),
+    })?;
 
     if envelope.success {
-        envelope.data.ok_or_else(|| "源节点未返回配置".to_string())
+        let payload = envelope
+            .data
+            .ok_or_else(|| NodeModeError::Refused("源节点未返回配置".to_string()))?;
+        if payload.execution.node_id != node_id {
+            return Err(NodeModeError::Refused("源节点执行身份不符".into()));
+        }
+        cluster_state_write().unconfirmed_waits.remove(node_id);
+        Ok(payload)
     } else {
-        Err(envelope
-            .message
-            .unwrap_or_else(|| "源节点拒绝导出配置".to_string()))
+        Err(NodeModeError::Refused(
+            envelope
+                .message
+                .unwrap_or_else(|| "源节点拒绝导出配置".to_string()),
+        ))
     }
 }
 
-/// When this process started, standing in for a source never heard from.
-static PROCESS_STARTED: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-
-pub(crate) fn mark_process_started() {
-    PROCESS_STARTED.get_or_init(now_secs);
-}
-
-/// An unreachable source fences itself: without a fresh quorum its ffmpeg
-/// loop and heartbeat stop pushing within `failover_timeout`. Past that, plus
-/// one loop tick and a margin, nothing can still be pushing there.
-///
-/// `stop_bound` is the source's cached `FencingPolicy::max_stop_secs`. The
-/// source watchdog already stops execution within 120s, and the policy promises
-/// 180s, so a longer operator timeout must not keep the replacement waiting.
 pub(crate) fn source_fence_deadline_secs(
     cluster: &crate::config::ClusterConfig,
     stop_bound: Option<u64>,
 ) -> u64 {
-    let configured =
-        cluster.failover_timeout_secs.max(1) + 2 * cluster.heartbeat_interval_secs.max(1) + 5;
-    stop_bound.map_or(configured, |bound| configured.min(bound.max(1)))
+    stop_bound.unwrap_or_else(|| {
+        cluster
+            .failover_timeout_secs
+            .max(1)
+            .saturating_add(cluster.heartbeat_interval_secs.max(1).saturating_mul(2))
+            .saturating_add(5)
+    })
 }
 
-/// Verified fencing policy for a still-configured member, if one was cached
-/// while that member was online. Absence keeps the operator-configured wait.
 pub(crate) fn cached_stop_bound(node_id: &str) -> Option<u64> {
     let store = handoff_membership_store().ok()?;
     let membership = super::membership::Membership::new(store);
@@ -953,82 +1250,90 @@ pub(crate) fn cached_stop_bound(node_id: &str) -> Option<u64> {
         .map(|policy| policy.max_stop_secs)
 }
 
-/// Whether an automatic failover may enable the replacement although the
-/// source never confirmed its stop.
 pub(crate) fn may_take_over_unconfirmed(
     automatic: bool,
     error: &NodeModeError,
-    source_last_seen: Option<u64>,
-    cluster: &crate::config::ClusterConfig,
-    now: u64,
+    observed: Option<std::time::Instant>,
+    now: std::time::Instant,
     stop_bound: Option<u64>,
 ) -> bool {
     if !automatic || !matches!(error, NodeModeError::Unreachable(_)) {
         return false;
     }
-    let Some(heard) = source_last_seen.or_else(|| PROCESS_STARTED.get().copied()) else {
+    let Some(bound) = stop_bound else {
         return false;
     };
-    now.saturating_sub(heard) > source_fence_deadline_secs(cluster, stop_bound)
+    observed
+        .and_then(|observed| now.checked_duration_since(observed))
+        .is_some_and(|elapsed| elapsed > Duration::from_secs(bound.max(1)))
 }
 
 /// Delivers the all-off demotion owed to a source taken over without its
 /// confirmation, once it answers. One attempt per heartbeat.
 pub(crate) async fn retry_unconfirmed_demotion(cfg: &Config) {
-    let (source, still_owed) = {
-        let mut state = cluster_state_write();
-        let Some(source) = state.unconfirmed_demotion.clone() else {
-            return;
+    let sources = cluster_state_read().unconfirmed_demotions.clone();
+    for source in sources {
+        let still_owed = {
+            let state = cluster_state_read();
+            state.active_owner.as_deref() == Some(cfg.cluster.node_id.as_str())
+                && configured_node_ids(cfg).contains(source.as_str())
         };
-        let still_owed = state.active_owner.as_deref() == Some(cfg.cluster.node_id.as_str())
-            && configured_node_ids(cfg).contains(source.as_str());
         if !still_owed {
-            state.unconfirmed_demotion = None;
+            cluster_state_write()
+                .unconfirmed_demotions
+                .retain(|owed| owed != &source);
+            tracing::info!(
+                "{} 源节点 {} 停播补确认已取消；本机已非所选节点或源节点已退出成员清单",
+                crate::logging::node_tag(&cfg.cluster.node_id),
+                safe_text(&source, 64)
+            );
+            continue;
         }
-        (source, still_owed)
-    };
-    if !still_owed {
-        tracing::info!(
-            "{} 源节点 {} 停播补确认已取消；本机已非所选节点或源节点已退出成员清单",
-            crate::logging::node_tag(&cfg.cluster.node_id),
-            safe_text(&source, 64)
-        );
-        return;
-    }
-    let payload = ClusterApplyNodeModeRequest {
-        monitored_config: None,
-        active: false,
-        restart: false,
-        preserve_drain: true,
-        monitor_toggles: Some(all_monitor_toggles_off()),
-        channel_targets: None,
-        expected_active_owner: Some(cfg.cluster.node_id.clone()),
-        handoff_target_node_id: Some(cfg.cluster.node_id.clone()),
-    };
-    match apply_node_mode_classified(cfg, &source, &payload).await {
-        Ok(()) => {
-            let confirmed = {
-                let mut state = cluster_state_write();
-                if state.unconfirmed_demotion.as_deref() == Some(source.as_str()) {
-                    state.unconfirmed_demotion = None;
-                    true
-                } else {
-                    false
-                }
-            };
-            if confirmed {
+        let exported = match export_cluster_config_classified(cfg, &source).await {
+            Ok(exported) => exported,
+            Err(_) => continue,
+        };
+        if exported.execution.owner.as_deref() != Some(cfg.cluster.node_id.as_str()) {
+            continue;
+        }
+        if current_active_owner().as_deref() != Some(cfg.cluster.node_id.as_str()) {
+            continue;
+        }
+        let Ok(precondition) = super::handoff::precondition(exported.execution) else {
+            continue;
+        };
+        let payload = ClusterApplyNodeModeRequest {
+            precondition,
+            confirmed_sources: Vec::new(),
+            monitored_config: None,
+            active: false,
+            restart: false,
+            preserve_drain: true,
+            monitor_toggles: Some(all_monitor_toggles_off()),
+            channel_targets: None,
+            expected_active_owner: Some(cfg.cluster.node_id.clone()),
+            handoff_target_node_id: Some(cfg.cluster.node_id.clone()),
+        };
+        match apply_node_mode_classified(cfg, &source, &payload).await {
+            Ok(()) => {
+                cluster_state_write()
+                    .unconfirmed_demotions
+                    .retain(|owed| owed != &source);
                 tracing::info!(
                     "{} 已确认源节点 {} 停止并关闭监控",
                     crate::logging::node_tag(&cfg.cluster.node_id),
                     safe_text(&source, 64)
                 );
             }
+            Err(error) => tracing::debug!(
+                "源节点 {} 仍未确认停止：{}",
+                safe_text(&source, 64),
+                safe_diagnostic(&error.to_string())
+            ),
         }
-        Err(e) => tracing::debug!(
-            "源节点 {} 仍未确认停止：{}",
-            safe_text(&source, 64),
-            safe_diagnostic(&e.to_string())
-        ),
+    }
+    if let Err(error) = super::handoff::persist(cfg).await {
+        tracing::warn!("停播补确认保存失败：{}", safe_diagnostic(&error));
     }
 }
 
@@ -1111,7 +1416,7 @@ async fn apply_node_mode_classified(
         let status = apply_cluster_node_mode_locally(payload.clone())
             .await
             .map_err(Refused)?;
-        return validate_node_mode_response(&status, node_id, payload.active).map_err(Refused);
+        return validate_mode_ack(&status, node_id, payload).map_err(Refused);
     }
 
     let peer = cfg
@@ -1148,175 +1453,33 @@ async fn apply_node_mode_classified(
         let status = envelope
             .data
             .ok_or_else(|| Refused(format!("节点 {node_id} 未返回模式确认状态")))?;
-        validate_node_mode_response(&status, node_id, payload.active).map_err(Refused)?;
-        merge_cluster_status_from_direct_peer(status, node_id, cfg).map_err(Refused)?;
+        validate_mode_ack(&status, node_id, &payload).map_err(Refused)?;
+        if payload.active {
+            merge_cluster_status_from_direct_peer(status, node_id, cfg).map_err(Refused)?;
+        } else {
+            let mut node = status
+                .nodes
+                .into_iter()
+                .find(|node| node.node_id == node_id)
+                .ok_or_else(|| Refused("停源确认缺少节点状态".into()))?;
+            node.is_local = false;
+            node.last_seen = Some(now_secs());
+            let mut state = cluster_state_write();
+            state.nodes.insert(node_id.to_owned(), node);
+            state.stopped_peers.insert(node_id.to_owned());
+            if let Some(view) = state.peer_owner_views.get_mut(node_id) {
+                if view.owner != status.active_owner {
+                    view.confirmed_by_heartbeat = false;
+                }
+                view.owner = status.active_owner;
+            }
+        }
         Ok(())
     } else {
         Err(Refused(envelope.message.unwrap_or_else(|| {
             format!("节点 {} 拒绝模式更新", node_id)
         })))
     }
-}
-
-pub async fn apply_cluster_node_mode_locally(
-    payload: ClusterApplyNodeModeRequest,
-) -> Result<ClusterStatus, String> {
-    // The hold, commit, runtime changes and acknowledgement form one owned task.
-    tokio::spawn(apply_cluster_node_mode_inner(payload))
-        .await
-        .map_err(|e| format!("节点模式更新任务失败：{e}"))?
-}
-
-pub(crate) fn validate_node_mode_response(
-    status: &ClusterStatus,
-    node_id: &str,
-    active: bool,
-) -> Result<(), String> {
-    if status.local_node_id != node_id {
-        return Err(format!("节点 {node_id} 模式确认身份不符"));
-    }
-    let node = status
-        .nodes
-        .iter()
-        .find(|node| node.node_id == node_id)
-        .ok_or_else(|| format!("节点 {node_id} 模式确认缺少本机状态"))?;
-    if !active && (node.ffmpeg_running || !monitor_toggles_all_off(&node.monitor_toggles)) {
-        return Err(format!("节点 {node_id} 未确认停止推流和监控"));
-    }
-    Ok(())
-}
-
-async fn apply_cluster_node_mode_inner(
-    payload: ClusterApplyNodeModeRequest,
-) -> Result<ClusterStatus, String> {
-    let _apply_guard = node_mode_apply_lock().lock().await;
-    let active = payload.active;
-    let restart = payload.restart;
-    let preserve_drain = payload.preserve_drain;
-    let monitor_toggles = resolved_node_mode_monitor_toggles(active, payload.monitor_toggles);
-    let channel_targets = payload.channel_targets;
-    let mut config_changed = monitor_toggles.is_some() || channel_targets.is_some();
-    let mut cfg = load_config().await.map_err(|e| e.to_string())?;
-    validate_node_mode_precondition(
-        current_active_owner().as_deref(),
-        payload.expected_active_owner.as_deref(),
-        active,
-        &cfg.cluster.node_id,
-        payload.handoff_target_node_id.as_deref(),
-    )?;
-    if active {
-        let state = cluster_state_read();
-        if state
-            .pending_handoff_source
-            .as_deref()
-            .is_some_and(|source| payload.expected_active_owner.as_deref() != Some(source))
-        {
-            return Err("节点仍在等待原活跃节点交接确认".to_string());
-        }
-    }
-    if !active {
-        // Hold execution before the first write/await so a monitor cannot restart
-        // between demotion's config commit and process shutdown.
-        {
-            let mut state = cluster_state_write();
-            state.execution_epoch = state.execution_epoch.wrapping_add(1);
-            state.local_execution_held = true;
-        }
-        set_manual_restart();
-        clear_local_stream();
-        stop_ffmpeg().await;
-    }
-    let mut documents = Vec::new();
-    if let Some(monitored_config) = payload.monitored_config {
-        for (name, value) in [
-            ("channels.json", monitored_config.channels_json.clone()),
-            ("areas.json", monitored_config.areas_json.clone()),
-        ] {
-            if let Some(value) = value {
-                documents.push((name, value));
-            }
-        }
-        apply_monitored_config_to_config(&mut cfg, monitored_config);
-        config_changed = true;
-    }
-
-    apply_node_mode_config_state(&mut cfg, channel_targets.as_ref(), monitor_toggles.as_ref());
-
-    if config_changed {
-        let channels_changed = documents.iter().any(|(name, _)| *name == "channels.json");
-        crate::config::save_config_with_channels(&mut cfg, channels_changed, move |tx| {
-            for (name, value) in documents {
-                crate::storage::validate_document(name, &value)?;
-                tx.write(name, value)?;
-            }
-            Ok(())
-        })
-        .await
-        .map_err(|e| e.to_string())?;
-        refresh_status_cache_config_from(&cfg);
-        set_config_updated();
-        crate::webui::state::request_status_refresh();
-    }
-
-    // Promoting to active clears drain and latched faults. Demoting to standby
-    // only clears draining so the node stays eligible; disabled state is /drain only.
-    if active {
-        set_drain_state(&cfg, None, false);
-    } else if !preserve_drain {
-        set_local_drain_state_preserving_fault(&cfg, false);
-    }
-
-    apply_danmaku_command_runtime_state(active && cfg.bililive.enable_danmaku_command).await;
-
-    if active {
-        if let Some(monitor_toggles) = monitor_toggles.as_ref() {
-            let cache_targets =
-                channel_targets.unwrap_or_else(|| channel_target_state_from_config(&cfg));
-            cache_active_monitor_state_from_owner(monitor_toggles, Some(&cache_targets));
-        }
-    }
-
-    if !active || restart {
-        set_manual_restart();
-        clear_local_stream();
-        stop_ffmpeg().await;
-    }
-
-    if active {
-        force_failover(&cfg, Some(cfg.cluster.node_id.clone()));
-        let mut state = cluster_state_write();
-        state.pending_handoff_source = None;
-        state.local_execution_held = false;
-    }
-    get_cluster_status().await
-}
-
-pub(crate) fn validate_node_mode_precondition(
-    current_owner: Option<&str>,
-    expected_owner: Option<&str>,
-    active: bool,
-    local_node_id: &str,
-    handoff_target_node_id: Option<&str>,
-) -> Result<(), String> {
-    let Some(expected_owner) = expected_owner else {
-        return Ok(());
-    };
-    if current_owner == Some(expected_owner) || (active && current_owner == Some(local_node_id)) {
-        return Ok(());
-    }
-    if !active
-        && expected_owner == local_node_id
-        && handoff_target_node_id.is_some()
-        && handoff_target_node_id != Some(local_node_id)
-        && current_owner == handoff_target_node_id
-    {
-        return Ok(());
-    }
-    Err(format!(
-        "拒绝过期节点模式更新：当前活跃节点为 {}，请求期望 {}",
-        current_owner.unwrap_or("none"),
-        expected_owner
-    ))
 }
 
 pub(crate) fn last_known_active_toggles() -> Option<MonitorToggleState> {
@@ -1405,6 +1568,11 @@ mod observation_tests {
             priority: 50,
         }];
         let payload = ClusterApplyNodeModeRequest {
+            precondition: super::super::handoff::precondition(
+                super::super::handoff::execution_stamp(&ClusterState::default(), "jp"),
+            )
+            .unwrap(),
+            confirmed_sources: Vec::new(),
             monitored_config: None,
             active: false,
             restart: false,

@@ -384,7 +384,7 @@ async fn a_binding_rechecks_the_real_handoff_before_the_next_worker_tick() {
     worker.start_bind(BindMode::Any, false, now).unwrap();
     // The cluster changes while the worker is awaiting the gateway event.
     // Its cached writer is still local; finish_bind must read the real gate.
-    crate::cluster::cluster_state_write().pending_handoff_source = Some("b".into());
+    crate::cluster::cluster_state_write().pending_handoffs = vec!["b".into()];
     assert!(worker.writer.as_ref().unwrap().is_local);
     worker
         .handle_gateway_event(GatewayEvent::C2c {

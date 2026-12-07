@@ -178,7 +178,7 @@ fn residual_validity(
         || state.local_draining
         || state.local_fault_latched
         || state.local_execution_held
-        || state.pending_handoff_source.is_some()
+        || !state.pending_handoffs.is_empty()
     {
         return None;
     }
@@ -355,7 +355,10 @@ pub(crate) fn at_exec<T>(
 ) -> io::Result<T> {
     let store = crate::storage::global()?;
     let state = cluster_state_read();
-    if !fencing_policy_ready() || !crate::config::config_is_current(cfg) {
+    if !fencing_policy_ready()
+        || !crate::config::config_is_current(cfg)
+        || !super::handoff::checkpoint_current(&state, cfg)
+    {
         return Err(refused());
     }
     validate_at_exec(&store, &state, cfg, grant, session)?;
@@ -425,7 +428,7 @@ fn continuation_state_safe(state: &ClusterState, cfg: &Config, grant: &Grant, no
         || state.local_draining
         || state.local_fault_latched
         || state.local_execution_held
-        || state.pending_handoff_source.is_some()
+        || !state.pending_handoffs.is_empty()
         || state
             .active_owner
             .as_ref()

@@ -85,9 +85,8 @@ Windows 默认使用系统托盘，Linux/macOS 默认使用控制台 Web UI。�
 | `--password PASSWORD`、`--password-file PATH` | `BILISTREAM_PASSWORD` | 仅首次导入面板密码；已设置或明确清除过的密码不再重复导入。见[远程访问与密码](remote-access.zh_CN.md)。 |
 | `--ffmpeg-log-level LEVEL` | `BILISTREAM_FFMPEG_LOG_LEVEL` | `error`、`info` 或 `debug`，默认 `error`。 |
 | `--reset-panel-password` | — | 停止服务后离线清除面板密码然后退出，见[忘记密码](remote-access.zh_CN.md#忘记密码)。 |
-| `--export-legacy DIR` | — | 导出供旧版使用的明文数据后退出，见[回退旧版](data-and-upgrades.zh_CN.md#回退旧版)。 |
 | `-h`、`--help` / `-V`、`--version` | — | 显示帮助或版本后退出。 |
-| — | `BILISTREAM_DATA_DIR`、`BILISTREAM_KEY_FILE` | 数据目录与受限密钥位置，见[数据与备份](data-and-upgrades.zh_CN.md)。 |
+| — | `BILISTREAM_DATA_DIR`、`BILISTREAM_KEY_FILE` | 数据目录与受限密钥位置，见[数据位置](first-run.md#data-location--数据位置)。 |
 
 ## 优先频道
 
@@ -165,7 +164,7 @@ QQ 和 B 站直播间助手需要补充信息时，可以查询「直播与预�
 | `retention.event_rows` | `200000` | 接受已有配置中的值，但不再使用；记录条数不会缩短保留期。 |
 | `retention.max_mb` | `512` | 统计存储空间预算，16–65536 MiB。 |
 
-旧保存设置尚未更新时，记录器已按两年窗口保护历史；下一次正常保存统计设置时会同步新政策。统计页分别显示生效规则和实际记录覆盖，已删除的数据无法补回。空间预算耗尽时会暂停记录并提示缺口，已有历史仍可查询；增加预算或释放磁盘空间后恢复。清空统计或换机前，请参阅[数据与备份](data-and-upgrades.zh_CN.md#统计历史)。
+旧保存设置尚未更新时，记录器已按两年窗口保护历史；下一次正常保存统计设置时会同步新政策。统计页分别显示生效规则和实际记录覆盖，已删除的数据无法补回。空间预算耗尽时会暂停记录并提示缺口，已有历史仍可查询；增加预算或释放磁盘空间后恢复。清空统计或换机前，请参阅[备份说明](first-run.md#backups--备份)。
 
 ## 公开状态页
 

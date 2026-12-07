@@ -6,9 +6,11 @@ pub(crate) mod danmaku_bot;
 mod election;
 mod external_api;
 mod fencing;
+pub(crate) mod handoff;
 mod heartbeat;
 pub(crate) mod live_frame;
 pub mod membership;
+mod node_mode;
 pub mod peer_auth;
 pub(crate) mod peer_call;
 pub(crate) mod relay;
@@ -28,6 +30,9 @@ mod yt_index;
 pub(crate) use election::*;
 pub use fencing::*;
 pub use heartbeat::*;
+pub use node_mode::apply_cluster_node_mode_locally;
+#[cfg(test)]
+pub(crate) use node_mode::{validate_node_mode_response, validate_promotion_owner};
 pub(crate) use self_check::{self_check_reply, SELF_CHECK_API_PATH};
 pub use self_check::{
     SelfCheckFailure, SelfCheckReply, SelfCheckRequest, SelfCheckState, SelfCheckStatus,

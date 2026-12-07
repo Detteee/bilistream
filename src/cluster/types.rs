@@ -26,6 +26,8 @@ pub struct ClusterStatus {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ClusterNodeSnapshot {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution: Option<super::handoff::ExecutionSnapshot>,
     /// Program restart progress for the authenticated panel only. It never
     /// participates in owner election or execution permission.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -288,6 +290,9 @@ pub struct ClusterNotifyNodeRequest {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ClusterSyncConfigRequest {
+    pub execution: super::handoff::ExecutionStamp,
+    pub mode_receipt: Option<super::handoff::ModeReceipt>,
+    pub pending_handoffs: Vec<String>,
     pub monitored_config: MonitoredConfig,
     pub config_version: String,
 }
@@ -303,6 +308,8 @@ pub struct ClusterActiveMonitorStateRequest {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ClusterApplyNodeModeRequest {
+    pub precondition: super::handoff::ModePrecondition,
+    pub confirmed_sources: Vec<String>,
     pub monitored_config: Option<MonitoredConfig>,
     pub active: bool,
     #[serde(default)]
@@ -315,8 +322,6 @@ pub struct ClusterApplyNodeModeRequest {
     pub channel_targets: Option<ChannelTargetState>,
     #[serde(default)]
     pub expected_active_owner: Option<String>,
-    /// Allows the source to acknowledge demotion after its election has
-    /// already accepted this replacement as owner.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handoff_target_node_id: Option<String>,
 }

@@ -193,9 +193,8 @@ The tray is the default on Windows; the console Web UI is the default on Linux/m
 | `--password PASSWORD`, `--password-file PATH` | `BILISTREAM_PASSWORD` | Initial password import only; saved or explicitly cleared state takes precedence. See [remote access and password](remote-access.md). |
 | `--ffmpeg-log-level LEVEL` | `BILISTREAM_FFMPEG_LOG_LEVEL` | `error`, `info` or `debug`; default `error`. |
 | `--reset-panel-password` | — | Clear the panel password offline with the service stopped, then exit; see [recovery](remote-access.md#forgotten-password). |
-| `--export-legacy DIR` | — | Export plaintext for an older binary and exit; see [downgrade](data-and-upgrades.md#downgrade). |
 | `-h`, `--help` / `-V`, `--version` | — | Print help or version and exit. |
-| — | `BILISTREAM_DATA_DIR`, `BILISTREAM_KEY_FILE` | Data directory and protected key location; see [data and backups](data-and-upgrades.md). |
+| — | `BILISTREAM_DATA_DIR`, `BILISTREAM_KEY_FILE` | Data directory and protected key location; see [data location](first-run.md#data-location--数据位置). |
 
 ## Priority channel
 
@@ -273,7 +272,7 @@ History settings are local to each server. Advanced clients can read them throug
 | `retention.event_rows` | `200000` | Accepted from existing configurations but ignored; row counts no longer shorten retention. |
 | `retention.max_mb` | `512` | History storage budget in MiB, 16–65536. |
 
-The recorder protects the two-year window while older saved settings await their next normal configuration update. The statistics page distinguishes the effective policy from actual recorded coverage. It cannot recover previously deleted records. If the storage budget is exhausted, recording pauses and reports gaps while existing history stays readable; increase the budget or free disk space to resume. Check [data and backups](data-and-upgrades.md#analytics-history) before clearing history or moving a server.
+The recorder protects the two-year window while older saved settings await their next normal configuration update. The statistics page distinguishes the effective policy from actual recorded coverage. It cannot recover previously deleted records. If the storage budget is exhausted, recording pauses and reports gaps while existing history stays readable; increase the budget or free disk space to resume. Check [backups](first-run.md#backups--备份) before clearing history or moving a server.
 
 ## Public status page
 

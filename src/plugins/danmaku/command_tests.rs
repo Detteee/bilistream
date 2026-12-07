@@ -211,7 +211,7 @@ fn cluster_observations(cfg: &Config) {
     let mut state = crate::cluster::cluster_state_write();
     state.set_active_owner(Some("jp".into()));
     state.forced_owner = Some("jp".into());
-    state.pending_handoff_source = None;
+    state.pending_handoffs.clear();
     state.local_execution_held = false;
     for node_id in &members {
         let peer = cfg

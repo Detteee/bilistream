@@ -133,9 +133,17 @@ fn permit_continuity_rejects_observed_loss_epoch_changes_and_stale_evidence() {
                     if change == "retired_loss" {
                         original.retire();
                     }
-                    crate::cluster::cluster_state_write().pending_handoff_source = Some("b".into());
+                    {
+                        let mut state = crate::cluster::cluster_state_write();
+                        state.active_owner = Some("a".into());
+                        state.pending_handoffs = vec!["b".into()];
+                    }
                     assert!(!original.assistant().is_current());
-                    crate::cluster::cluster_state_write().pending_handoff_source = None;
+                    {
+                        let mut state = crate::cluster::cluster_state_write();
+                        state.active_owner = Some("b".into());
+                        state.pending_handoffs.clear();
+                    }
                     assert!(!original.assistant().is_current());
                 }
                 "epoch" => {
