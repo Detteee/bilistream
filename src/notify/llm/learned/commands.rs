@@ -29,11 +29,87 @@ pub(crate) struct Command {
 }
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct Proposal {
+    #[serde(skip)]
+    pub source_window: Option<std::sync::Arc<source_record::SourceWindow>>,
     pub content: Content,
     pub audience: Audience,
     pub evidence: Vec<Evidence>,
     pub replaces: Option<Target>,
     pub expires_at: Option<u64>,
+}
+
+#[cfg(test)]
+impl Proposal {
+    pub(crate) fn with_synthetic_source(mut self, epoch: u64) -> Self {
+        use source_record::{MessageRole, SourceMessage, SourceReference, SourceWindow};
+        let Some(first) = self.evidence.first() else {
+            return self;
+        };
+        let Source::Message {
+            domain,
+            origin,
+            generation,
+            link_generation,
+            ..
+        } = &first.source
+        else {
+            return self;
+        };
+        let mut window = SourceWindow {
+            version: 1,
+            domain: domain.clone(),
+            origin: origin.clone(),
+            audience: self.audience.clone(),
+            epoch,
+            generation: *generation,
+            link_generation: *link_generation,
+            contexts: vec![],
+            messages: vec![],
+        };
+        for evidence in &self.evidence {
+            let Source::Message {
+                message_id,
+                reply_to,
+                ..
+            } = &evidence.source
+            else {
+                panic!("synthetic message evidence")
+            };
+            let context = evidence.context.as_ref().map(|context| {
+                window
+                    .contexts
+                    .iter()
+                    .position(|held| held == context)
+                    .unwrap_or_else(|| {
+                        window.contexts.push(context.clone());
+                        window.contexts.len() - 1
+                    })
+            });
+            window.messages.push(SourceMessage {
+                message_id: message_id.clone(),
+                reply_to: reply_to.clone(),
+                observed_at: evidence.observed_at,
+                speaker: "synthetic speaker".into(),
+                display_name: None,
+                role: MessageRole::New,
+                text: evidence.excerpt.clone(),
+                context,
+            });
+        }
+        if let Content::Fact { source_record, .. } = &mut self.content {
+            *source_record = Some(SourceReference {
+                version: 1,
+                window_id: window.id(),
+                cited_message_ids: window
+                    .messages
+                    .iter()
+                    .map(|message| message.message_id.clone())
+                    .collect(),
+            });
+            self.source_window = Some(std::sync::Arc::new(window));
+        }
+        self
+    }
 }
 
 #[derive(Serialize)]
@@ -57,6 +133,9 @@ pub(crate) fn correct(
         return Err(Error::Revoked);
     }
     request.content.validate()?;
+    if source_record::reference(&request.content).is_some() {
+        return Err(Error::Invalid("learned_source_host_only"));
+    }
     let subject = match &request.content {
         Content::Fact { subject, .. } => subject,
         Content::Term { term, .. } => term,
@@ -158,6 +237,9 @@ pub(crate) fn create(
         return Err(Error::Revoked);
     }
     request.content.validate()?;
+    if source_record::reference(&request.content).is_some() {
+        return Err(Error::Invalid("learned_source_host_only"));
+    }
     operations::ensure_operation_capacity(store, &request.operation, current)?;
     knowledge::replication::edit_with_guarded(store, current, |tx| {
         if let Some(receipt) =
@@ -223,6 +305,7 @@ pub(crate) fn command(
             Decision::MarkSeen => item.seen_at = Some(at),
             Decision::Reject => {
                 storage::deny_in(tx, &item, at)?;
+                storage::collect_sources_in(tx)?;
                 item.revision = advance(item.revision)?;
                 return operations::operation_finish_in(
                     tx,
@@ -233,14 +316,22 @@ pub(crate) fn command(
                 );
             }
             Decision::Edit => {
+                source_record::require_reviewable_in(tx, &item)?;
                 let review_again = item.is_chat_fact();
-                let content = Content::from_payload(
+                let mut content = Content::from_payload(
                     item.content.kind(),
                     request
                         .content
                         .clone()
                         .ok_or(Error::Invalid("learned_content"))?,
                 )?;
+                if let Content::Fact {
+                    source_record: target,
+                    ..
+                } = &mut content
+                {
+                    *target = source_record::reference(&item.content).cloned();
+                }
                 retain_prior(&mut item);
                 item.content = content;
                 if review_again {
@@ -283,6 +374,7 @@ pub(crate) fn command(
                 item.updated_at = at;
             }
             Decision::Accept => {
+                source_record::require_reviewable_in(tx, &item)?;
                 if !super::sources_current_for_publication(store, &item)
                     || item.expires_at.is_some_and(|expires| expires <= at)
                 {
@@ -296,6 +388,9 @@ pub(crate) fn command(
                     if old.audience != item.audience
                         || old.content.kind() != item.content.kind()
                         || old.state != State::Enabled
+                        || source_record::reference(&old.content).is_some()
+                            != source_record::reference(&item.content).is_some()
+                        || old.is_chat_fact() && source_record::reference(&old.content).is_none()
                     {
                         return Err(Error::Invalid("learned_replacement"));
                     }
@@ -326,6 +421,7 @@ pub(crate) fn command(
         if matches!(request.action, Decision::Accept) {
             crate::notify::llm::learner::storage::accepted_in(tx, &request.id, &item.id)?;
         }
+        storage::collect_sources_in(tx)?;
         operations::operation_finish_in(
             tx,
             &request.operation,
@@ -340,7 +436,6 @@ pub(crate) fn command(
 pub(crate) enum ProposalWrite {
     Created(Box<Item>),
     Existing,
-    Duplicate,
     Denied,
 }
 
@@ -364,14 +459,26 @@ pub(crate) fn propose_in(
 ) -> Result<ProposalWrite, Error> {
     let item = proposal_item(proposal, at);
     validate(&item)?;
+    if item.is_chat_fact() {
+        let window = proposal
+            .source_window
+            .as_ref()
+            .ok_or(Error::Invalid("learned_source_required"))?;
+        let reference = source_record::reference(&item.content)
+            .ok_or(Error::Invalid("learned_source_required"))?;
+        window.validate_item(&item, reference)?;
+        if !window.current(store, true) {
+            return Err(Error::Revoked);
+        }
+    }
     if storage::denied_in(tx, &item.id)? {
         return Ok(ProposalWrite::Denied);
     }
     if storage::item_in(tx, &item.id)?.is_some() {
         return Ok(ProposalWrite::Existing);
     }
-    if item.is_chat_fact() && storage::duplicate_fact_in(store, tx, &item, at)? {
-        return Ok(ProposalWrite::Duplicate);
+    if let Some(window) = &proposal.source_window {
+        storage::save_source_in(tx, window)?;
     }
     storage::capacity_in(tx, 1, encode(&item)?.len() + 128)?;
     storage::write_in(tx, &item)?;
@@ -407,11 +514,32 @@ fn retain_prior(item: &mut Item) {
 /// Validate each producer result before the reserved commit. Invalid neighbors
 /// cannot discard an otherwise supported proposal.
 pub(crate) fn validate_proposal(proposal: &Proposal, at: u64) -> Result<(), Error> {
-    validate(&proposal_item(proposal, at))
+    let item = proposal_item(proposal, at);
+    validate(&item)?;
+    if let Some(window) = &proposal.source_window {
+        window.validate_item(
+            &item,
+            source_record::reference(&item.content)
+                .ok_or(Error::Invalid("learned_source_required"))?,
+        )?;
+    }
+    Ok(())
 }
 fn proposal_item(proposal: &Proposal, at: u64) -> Item {
     Item {
-        id: format!("li_{}", operations::hash_json(proposal)),
+        id: format!(
+            "li_{}",
+            source_record::reference(&proposal.content).map_or_else(
+                || operations::hash_json(proposal),
+                |reference| operations::hash_json(&(
+                    "quoted_window_v1",
+                    &proposal.audience,
+                    reference,
+                    proposal.expires_at,
+                    &proposal.replaces
+                ))
+            )
+        ),
         revision: 1,
         content: proposal.content.clone(),
         audience: proposal.audience.clone(),
@@ -426,5 +554,14 @@ fn proposal_item(proposal: &Proposal, at: u64) -> Item {
     }
 }
 pub(crate) fn proposal_current_for_publication(store: &Store, proposal: &Proposal) -> bool {
-    super::sources_current_for_publication(store, &proposal_item(proposal, crate::storage::now()))
+    let mut item = proposal_item(proposal, crate::storage::now());
+    if let Some(window) = &proposal.source_window {
+        if !window.current(store, true) {
+            return false;
+        }
+        if let Content::Fact { source_record, .. } = &mut item.content {
+            *source_record = None;
+        }
+    }
+    super::sources_current_for_publication(store, &item)
 }

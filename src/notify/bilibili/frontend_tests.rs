@@ -68,6 +68,7 @@ fn preview_and_memory_view_follow_the_same_saved_group_link() {
                     statement: statement.into(),
                     qualifiers: vec![],
                     retrieval_phrases: vec![],
+                    source_record: None,
                 },
                 audience: Audience::Community {
                     domain: binding.domain,

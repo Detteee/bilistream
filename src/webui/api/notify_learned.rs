@@ -82,7 +82,10 @@ pub(crate) async fn item(
             let result = (|| {
                 let conn = crate::notify::llm::knowledge::open(&store)?;
                 let item = learned::item_in(&conn, &request.id)?.ok_or(Error::NotFound)?;
-                Ok::<_, Error>(json!({"available":true,"item":item,
+                let source_review = learned::source_record::review_in(&conn, &item)?;
+                let mut view = json!(item);
+                view["source_review"] = source_review;
+                Ok::<_, Error>(json!({"available":true,"item":view,
                 "operation_epoch":operations::epoch_in(&conn)?,"scopes":learned::scopes(&store)?}))
             })();
             match result {

@@ -84,10 +84,17 @@ impl TurnState {
         );
         // Normalize BEFORE clipping/fencing. Even a refusal containing a
         // model-written tool name cannot close the external-reference block.
-        let text = search::normalize_evidence(&text)
-            .chars()
-            .take(TOOL_OBSERVATION_LIMIT + 1)
-            .collect();
+        let text = search::normalize_evidence(&text);
+        if call.tool == search::Tool::Kb {
+            self.observations
+                .push(if text.chars().count() <= TOOL_OBSERVATION_LIMIT {
+                    text
+                } else {
+                    "知识库完整结果超出本轮容量，未保留部分原文。".into()
+                });
+            return;
+        }
+        let text = text.chars().take(TOOL_OBSERVATION_LIMIT + 1).collect();
         self.observations
             .push(search::clip(text, TOOL_OBSERVATION_LIMIT));
     }

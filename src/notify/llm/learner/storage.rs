@@ -53,6 +53,11 @@ pub(crate) struct Run {
     pub permission_digest: String,
     pub reserved_slots: usize,
     pub reserved_bytes: usize,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub reserved_source_bytes: usize,
+}
+fn is_zero(value: &usize) -> bool {
+    *value == 0
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -160,12 +165,16 @@ fn validate(record: &Record) -> Result<(), Error> {
                 || run.pending_ids.len() > 8
                 || run.accepted_ids.len() > 8
                 || run.reserved_slots > 8
-                || run.reserved_bytes != run.reserved_slots * OUTPUT_BYTES
+                || run.reserved_source_bytes > learned::source_record::MAX_WINDOW_BYTES + 256
+                || run.reserved_bytes
+                    != run.reserved_slots * OUTPUT_BYTES + run.reserved_source_bytes
                 || run.revision == 0
                 || run.epoch == 0
                 || run.finished_at.is_some_and(|at| at < run.started_at)
                 || (run.outcome != Outcome::Running
-                    && (run.reserved_slots != 0 || run.finished_at.is_none()))
+                    && (run.reserved_slots != 0
+                        || run.reserved_source_bytes != 0
+                        || run.finished_at.is_none()))
             {
                 return Err(Error::Invalid("learning_run"));
             }
@@ -437,6 +446,7 @@ pub(super) fn begin(
                 old.finished_at = Some(at);
                 old.reserved_slots = 0;
                 old.reserved_bytes = 0;
+                old.reserved_source_bytes = 0;
                 old.revision += 1;
                 write(tx, &Record::Run(Box::new(old)))?;
             }
@@ -456,18 +466,26 @@ pub(super) fn begin(
         if active.len() >= 2 || active.iter().any(|old| old.origin == run.origin) {
             return Err(Error::Capacity("learning_active_runs"));
         }
-        let (count,bytes,pending):(usize,usize,usize)=tx.query_row("SELECT COUNT(*),COALESCE(SUM(bytes),0),COALESCE(SUM(state='\"pending\"'),0) FROM learned_items",[],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?)))?;
+        let (count, pending): (usize, usize) = tx.query_row(
+            "SELECT COUNT(*),COALESCE(SUM(state='\"pending\"'),0) FROM learned_items",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        let bytes = learned::used_bytes_in(tx)?;
         let (held_slots,held_bytes):(usize,usize)=tx.query_row("SELECT COALESCE(SUM(reserved_slots),0),COALESCE(SUM(reserved_bytes),0) FROM learning_runs",[],|row|Ok((row.get(0)?,row.get(1)?)))?;
         let slots = 8
             .min(learned::MAX_ITEMS.saturating_sub(count + held_slots))
             .min(learned::MAX_PENDING.saturating_sub(pending + held_slots))
-            .min(learned::MAX_BYTES.saturating_sub(bytes + held_bytes) / OUTPUT_BYTES);
+            .min(
+                learned::MAX_BYTES.saturating_sub(bytes + held_bytes + run.reserved_source_bytes)
+                    / OUTPUT_BYTES,
+            );
         if slots == 0 {
             return Err(Error::Capacity("learning_output"));
         }
         budget(tx, &run.origin, limits, AttemptKind::Batch, at)?;
         run.reserved_slots = slots;
-        run.reserved_bytes = slots * OUTPUT_BYTES;
+        run.reserved_bytes = slots * OUTPUT_BYTES + run.reserved_source_bytes;
         write(tx, &Record::Run(Box::new(run.clone())))?;
         tx.execute("DELETE FROM learning_runs WHERE outcome!='\"running\"' AND started_at<?2 AND id NOT IN (SELECT id FROM learning_runs ORDER BY started_at DESC,id DESC LIMIT ?1)",params![RUN_LIMIT,at.saturating_sub(600)])?;
         if !current() {
@@ -536,15 +554,30 @@ pub(super) fn finish(
             return Err(Error::Invalid("learning_diagnostics"));
         }
         let reserved_bytes = run.reserved_bytes;
+        let source_budget = run.reserved_source_bytes;
         run.reserved_slots = 0;
         run.reserved_bytes = 0;
+        run.reserved_source_bytes = 0;
         run.revision += 1;
         let finished_at = crate::storage::now();
         run.finished_at = Some(finished_at);
         run.outcome = Outcome::Empty;
         write(tx, &Record::Run(Box::new(run.clone())))?;
         let mut bytes = 0;
+        let mut source_bytes = 0;
+        let mut windows = std::collections::HashSet::new();
         for proposal in proposals {
+            if let Some(window) = &proposal.source_window {
+                if window.epoch != run.epoch
+                    || window.domain != run.domain
+                    || window.origin != run.origin
+                    || window.generation != run.generation
+                    || window.link_generation != run.link_generation
+                    || window.audience != run.audience
+                {
+                    return Err(Error::Invalid("learning_source_binding"));
+                }
+            }
             if proposal
                 .expires_at
                 .is_some_and(|expiry| expiry <= finished_at)
@@ -558,22 +591,27 @@ pub(super) fn finish(
             let reason = match learned::propose_in(store, tx, proposal, finished_at)? {
                 learned::ProposalWrite::Created(item) => {
                     bytes += encode(&item)?.len() + 128;
+                    if let Some(window) = &proposal.source_window {
+                        if windows.insert(window.id()) {
+                            source_bytes += learned::source_cost(window)?;
+                        }
+                    }
                     run.pending_ids.push(item.id);
                     continue;
                 }
                 learned::ProposalWrite::Existing => StorageSkip::Existing,
-                learned::ProposalWrite::Duplicate => StorageSkip::Duplicate,
                 learned::ProposalWrite::Denied => StorageSkip::Denied,
             };
             *diagnostics.skipped.entry(reason).or_default() += 1;
         }
-        if bytes > reserved_bytes {
+        if source_bytes > source_budget || bytes + source_bytes > reserved_bytes {
             return Err(Error::Capacity("learning_output_bytes"));
         }
         if !run.pending_ids.is_empty() {
             run.outcome = Outcome::Proposed;
         }
         diagnostics.proposed = run.pending_ids.len() as u8;
+        learned::collect_sources_in(tx)?;
         run.diagnostics = Some(diagnostics);
         write(tx, &Record::Run(Box::new(run.clone())))?;
         Ok(run)
@@ -601,6 +639,7 @@ pub(super) fn abandon(
         run.finished_at = Some(crate::storage::now());
         run.reserved_slots = 0;
         run.reserved_bytes = 0;
+        run.reserved_source_bytes = 0;
         run.revision += 1;
         write(tx, &Record::Run(Box::new(run)))
     })
@@ -817,6 +856,7 @@ pub(crate) fn reset_in(tx: &Transaction<'_>) -> Result<(), Error> {
         run.finished_at = Some(at);
         run.reserved_slots = 0;
         run.reserved_bytes = 0;
+        run.reserved_source_bytes = 0;
         run.revision += 1;
         write(tx, &Record::Run(Box::new(run)))?;
     }
@@ -1022,6 +1062,7 @@ mod tests {
             permission_digest: "d".repeat(64),
             reserved_slots: 0,
             reserved_bytes: 0,
+            reserved_source_bytes: 0,
         };
         write(&tx, &Record::Run(Box::new(run.clone()))).unwrap();
         let mut changed = run;

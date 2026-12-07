@@ -17,10 +17,12 @@ fn fact(statement: &str) -> Content {
         statement: statement.into(),
         qualifiers: vec!["观众讨论认为".into()],
         retrieval_phrases: vec!["比赛安排".into()],
+        source_record: None,
     }
 }
 fn proposal(statement: &str) -> Proposal {
     Proposal {
+        source_window: None,
         content: fact(statement),
         audience: Audience::Global,
         evidence: vec![Evidence {
@@ -51,11 +53,13 @@ fn relay_proposal(store: &Store) -> Proposal {
     };
     let at = crate::storage::now();
     Proposal {
+        source_window: None,
         content: Content::Fact {
             subject: "LTK正赛".into(),
             statement: "正赛安排在周末".into(),
             qualifiers: vec!["观众提供的安排".into()],
             retrieval_phrases: vec![],
+            source_record: None,
         },
         audience: audience.clone(),
         evidence: vec![Evidence {
@@ -94,8 +98,11 @@ fn pending(store: &Store, proposal: &Proposal) -> Item {
     submit(store, proposal).unwrap()
 }
 fn submit(store: &Store, proposal: &Proposal) -> Option<Item> {
+    let proposal = proposal
+        .clone()
+        .with_synthetic_source(super::super::learner::storage::epoch(store).unwrap());
     knowledge::replication::edit_with_guarded(store, &|| true, |tx| {
-        propose_in(store, tx, proposal, crate::storage::now())
+        propose_in(store, tx, &proposal, crate::storage::now())
     })
     .unwrap()
     .created()
@@ -340,8 +347,10 @@ fn relay_background_survives_storage_and_review_history_without_backfill() {
     let plan = same_room();
     let lines = plan.reply(&fixture.1, "LTK正赛", None, Vec::new());
     assert_eq!(lines.len(), 1);
-    assert!(lines[0].contains("聊天室说法 · 记录于 2026-11-17 至 2026-11-18"));
-    assert!(lines[0].contains("观众提供的安排"));
+    assert!(lines[0].contains("有限聊天原文"));
+    assert!(lines[0].contains("2026-11-17") && lines[0].contains("2026-11-18"));
+    assert!(lines[0].contains("正赛安排在周末"));
+    assert!(!lines[0].contains("观众提供的安排"));
     assert_eq!(
         plan.tool_search(&fixture.1, "LTK正赛", None).unwrap(),
         lines
@@ -408,7 +417,7 @@ fn relay_background_survives_storage_and_review_history_without_backfill() {
 }
 
 #[test]
-fn exact_chat_restatements_are_suppressed_within_the_same_scope_and_conditions() {
+fn chat_source_identity_preserves_new_observations_and_deduplicates_rewording() {
     let fixture = fixture("learned-duplicate-chat-fact");
     let store = &fixture.1;
     let mut proposal = relay_proposal(store);
@@ -435,7 +444,7 @@ fn exact_chat_restatements_are_suppressed_within_the_same_scope_and_conditions()
     };
     qualifiers.reverse();
     retrieval_phrases.push("LTK什么时候".into());
-    assert!(submit(store, &repeated).is_none());
+    assert!(submit(store, &repeated).is_some());
 
     let reviewed = decide(store, &original, Decision::Accept, "accept_original_fact").unwrap();
     let reviewed = item_for_receipt(store, &reviewed).unwrap().unwrap();
@@ -446,13 +455,15 @@ fn exact_chat_restatements_are_suppressed_within_the_same_scope_and_conditions()
         unreachable!();
     };
     qualifiers.push("雨天延期".into());
-    assert!(submit(store, &qualified).is_some());
+    assert!(submit(store, &qualified).is_none());
 
     let mut later_observation = repeated.clone();
     let Content::Fact { qualifiers, .. } = &mut later_observation.content else {
         unreachable!();
     };
     qualifiers.push("下一届赛事另有同样安排".into());
+    assert!(submit(store, &later_observation).is_none());
+    later_observation.evidence[0].observed_at += 1;
     assert!(submit(store, &later_observation).is_some());
 
     let mut time_limited = repeated.clone();
@@ -467,7 +478,7 @@ fn exact_chat_restatements_are_suppressed_within_the_same_scope_and_conditions()
     assert!(submit(store, &correction).is_some());
 
     decide(store, &reviewed, Decision::Disable, "disable_original_fact").unwrap();
-    assert!(submit(store, &repeated).is_some());
+    assert!(submit(store, &repeated).is_none());
 }
 
 #[test]
@@ -527,7 +538,8 @@ fn editing_recall_deadline_requires_an_explicit_value_and_preserves_provenance()
     let expired = Proposal {
         expires_at: Some(at - 1),
         ..relay_proposal(store)
-    };
+    }
+    .with_synthetic_source(super::super::learner::storage::epoch(store).unwrap());
     let expired = knowledge::replication::edit_with_guarded(store, &|| true, |tx| {
         propose_in(store, tx, &expired, at - 2)
     })
@@ -618,6 +630,7 @@ fn expression_requires_an_actual_reply_link_and_private_evidence_cannot_become_g
         context: None,
     };
     let mut p = Proposal {
+        source_window: None,
         content: Content::Expression {
             cue: "今天好冷".into(),
             reply: "记得添衣服".into(),
@@ -714,6 +727,7 @@ fn changed_source_link_does_not_resurrect_an_accepted_item() {
     let item = pending(
         &fixture.1,
         &Proposal {
+            source_window: None,
             content: fact("范围内来源"),
             audience: audience.clone(),
             evidence: vec![Evidence {

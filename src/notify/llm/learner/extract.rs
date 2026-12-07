@@ -1,6 +1,6 @@
 use super::diagnostics::{Diagnostics, LookupOutcome, Rejection};
 use super::*;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::{json, Value};
 
 #[path = "doc_authority.rs"]
@@ -37,6 +37,7 @@ pub(super) struct InputLine {
     pub context: Option<context::RelayContext>,
 }
 pub(super) struct Prepared {
+    pub epoch: u64,
     pub lines: Vec<InputLine>,
     pub background: Vec<InputLine>,
     pub comparison: Vec<Comparison>,
@@ -44,12 +45,7 @@ pub(super) struct Prepared {
     pub targets: Vec<learned::Target>,
     pub required: std::collections::HashSet<String>,
 }
-#[derive(Clone, Serialize)]
-pub(super) struct Comparison {
-    pub text: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub item: Option<knowledge::ComparisonItem>,
-}
+pub(super) use knowledge::presentation::Comparison;
 pub(super) struct ComparisonUnit {
     pub ordinal: usize,
     pub selection: knowledge::ComparisonUnit,
@@ -199,6 +195,7 @@ pub(super) fn prepare(
     }
     };
     let mut prepared = Prepared {
+        epoch: session.epoch,
         lines: selected.iter().map(render).collect(),
         background: background.iter().map(render).collect(),
         comparison: vec![],
@@ -231,7 +228,7 @@ pub(super) fn prepare(
     for unit in units {
         prepared.comparison.push(Comparison {
             text: unit.text.clone(),
-            item: unit.item.clone(),
+            items: unit.items.clone(),
         });
         referenced_units.push(ComparisonUnit {
             ordinal: prepared.comparison.len() - 1,
@@ -287,12 +284,8 @@ fn component(prepared: &Prepared, id: String) -> std::collections::HashSet<Strin
 }
 
 pub(super) fn fit(prepared: &mut Prepared, routes: &[Route]) -> Result<(), &'static str> {
-    while prepared
-        .comparison
-        .iter()
-        .map(|line| serde_json::to_string(line).map_or(1601, |text| text.chars().count()))
-        .sum::<usize>()
-        > 1600
+    while knowledge::presentation::comparison_chars(&prepared.comparison)
+        > knowledge::presentation::REFERENCE_CHARS
     {
         prepared.comparison.pop();
     }
@@ -348,9 +341,10 @@ pub(super) fn adopt_comparison(
         .filter(|unit| unit.ordinal < retained)
     {
         plan.adopt_comparison(&unit.selection);
-        if let Some(item) = unit
+        for item in unit
             .selection
-            .item
+            .items
+            .into_iter()
             .filter(|item| item.state == learned::State::Enabled)
         {
             prepared.targets.push(learned::Target {
@@ -375,6 +369,84 @@ fn outer(raw: &str) -> Result<Value, &'static str> {
         return Err("response_shape");
     }
     Ok(value)
+}
+
+pub(super) fn source_window(
+    prepared: &Prepared,
+    audience: &Audience,
+) -> Result<learned::source_record::SourceWindow, Rejection> {
+    use learned::source_record::{MessageRole, SourceMessage, SourceWindow};
+    let first = prepared.lines.first().ok_or(Rejection::SourceWindowEmpty)?;
+    let learned::Source::Message {
+        domain,
+        origin,
+        generation,
+        link_generation,
+        ..
+    } = &first.source
+    else {
+        return Err(Rejection::SourceWindowKind);
+    };
+    let mut window = SourceWindow {
+        version: 1,
+        domain: domain.clone(),
+        origin: origin.clone(),
+        audience: audience.clone(),
+        epoch: prepared.epoch,
+        generation: *generation,
+        link_generation: *link_generation,
+        contexts: vec![],
+        messages: vec![],
+    };
+    for (lines, role) in [
+        (&prepared.background, MessageRole::Earlier),
+        (&prepared.lines, MessageRole::New),
+    ] {
+        for line in lines {
+            let learned::Source::Message {
+                domain: held_domain,
+                origin: held_origin,
+                generation: held_generation,
+                link_generation: held_link,
+                message_id,
+                reply_to,
+            } = &line.source
+            else {
+                return Err(Rejection::SourceWindowKind);
+            };
+            if held_domain != domain
+                || held_origin != origin
+                || held_generation != generation
+                || held_link != link_generation
+            {
+                return Err(Rejection::SourceWindowBinding);
+            }
+            let context = line.context.as_ref().map(|context| {
+                window
+                    .contexts
+                    .iter()
+                    .position(|held| held == context)
+                    .unwrap_or_else(|| {
+                        window.contexts.push(context.clone());
+                        window.contexts.len() - 1
+                    })
+            });
+            window.messages.push(SourceMessage {
+                message_id: message_id.clone(),
+                reply_to: reply_to.clone(),
+                observed_at: line.at,
+                speaker: line.speaker.clone(),
+                display_name: line.display_name.clone(),
+                role: role.clone(),
+                text: line.text.clone(),
+                context,
+            });
+        }
+    }
+    window
+        .validate()
+        .map_err(|_| Rejection::SourceWindowInvalid)?;
+    Ok(window)
 }
 fn sentence_boundary(character: char) -> bool {
     matches!(
@@ -435,7 +507,7 @@ fn authority_doc_texts(prepared: &Prepared) -> Vec<&str> {
     prepared
         .comparison
         .iter()
-        .filter(|unit| unit.item.is_none())
+        .filter(|unit| unit.items.is_empty())
         .map(|unit| unit.text.as_str())
         .collect()
 }
@@ -456,23 +528,18 @@ pub(super) fn authority_fixture(
         .iter()
         .map(|text| Comparison {
             text: (*text).to_string(),
-            item: None,
+            items: vec![],
         })
         .collect::<Vec<_>>();
     for (index, text) in pending.iter().enumerate() {
         comparison.push(Comparison {
             text: (*text).to_string(),
-            item: Some(knowledge::ComparisonItem {
+            items: vec![knowledge::ComparisonItem {
                 id: format!("li_pending_{index}"),
                 revision: 1,
                 state: learned::State::Pending,
-                content: learned::Content::Fact {
-                    subject: (*text).to_string(),
-                    statement: (*text).to_string(),
-                    qualifiers: vec![],
-                    retrieval_phrases: vec![],
-                },
-            }),
+                kind: learned::Kind::Fact,
+            }],
         });
     }
     let lines = messages
@@ -501,6 +568,7 @@ pub(super) fn authority_fixture(
         .collect();
     (
         Prepared {
+            epoch: 1,
             lines,
             background: vec![],
             comparison,
@@ -531,8 +599,11 @@ pub(super) fn parse(
             ..Default::default()
         },
     };
+    let window = source_window(prepared, audience).map(std::sync::Arc::new);
+    let authority_docs = authority_doc_texts(prepared);
     for value in values {
         let proposal = (|| {
+            let window = window.as_ref().map_err(|reason| *reason)?;
             let draft: Draft =
                 serde_json::from_value(value.clone()).map_err(|_| Rejection::Shape)?;
             if draft.sources.is_empty() || draft.sources.len() > 4 {
@@ -546,7 +617,7 @@ pub(super) fn parse(
             if cited.len() != draft.sources.len() {
                 return Err(Rejection::Sources);
             }
-            let content = learned::Content::from_payload(draft.kind, draft.content)
+            let mut content = learned::Content::from_payload(draft.kind, draft.content)
                 .map_err(|_| Rejection::Shape)?;
             let is_fact = draft.kind == learned::Kind::Fact;
             let mut evidence = Vec::with_capacity(draft.sources.len());
@@ -621,7 +692,23 @@ pub(super) fn parse(
                 }
                 Some(_) => return Err(Rejection::Expiry),
             };
+            if let learned::Content::Fact { source_record, .. } = &mut content {
+                evidence.sort_by_key(|entry| window.messages.iter().position(|message| matches!(&entry.source, learned::Source::Message { message_id, .. } if message_id == &message.message_id)));
+                let ids = evidence
+                    .iter()
+                    .map(|entry| match &entry.source {
+                        learned::Source::Message { message_id, .. } => message_id.clone(),
+                        _ => unreachable!(),
+                    })
+                    .collect();
+                *source_record = Some(learned::source_record::SourceReference {
+                    version: 1,
+                    window_id: window.id(),
+                    cited_message_ids: ids,
+                });
+            }
             let proposal = learned::Proposal {
+                source_window: is_fact.then(|| std::sync::Arc::clone(window)),
                 content,
                 audience: audience.clone(),
                 evidence,
@@ -629,7 +716,7 @@ pub(super) fn parse(
                 expires_at,
             };
             learned::validate_proposal(&proposal, at).map_err(|_| Rejection::InvalidProposal)?;
-            doc_authority::reject_if_conflict(&proposal, &authority_doc_texts(prepared))?;
+            doc_authority::reject_if_conflict(&proposal, &authority_docs)?;
             Ok(proposal)
         })();
         match proposal {
@@ -639,6 +726,9 @@ pub(super) fn parse(
             }
             Err(reason) => *result.diagnostics.rejected.entry(reason).or_default() += 1,
         }
+    }
+    if window.is_err() {
+        return Ok(result);
     }
     if let Some(lookup) = value.get("lookup").filter(|value| !value.is_null()) {
         result.lookup = serde_json::from_value::<LookupNeed>(lookup.clone())

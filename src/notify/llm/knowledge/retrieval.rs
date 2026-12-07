@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use unicode_normalization::UnicodeNormalization;
 
 use super::{comparison, lineage, DocKind, Error, Selection, SourcePlan, Store};
+use super::presentation::{Layout, REFERENCE_CHARS, REFERENCE_SLOTS};
 use crate::ai_usage::{Omission, OmissionKind};
 use crate::notify::config::KnowledgeReply;
 
@@ -50,18 +51,19 @@ pub(super) struct IndexedUnit {
 
 #[derive(Debug, Clone)]
 pub(super) struct Candidate {
+    pub window_id: Option<String>,
     pub text: String,
     pub attribution: String,
     pub key: String,
     pub score: (usize, usize),
     pub priority: bool,
     pub uses: Vec<lineage::DocumentUse>,
-    pub learned_use: Option<(
+    pub learned_uses: Vec<(
         crate::notify::scope::Audience,
         super::super::learned::ItemUse,
     )>,
-    pub comparison_item: Option<super::ComparisonItem>,
-    pub pending_use: Option<(
+    pub comparison_items: Vec<super::ComparisonItem>,
+    pub pending_uses: Vec<(
         crate::notify::scope::Audience,
         super::super::learned::ComparisonUse,
     )>,
@@ -114,7 +116,7 @@ impl Candidate {
                 Reference::document(&reference.document_id, reference.document_revision)
             })
             .collect::<Vec<_>>();
-        if let Some((_, reference)) = &self.learned_use {
+        for (_, reference) in &self.learned_uses {
             references.push(Reference::learned(&reference.id, reference.revision));
         }
         references.sort();
@@ -130,13 +132,13 @@ impl Candidate {
             .as_ref()
             .map(|fragment| fragment.doc_id.clone())
             .or_else(|| {
-                self.learned_use
-                    .as_ref()
+                self.learned_uses
+                    .first()
                     .map(|(_, held)| format!("learned:{}", held.id))
             })
             .or_else(|| {
-                self.pending_use
-                    .as_ref()
+                self.pending_uses
+                    .first()
                     .map(|(_, held)| format!("learned:{}", held.id))
             })
             .unwrap_or_else(|| self.key.clone())
@@ -144,8 +146,8 @@ impl Candidate {
 
     fn preview(&self) -> PreviewReference {
         let revision = self
-            .learned_use
-            .as_ref()
+            .learned_uses
+            .first()
             .map(|(_, held)| held.revision)
             .or_else(|| self.uses.first().map(|held| held.document_revision));
         PreviewReference {
@@ -165,7 +167,7 @@ impl Selected {
             learned_uses: self
                 .units
                 .iter()
-                .filter_map(|unit| unit.learned_use.clone())
+                .flat_map(|unit| unit.learned_uses.clone())
                 .collect(),
             document_uses: self.units.into_iter().flat_map(|unit| unit.uses).collect(),
             omissions: self.omissions,
@@ -678,15 +680,16 @@ pub(super) fn documents(
             text: row.text,
         };
         out.push(Candidate {
+            window_id: None,
             text,
             attribution: doc.title.clone(),
             key: format!("{}:{id}", doc.id),
             score: (exact, coverage),
             priority,
             uses: row.uses,
-            learned_use: None,
-            comparison_item: None,
-            pending_use: None,
+            learned_uses: Vec::new(),
+            comparison_items: Vec::new(),
+            pending_uses: Vec::new(),
             fragment: Some(fragment),
         });
     }
@@ -777,15 +780,16 @@ pub(super) fn learned_kinds(
                 evidence_refs: row.evidence_refs,
             };
             Candidate {
+                window_id: row.window_id,
                 text: format!("[{}] {}", row.attribution, row.text),
                 attribution: row.attribution,
                 key: format!("learned:{}", row.id),
                 score: row.score,
                 priority: false,
                 uses: Vec::new(),
-                learned_use: Some((audience.clone(), reference)),
-                comparison_item: None,
-                pending_use: None,
+                learned_uses: vec![(audience.clone(), reference)],
+                comparison_items: Vec::new(),
+                pending_uses: Vec::new(),
                 fragment: None,
             }
         })
@@ -825,19 +829,22 @@ pub(super) fn learned_comparison(
                 id: reference.id.clone(),
                 revision: reference.revision,
                 state: reference.state,
-                content: row.content.clone(),
+                kind: row.kind,
             };
             Candidate {
-                text: format!("[{}] {}", row.attribution, row.content.text()),
+                window_id: row.window_id,
+                text: format!("[{}] {}", row.attribution, row.text),
                 attribution: row.attribution,
                 key: format!("learned:{}", reference.id),
                 score: row.score,
                 priority: false,
                 uses: Vec::new(),
-                learned_use,
-                comparison_item: Some(item),
-                pending_use: (reference.state == State::Pending)
-                    .then(|| (audience.clone(), reference)),
+                learned_uses: learned_use.into_iter().collect(),
+                comparison_items: vec![item],
+                pending_uses: (reference.state == State::Pending)
+                    .then(|| (audience.clone(), reference))
+                    .into_iter()
+                    .collect(),
                 fragment: None,
             }
         })
@@ -845,12 +852,14 @@ pub(super) fn learned_comparison(
 }
 
 pub(super) fn pack(candidates: Vec<Candidate>, purpose: Purpose) -> Selected {
-    let (slots, chars) = match purpose {
-        Purpose::Caption => (2, 480),
-        Purpose::Term => (2, 400),
-        _ => (6, 1600),
+    let (slots, chars, layout) = match purpose {
+        Purpose::Caption => (2, 480, Layout::Plain),
+        Purpose::Term => (2, 400, Layout::Plain),
+        Purpose::Reply => (REFERENCE_SLOTS, REFERENCE_CHARS, Layout::Reply),
+        Purpose::Tool => (REFERENCE_SLOTS, REFERENCE_CHARS, Layout::Tool),
+        Purpose::Comparison => (REFERENCE_SLOTS, REFERENCE_CHARS, Layout::Comparison),
     };
-    pack_budget(candidates, slots, chars, purpose == Purpose::Reply)
+    pack_layout(candidates, slots, chars, purpose == Purpose::Reply, layout)
 }
 
 pub(super) fn pack_query(candidates: Vec<Candidate>, purpose: Purpose, raw: &str) -> Selected {
@@ -860,11 +869,38 @@ pub(super) fn pack_query(candidates: Vec<Candidate>, purpose: Purpose, raw: &str
 }
 
 pub(super) fn pack_budget(
-    mut candidates: Vec<Candidate>,
+    candidates: Vec<Candidate>,
     slots: usize,
     chars: usize,
     priority: bool,
 ) -> Selected {
+    pack_layout(candidates, slots, chars, priority, Layout::Plain)
+}
+
+fn pack_layout(
+    mut candidates: Vec<Candidate>,
+    slots: usize,
+    chars: usize,
+    priority: bool,
+    layout: Layout,
+) -> Selected {
+    let mut merged: Vec<Candidate> = Vec::with_capacity(candidates.len());
+    for unit in candidates {
+        if unit.window_id.is_some() {
+            if let Some(existing) = merged
+                .iter_mut()
+                .find(|existing| existing.window_id == unit.window_id && existing.text == unit.text)
+            {
+                existing.score = existing.score.max(unit.score);
+                extend_unique(&mut existing.learned_uses, unit.learned_uses);
+                extend_unique(&mut existing.pending_uses, unit.pending_uses);
+                extend_unique(&mut existing.comparison_items, unit.comparison_items);
+                continue;
+            }
+        }
+        merged.push(unit);
+    }
+    candidates = merged;
     candidates.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.key.cmp(&b.key)));
     let mut skipped = 0;
     let mut skipped_chars = 0;
@@ -918,7 +954,8 @@ pub(super) fn pack_budget(
     }
     let mut units = Vec::<Candidate>::new();
     let mut selected = HashSet::new();
-    let mut used = 0;
+    let mut used = layout.overhead();
+    let mut priority_chars = 0;
     if priority {
         for (index, unit) in candidates
             .iter()
@@ -932,10 +969,11 @@ pub(super) fn pack_budget(
             if units.len() >= 2 {
                 break;
             }
-            if used + cost > 400 {
+            if priority_chars + cost > 400 {
                 continue;
             }
-            used += cost;
+            priority_chars += cost;
+            used += layout.cost(&unit.text, &unit.comparison_items);
             selected.insert(index);
             units.push(unit.clone());
         }
@@ -963,13 +1001,13 @@ pub(super) fn pack_budget(
             }
             continue;
         }
-        let cost = unit.text.chars().count();
+        let cost = layout.cost(&unit.text, &unit.comparison_items);
         if units.len() >= slots || used + cost > chars {
             skipped += 1;
             skipped_chars += cost;
             let omission = ReferenceOmission {
                 source_key: unit.source_key(),
-                reason: if cost > chars {
+                reason: if layout.overhead() + cost > chars {
                     OmissionReason::Oversize
                 } else {
                     OmissionReason::Budget
@@ -996,6 +1034,14 @@ pub(super) fn pack_budget(
         units,
         omissions,
         omitted,
+    }
+}
+
+fn extend_unique<Value: PartialEq>(target: &mut Vec<Value>, incoming: Vec<Value>) {
+    for value in incoming {
+        if !target.contains(&value) {
+            target.push(value);
+        }
     }
 }
 

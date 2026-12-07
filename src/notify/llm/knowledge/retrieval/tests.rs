@@ -40,6 +40,7 @@ fn stale_publication_prefix(expired: bool) {
                 statement: "An archived event claim.".into(),
                 qualifiers: Vec::new(),
                 retrieval_phrases: Vec::new(),
+                source_record: None,
             },
             audience: Audience::Global,
         },
@@ -315,7 +316,7 @@ fn priority_intro_survives_the_merged_cap_in_runtime_and_preview() {
             .iter()
             .map(|line| line.chars().count())
             .sum::<usize>()
-            <= 1600
+            <= REFERENCE_CHARS
     );
     assert!(lineage::uses_current(&temp.1, &selected.document_uses));
 }
@@ -366,13 +367,14 @@ fn priority_excerpt_is_reserved_alongside_other_relevant_sources() {
             .iter()
             .map(|line| line.chars().count())
             .sum::<usize>()
-            <= 1600
+            <= REFERENCE_CHARS
     );
 }
 
 #[test]
 fn fitting_skips_oversized_qualified_units_and_tracks_only_retained_sources() {
     let unit = |key: &str, text: String, score| Candidate {
+        window_id: None,
         text,
         attribution: "fixture".into(),
         key: key.into(),
@@ -384,9 +386,9 @@ fn fitting_skips_oversized_qualified_units_and_tracks_only_retained_sources() {
             block_id: None,
             text_sha256: String::new(),
         }],
-        learned_use: None,
-        comparison_item: None,
-        pending_use: None,
+        learned_uses: Vec::new(),
+        comparison_items: Vec::new(),
+        pending_uses: Vec::new(),
         fragment: None,
     };
     let selected = pack(
@@ -405,6 +407,156 @@ fn fitting_skips_oversized_qualified_units_and_tracks_only_retained_sources() {
     assert_eq!(selected.document_uses.len(), 1);
     assert_eq!(selected.document_uses[0].document_id, "short");
     assert_eq!(selected.omissions[0].items, Some(1));
+}
+
+#[test]
+fn packing_merges_citations_for_the_same_window_candidate_without_dropping_or_double_counting() {
+    use crate::notify::llm::learned::{ComparisonUse, ItemUse, Kind, State};
+    use crate::notify::scope::Audience;
+    let cite = |id: &str| {
+        (
+            Audience::Global,
+            ItemUse {
+                id: id.into(),
+                revision: 1,
+                evidence_refs: Vec::new(),
+            },
+        )
+    };
+    let text = "Quoted original from the same window.";
+    let candidate = |id: &str, score| Candidate {
+        window_id: Some("win-shared".into()),
+        text: text.into(),
+        attribution: "fixture".into(),
+        key: id.into(),
+        score,
+        priority: false,
+        uses: Vec::new(),
+        learned_uses: vec![cite(id)],
+        comparison_items: vec![super::super::ComparisonItem {
+            id: id.into(),
+            revision: 1,
+            state: State::Enabled,
+            kind: Kind::Fact,
+        }],
+        pending_uses: vec![(
+            Audience::Global,
+            ComparisonUse {
+                id: format!("pending_{id}"),
+                revision: 1,
+                state: State::Pending,
+                evidence_refs: Vec::new(),
+            },
+        )],
+        fragment: None,
+    };
+    let first = candidate("li_one", (10, 2));
+    let second = candidate("li_two", (8, 1));
+    let cost_once = Layout::Reply.cost(text, &[]);
+    let candidates = vec![first.clone(), second, first];
+    let selected = pack_layout(
+        candidates.clone(),
+        1,
+        Layout::Reply.overhead() + cost_once,
+        false,
+        Layout::Reply,
+    );
+    assert_eq!(
+        selected.units.len(),
+        1,
+        "the same window and text must merge into one candidate"
+    );
+    let unit = &selected.units[0];
+    let ids = unit
+        .learned_uses
+        .iter()
+        .map(|(_, used)| used.id.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(ids, ["li_one", "li_two"]);
+    assert_eq!(unit.reference_unit().references.len(), 2);
+    assert_eq!(unit.pending_uses.len(), 2);
+    assert_eq!(unit.comparison_items.len(), 2);
+    assert_eq!(
+        Layout::Reply.cost(&unit.text, &unit.comparison_items),
+        cost_once
+    );
+    assert_eq!(selected.omitted.len(), 0);
+    assert_eq!(selected.into_selection().learned_uses.len(), 2);
+    let comparison = pack(candidates, Purpose::Comparison);
+    assert_eq!(comparison.units.len(), 1);
+    assert_eq!(comparison.units[0].comparison_items.len(), 2);
+    assert_eq!(comparison.units[0].pending_uses.len(), 2);
+}
+
+#[test]
+fn reference_budgets_measure_final_wrappers_and_comparison_escapes() {
+    let candidate = |text: String| Candidate {
+        window_id: None,
+        text,
+        attribution: "test".into(),
+        key: "boundary".into(),
+        score: (1, 1),
+        priority: false,
+        uses: Vec::new(),
+        learned_uses: Vec::new(),
+        comparison_items: Vec::new(),
+        pending_uses: Vec::new(),
+        fragment: None,
+    };
+    for (purpose, layout) in [
+        (Purpose::Reply, Layout::Reply),
+        (Purpose::Tool, Layout::Tool),
+        (Purpose::Comparison, Layout::Comparison),
+    ] {
+        let fixed = layout.overhead() + layout.cost("", &[]);
+        for size in [3599, 3600, 3601] {
+            let text = "界".repeat(size - fixed);
+            let selected = pack(vec![candidate(text)], purpose);
+            if size > REFERENCE_CHARS {
+                assert!(selected.units.is_empty());
+                assert_eq!(selected.omitted[0].reason, OmissionReason::Oversize);
+                continue;
+            }
+            assert_eq!(selected.units.len(), 1);
+            let text = &selected.units[0].text;
+            let actual = match purpose {
+                Purpose::Reply => {
+                    super::super::presentation::render_reply(std::slice::from_ref(text))
+                        .chars()
+                        .count()
+                }
+                Purpose::Tool => {
+                    super::super::presentation::render_tool(std::slice::from_ref(text))
+                        .chars()
+                        .count()
+                }
+                _ => serde_json::to_string(&[super::super::presentation::Comparison {
+                    text: text.clone(),
+                    items: vec![],
+                }])
+                .unwrap()
+                .chars()
+                .count(),
+            };
+            assert_eq!(actual, size);
+        }
+    }
+    let mut first = candidate("\"\\\n".repeat(580));
+    first.window_id = Some("same-window".into());
+    first.comparison_items.push(super::super::ComparisonItem {
+        id: "li_first".into(),
+        revision: 1,
+        kind: super::super::super::learned::Kind::Fact,
+        state: super::super::super::learned::State::Pending,
+    });
+    let mut second = first.clone();
+    second.comparison_items[0].id = "li_second".into();
+    let selected = pack(vec![first, second], Purpose::Comparison);
+    assert!(
+        selected.units.is_empty(),
+        "escaped text and both revisions exceed the budget"
+    );
+    assert_eq!(selected.omitted[0].reason, OmissionReason::Oversize);
 }
 
 #[test]
@@ -674,6 +826,7 @@ fn learned_facts_share_document_pool_but_expression_examples_remain_separate_and
             statement: "A reservation is required.".into(),
             qualifiers: vec!["For this event only".into()],
             retrieval_phrases: vec![],
+            source_record: None,
         },
     );
     let expression = create(
@@ -780,7 +933,7 @@ fn preview_reports_complete_selection_and_omissions_without_adopting_references(
     let large = document(
         &temp.1,
         "Large",
-        &"Needle complete but oversized paragraph. ".repeat(80),
+        &"Needle complete but oversized paragraph. ".repeat(100),
         DocKind::Document,
         Scope::all(),
     );

@@ -14,6 +14,10 @@ pub(crate) enum Rejection {
     Expiry,
     InvalidProposal,
     DocAuthority,
+    SourceWindowEmpty,
+    SourceWindowKind,
+    SourceWindowBinding,
+    SourceWindowInvalid,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

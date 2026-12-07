@@ -1,28 +1,27 @@
 //! One per-turn policy snapshot shared by reply, glossary, tools and captions.
 use std::collections::{BTreeMap, HashSet};
 
-use serde_json::json;
 use serde::Serialize;
+use serde_json::json;
 
 use super::lineage::UseTracker;
 use super::{DocKind, DocMeta, Error, Selection, Store};
 use crate::notify::config::{KnowledgeReply, KnowledgeSource, LlmConfig};
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub(crate) struct ComparisonItem {
     pub id: String,
     pub revision: u64,
     pub state: super::super::learned::State,
-    #[serde(flatten)]
-    pub content: super::super::learned::Content,
+    pub kind: super::super::learned::Kind,
 }
 
 #[derive(Debug)]
 pub(crate) struct ComparisonUnit {
     pub text: String,
-    pub item: Option<ComparisonItem>,
+    pub items: Vec<ComparisonItem>,
     selection: Selection,
-    pending_use: Option<(
+    pending_uses: Vec<(
         crate::notify::scope::Audience,
         super::super::learned::ComparisonUse,
     )>,
@@ -299,15 +298,16 @@ impl SourcePlan {
                 static_chars += cost as u64;
             } else {
                 candidates.push(Candidate {
+                    window_id: None,
                     text,
                     attribution: "配置的频道资料".into(),
                     key: format!("static:{index}"),
                     score: (0, 1),
                     priority: false,
                     uses: Vec::new(),
-                    learned_use: None,
-                    comparison_item: None,
-                    pending_use: None,
+                    learned_uses: Vec::new(),
+                    comparison_items: Vec::new(),
+                    pending_uses: Vec::new(),
                     fragment: None,
                 });
             }
@@ -428,7 +428,9 @@ impl SourcePlan {
                 .into_iter()
                 .map(|unit| ComparisonUnit {
                     selection: Selection {
-                        reference_units: if unit.pending_use.is_none() {
+                        reference_units: if !unit.learned_uses.is_empty()
+                            || unit.pending_uses.is_empty()
+                        {
                             vec![unit.reference_unit()]
                         } else {
                             Vec::new()
@@ -436,11 +438,11 @@ impl SourcePlan {
                         lines: vec![unit.text.clone()],
                         omissions: Vec::new(),
                         document_uses: unit.uses,
-                        learned_uses: unit.learned_use.into_iter().collect(),
+                        learned_uses: unit.learned_uses,
                     },
                     text: unit.text,
-                    item: unit.comparison_item,
-                    pending_use: unit.pending_use,
+                    items: unit.comparison_items,
+                    pending_uses: unit.pending_uses,
                 })
                 .collect(),
         )
@@ -448,7 +450,7 @@ impl SourcePlan {
 
     pub(crate) fn adopt_comparison(&self, unit: &ComparisonUnit) {
         self.adopt_selection(&unit.selection);
-        if let Some((audience, reference)) = &unit.pending_use {
+        for (audience, reference) in &unit.pending_uses {
             self.tracker.adopt_comparison(audience, reference);
         }
     }

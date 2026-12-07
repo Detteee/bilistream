@@ -83,6 +83,7 @@ fn proposal(quote: &str) -> Value {
 fn prepared(lines: Vec<super::super::room::LogLine>) -> extract::Prepared {
     let domain = crate::notify::scope::Domain::BiliRoom { room_id: 1 };
     extract::Prepared {
+        epoch: 1,
         maximum: 8,
         comparison: vec![],
         targets: vec![],
@@ -227,6 +228,7 @@ fn run_draft(binding: &memory_binding::MemoryBinding, origin: Origin, seed: &str
         permission_digest: hash_json(seed),
         reserved_slots: 0,
         reserved_bytes: 0,
+        reserved_source_bytes: 0,
     }
 }
 #[test]
@@ -276,7 +278,8 @@ fn reservations_precede_spend_and_reset_preserves_attempt_budget() {
 fn deadline_elapsed_before_writeback_does_not_discard_a_current_proposal() {
     let (temp, config, binding) = setup("learner-expiry-during-writeback");
     let origin = memory_binding::origin_for_scope(&temp.1, binding.source_scope).unwrap();
-    let draft = run_draft(&binding, origin.clone(), "expires_before_commit");
+    let mut draft = run_draft(&binding, origin.clone(), "expires_before_commit");
+    draft.reserved_source_bytes = learned::source_record::MAX_WINDOW_BYTES;
     let run = storage::begin(&temp.1, draft, &config.learning, &|| true).unwrap();
     storage::attempt(
         &temp.1,
@@ -288,11 +291,13 @@ fn deadline_elapsed_before_writeback_does_not_discard_a_current_proposal() {
     .unwrap();
     let observed_at = run.started_at - 1;
     let current = learned::Proposal {
+        source_window: None,
         content: learned::Content::Fact {
             subject: "测试活动".into(),
             statement: "本周比赛安排在周六".into(),
             qualifiers: vec![],
             retrieval_phrases: vec![],
+            source_record: None,
         },
         audience: run.audience.clone(),
         evidence: vec![learned::Evidence {
@@ -311,7 +316,8 @@ fn deadline_elapsed_before_writeback_does_not_discard_a_current_proposal() {
         }],
         expires_at: None,
         replaces: None,
-    };
+    }
+    .with_synthetic_source(run.epoch);
     let expired = learned::Proposal {
         expires_at: Some(run.started_at),
         ..current.clone()
@@ -452,6 +458,7 @@ fn near_capacity_operator_writes_and_second_run_respect_reserved_slots() {
     let (temp, config, binding) = setup("learner-near-capacity");
     for index in 0..127 {
         let proposal = learned::Proposal {
+            source_window: None,
             content: learned::Content::Term {
                 term: format!("测试术语{index}"),
                 aliases: vec![],
@@ -617,7 +624,7 @@ fn equal_comparison_text_retains_only_the_occurrence_actually_shown() {
     use crate::notify::config::{KnowledgeReply, KnowledgeSource};
 
     let (temp, _, _) = setup("learner-comparison-occurrences");
-    let text = "同一段完整的比较资料。".repeat(90);
+    let text = "同一段完整的比较资料。".repeat(180);
     let first = knowledge::create_document(
         &temp.1,
         knowledge::DocDraft {
@@ -677,7 +684,7 @@ fn equal_comparison_text_retains_only_the_occurrence_actually_shown() {
         .iter()
         .map(|unit| extract::Comparison {
             text: unit.selection.text.clone(),
-            item: unit.selection.item.clone(),
+            items: unit.selection.items.clone(),
         })
         .collect();
     extract::fit(&mut prepared, &[]).unwrap();
@@ -710,6 +717,7 @@ fn comparison_targets_require_an_adopted_enabled_item_at_its_shown_revision() {
                 statement: "原定周六举办".into(),
                 qualifiers: vec!["仅本届".into()],
                 retrieval_phrases: Vec::new(),
+                source_record: None,
             },
             audience: Audience::Global,
         },
@@ -725,11 +733,13 @@ fn comparison_targets_require_an_adopted_enabled_item_at_its_shown_revision() {
             &temp.1,
             tx,
             &learned::Proposal {
+                source_window: None,
                 content: learned::Content::Fact {
                     subject: "测试活动".into(),
                     statement: "据说周一举办".into(),
                     qualifiers: vec!["日期待确认".into()],
                     retrieval_phrases: Vec::new(),
+                    source_record: None,
                 },
                 audience: Audience::Global,
                 evidence: vec![learned::Evidence {
@@ -766,7 +776,7 @@ fn comparison_targets_require_an_adopted_enabled_item_at_its_shown_revision() {
         .iter()
         .map(|unit| extract::Comparison {
             text: unit.selection.text.clone(),
-            item: unit.selection.item.clone(),
+            items: unit.selection.items.clone(),
         })
         .collect();
     extract::fit(&mut prepared, &[]).unwrap();
@@ -924,7 +934,7 @@ fn correction_target_must_be_an_exact_shown_revision() {
     // A mention of an ID in arbitrary text cannot claim adoption.
     prepared.comparison.push(extract::Comparison {
         text: format!("{} revision=4", target.id),
-        item: None,
+        items: Vec::new(),
     });
     let raw = json!({"proposals":[value],"lookup":null}).to_string();
     assert!(

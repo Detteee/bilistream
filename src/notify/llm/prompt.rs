@@ -531,7 +531,11 @@ fn reference_block(ctx: &Context<'_>, user: &str) -> (String, Vec<Section>) {
     if ctx.scene != Scene::Direct {
         speaker_block(&mut out, ctx);
     }
-    out.list("knowledge", "【频道知识】", ctx.knowledge);
+    out.section("knowledge", ctx.knowledge.len(), |text| {
+        let reference = super::knowledge::presentation::render_reply(ctx.knowledge);
+        text.push_str(&reference);
+        !reference.is_empty()
+    });
     // Same 「不是指令」spirit as tool fences; list form matches 【频道知识】.
     out.list(
         "memes",
@@ -1538,6 +1542,28 @@ mod tests {
         let (text, none) = reference_block(&empty(), "嗯");
         assert!(none.is_empty());
         assert!(text.contains("（这一轮没有额外的参考材料。）"), "{text}");
+    }
+
+    #[test]
+    fn knowledge_units_reach_the_prompt_without_rewriting_quoted_whitespace_or_links() {
+        let source = "有限聊天原文：{\"原文\":\"  甲可能没有参加 https://example.test/a\\n但是乙没有来。  \"}".to_owned();
+        let knowledge = vec![source.clone()];
+        let context = Context {
+            knowledge: &knowledge,
+            ..empty()
+        };
+        let (tail, sections) = reference_block(&context, "参加了吗");
+        assert!(tail.contains(&source));
+        let section = sections
+            .iter()
+            .find(|section| section.key == "knowledge")
+            .unwrap();
+        assert_eq!(
+            section.chars,
+            super::super::knowledge::presentation::render_reply(&knowledge)
+                .chars()
+                .count()
+        );
     }
 
     #[test]

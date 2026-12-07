@@ -118,6 +118,7 @@ fn seed_semantic_comparison(
         statement: "周六举办".into(),
         qualifiers: vec!["仅本届".into()],
         retrieval_phrases: Vec::new(),
+        source_record: None,
     };
     let audience = Audience::Community {
         domain: domain.clone(),
@@ -144,6 +145,7 @@ fn seed_semantic_comparison(
             store,
             tx,
             &learned::Proposal {
+                source_window: None,
                 content,
                 audience: audience.clone(),
                 evidence: vec![learned::Evidence {
@@ -276,11 +278,11 @@ fn semantic_fixtures_have_expected_admission() {
         assert_eq!(comparison.as_ref().map(|item| item.state), expected_state);
         if let Some(seed) = comparison {
             assert_eq!(units.len(), 1, "{}", case.id);
-            let shown = units[0].item.as_ref().unwrap();
+            let shown = units[0].items.first().unwrap();
             assert_eq!(shown.id, seed.id);
             assert_eq!(shown.revision, seed.revision);
             assert_eq!(shown.state, seed.state);
-            assert_eq!(shown.content, seed.content);
+            assert_eq!(shown.kind, seed.content.kind());
             plan.adopt_comparison(&units[0]);
             assert!(plan.tracker().current(&temp.1));
         } else {

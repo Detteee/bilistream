@@ -1017,6 +1017,7 @@ fn create_global_knowledge(store: &Store, operation_id: &str) {
                 statement: "活动在周末举行".into(),
                 qualifiers: vec!["本次活动".into()],
                 retrieval_phrases: vec![],
+                source_record: None,
             },
             audience: Audience::Global,
         },

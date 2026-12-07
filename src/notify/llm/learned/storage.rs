@@ -13,10 +13,31 @@ pub(crate) fn initialize(conn: &Connection) -> Result<(), Error> {
         id TEXT PRIMARY KEY, bytes INTEGER NOT NULL, meta_json TEXT NOT NULL,
         digest TEXT NOT NULL, body TEXT NOT NULL
     );
+    CREATE TABLE IF NOT EXISTS learned_source_windows (
+        id TEXT PRIMARY KEY, bytes INTEGER NOT NULL, meta_json TEXT NOT NULL,
+        digest TEXT NOT NULL, body TEXT NOT NULL
+    );
     CREATE VIEW IF NOT EXISTS learned_inventory AS
         SELECT id,bytes,meta_json,digest,body FROM learned_items
-        UNION ALL SELECT id,bytes,meta_json,digest,body FROM learned_denials;",
+        UNION ALL SELECT id,bytes,meta_json,digest,body FROM learned_denials
+        UNION ALL SELECT id,bytes,meta_json,digest,body FROM learned_source_windows;",
     )?;
+    let view: String = conn.query_row(
+        "SELECT sql FROM sqlite_master WHERE name='learned_inventory'",
+        [],
+        |row| row.get(0),
+    )?;
+    if !view.contains("learned_source_windows") {
+        let tx = conn.unchecked_transaction()?;
+        tx.execute_batch(
+            "DROP VIEW learned_inventory;
+             CREATE VIEW learned_inventory AS
+             SELECT id,bytes,meta_json,digest,body FROM learned_items
+             UNION ALL SELECT id,bytes,meta_json,digest,body FROM learned_denials
+             UNION ALL SELECT id,bytes,meta_json,digest,body FROM learned_source_windows;",
+        )?;
+        tx.commit()?;
+    }
     Ok(())
 }
 
@@ -29,18 +50,29 @@ pub(crate) fn initialize(conn: &Connection) -> Result<(), Error> {
 )]
 enum Record {
     Item(Box<Item>),
+    SourceWindow(Box<source_record::SourceWindow>),
     Denied { id: String, revision: u64, at: u64 },
 }
 
-fn key(record: &Record) -> &str {
+fn key(record: &Record) -> String {
     match record {
-        Record::Item(item) => &item.id,
-        Record::Denied { id, .. } => id,
+        Record::Item(item) => item.id.clone(),
+        Record::SourceWindow(window) => window.id(),
+        Record::Denied { id, .. } => id.clone(),
     }
 }
 fn metadata(record: &Record, body: &str) -> knowledge::DocMeta {
     let (revision, at) = match record {
         Record::Item(item) => (item.revision, item.updated_at),
+        Record::SourceWindow(window) => (
+            1,
+            window
+                .messages
+                .iter()
+                .map(|message| message.observed_at)
+                .max()
+                .unwrap_or(0),
+        ),
         Record::Denied { revision, at, .. } => (*revision, *at),
     };
     knowledge::DocMeta {
@@ -69,12 +101,30 @@ fn store_record(tx: &Transaction<'_>, record: &Record) -> Result<(), Error> {
     match record {
         Record::Item(item) => {
             validate(item)?;
+            let window = source_record::window_in(tx, item)?;
+            let hints = match &item.content {
+                Content::Fact {
+                    retrieval_phrases, ..
+                } => retrieval_phrases.join(" "),
+                Content::Term { aliases, .. } => aliases.join(" "),
+                Content::Expression { .. } => String::new(),
+            };
             if denied_in(tx, &item.id)? {
                 return Err(Error::Revoked);
             }
             tx.execute("INSERT INTO learned_items(id,kind,state,audience,revision,bytes,meta_json,digest,body,search_text) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)
             ON CONFLICT(id) DO UPDATE SET kind=excluded.kind,state=excluded.state,audience=excluded.audience,revision=excluded.revision,bytes=excluded.bytes,meta_json=excluded.meta_json,digest=excluded.digest,body=excluded.body,search_text=excluded.search_text",
-                params![meta.id, encode(&item.content.kind())?, encode(&item.state)?, encode(&item.audience)?, item.revision, body.len(), raw,digest,body, knowledge::retrieval::normalize(&format!("{} {}", item.content.text(), encode(&item.content)?))])?;
+                params![meta.id, encode(&item.content.kind())?, encode(&item.state)?, encode(&item.audience)?, item.revision, body.len(), raw,digest,body, knowledge::retrieval::normalize(&format!("{} {} {}", item.content.text(), hints, window.map(|window| window.messages.into_iter().map(|message| message.text).collect::<Vec<_>>().join("\n")).unwrap_or_default()))])?;
+        }
+        Record::SourceWindow(window) => {
+            window.validate()?;
+            if let Some(existing) = source_window_in(tx, &window.id())? {
+                if &existing != window.as_ref() {
+                    return Err(Error::Invalid("learned_source_changed"));
+                }
+            }
+            tx.execute("INSERT OR IGNORE INTO learned_source_windows(id,bytes,meta_json,digest,body) VALUES(?1,?2,?3,?4,?5)",
+                params![meta.id,body.len(),raw,digest,body])?;
         }
         Record::Denied { id, revision, at } => {
             if !id.starts_with("li_")
@@ -97,6 +147,52 @@ fn store_record(tx: &Transaction<'_>, record: &Record) -> Result<(), Error> {
 pub(super) fn write_in(tx: &Transaction<'_>, item: &Item) -> Result<(), Error> {
     store_record(tx, &Record::Item(Box::new(item.clone())))?;
     capacity_in(tx, 0, 0)
+}
+
+pub(crate) fn source_cost(window: &source_record::SourceWindow) -> Result<usize, Error> {
+    window.validate()?;
+    Ok(encode(&Record::SourceWindow(Box::new(window.clone())))?.len() + 128)
+}
+
+pub(crate) fn save_source_in(
+    tx: &Transaction<'_>,
+    window: &source_record::SourceWindow,
+) -> Result<usize, Error> {
+    if source_window_in(tx, &window.id())?.is_some() {
+        return Ok(0);
+    }
+    store_record(tx, &Record::SourceWindow(Box::new(window.clone())))?;
+    source_cost(window)
+}
+
+pub(crate) fn source_window_in(
+    conn: &Connection,
+    id: &str,
+) -> Result<Option<source_record::SourceWindow>, Error> {
+    let body: Option<String> = conn
+        .query_row(
+            "SELECT body FROM learned_source_windows WHERE id=?1",
+            [format!("learned_{id}")],
+            |row| row.get(0),
+        )
+        .optional()?;
+    body.map(|body| {
+        match serde_json::from_str(&body).map_err(|_| Error::Invalid("learned_source_encoding"))? {
+            Record::SourceWindow(window) => {
+                window.validate()?;
+                if window.id() != id {
+                    return Err(Error::Invalid("learned_source_identity"));
+                }
+                Ok(*window)
+            }
+            _ => Err(Error::Invalid("learned_source_record")),
+        }
+    })
+    .transpose()
+}
+
+pub(crate) fn used_bytes_in(conn: &Connection) -> Result<usize, Error> {
+    Ok(conn.query_row("SELECT COALESCE(SUM(bytes),0) FROM (SELECT bytes FROM learned_items UNION ALL SELECT bytes FROM learned_source_windows)", [], |row| row.get(0))?)
 }
 pub(super) fn deny_in(tx: &Transaction<'_>, item: &Item, at: u64) -> Result<(), Error> {
     store_record(
@@ -133,67 +229,17 @@ fn decode_item(body: &str) -> Result<Item, Error> {
             validate(&item)?;
             Ok(*item)
         }
-        Record::Denied { .. } => Err(Error::Invalid("learned_record")),
+        _ => Err(Error::Invalid("learned_record")),
     }
-}
-
-pub(super) fn duplicate_fact_in(
-    store: &Store,
-    conn: &Connection,
-    proposed: &Item,
-    now: u64,
-) -> Result<bool, Error> {
-    let Content::Fact {
-        subject,
-        statement,
-        qualifiers,
-        ..
-    } = &proposed.content
-    else {
-        return Ok(false);
-    };
-    let mut query = conn.prepare_cached(
-        "SELECT body FROM learned_items WHERE state IN (?1,?2) AND kind=?3 AND audience=?4
-        AND json_extract(body,'$.value.content.subject')=?5
-        AND json_extract(body,'$.value.content.statement')=?6
-        AND json_extract(body,'$.value.expires_at') IS ?7
-        AND json_extract(body,'$.value.replaces.id') IS ?8
-        AND json_extract(body,'$.value.replaces.revision') IS ?9",
-    )?;
-    let target = proposed.replaces.as_ref();
-    let mut rows = query.query(params![
-        encode(&State::Pending)?,
-        encode(&State::Enabled)?,
-        encode(&Kind::Fact)?,
-        encode(&proposed.audience)?,
-        subject,
-        statement,
-        proposed.expires_at,
-        target.map(|target| target.id.as_str()),
-        target.map(|target| target.revision),
-    ])?;
-    while let Some(row) = rows.next()? {
-        let body: String = row.get(0)?;
-        let item = decode_item(&body)?;
-        let Content::Fact {
-            qualifiers: saved, ..
-        } = &item.content
-        else {
-            return Err(Error::Invalid("learned_record"));
-        };
-        if saved.len() == qualifiers.len()
-            && saved.iter().all(|qualifier| qualifiers.contains(qualifier))
-            && item.expires_at.is_none_or(|expiry| expiry > now)
-            && sources_current_for_publication(store, &item)
-        {
-            return Ok(true);
-        }
-    }
-    Ok(false)
 }
 
 pub(super) fn capacity_in(conn: &Connection, pending: usize, bytes: usize) -> Result<(), Error> {
-    let (count,total,pending_count):(usize,usize,usize)=conn.query_row("SELECT COUNT(*),COALESCE(SUM(bytes),0),COALESCE(SUM(state='\"pending\"'),0) FROM learned_items",[],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?)))?;
+    let (count, pending_count): (usize, usize) = conn.query_row(
+        "SELECT COUNT(*),COALESCE(SUM(state='\"pending\"'),0) FROM learned_items",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    let total = used_bytes_in(conn)?;
     let denied: usize =
         conn.query_row("SELECT COUNT(*) FROM learned_denials", [], |row| row.get(0))?;
     let (reserved_slots, reserved_bytes): (usize, usize) = conn.query_row(
@@ -259,7 +305,7 @@ pub(crate) fn restore_in(
     {
         return Err(Error::Invalid("learned_metadata"));
     }
-    if let Some(old) = item_in(tx, key(&record))? {
+    if let Some(old) = item_in(tx, &key(&record))? {
         let changed = match &record {
             Record::Item(item) => {
                 // MarkSeen changes only this observation without advancing the
@@ -270,6 +316,7 @@ pub(crate) fn restore_in(
                 item.revision < old.revision || item.revision == old.revision && semantic != old
             }
             Record::Denied { revision, .. } => *revision <= old.revision,
+            Record::SourceWindow(_) => return Err(Error::Invalid("learned_source_identity")),
         };
         if changed {
             return Err(Error::Invalid("learned_downgrade"));
@@ -317,7 +364,51 @@ pub(crate) fn retain_staged_in(tx: &Transaction<'_>) -> Result<(), Error> {
         "DELETE FROM learned_items WHERE id NOT IN(SELECT id FROM knowledge_staging)",
         [],
     )?;
+    tx.execute(
+        "DELETE FROM learned_source_windows WHERE id NOT IN(SELECT id FROM knowledge_staging)",
+        [],
+    )?;
+    validate_sources_in(tx)?;
     Ok(())
+}
+
+pub(crate) fn restore_sources_in(tx: &Transaction<'_>) -> Result<(), Error> {
+    let mut query = tx.prepare("SELECT meta_json,digest,body FROM knowledge_staging WHERE json_extract(meta_json,'$.kind')='learned' AND json_extract(body,'$.record')='source_window'")?;
+    for row in query.query_map([], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+        ))
+    })? {
+        let (raw, digest, body) = row?;
+        let meta =
+            serde_json::from_str(&raw).map_err(|_| Error::Invalid("learned_source_metadata"))?;
+        restore_in(tx, &meta, &body, &digest)?;
+    }
+    Ok(())
+}
+
+fn validate_sources_in(conn: &Connection) -> Result<(), Error> {
+    let mut query = conn.prepare("SELECT body FROM learned_items")?;
+    for body in query.query_map([], |row| row.get::<_, String>(0))? {
+        let item = decode_item(&body?)?;
+        source_record::window_in(conn, &item)?;
+        for prior in &item.prior {
+            let mut earlier = item.clone();
+            earlier.content = prior.content.clone();
+            earlier.evidence = prior.evidence.clone();
+            source_record::window_in(conn, &earlier)?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn collect_sources_in(tx: &Transaction<'_>) -> Result<(), Error> {
+    tx.execute("DELETE FROM learned_source_windows WHERE id NOT IN (
+        SELECT 'learned_'||json_extract(body,'$.value.content.source_record.window_id') FROM learned_items WHERE json_extract(body,'$.value.content.source_record.window_id') IS NOT NULL
+        UNION SELECT 'learned_'||json_extract(prior.value,'$.content.content.source_record.window_id') FROM learned_items,json_each(learned_items.body,'$.value.prior') prior WHERE json_extract(prior.value,'$.content.content.source_record.window_id') IS NOT NULL)", [])?;
+    validate_sources_in(tx)
 }
 pub(crate) fn validate_inventory_in(conn: &Connection) -> Result<(), Error> {
     capacity_in(conn, 0, 0)?;
@@ -335,12 +426,16 @@ pub(crate) fn validate_inventory_in(conn: &Connection) -> Result<(), Error> {
         if let Record::Item(item) = &record {
             validate(item)?;
         }
+        if let Record::SourceWindow(window) = &record {
+            window.validate()?;
+        }
         if encode(&metadata(&record, &body))? != raw
             || knowledge::replication::document_digest(&raw, &body) != digest
         {
             return Err(Error::Invalid("learned_metadata"));
         }
     }
+    validate_sources_in(conn)?;
     Ok(())
 }
 

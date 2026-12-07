@@ -271,6 +271,8 @@ fn inputs(
             learned::sources_current(store, &entry)
         };
         if entry.audience != Audience::Global
+            || entry.is_chat_fact()
+            || learned::source_record::reference(&entry.content).is_some()
             || !matches!(entry.content.kind(), Kind::Fact | Kind::Term)
             || entry.state != State::Enabled
             || entry.expires_at.is_some_and(|end| end <= at)

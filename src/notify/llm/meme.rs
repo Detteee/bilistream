@@ -982,7 +982,7 @@ mod tests {
     #[test]
     fn oversized_glossary_meanings_are_omitted_without_losing_conditions() {
         let temp = TempStore::new();
-        let meaning = format!("{}；只有完成登记才适用", "条件".repeat(1000));
+        let meaning = format!("{}；只有完成登记才适用", "条件".repeat(2000));
         create(&temp.1, "测试长词", &meaning, "", Scope::all(), true).unwrap();
         let plan = knowledge::SourcePlan::default();
         let preview = plan

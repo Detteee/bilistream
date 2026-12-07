@@ -1,5 +1,5 @@
-use super::*;
 use super::super::diagnostics::{Diagnostics, LookupOutcome, Rejection, StorageSkip};
+use super::*;
 
 fn admitted_run(
     store: &Store,
@@ -8,13 +8,9 @@ fn admitted_run(
     seed: &str,
 ) -> storage::Run {
     let origin = memory_binding::origin_for_scope(store, binding.source_scope).unwrap();
-    let run = storage::begin(
-        store,
-        run_draft(binding, origin, seed),
-        &config.learning,
-        &|| true,
-    )
-    .unwrap();
+    let mut draft = run_draft(binding, origin, seed);
+    draft.reserved_source_bytes = learned::source_record::MAX_WINDOW_BYTES;
+    let run = storage::begin(store, draft, &config.learning, &|| true).unwrap();
     storage::attempt(
         store,
         &run.id,
@@ -28,11 +24,13 @@ fn admitted_run(
 
 fn fact(run: &storage::Run, statement: &str, message: &str) -> learned::Proposal {
     learned::Proposal {
+        source_window: None,
         content: learned::Content::Fact {
             subject: "测试活动".into(),
             statement: statement.into(),
             qualifiers: vec![],
             retrieval_phrases: vec![],
+            source_record: None,
         },
         audience: run.audience.clone(),
         evidence: vec![learned::Evidence {
@@ -52,6 +50,7 @@ fn fact(run: &storage::Run, statement: &str, message: &str) -> learned::Proposal
         replaces: None,
         expires_at: None,
     }
+    .with_synthetic_source(run.epoch)
 }
 
 fn all_valid(count: u8) -> Diagnostics {
@@ -74,7 +73,81 @@ fn stored_record(store: &Store, id: &str) -> (String, String, String) {
 }
 
 #[test]
-fn writeback_counts_existing_duplicate_denied_and_expired_separately() {
+fn writeback_requires_both_source_window_and_doc_authority() {
+    let documents = [
+        "Kamiaka（かみあか）在二创检索中对应 Kamito 与夢野あかり（梦野阿卡林，Yumeno Akari，濃いめのあかりん，Akarin，林神／邪恶林神）。",
+        "Kamibeni（かみべに）指 Kamito 与八雲べに（八云贝妮，Yakumo Beni）。",
+    ];
+    for (index, (quote, invalid_window, rejection)) in [
+        ("林神是夢野あかり", false, None),
+        ("林神是八雲べに", false, Some(Rejection::DocAuthority)),
+        (
+            "林神是夢野あかり",
+            true,
+            Some(Rejection::SourceWindowInvalid),
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (temp, config, binding) = setup(&format!("window-authority-{index}"));
+        let run = admitted_run(&temp.1, &config, &binding, "gates");
+        let (mut material, _) = extract::authority_fixture(&[(quote, "m0")], &documents, &[]);
+        let evidence = fact(&run, quote, "message_0").evidence.remove(0);
+        material.lines[0].source = evidence.source;
+        material.lines[0].at = evidence.observed_at;
+        material.epoch = run.epoch;
+        if invalid_window {
+            material.lines[0].speaker.clear();
+        } else {
+            extract::source_window(&material, &run.audience)
+                .unwrap()
+                .validate()
+                .unwrap();
+        }
+        let mut candidate = proposal(quote);
+        candidate["content"]["statement"] = json!(quote);
+        let raw = json!({"proposals":[candidate],"lookup":null}).to_string();
+        let parsed = extract::parse(&raw, &material, &run.audience, run.started_at).unwrap();
+        if let Some(reason) = rejection {
+            assert_eq!(parsed.diagnostics.rejected, [(reason, 1)].into());
+        }
+        let finished = storage::finish(
+            &temp.1,
+            &run.id,
+            &parsed.proposals,
+            parsed.diagnostics,
+            &|| true,
+        )
+        .unwrap();
+        let expected = usize::from(rejection.is_none());
+        assert_eq!(finished.pending_ids.len(), expected);
+        let conn = knowledge::open(&temp.1).unwrap();
+        assert_eq!(
+            storage::get_in(&conn, &run.id)
+                .unwrap()
+                .unwrap()
+                .diagnostics,
+            finished.diagnostics
+        );
+        let page = learned::catalogue(&temp.1, &learned::Query::default()).unwrap();
+        assert_eq!(page.items.len(), expected);
+        assert_eq!(
+            conn.query_row("SELECT COUNT(*) FROM learned_source_windows", [], |row| row
+                .get::<_, usize>(0))
+                .unwrap(),
+            expected
+        );
+        if let Some(item) = page.items.first() {
+            let review = learned::source_record::review_in(&conn, item).unwrap();
+            assert_eq!(review["accept_allowed"], true);
+            assert!(review["text"].as_str().unwrap().contains(quote));
+        }
+    }
+}
+
+#[test]
+fn writeback_preserves_distinct_sources_and_counts_existing_denied_and_expired() {
     let (temp, config, binding) = setup("learner-diagnostic-skips");
     let run = admitted_run(&temp.1, &config, &binding, "skips");
     let existing = fact(&run, "周六举行", "existing");
@@ -111,12 +184,11 @@ fn writeback_counts_existing_duplicate_denied_and_expired_separately() {
     )
     .unwrap();
     let diagnostics = finished.diagnostics.as_ref().unwrap();
-    assert_eq!(diagnostics.proposed, 1);
+    assert_eq!(diagnostics.proposed, 2);
     assert_eq!(
         diagnostics.skipped,
         [
             (StorageSkip::Existing, 1),
-            (StorageSkip::Duplicate, 1),
             (StorageSkip::Denied, 1),
             (StorageSkip::Expired, 1)
         ]
@@ -326,6 +398,7 @@ fn current_data_diagnostics_replicate_and_recover() {
             permission_digest: hash_json(&seed),
             reserved_slots: 0,
             reserved_bytes: 0,
+            reserved_source_bytes: 0,
             ..template.clone()
         };
         let run = storage::begin(&store, draft, &limits, &|| true).unwrap();

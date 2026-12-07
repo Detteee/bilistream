@@ -8,6 +8,7 @@ pub(crate) struct ItemUse {
 }
 #[derive(Clone, Debug)]
 pub(crate) struct CandidateRow {
+    pub window_id: Option<String>,
     pub id: String,
     pub revision: u64,
     pub text: String,
@@ -26,8 +27,10 @@ pub(crate) struct ComparisonUse {
 
 #[derive(Clone, Debug)]
 pub(crate) struct ComparisonRow {
+    pub window_id: Option<String>,
     pub reference: ComparisonUse,
-    pub content: Content,
+    pub text: String,
+    pub kind: Kind,
     pub score: (usize, usize),
     pub attribution: String,
 }
@@ -40,6 +43,7 @@ enum SelectionPurpose {
 struct RankedItem {
     item: Item,
     score: (usize, usize),
+    text: String,
 }
 
 pub(crate) fn candidate_rows(
@@ -60,8 +64,10 @@ pub(crate) fn candidate_rows(
         limit,
     )?
     .into_iter()
-    .map(|RankedItem { item, score }| CandidateRow {
-        text: item.content.text(),
+    .map(|RankedItem { item, score, text }| CandidateRow {
+        window_id: source_record::reference(&item.content)
+            .map(|reference| reference.window_id.clone()),
+        text,
         attribution: attribution(&item),
         id: item.id,
         revision: item.revision,
@@ -88,8 +94,13 @@ pub(crate) fn comparison_rows(
         limit,
     )?
     .into_iter()
-    .map(|RankedItem { item, score }| ComparisonRow {
-        attribution: if item.state == State::Pending {
+    .map(|RankedItem { item, score, text }| ComparisonRow {
+        window_id: source_record::reference(&item.content)
+            .map(|reference| reference.window_id.clone()),
+        kind: item.content.kind(),
+        attribution: if source_record::reference(&item.content).is_some() {
+            knowledge::presentation::COMPARISON_ATTRIBUTION.into()
+        } else if item.state == State::Pending {
             "待审提案，尚未采用".into()
         } else {
             attribution(&item)
@@ -100,13 +111,16 @@ pub(crate) fn comparison_rows(
             state: item.state,
             evidence_refs: item.evidence,
         },
-        content: item.content,
+        text,
         score,
     })
     .collect())
 }
 
 fn attribution(item: &Item) -> String {
+    if source_record::reference(&item.content).is_some() {
+        return knowledge::presentation::SOURCE_ATTRIBUTION.into();
+    }
     if item.is_chat_fact() {
         let messages = item.evidence.iter().filter_map(|evidence| {
             matches!(evidence.source, Source::Message { .. }).then_some(evidence.observed_at)
@@ -182,6 +196,7 @@ fn selected_items(
     let mut rows = Vec::new();
     let mut cursor = String::new();
     let mut scanned = 0;
+    let mut sources = source_record::SelectionCache::default();
     // False substrings, expired or revoked matches do not consume the usable
     // candidate budget.
     // Page IDs before loading individual bodies, with a hard corpus-size cap
@@ -237,7 +252,9 @@ fn selected_items(
                 ),
                 Content::Expression { .. } => (vec![], vec![]),
             };
-            let text = item.content.text();
+            let Some(text) = sources.render(&conn, &item)? else {
+                continue;
+            };
             let normalized = knowledge::retrieval::normalize(&format!(
                 "{} {} {}",
                 text,
@@ -254,10 +271,10 @@ fn selected_items(
             if index >= limit {
                 continue;
             }
-            if !sources_current(store, &item) {
+            if !sources.current(store, &item) {
                 continue;
             }
-            rows.insert(index, RankedItem { item, score });
+            rows.insert(index, RankedItem { item, score, text });
             rows.truncate(limit);
         }
         if ids.len() < page_limit {
@@ -291,6 +308,7 @@ pub(crate) fn references_current(
                     && item.expires_at.is_none_or(|at| at > now)
                     && item.evidence == held.evidence_refs
                     && sources_current(store, &item)
+                    && (!item.is_chat_fact() || source_record::reference(&item.content).is_some())
             })
         })
     })
@@ -318,6 +336,8 @@ pub(crate) fn comparison_references_current(
                         && item.expires_at.is_none_or(|at| at > now)
                         && item.evidence == held.evidence_refs
                         && sources_current(store, &item)
+                        && (!item.is_chat_fact()
+                            || source_record::reference(&item.content).is_some())
                 })
             })
     })

@@ -599,6 +599,8 @@ pub(crate) fn entry_current(
         return Ok(false);
     };
     Ok(entry.revision == reference.revision
+        && !entry.is_chat_fact()
+        && learned::source_record::reference(&entry.content).is_none()
         && entry.audience == Audience::Global
         && matches!(entry.content.kind(), Kind::Fact | Kind::Term)
         && entry.state == State::Enabled

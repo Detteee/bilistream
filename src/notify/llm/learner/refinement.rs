@@ -400,3 +400,82 @@ async fn actual_request_keeps_observed_context_separate_and_consumes_only_new_in
     assert_eq!(runs.items[0].model_attempts, 1);
     server.abort();
 }
+
+#[test]
+fn uncertain_negative_fact_must_not_be_strengthened() {
+    // Reconstructed from a persisted pending proposal and its preserved evidence.
+    // This is not a recording of the original provider request or response.
+    let source = "葛叶sf6有上到传说,但像未和moka打过";
+    let other_source = "葛叶碰瓷不了moka，彩虹有男虎，正经街霸6职业，赢过小孩的";
+    let observed_statement = "群友#75f称葛叶在《街头霸王6》中上到过传说段位，但曾与moka打过；群友#bc2则认为葛叶碰瓷不了moka";
+    let material = prepared(vec![at(0, source, 100), at(1, other_source, 110)]);
+    let audience = Audience::Community {
+        domain: crate::notify::scope::Domain::BiliRoom { room_id: 1 },
+    };
+    let raw = json!({
+        "proposals": [{
+            "kind": "fact",
+            "content": {
+                "subject": "葛叶与moka（街头霸王6）",
+                "statement": observed_statement,
+                "qualifiers": ["群聊发言", "街头霸王6（SF6）"],
+                "retrieval_phrases": ["葛叶 sf6 传说 moka", "葛叶 碰瓷不了 moka"]
+            },
+            "sources": [{"id":"m0", "quote":source}, {"id":"m1", "quote":other_source}],
+            "replaces": null,
+            "expires_at": null
+        }],
+        "lookup": null
+    })
+    .to_string();
+    let parsed = extract::parse(&raw, &material, &audience, 130).unwrap();
+    assert_eq!(parsed.proposals.len(), 1);
+    assert!(
+        parsed.proposals.iter().all(|proposal| proposal.source_window.as_ref().is_some_and(|window| {
+            let rendered = window.render();
+            rendered.contains(source) && rendered.contains(other_source) && !rendered.contains(observed_statement)
+        })),
+        "unsupported affirmative strengthening of uncertain negative evidence must not become an adoptable proposal"
+    );
+}
+
+#[test]
+fn invalid_source_windows_reject_candidates_with_diagnostics() {
+    let text = "测试活动周六举办，雨天延期";
+    let audience = Audience::Community {
+        domain: crate::notify::scope::Domain::BiliRoom { room_id: 1 },
+    };
+    let raw = json!({"proposals":[proposal(text)],"lookup":null}).to_string();
+    for expected in [
+        "source_window_empty",
+        "source_window_kind",
+        "source_window_binding",
+        "source_window_invalid",
+    ] {
+        let mut material = prepared(vec![at(0, text, 100), at(1, text, 110)]);
+        match expected {
+            "source_window_empty" => material.lines.clear(),
+            "source_window_kind" => {
+                material.lines[0].source = learned::Source::Operator {
+                    principal: "fixture".into(),
+                    operation_id: "fixture".into(),
+                };
+            }
+            "source_window_binding" => {
+                if let learned::Source::Message { generation, .. } = &mut material.lines[1].source {
+                    *generation += 1;
+                }
+            }
+            _ => material.lines[0].text.clear(),
+        }
+        let parsed = extract::parse(&raw, &material, &audience, 130)
+            .unwrap_or_else(|error| panic!("{expected} lost diagnostics: {error}"));
+        assert!(parsed.proposals.is_empty());
+        assert!(parsed.diagnostics.valid_extraction());
+        assert_eq!(parsed.diagnostics.candidates, 1);
+        assert_eq!(
+            serde_json::to_value(&parsed.diagnostics.rejected).unwrap(),
+            json!({expected:1})
+        );
+    }
+}

@@ -25,11 +25,13 @@ fn source_value(
     expires_at: Option<u64>,
 ) -> Item {
     let proposal = learned::Proposal {
+        source_window: None,
         content: Content::Fact {
             subject: topic.into(),
             statement: text.into(),
             qualifiers: vec!["主播称呼，不表示真实动物。".into()],
             retrieval_phrases: vec![],
+            source_record: None,
         },
         audience: Audience::Global,
         evidence: vec![learned::Evidence {
@@ -911,6 +913,7 @@ fn publication_requires_enabled_fact_or_term_and_keeps_qualifiers() {
         )))
     ));
     let term = learned::Proposal {
+        source_window: None,
         content: Content::Term {
             term: "小猪".into(),
             aliases: vec![],

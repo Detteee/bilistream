@@ -11,6 +11,7 @@ fn item(id: &str, subject: &str, statement: &str, qualifiers: Vec<String>) -> It
             statement: statement.into(),
             qualifiers,
             retrieval_phrases: Vec::new(),
+            source_record: None,
         },
         audience: Audience::Global,
         state: State::Enabled,
@@ -74,7 +75,7 @@ fn ranking_precedes_the_candidate_limit_and_preserves_event_qualifiers() {
     let units = knowledge::SourcePlan::default()
         .comparison_units(&fixture.1, "LTK正赛 周末", None)
         .unwrap();
-    assert_eq!(units[0].item.as_ref().unwrap().id, current.id);
+    assert_eq!(units[0].items.first().unwrap().id, current.id);
     assert!(units[0].text.contains("仅本届，雨天延期，具体日期未确认"));
 }
 
@@ -117,11 +118,11 @@ fn pending_comparison_is_labeled_and_never_enters_reply_or_tool_references() {
     assert_eq!(units.len(), 1);
     assert!(units[0].text.contains("待审提案，尚未采用"));
     assert!(units[0].text.contains("仅本届，日期尚待确认"));
-    let held = units[0].item.as_ref().unwrap();
+    let held = units[0].items.first().unwrap();
     assert_eq!(held.id, pending.id);
     assert_eq!(held.revision, pending.revision);
     assert_eq!(held.state, State::Pending);
-    assert_eq!(held.content, pending.content);
+    assert_eq!(held.kind, pending.content.kind());
     plan.adopt_comparison(&units[0]);
     assert!(plan.tracker().current(&fixture.1));
     assert!(plan.tracker().reference_units().is_empty());
@@ -277,6 +278,7 @@ fn comparison_retains_pending_accepted_and_different_qualifiers_without_collapsi
         statement: "周末举办".into(),
         qualifiers: vec!["仅本届".into(), "下雨延期".into()],
         retrieval_phrases: Vec::new(),
+        source_record: None,
     };
     for value in [&accepted, &pending, &qualified] {
         save(&fixture.1, value);
@@ -288,10 +290,10 @@ fn comparison_retains_pending_accepted_and_different_qualifiers_without_collapsi
     for expected in [&accepted, &pending, &qualified] {
         let found = units
             .iter()
-            .filter_map(|unit| unit.item.as_ref())
+            .filter_map(|unit| unit.items.first())
             .find(|item| item.id == expected.id)
             .unwrap();
-        assert_eq!(found.content, expected.content);
+        assert_eq!(found.kind, expected.content.kind());
         assert_eq!(found.state, expected.state);
     }
 }
@@ -347,13 +349,13 @@ fn comparison_uses_exact_fact_and_term_names_after_the_lexical_and_byte_prefixes
             let found = units
                 .iter()
                 .find(|unit| {
-                    unit.item
-                        .as_ref()
+                    unit.items
+                        .first()
                         .is_some_and(|item| item.id == expected_item.id)
                 })
                 .unwrap_or_else(|| panic!("{case}: missing {}", expected_item.id));
-            let found_item = found.item.as_ref().unwrap();
-            assert_eq!(found_item.content, expected_item.content, "{case}");
+            let found_item = found.items.first().unwrap();
+            assert_eq!(found_item.kind, expected_item.content.kind(), "{case}");
             assert_eq!(found_item.state, expected_item.state, "{case}");
             assert_eq!(found_item.revision, expected_item.revision, "{case}");
             assert!(found.text.contains(&expected_item.content.text()), "{case}");
@@ -384,5 +386,5 @@ fn comparison_without_lexical_terms_requires_an_exact_name_with_identifier_bound
     let rows = comparison_rows(&fixture.1, &Audience::Global, "赛程 LTK-final", &[], 32).unwrap();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].reference.id, term.id);
-    assert_eq!(rows[0].content, term.content);
+    assert_eq!(rows[0].text, term.content.text());
 }

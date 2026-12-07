@@ -784,6 +784,10 @@ pub(crate) fn apply_locked(store: &Store, expected: &str) -> io::Result<bool> {
         "publication",
         "document",
     ] {
+        if kind == "learned" {
+            super::super::learned::restore_sources_in(&tx)
+                .map_err(|_| invalid("learned_source_copy_invalid"))?;
+        }
         let mut cursor = String::new();
         loop {
             let row: Option<(String, String, String, String)> = tx.query_row("SELECT id,meta_json,digest,body FROM knowledge_staging WHERE id>?1 AND CASE WHEN json_extract(meta_json,'$.kind') IN ('plugin','operation','rule','learned','learning_run','character','publication') THEN json_extract(meta_json,'$.kind') ELSE 'document' END=?2 ORDER BY id LIMIT 1", params![cursor, kind], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))).optional().map_err(sql)?;

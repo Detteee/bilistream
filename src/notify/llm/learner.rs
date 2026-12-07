@@ -206,6 +206,14 @@ pub(crate) async fn run(request: Request<'_>) -> Result<memory::ConsolidationCou
     if prepared.lines.is_empty() {
         return Ok(memory::ConsolidationCounts::default());
     }
+    let source_window = extract::source_window(
+        &prepared,
+        &Audience::Community {
+            domain: session.binding.domain.clone(),
+        },
+    )
+    .map_err(|_| "source_window_invalid")?;
+    let source_bytes = learned::source_cost(&source_window).map_err(|_| "source_capacity")?;
     let event_keys = prepared
         .lines
         .iter()
@@ -262,6 +270,7 @@ pub(crate) async fn run(request: Request<'_>) -> Result<memory::ConsolidationCou
         permission_digest: hash_json(&(&session.limits, session.knowledge.fingerprint())),
         reserved_slots: 0,
         reserved_bytes: 0,
+        reserved_source_bytes: source_bytes,
     };
     let run = tokio::task::spawn_blocking(move || {
         storage::begin(&saved.store, run, &saved.limits, &|| {
@@ -504,6 +513,7 @@ async fn lookup_term(
         .collect::<Option<Vec<_>>>()
         .ok_or(LookupOutcome::InvalidDefinition)?;
     let proposal = learned::Proposal {
+        source_window: None,
         content: learned::Content::Term {
             term: lookup.term.clone(),
             aliases: vec![],

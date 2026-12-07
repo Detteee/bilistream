@@ -2,6 +2,7 @@
 //! This repository owns no persona, member profile, character, plugin or rule.
 mod commands;
 mod references;
+pub(crate) mod source_record;
 mod storage;
 #[cfg(test)]
 mod tests;
@@ -21,7 +22,9 @@ pub(crate) use references::{
     candidate_rows, comparison_references_current, comparison_rows, references_current,
     ComparisonUse, ItemUse,
 };
+pub(crate) use storage::{collect_sources_in, restore_sources_in};
 pub(crate) use storage::{initialize, item_in, restore_in, retain_staged_in, validate_inventory_in};
+pub(crate) use storage::{source_cost, used_bytes_in};
 
 pub(crate) const MAX_ITEMS: usize = 4096;
 pub(crate) const MAX_PENDING: usize = 128;
@@ -49,6 +52,8 @@ pub(crate) enum Content {
         statement: String,
         qualifiers: Vec<String>,
         retrieval_phrases: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source_record: Option<source_record::SourceReference>,
     },
     Term {
         term: String,
@@ -125,11 +130,26 @@ impl Content {
                 statement,
                 qualifiers,
                 retrieval_phrases,
+                source_record,
             } => {
                 text(subject, 120, false)
                     && text(statement, 1600, false)
                     && list(qualifiers, 8, 240)
                     && list(retrieval_phrases, 8, 120)
+                    && source_record.as_ref().is_none_or(|reference| {
+                        reference.version == 1
+                            && reference.window_id.starts_with("sw_")
+                            && reference.window_id.len() == 67
+                            && reference.window_id[3..]
+                                .bytes()
+                                .all(|byte| byte.is_ascii_hexdigit())
+                            && !reference.cited_message_ids.is_empty()
+                            && reference.cited_message_ids.len() <= 4
+                            && reference
+                                .cited_message_ids
+                                .iter()
+                                .all(|id| valid_message_id(id))
+                    })
             }
             Self::Term {
                 term,
@@ -153,6 +173,12 @@ impl Content {
         }
     }
     pub(crate) fn from_payload(kind: Kind, content: serde_json::Value) -> Result<Self, Error> {
+        if content
+            .as_object()
+            .is_some_and(|fields| fields.contains_key("source_record"))
+        {
+            return Err(Error::Invalid("learned_source_host_only"));
+        }
         serde_json::from_value(serde_json::json!({"kind":kind,"content":content}))
             .map_err(|_| Error::Invalid("learned_content"))
     }
@@ -232,7 +258,7 @@ pub(crate) struct Item {
 }
 
 impl Item {
-    fn is_chat_fact(&self) -> bool {
+    pub(crate) fn is_chat_fact(&self) -> bool {
         self.content.kind() == Kind::Fact
             && self
                 .evidence
@@ -420,6 +446,16 @@ pub(crate) fn sources_current_for_publication(store: &Store, item: &Item) -> boo
 }
 
 fn sources_current_with(store: &Store, item: &Item, publication: bool) -> bool {
+    if source_record::reference(&item.content).is_some() {
+        let Ok(conn) = knowledge::open(store) else {
+            return false;
+        };
+        if !source_record::window_in(&conn, item)
+            .is_ok_and(|window| window.is_some_and(|window| window.current(store, publication)))
+        {
+            return false;
+        }
+    }
     crate::notify::scope::audience_current(store, &item.audience)
         && item.evidence.iter().all(|evidence| {
             crate::notify::scope::audience_current(store, &evidence.audience)

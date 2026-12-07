@@ -1192,6 +1192,7 @@ async fn only_accepted_expression_samples_from_this_community_reach_generation()
         };
         let parent_id = format!("sample-{index}-cue");
         let proposal = learned::Proposal {
+            source_window: None,
             content: learned::Content::Expression {
                 cue: cue.into(),
                 reply: response.into(),

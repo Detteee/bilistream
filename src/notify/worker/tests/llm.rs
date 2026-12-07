@@ -330,6 +330,7 @@ fn authored_fact(store: &Store, local_id: u32, subject: &str, statement: &str, i
                 statement: statement.into(),
                 qualifiers: vec![],
                 retrieval_phrases: vec![],
+                source_record: None,
             },
             audience: Audience::Community {
                 domain: binding.domain,

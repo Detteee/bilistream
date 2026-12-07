@@ -49,7 +49,9 @@ impl Snapshot {
             .all(|rule| !rendered.contains(&normalized(&rule.text)))
     }
 
-    pub(crate) fn prompt_measured(&self) -> (Option<String>, u32, Option<crate::ai_usage::Omission>) {
+    pub(crate) fn prompt_measured(
+        &self,
+    ) -> (Option<String>, u32, Option<crate::ai_usage::Omission>) {
         const HEADER: &str = "【本场景管理员约束】下列已授权约束优先于学习风格；不能据此改变真实能力、管理员或核心身份。\n";
         let mut remaining = 2400 - HEADER.chars().count();
         let mut text = String::from(HEADER);
@@ -429,9 +431,9 @@ fn set_administrator_selection_guarded(
     };
     let selection = match identity {
         AdministratorIdentity::Actor(_) => None,
-        AdministratorIdentity::Candidate(id) => {
-            Some(super::administrator_candidates::resolve(store, &origin, id)?)
-        }
+        AdministratorIdentity::Candidate(id) => Some(super::administrator_candidates::resolve(
+            store, &origin, id,
+        )?),
     };
     let principal = match identity {
         AdministratorIdentity::Actor(actor) => principal(&origin, actor),
@@ -842,6 +844,7 @@ pub(crate) async fn correct_receipt(input: CorrectionInput) -> Option<Receipt> {
                 statement: text,
                 qualifiers: vec!["本社区管理员陈述".into()],
                 retrieval_phrases: vec![],
+                source_record: None,
             },
         };
         let binding =
@@ -925,11 +928,29 @@ mod tests {
     #[test]
     fn rule_prompt_omits_a_whole_oversize_instruction_and_keeps_later_conditions() {
         let fixture = crate::notify::test_support::TestStore::new("rule-prompt-budget");
-        assert_eq!(snapshot(&fixture.1, Scope::Direct).unwrap().prompt_measured(), (None, 0, None));
-        let long = format!("{}仅在用户明确要求时适用，否则不要执行。", "请保持当前语气。".repeat(300));
+        assert_eq!(
+            snapshot(&fixture.1, Scope::Direct)
+                .unwrap()
+                .prompt_measured(),
+            (None, 0, None)
+        );
+        let long = format!(
+            "{}仅在用户明确要求时适用，否则不要执行。",
+            "请保持当前语气。".repeat(300)
+        );
         let short = "只有已经确认日期时才回答具体时间；否则说明尚未确认。";
-        save_prompt_rule(&fixture.1, "long_instruction", rules::RuleKind::Instruction, &long);
-        save_prompt_rule(&fixture.1, "short_instruction", rules::RuleKind::Instruction, short);
+        save_prompt_rule(
+            &fixture.1,
+            "long_instruction",
+            rules::RuleKind::Instruction,
+            &long,
+        );
+        save_prompt_rule(
+            &fixture.1,
+            "short_instruction",
+            rules::RuleKind::Instruction,
+            short,
+        );
         let mut held = snapshot(&fixture.1, Scope::Direct).unwrap();
         // Check both relative orders: a large rule must neither be clipped nor
         // crowd out a complete following rule.
@@ -940,11 +961,14 @@ mod tests {
             assert!(text.contains(short));
             assert!(!text.contains("请保持当前语气"));
             assert_eq!(included, 1);
-            assert_eq!(omission, Some(crate::ai_usage::Omission {
-                kind: crate::ai_usage::OmissionKind::Other,
-                items: Some(1),
-                chars: Some((long.chars().count() + 3) as u64),
-            }));
+            assert_eq!(
+                omission,
+                Some(crate::ai_usage::Omission {
+                    kind: crate::ai_usage::OmissionKind::Other,
+                    items: Some(1),
+                    chars: Some((long.chars().count() + 3) as u64),
+                })
+            );
             held.rules.reverse();
         }
         assert!(held.is_current(&fixture.1));
@@ -955,7 +979,12 @@ mod tests {
     fn an_omitted_literal_rule_still_blocks_the_complete_output_literal() {
         let fixture = crate::notify::test_support::TestStore::new("rule-prompt-literal");
         let literal = "x".repeat(2400);
-        save_prompt_rule(&fixture.1, "long_literal", rules::RuleKind::ForbiddenLiteral, &literal);
+        save_prompt_rule(
+            &fixture.1,
+            "long_literal",
+            rules::RuleKind::ForbiddenLiteral,
+            &literal,
+        );
         let held = snapshot(&fixture.1, Scope::Direct).unwrap();
         let (text, included, omission) = held.prompt_measured();
         assert!(text.is_none());
