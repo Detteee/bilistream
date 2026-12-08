@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {controllerDocument,deferred} from './helpers/controller-dom.mjs';
 globalThis.document??={addEventListener(){}};
-const {learningRunGroups,createLearningActivity,learningRunTrace}=await import('../src/js/notify-learning-runs.js');
+const {learningRunGroups,createLearningActivity,learningRunTrace,validLearningRun}=await import('../src/js/notify-learning-runs.js');
 const {formatUtc8Seconds}=await import('../src/js/notify-state.js');
 const {changeDiff}=await import('../src/js/notify-text-diff.js');
 const binding={writer:'ny',namespace:'a'.repeat(64)};
@@ -136,4 +136,48 @@ test('running reservation can be shown; finished zero reservation is not treated
   assert.match(failRow.textContent,/当前预约已释放/);
   assert.match(failRow.textContent,/失败原因：未知（未记录）/);
   assert.doesNotMatch(failRow.textContent,/当前预约：0/);
+});
+
+test('typed failure codes have Chinese labels while missing history remains unknown',()=>{
+  const labels={cancelled:'整理任务已取消',binding_changed:'来源绑定已变化',already_consumed:'本批输入已处理',timeout:'整理超时',
+    revoked:'范围或授权已变化',input_budget:'输入超过本轮容量',response_size:'模型响应过长',response_json:'模型响应不是有效 JSON',
+    store:'存储操作未完成',capacity:'可用容量不足',commit:'结果写入未完成',model:'模型请求未完成',source_capacity:'原文窗口超过存储容量',other:'其他未分类原因'};
+  for(const [failure_reason,label] of Object.entries(labels)){
+    const run={...base,outcome:'failed',failure_reason};
+    assert.equal(validLearningRun(run),true);
+    assert.equal(learningRunTrace(run).failure,`失败原因：${label}。`);
+  }
+  for(const failure_reason of [undefined,null]){
+    const run={...base,outcome:'failed',failure_reason,error:{message:'provider-secret https://example.invalid/model-output'}};
+    assert.equal(validLearningRun(run),true);
+    assert.equal(learningRunTrace(run).failure,'失败原因：未知（未记录）。');
+  }
+  assert.equal(learningRunTrace({...base,outcome:'revoked',failure_reason:'revoked'}).failure,'终止原因：范围或授权已变化。');
+  for(const failure_reason of ['invented','',{},'https://example.invalid/?key=secret']){
+    assert.equal(validLearningRun({...base,outcome:'failed',failure_reason}),false);
+    assert.equal(learningRunTrace({...base,outcome:'failed',failure_reason}).failure,'失败原因：未知（未记录）。');
+  }
+  for(const outcome of ['running','empty','proposed','capacity'])assert.equal(validLearningRun({...base,outcome,failure_reason:'model'}),false);
+});
+
+test('document-authority and source-window rejections render without invalidating activity',async()=>{
+  const labels={doc_authority:'与授权文档冲突',source_window_empty:'原文窗口为空',source_window_kind:'原文来源类型无效',
+    source_window_binding:'原文来源绑定不一致',source_window_invalid:'原文窗口未通过校验'};
+  const items=Object.keys(labels).map((reason,index)=>({...base,id:`reject_${index}`,diagnostics:{...diagnostic,candidates:1,rejected:{[reason]:1}}}));
+  const env=harness(async()=>ok({available:true,items,next_cursor:null}));await env.controller.refresh();
+  assert.equal(env.controller.state.stale,false);
+  assert.equal(env.controller.state.items.length,items.length);
+  const text=env.doc.getElementById('notify-learning-list').textContent;
+  for(const label of Object.values(labels))assert.ok(text.includes(`${label}1`),label);
+  assert.doesNotMatch(text,/失败原因/);
+});
+
+test('malformed failure causes preserve the last activity page without showing raw errors',async()=>{
+  let item={...base,outcome:'failed',failure_reason:'timeout'};
+  const env=harness(async()=>ok({available:true,items:[item],next_cursor:null}));await env.controller.refresh();
+  item={...item,failure_reason:'secret-provider-body'};await env.controller.refresh();
+  assert.equal(env.controller.state.stale,true);
+  assert.equal(env.controller.state.items[0].failure_reason,'timeout');
+  const text=env.doc.getElementById('notify-learning-list').textContent;
+  assert.match(text,/失败原因：整理超时/);assert.doesNotMatch(text,/secret-provider-body/);
 });

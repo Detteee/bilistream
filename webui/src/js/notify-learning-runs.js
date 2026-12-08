@@ -6,7 +6,11 @@ import { formatUtc8Seconds } from './notify-state.js';
 
 export const RUN_OUTCOMES = {running:'正在整理',empty:'本次无新增',proposed:'有内容待确认',failed:'整理未完成',revoked:'范围或授权已变化',capacity:'本次达到容量上限'};
 const COUNTERS = [['received','收到消息'],['admitted','纳入整理'],['dropped','未纳入的输入消息'],['model_attempts','模型调用'],['search_requests','搜索请求'],['page_requests','读页请求']];
-const REJECTIONS = {shape:'候选格式不符',sources:'引用来源无效',quote:'引文无法核验',missing_context:'缺少所回答的问题',no_new_evidence:'缺少本次新依据',alias:'术语或别名依据不足',replacement:'更正目标未提供',expiry:'截止时间依据无效',invalid_proposal:'未通过内容校验'};
+const REJECTIONS = {shape:'候选格式不符',sources:'引用来源无效',quote:'引文无法核验',missing_context:'缺少所回答的问题',no_new_evidence:'缺少本次新依据',alias:'术语或别名依据不足',replacement:'更正目标未提供',expiry:'截止时间依据无效',invalid_proposal:'未通过内容校验',
+  doc_authority:'与授权文档冲突',source_window_empty:'原文窗口为空',source_window_kind:'原文来源类型无效',source_window_binding:'原文来源绑定不一致',source_window_invalid:'原文窗口未通过校验'};
+const FAILURE_REASONS = {cancelled:'整理任务已取消',binding_changed:'来源绑定已变化',already_consumed:'本批输入已处理',timeout:'整理超时',revoked:'范围或授权已变化',
+  input_budget:'输入超过本轮容量',response_size:'模型响应过长',response_json:'模型响应不是有效 JSON',store:'存储操作未完成',capacity:'可用容量不足',
+  commit:'结果写入未完成',model:'模型请求未完成',source_capacity:'原文窗口超过存储容量',other:'其他未分类原因'};
 const SKIPS = {existing:'相同提案已存在',duplicate:'同范围事实重复',denied:'该提案已被拒绝',expired:'提交时已到期'};
 const LOOKUPS = {not_requested:'未请求查词',invalid_request:'查词请求无效',output_full:'候选已达上限',disabled:'查词已关闭',unauthorized:'未获准查询该术语',budget:'模型调用已达上限',unavailable:'查词条件不可用',search_failed:'搜索未完成',no_evidence:'未取得可用公开依据',no_definition:'模型未给出定义',model_failed:'定义生成未完成',invalid_definition:'定义未通过校验',proposed:'已形成查词候选'};
 const diagnosticCounter = value => Number.isSafeInteger(value)&&value>=0&&value<=8;
@@ -29,6 +33,8 @@ export function validLearningRun(run) {
   return run && typeof run.id==='string' && run.id && RUN_OUTCOMES[run.outcome] && Number.isSafeInteger(run.started_at)
     && Array.isArray(run.pending_ids) && Array.isArray(run.accepted_ids)
     && [...run.pending_ids,...run.accepted_ids].every(id=>typeof id==='string'&&id)
+    && (run.failure_reason == null || ['failed','revoked'].includes(run.outcome)
+      && typeof run.failure_reason === 'string' && Object.hasOwn(FAILURE_REASONS,run.failure_reason))
     && COUNTERS.every(([key])=>Number.isSafeInteger(run[key])&&run[key]>=0)&&validDiagnostics(run);
 }
 export function learningRunGroups(items) {
@@ -52,6 +58,8 @@ export function learningRunTrace(run, { configWriter } = {}) {
   const usageKnown = hasUsage && usageState === 'complete'
     && Number.isFinite(Number(run.usage.total_tokens ?? run.usage.total));
   const execute = run?.execute_node || run?.executed_on || run?.executor_node || run?.execution_node;
+  const reason = typeof run?.failure_reason === 'string' && Object.hasOwn(FAILURE_REASONS,run.failure_reason)
+    ? FAILURE_REASONS[run.failure_reason] : null;
   return {
     id: run?.id ? String(run.id) : '',
     started: formatUtc8Seconds(run?.started_at),
@@ -70,11 +78,8 @@ export function learningRunTrace(run, { configWriter } = {}) {
         ? `当前预约：${run.reserved_slots} 槽 / ${run.reserved_bytes ?? '未记录'} 字节。`
         : '当前预约：未记录或尚未占用；不能把缺失值显示为零。')
       : '当前预约已释放。历史预约变化未随此列表提供，不能把现在的 0 当作从未预约。',
-    failure: run?.outcome !== 'failed'
-      ? ''
-      : (run.failure_reason || run.error?.message
-        ? `失败原因：${run.failure_reason || run.error.message}`
-        : '失败原因：未知（未记录）。'),
+    failure: run?.outcome === 'failed' ? `失败原因：${reason || '未知（未记录）'}。`
+      : run?.outcome === 'revoked' && reason ? `终止原因：${reason}。` : '',
     pendingNote: run?.pending_ids?.length
       ? `有 ${run.pending_ids.length} 项待确认，尚未作为已学习内容生效；需审核通过后才会采用。`
       : '',
