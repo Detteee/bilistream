@@ -14,11 +14,10 @@ pub const MAX_INCIDENT_MARKS: usize = 32;
 /// Fifty channel episodes plus their three per-account marks
 /// must not evict each other (or displace fault-incident history).
 pub const MAX_WATCH_MARKS: usize = super::config::WATCH_MAX_CHANNELS * 4;
-/// Shared active-message budget. Below the unverified-bot limits printed in
-/// the QQ docs (30/min bot-wide, 20/min per user, 1000/day), which are
-/// themselves unconfirmed.
+pub const MAX_GROUP_WATCH_MARKS: usize =
+    super::config::WATCH_MAX_CHANNELS * super::groups::MAX_ENABLED_GROUPS;
+/// Local burst protection; platform refusals supply the separate cooldown.
 pub const ACTIVE_PER_MINUTE: usize = 10;
-pub const ACTIVE_PER_DAY: u32 = 200;
 pub const ACTIVE_REPROBE_SECS: u64 = 86_400;
 /// Peer timestamps further ahead than this are a fast clock, not facts.
 pub const MAX_SKEW_SECS: u64 = 300;
@@ -207,10 +206,8 @@ impl NotifyLedger {
                 .cmp(&a.notified_at)
                 .then_with(|| a.key.cmp(&b.key))
         });
-        let (mut incidents, mut watch) = (0, 0);
+        let mut counts = [0; 5];
         self.incidents.retain(|mark| {
-            // Group notices carry a trailing local id, which the name test
-            // below leaves non-empty, so they share the watch-mark budget.
             let watch_key = ["stream.live:", "group.stream.live:"]
                 .iter()
                 .find_map(|prefix| mark.key.strip_prefix(prefix))
@@ -221,14 +218,33 @@ impl NotifyLedger {
                         "configured" | "manual" | "youtube" | "twitch" | "niconico"
                     ) && !name.is_empty()
                 });
-            let (count, max) = if watch_key {
-                (&mut watch, MAX_WATCH_MARKS)
+            let open = mark.resolved_at.is_none_or(|at| at < mark.notified_at);
+            let (bucket, max) = if !watch_key {
+                (0, MAX_INCIDENT_MARKS)
+            } else if mark.key.starts_with("group.") && open {
+                (1, MAX_GROUP_WATCH_MARKS)
+            } else if mark.key.starts_with("group.") {
+                (2, MAX_WATCH_MARKS)
+            } else if open {
+                (3, MAX_WATCH_MARKS)
             } else {
-                (&mut incidents, MAX_INCIDENT_MARKS)
+                (4, MAX_WATCH_MARKS)
             };
-            *count += 1;
-            *count <= max
+            counts[bucket] += 1;
+            counts[bucket] <= max
         });
+    }
+
+    pub(crate) fn retire_watches(&mut self, allowed: &std::collections::HashSet<String>, now: u64) {
+        for mark in &mut self.incidents {
+            if (mark.key.starts_with("stream.live:") || mark.key.starts_with("group.stream.live:"))
+                && !allowed.contains(&mark.key)
+                && mark.resolved_at.is_none_or(|at| at < mark.notified_at)
+            {
+                mark.resolved_at = Some(now.max(mark.notified_at));
+            }
+        }
+        self.trim_marks();
     }
 
     fn minute_count(&self, now: u64) -> usize {
@@ -239,10 +255,30 @@ impl NotifyLedger {
     }
 
     pub fn active_budget_left(&self, now: u64) -> bool {
-        let day_count = self.active_today(now);
-        now >= self.rate_limited_until
-            && self.minute_count(now) < ACTIVE_PER_MINUTE
-            && day_count < ACTIVE_PER_DAY
+        now >= self.rate_limited_until && self.minute_count(now) < ACTIVE_PER_MINUTE
+    }
+
+    pub(crate) fn active_retry_at(&self, now: u64) -> u64 {
+        let minute = if self.minute_count(now) >= ACTIVE_PER_MINUTE {
+            self.active_minute
+                .iter()
+                .filter(|at| now.saturating_sub(**at) < 60)
+                .min()
+                .copied()
+                .unwrap_or(now)
+                .saturating_add(60)
+        } else {
+            now
+        };
+        minute.max(self.rate_limited_until)
+    }
+
+    pub(crate) fn join_active(&mut self, other: &Self) {
+        join_max(&mut self.active_day, &other.active_day);
+        self.active_minute
+            .extend(other.active_minute.iter().copied());
+        self.normalize_minute();
+        self.rate_limited_until = self.rate_limited_until.max(other.rate_limited_until);
     }
 
     /// Charged per attempt, not per success: a timed-out send may have landed.
@@ -265,7 +301,7 @@ impl NotifyLedger {
                 count: 0,
             };
         }
-        own.count += 1;
+        own.count = own.count.saturating_add(1);
         // Older days never matter again.
         self.active_day.retain(|_, count| count.day + 1 >= today);
     }
@@ -505,11 +541,7 @@ impl NotifyLedger {
             }
         }
         self.trim_marks();
-        join_max(&mut self.active_day, &other.active_day);
-        self.active_minute
-            .extend(other.active_minute.iter().copied());
-        self.normalize_minute();
-        self.rate_limited_until = self.rate_limited_until.max(other.rate_limited_until);
+        self.join_active(other);
         self.wakeup.admin_last_c2c_at = self
             .wakeup
             .admin_last_c2c_at
@@ -703,6 +735,55 @@ mod tests {
     }
 
     #[test]
+    fn group_destinations_do_not_evict_active_private_or_group_episodes() {
+        let mut ledger = NotifyLedger::default();
+        for channel in 0..super::super::config::WATCH_MAX_CHANNELS {
+            for group in 1..=super::super::groups::MAX_ENABLED_GROUPS {
+                ledger.record_notified(
+                    &format!("group.stream.live:configured:channel-{channel}:{group}"),
+                    1000,
+                );
+            }
+            for platform in ["configured", "youtube", "twitch", "niconico"] {
+                ledger.record_notified(&format!("stream.live:{platform}:channel-{channel}"), 1000);
+            }
+        }
+        let active = ledger.incidents.clone();
+        for history in 0..300 {
+            let key = format!("group.stream.live:configured:old-{history}:1");
+            ledger.incidents.push(IncidentMark {
+                key,
+                notified_at: 500,
+                resolved_at: Some(2000 + history),
+            });
+        }
+        ledger.trim_marks();
+        for mark in active {
+            assert_eq!(ledger.mark(&mark.key), Some(&mark));
+        }
+        assert!(serde_json::to_vec(&ledger).unwrap().len() < 512 * 1024);
+        let mut peer = ledger.clone();
+        peer.join(&ledger);
+        assert_eq!(peer, ledger);
+    }
+
+    #[test]
+    fn removed_watches_retire_without_reviving_on_peer_merge() {
+        let mut ledger = NotifyLedger::default();
+        ledger.record_notified("group.stream.live:configured:old:1", 1000);
+        let peer = ledger.clone();
+        ledger.retire_watches(&std::collections::HashSet::new(), 2000);
+        ledger.join(&peer);
+        assert_eq!(
+            ledger
+                .mark("group.stream.live:configured:old:1")
+                .unwrap()
+                .resolved_at,
+            Some(2000)
+        );
+    }
+
+    #[test]
     fn active_budget_minute_and_day() {
         let mut ledger = NotifyLedger::default();
         let now = 1_800_000_000;
@@ -716,10 +797,10 @@ mod tests {
             "peer".into(),
             DayCount {
                 day: utc8_day(now),
-                count: ACTIVE_PER_DAY,
+                count: 200,
             },
         );
-        assert!(!ledger.active_budget_left(now + 120));
+        assert!(ledger.active_budget_left(now + 120));
         // The next UTC+8 day starts a fresh count.
         assert!(ledger.active_budget_left(now + 86_400));
         ledger.record_rate_limited(now + 86_400);

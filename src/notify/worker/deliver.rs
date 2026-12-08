@@ -286,6 +286,7 @@ impl Worker {
             openid: OpenidState::default(),
             policy: PolicyConfig::from_config(&NotifyConfig::default()),
             tracker: Tracker::default(),
+            active_messages: super::super::active::ActiveMessages::new(&persisted.ledger),
             ledger: persisted.ledger,
             last_outcome: persisted.last_outcome,
             binder: Binder::default(),
@@ -339,6 +340,7 @@ impl Worker {
             watch_channels: Vec::new(),
             group_channels: Vec::new(),
             group_live: LiveWatch::default(),
+            group_notices: group_notices::Pending::default(),
             roster: super::super::groups::Roster::default(),
             group_queries: HashMap::new(),
             llm_tasks: std::sync::Arc::new(std::sync::Mutex::new(HashMap::new())),
@@ -774,6 +776,7 @@ impl Worker {
     /// The index follows whichever of the two lists is on: they are
     /// independent, so a group-only roster must still be polled.
     pub(super) fn channel_live(&mut self, now: u64, seen: &[live::LiveObservation]) {
+        self.drain_group_deliveries();
         let catalog = match super::super::config::WatchCatalog::load(&self.store) {
             Ok(catalog) => catalog,
             Err(error) => {
@@ -822,6 +825,17 @@ impl Worker {
                     || announced.contains(&item.key))
         });
         let before = self.ledger.incidents.clone();
+        if can_send {
+            let mut retained = allowed.clone();
+            for (local_id, _, _) in self.roster.live_targets() {
+                retained.extend(
+                    self.group_channels
+                        .iter()
+                        .map(|channel| live::group_live_key(channel, local_id)),
+                );
+            }
+            self.ledger.retire_watches(&retained, now);
+        }
         let tracker = &self.tracker;
         // Only the sender ends episodes, so a standby need not read the
         // sources at all.
@@ -847,212 +861,7 @@ impl Worker {
             self.dirty = true;
         }
         if can_send {
-            self.announce_groups(now, &seen);
+            self.announce_groups(now, &seen, &silent);
         }
-    }
-
-    /// Fan the opening notices out to every checked group. Marks and quota
-    /// are recorded here, before the task runs, so a failed send is not
-    /// retried every tick. The spawn retries 40034100 / 5xx / network inside
-    /// itself (and waits 2 s between groups) without blocking this tick.
-    pub(super) fn announce_groups(&mut self, now: u64, seen: &[live::LiveObservation]) {
-        let groups: Vec<(u32, String, String)> = self
-            .roster
-            .live_targets()
-            .into_iter()
-            .map(|(local_id, openid, label)| (local_id, openid.to_string(), label))
-            .collect();
-        if groups.is_empty() || self.group_channels.is_empty() || self.secret.is_none() {
-            return;
-        }
-        let refs: Vec<(u32, &str)> = groups
-            .iter()
-            .map(|(local_id, openid, _)| (*local_id, openid.as_str()))
-            .collect();
-        let tick = self.group_live.group_live(
-            now,
-            self.cfg.group_watch.enabled,
-            &refs,
-            &self.group_channels,
-            seen,
-            &mut self.ledger,
-            true,
-        );
-        if tick.resolved {
-            self.dirty = true;
-        }
-        // One notice per channel: a channel watched from several groups is
-        // still one go-live, one message and one caption.
-        let mut pending: Vec<(
-            group_send::GroupTarget,
-            group_send::LiveNotice,
-            crate::notify::event::LiveInfo,
-        )> = Vec::new();
-        for (local_id, key, info) in tick.events {
-            let Some((_, openid, label)) = groups.iter().find(|(id, _, _)| *id == local_id) else {
-                continue;
-            };
-            if !self.ledger.active_budget_left(now) || self.ledger.modes.active_unavailable(now) {
-                // Not marked: the next tick retries when the budget returns.
-                // Do not WARN here — this loop runs every wake.
-                tracing::debug!("QQ 群开播通知额度不足，其余群本轮不再发送");
-                break;
-            }
-            self.ledger.record_notified(&key, now);
-            self.ledger.record_active(now);
-            self.dirty = true;
-            pending.push((
-                group_send::GroupTarget {
-                    openid: openid.clone(),
-                    label: label.clone(),
-                },
-                group_send::LiveNotice {
-                    name: info.name.clone(),
-                    platforms: info.platforms.clone(),
-                    title: info.title.clone(),
-                    thumbnail: info.thumbnail.clone(),
-                    start_actual: info.start_actual.clone(),
-                    is_premiere: info.is_premiere,
-                    comment: None,
-                },
-                info,
-            ));
-        }
-        if pending.is_empty() {
-            return;
-        }
-        let Some(sender) = self.group_sender() else {
-            return;
-        };
-        let mut notices: Vec<(
-            group_send::LiveNotice,
-            Vec<group_send::GroupTarget>,
-            Option<caption::Caption>,
-            String,
-        )> = Vec::new();
-        for (target, notice, info) in pending {
-            match notices
-                .iter_mut()
-                .find(|(queued, _, _, _)| queued.name == notice.name)
-            {
-                Some((_, targets, _, _)) => targets.push(target),
-                None => {
-                    // Built here, not inside the spawn: `caption` borrows the
-                    // worker, and one stream needs one caption however many
-                    // groups it reaches.
-                    let caption = self.cfg.llm.comment_live.then(|| self.caption(info));
-                    let notice_id = format!(
-                        "live:{}:{}",
-                        notice.name,
-                        notice.start_actual.as_deref().unwrap_or("")
-                    );
-                    notices.push((notice, vec![target], caption, notice_id));
-                }
-            }
-        }
-        let captions = Arc::clone(&self.captions);
-        let participation = Arc::clone(&self.participation);
-        let grace = self.cfg.llm.caption_grace();
-        tokio::spawn(async move {
-            let record = |target: &group_send::GroupTarget, text: &str, notice_id: &str| {
-                let mut book = participation
-                    .lock()
-                    .unwrap_or_else(|error| error.into_inner());
-                // Retirement revokes the permit before clearing participation.
-                // Check under this lock so a late send cannot re-arm it.
-                if sender.is_current() {
-                    book.note_notice(
-                        &target.openid,
-                        now_secs(),
-                        text,
-                        format!("{notice_id}:{}", target.openid),
-                    );
-                }
-            };
-            // Start every caption at once: a slow relay must not hold back the
-            // channels that answered quickly.
-            let mut pending: Vec<Option<caption::Pending>> = Vec::with_capacity(notices.len());
-            for (_, _, caption, _) in &notices {
-                pending.push(match caption {
-                    Some(caption) => Some(captions.start(caption, now).await),
-                    None => None,
-                });
-            }
-            // The card gets the same grace the private notice gets: a line
-            // that misses it is not worth a late card.
-            let lines = futures_util::future::join_all(pending.iter_mut().map(|slot| async move {
-                match slot {
-                    Some(caption) => caption.line_within(grace).await.ok(),
-                    None => None,
-                }
-            }))
-            .await;
-            // Cards that went out alone: their line follows as one short text,
-            // to the groups that actually got the card.
-            let mut later: Vec<(caption::Pending, Vec<group_send::GroupTarget>, String)> =
-                Vec::new();
-            for (index, (((mut notice, targets, _, notice_id), line), slot)) in
-                notices.into_iter().zip(lines).zip(pending).enumerate()
-            {
-                // The line that missed the deadline may still land while the
-                // card is being sent: the follow-up checks the render again
-                // rather than trusting this snapshot.
-                let had_line = line.is_some();
-                notice.comment = line.zip(slot.as_ref()).map(|(text, pending)| {
-                    super::super::sink::GuardedCaption {
-                        text,
-                        current: pending.current_guard(),
-                        references: pending.references(),
-                    }
-                });
-                group_send::wait_group_gap(index).await;
-                let sent = group_send::send_live(&sender, &targets, notice, |target, text| {
-                    record(target, text, &notice_id);
-                })
-                .await;
-                if let Some(slot) = slot {
-                    if !had_line {
-                        let reached: Vec<group_send::GroupTarget> = sent
-                            .iter()
-                            .filter(|(_, ok)| *ok)
-                            .filter_map(|(openid, _)| {
-                                targets
-                                    .iter()
-                                    .find(|target| target.openid == *openid)
-                                    .cloned()
-                            })
-                            .collect();
-                        if !reached.is_empty() {
-                            later.push((slot, reached, format!("{notice_id}:comment")));
-                        }
-                    }
-                }
-            }
-            for (mut slot, targets, notice_id) in later {
-                let Ok(line) = slot.line().await else {
-                    continue;
-                };
-                let name = slot.name().to_string();
-                let current = slot.current_guard();
-                let original = sender.clone();
-                let comment_sender = sender
-                    .clone()
-                    .with_current(Arc::new(move || original.is_current() && current()));
-                let references = slot.references();
-                group_send::send_comment(
-                    &comment_sender,
-                    &targets,
-                    &name,
-                    &line,
-                    |target, text| {
-                        if let Some(references) = references.as_ref() {
-                            references.delivered(&format!("qq:{}", target.openid));
-                        }
-                        record(target, text, &notice_id);
-                    },
-                )
-                .await;
-            }
-        });
     }
 }

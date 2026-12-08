@@ -38,6 +38,7 @@ pub struct Sender {
     pub token_url: String,
     pub(crate) permit: Option<super::authority::Permit>,
     pub(crate) current: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+    pub(crate) active: Option<super::active::ActiveMessages>,
 }
 
 impl Sender {
@@ -69,6 +70,7 @@ impl Sender {
 pub(crate) const COVER_MAX: usize = 2 * 1024 * 1024;
 
 /// One channel that just started, as the group sees it.
+#[derive(Clone)]
 pub struct LiveNotice {
     pub name: String,
     pub platforms: Vec<String>,
@@ -87,6 +89,68 @@ pub struct LiveNotice {
 pub struct GroupTarget {
     pub openid: String,
     pub label: String,
+}
+
+#[derive(Default)]
+pub(crate) struct LiveMaterial(tokio::sync::OnceCell<(Option<String>, Option<Vec<u8>>)>);
+
+impl LiveMaterial {
+    async fn get(
+        &self,
+        sender: &Sender,
+        notice: &LiveNotice,
+    ) -> &(Option<String>, Option<Vec<u8>>) {
+        self.0
+            .get_or_init(|| async {
+                let command = crate::webui::public::streams::query_stream_facts()
+                    .await
+                    .ok()
+                    .and_then(|query| {
+                        switch_command(notice, &query.streams, query.owner_is_restreaming)
+                    });
+                let cover = fetch_image(
+                    &sender.http,
+                    notice
+                        .thumbnail
+                        .as_deref()
+                        .filter(|url| format::is_public_image_url(url)),
+                    COVER_MAX,
+                )
+                .await;
+                let cover = match cover {
+                    Some(bytes) => card::prepare_live_cover(bytes).await,
+                    None => None,
+                };
+                (command, cover)
+            })
+            .await
+    }
+}
+
+pub(crate) async fn send_live_to(
+    sender: &Sender,
+    target: &GroupTarget,
+    notice: &LiveNotice,
+    material: &LiveMaterial,
+) -> Option<String> {
+    if !sender.is_current() {
+        return None;
+    }
+    let Some(token) = token(sender).await else {
+        log_group_live_unsent(&notice.name, &target.label, "未能取得访问令牌");
+        return None;
+    };
+    let (command, cover) = material.get(sender, notice).await;
+    let (result, text) = deliver_group_with_retry(
+        sender,
+        &token,
+        &target.openid,
+        &GroupBody::Live(notice, command.as_deref()),
+        cover.as_deref(),
+    )
+    .await;
+    log_group_live(&notice.name, &target.label, &result);
+    result.ok.then_some(text)
 }
 
 impl LiveNotice {
@@ -214,47 +278,22 @@ pub fn switch_command(
 /// final HTTP attempt, using the same channel name the QQ copy uses
 /// (`X 开播了`). Openids stay out. Successful destinations are reported
 /// immediately, before another group's pacing or retries can delay history.
-pub async fn send_live(
+#[cfg(test)]
+async fn send_live(
     sender: &Sender,
     targets: &[GroupTarget],
     notice: LiveNotice,
     mut on_sent: impl FnMut(&GroupTarget, &str),
 ) -> Vec<(String, bool)> {
-    let Some(token) = token(sender).await else {
-        for target in targets {
-            log_group_live_unsent(&notice.name, &target.label, "未能取得访问令牌");
-        }
-        return Vec::new();
-    };
-    let (streams, restreaming) = match crate::webui::public::streams::query_streams().await {
-        Ok(query) => (query.streams, query.owner_is_restreaming),
-        Err(()) => (Vec::new(), false),
-    };
-    let command = switch_command(&notice, &streams, restreaming);
-    let body = GroupBody::Live(&notice, command.as_deref());
-    let cover = fetch_image(
-        &sender.http,
-        notice
-            .thumbnail
-            .as_deref()
-            .filter(|url| format::is_public_image_url(url)),
-        COVER_MAX,
-    )
-    .await;
-    let cover = match cover {
-        Some(bytes) => card::prepare_live_cover(bytes).await,
-        None => None,
-    };
+    let material = LiveMaterial::default();
     let mut sent = Vec::with_capacity(targets.len());
     for (index, target) in targets.iter().enumerate() {
         wait_group_gap(index).await;
-        let (result, text) =
-            deliver_group_with_retry(sender, &token, &target.openid, &body, cover.as_deref()).await;
-        if result.ok {
-            on_sent(target, &text);
+        let text = send_live_to(sender, target, &notice, &material).await;
+        if let Some(text) = &text {
+            on_sent(target, text);
         }
-        sent.push((target.openid.clone(), result.ok));
-        log_group_live(&notice.name, &target.label, &result);
+        sent.push((target.openid.clone(), text.is_some()));
     }
     sent
 }
@@ -382,7 +421,7 @@ async fn deliver_group_with_retry(
     let mut attempt = 0u32;
     loop {
         let (result, text) = deliver_group(sender, &access, openid, body, cover).await;
-        if result.ok {
+        if result.ok || !sender.is_current() {
             return (result, text);
         }
         if result.class() == ErrorClass::NeedsReauth && !reauthed {
@@ -483,6 +522,13 @@ async fn deliver_group(
             if !sender.is_current() {
                 return (api::ApiResult::not_sent(), String::new());
             }
+            let _active = match &sender.active {
+                Some(active) => match active.enter(|| sender.is_current()).await {
+                    Some(guard) => Some(guard),
+                    None => return (api::ApiResult::not_sent(), String::new()),
+                },
+                None => None,
+            };
             let (text, references) = body.render();
             let message = GroupMessage {
                 content: &text,
@@ -498,6 +544,9 @@ async fn deliver_group(
                 &message,
             )
             .await;
+            if let Some(active) = &sender.active {
+                active.observe(now_secs(), &result);
+            }
             if result.ok {
                 if let Some(references) = references {
                     references.delivered(&format!("qq:{openid}"));
@@ -509,6 +558,13 @@ async fn deliver_group(
     if !sender.is_current() {
         return (api::ApiResult::not_sent(), String::new());
     }
+    let _active = match &sender.active {
+        Some(active) => match active.enter(|| sender.is_current()).await {
+            Some(guard) => Some(guard),
+            None => return (api::ApiResult::not_sent(), String::new()),
+        },
+        None => None,
+    };
     let (text, references) = body.render();
     let message = GroupMessage {
         content: &text,
@@ -517,6 +573,9 @@ async fn deliver_group(
     };
     let result =
         api::send_group_text(&sender.http, &sender.api_base, token, openid, &message).await;
+    if let Some(active) = &sender.active {
+        active.observe(now_secs(), &result);
+    }
     if result.ok {
         if let Some(references) = references {
             references.delivered(&format!("qq:{openid}"));
@@ -1128,6 +1187,13 @@ async fn reply_group_text(
     if !sender.is_current() {
         return Outcome::refused(None, 0);
     }
+    let _active = match sender.active.as_ref().filter(|_| msg_id.is_none()) {
+        Some(active) => match active.enter(|| sender.is_current()).await {
+            Some(guard) => Some(guard),
+            None => return Outcome::refused(None, 0),
+        },
+        None => None,
+    };
     let (result, ids) = api::send_group_text_tracked(
         &sender.http,
         &sender.api_base,
@@ -1140,6 +1206,11 @@ async fn reply_group_text(
         },
     )
     .await;
+    if msg_id.is_none() {
+        if let Some(active) = &sender.active {
+            active.observe(now_secs(), &result);
+        }
+    }
     let ok = result.ok;
     if !ok {
         tracing::warn!(
@@ -1717,6 +1788,7 @@ mod tests {
             token_url: mock.token_url(),
             permit: None,
             current: None,
+            active: None,
         }
     }
 

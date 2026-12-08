@@ -481,6 +481,7 @@ async fn source_revocation_during_qq_upload_prevents_final_send() {
     mock.script([(200, json!({"file_info":"held-upload", "ttl":300}))]);
     let gate = mock.hold_next_message();
     let sender = group_send::Sender {
+        active: None,
         http: reqwest::Client::new(),
         tokens: Arc::new(TokenCache::default()),
         app_id: "1234567890".into(),

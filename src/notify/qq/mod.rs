@@ -43,6 +43,7 @@ pub struct QqSink {
     pub target: QqTarget,
     pub(crate) permit: Option<super::authority::Permit>,
     pub(crate) current: Option<super::llm::live::Guard>,
+    pub(crate) active: Option<super::active::ActiveMessages>,
 }
 
 struct BodyStyle<'a> {
@@ -52,8 +53,7 @@ struct BodyStyle<'a> {
 }
 
 enum Attempt {
-    /// The outcome, and whether the last request reached QQ (an HTTP status
-    /// came back). Quota is charged only when it did.
+    /// The outcome and whether the last request returned an HTTP status.
     Done(SendOutcome, bool),
     /// This mode is closed; try the next one.
     NextMode(ApiResult),
@@ -78,6 +78,23 @@ fn token_outcome(error: TokenError) -> SendOutcome {
 }
 
 impl QqSink {
+    fn admit_active(&self, mode: QqMode, ctx: &mut DeliveryContext<'_>) -> bool {
+        if mode != QqMode::Active {
+            return true;
+        }
+        if let Some(active) = &self.active {
+            active.reconcile(ctx.ledger);
+            let admitted = active.admit(ctx.now).is_ok();
+            active.reconcile(ctx.ledger);
+            admitted
+        } else if ctx.ledger.active_budget_left(ctx.now) {
+            ctx.ledger.record_active(ctx.now);
+            true
+        } else {
+            false
+        }
+    }
+
     pub(crate) fn is_current(&self) -> bool {
         self.permit
             .as_ref()
@@ -105,6 +122,8 @@ impl QqSink {
         cta: Option<&str>,
         ctx: &mut DeliveryContext<'_>,
     ) -> Attempt {
+        let started = std::time::Instant::now();
+        let began_at = ctx.now;
         let mut reauthed = false;
         let mut minimal = false;
         let mut markdown = message.markdown.is_some() && !ctx.ledger.modes.markdown_unsupported();
@@ -118,6 +137,7 @@ impl QqSink {
                 markdown: markdown && !minimal,
                 cta,
             };
+            ctx.now = began_at.saturating_add(started.elapsed().as_secs());
             let result = if !minimal {
                 match self
                     .send_cover(&token, message, cta, mode, msg_id, msg_seq, ctx)
@@ -237,8 +257,10 @@ impl QqSink {
         mode: QqMode,
         msg_id: Option<&str>,
         msg_seq: u32,
-        ctx: &DeliveryContext<'_>,
+        ctx: &mut DeliveryContext<'_>,
     ) -> Option<ApiResult> {
+        let began_at = ctx.now;
+        let started = std::time::Instant::now();
         let bytes = message.cover.as_deref().filter(|bytes| !bytes.is_empty())?;
         if !self.is_current() {
             return Some(ApiResult::not_sent());
@@ -251,8 +273,9 @@ impl QqSink {
             bytes,
         )
         .await;
+        ctx.now = began_at.saturating_add(started.elapsed().as_secs());
         let file_info = upload.file_info?;
-        if !self.is_current() {
+        if !self.is_current() || !self.admit_active(mode, ctx) {
             return Some(ApiResult::not_sent());
         }
         let (body, references) = message.body_capture(false);
@@ -267,6 +290,9 @@ impl QqSink {
             ctx.now,
         )
         .await;
+        if let Some(active) = &self.active {
+            active.observe(ctx.now, &result);
+        }
         if result.ok {
             if let Some(references) = references {
                 references.delivered("qq:private");
@@ -284,9 +310,9 @@ impl QqSink {
         mode: QqMode,
         msg_id: Option<&str>,
         msg_seq: u32,
-        ctx: &DeliveryContext<'_>,
+        ctx: &mut DeliveryContext<'_>,
     ) -> ApiResult {
-        if !self.is_current() {
+        if !self.is_current() || !self.admit_active(mode, ctx) {
             return ApiResult::not_sent();
         }
         let (content, references) = if style.minimal {
@@ -307,6 +333,9 @@ impl QqSink {
             ctx.now,
         )
         .await;
+        if let Some(active) = &self.active {
+            active.observe(ctx.now, &result);
+        }
         if result.ok {
             if let Some(references) = references {
                 references.delivered("qq:private");
@@ -338,8 +367,6 @@ impl Sink for QqSink {
         } else if !ctx.ledger.active_budget_left(now) {
             active_budget_out = true;
         } else {
-            // Charged per attempt: a timed-out send may still have landed.
-            ctx.ledger.record_active(now);
             match self
                 .attempt(message, QqMode::Active, None, 0, None, ctx)
                 .await
@@ -488,6 +515,11 @@ impl super::live_events::LiveTransport for QqSink {
             if !self.is_current() {
                 return unsent;
             }
+            if request.mode == QqMode::Active {
+                if let Some(active) = &self.active {
+                    active.record(request.at);
+                }
+            }
             let call = api::send_c2c(
                 &self.http,
                 &self.target.api_base,
@@ -502,6 +534,9 @@ impl super::live_events::LiveTransport for QqSink {
                 Ok(result) => result,
                 Err(_) => unsent.clone(),
             };
+            if let Some(active) = &self.active {
+                active.observe(request.at, &result);
+            }
             if !result.ok && result.class() == ErrorClass::NeedsReauth && !reauthed {
                 reauthed = true;
                 self.tokens.invalidate(&token).await;

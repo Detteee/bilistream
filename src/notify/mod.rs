@@ -5,14 +5,13 @@
 //! the sender, applies the anti-spam policy and talks to QQ. A dead or slow
 //! notifier can never delay a heartbeat or a stream.
 
+mod active;
 #[cfg(test)]
 pub(crate) mod architecture_tests;
-#[cfg(test)]
-mod current_data_tests;
 pub(crate) mod assistant_error;
 pub(crate) mod assistant_operations;
-pub(crate) mod assistant_rules;
 pub(crate) mod assistant_plugins;
+pub(crate) mod assistant_rules;
 pub(crate) mod assistant_state;
 pub mod authority;
 pub(crate) mod bilibili;
@@ -25,6 +24,8 @@ pub mod commands;
 pub mod config;
 pub(crate) mod conversation;
 pub mod credentials;
+#[cfg(test)]
+mod current_data_tests;
 pub mod event;
 pub mod format;
 pub mod group_send;
@@ -38,14 +39,14 @@ pub(crate) mod media;
 pub mod observer;
 pub mod openid_sync;
 pub(crate) mod outbound;
-pub mod policy;
 pub mod persona;
-pub(crate) mod scope;
+pub mod policy;
 pub mod qq;
 pub mod readiness;
 pub(crate) mod relay_context;
 pub(crate) mod routing;
 pub(crate) mod runtime_facts;
+pub(crate) mod scope;
 pub mod sink;
 pub mod stickers;
 pub mod store;

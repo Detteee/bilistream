@@ -9,7 +9,7 @@
 
 use super::event::{EventKind, Severity};
 use super::format::{duration_text, month_day, short_time, utc8_time, RenderContext, MAX_CHARS};
-use super::ledger::{IncidentMark, NotifyLedger, ACTIVE_PER_DAY};
+use super::ledger::{IncidentMark, NotifyLedger};
 use super::observer::{ClusterDigest, NodeSlot};
 use super::sink::{PassiveTarget, PASSIVE_MAX_REPLIES, PASSIVE_WINDOW_SECS};
 
@@ -470,11 +470,7 @@ fn quota(view: &View<'_>) -> String {
         None => lines.push("被动回复 无可用窗口（发任意消息即可打开）".to_string()),
     }
     let used = view.ledger.active_today(view.now);
-    lines.push(format!(
-        "主动消息 今日 {used}/{} 条（剩余 {}，本机自设上限）",
-        ACTIVE_PER_DAY,
-        ACTIVE_PER_DAY.saturating_sub(used)
-    ));
+    lines.push(format!("主动消息 今日已尝试 {used} 次（未设置日上限）"));
     let wakeups = match view.ledger.wakeups_left(view.now) {
         Some(left) => {
             let next = view
@@ -681,7 +677,7 @@ mod tests {
             "{quota}"
         );
         assert!(
-            quota.contains("主动消息 今日 0/200 条（剩余 200，本机自设上限）"),
+            quota.contains("主动消息 今日已尝试 0 次（未设置日上限）"),
             "{quota}"
         );
         assert!(quota.contains("未送达通知 0 条"), "{quota}");

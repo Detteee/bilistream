@@ -156,6 +156,9 @@ impl Worker {
                 Some(drain) = self.inflight_drain_rx.recv() => {
                     self.apply_inflight_drain(drain);
                 }
+                Some(delivered) = self.group_notices.recv() => {
+                    self.apply_group_delivery(delivered);
+                }
                 Some(event) = events.recv() => {
                     if let Some(signal) = super::super::bus::map(&event) {
                         self.on_live_signal(signal, event.at);
@@ -501,6 +504,7 @@ impl Worker {
         let secret = self.secret.clone()?;
         Some(QqSink {
             current: None,
+            active: Some(self.active_messages.clone()),
             http: self.http.clone(),
             tokens: Arc::clone(&self.tokens),
             permit: Some(self.owner_permit.clone()?),
@@ -613,6 +617,7 @@ impl Worker {
         // that the render has had a tick or two to finish.
         self.flush_comments(now).await;
         self.deliver_live(now).await;
+        self.drain_group_deliveries();
         self.maybe_consolidate(now);
         self.publish(now, &digest);
         self.publish_controls(now);
@@ -641,6 +646,7 @@ impl Worker {
             peer.clamp_future(now);
             self.ledger.join(&peer);
         }
+        self.active_messages.reconcile(&mut self.ledger);
         for node in &digest.nodes {
             if node.healthy {
                 self.ever_healthy.insert(node.id.clone());

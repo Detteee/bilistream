@@ -48,10 +48,16 @@ pub struct TokenError {
 
 #[derive(Default)]
 pub struct TokenCache {
-    inner: tokio::sync::Mutex<Option<Cached>>,
-    last_fetch: std::sync::Mutex<Option<Instant>>,
+    inner: tokio::sync::Mutex<TokenState>,
     #[cfg(test)]
     pub(crate) fetches: std::sync::atomic::AtomicUsize,
+}
+
+#[derive(Default)]
+struct TokenState {
+    cached: Option<Cached>,
+    last_fetch: Option<Instant>,
+    last_error: Option<TokenError>,
 }
 
 #[derive(Deserialize)]
@@ -97,32 +103,60 @@ impl TokenCache {
     ) -> Result<AccessToken, TokenError> {
         let mut guard = self.inner.lock().await;
         let now = clock();
-        if let Some(cached) = guard.as_ref() {
+        if let Some(cached) = guard.cached.as_ref() {
             if now < cached.refresh_at {
                 return Ok(cached.token.clone());
             }
-            let recently_fetched = self
-                .last_fetch
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .is_some_and(|at| now.duration_since(at) < MIN_FETCH_GAP);
-            if recently_fetched {
-                // `MIN_FETCH_GAP` is a fetch gate, not just a return gate: a
-                // fetch inside the gap is throttled by QQ (100001) and costs a
-                // full gateway backoff. Keep serving the token we already have;
-                // once it is expired report a retryable failure instead of
-                // hammering the endpoint.
-                if now < cached.expires_at {
-                    return Ok(cached.token.clone());
-                }
-                return Err(TokenError {
-                    class: ErrorClass::Transient,
-                    code: None,
-                    http_status: 0,
-                    reason: "Token 刷新过于频繁".to_string(),
-                });
+        }
+        if guard
+            .last_fetch
+            .is_some_and(|at| now.saturating_duration_since(at) < MIN_FETCH_GAP)
+        {
+            if let Some(cached) = guard
+                .cached
+                .as_ref()
+                .filter(|cached| now < cached.expires_at)
+            {
+                return Ok(cached.token.clone());
+            }
+            return Err(guard.last_error.clone().unwrap_or_else(|| TokenError {
+                class: ErrorClass::Transient,
+                code: None,
+                http_status: 0,
+                reason: "Token 刷新过于频繁".to_string(),
+            }));
+        }
+        guard.last_fetch = Some(now);
+        guard.last_error = None;
+        let (token, lifetime) = match self.fetch(http, token_url, app_id, secret).await {
+            Ok(result) => result,
+            Err(error) => {
+                guard.last_error = Some(error.clone());
+                return Err(error);
+            }
+        };
+        let mut expires_at = now + lifetime;
+        if let Some(previous) = guard.cached.as_ref() {
+            if previous.token.expose() == token.expose() {
+                expires_at = expires_at.min(previous.expires_at);
             }
         }
+        let refresh_at = expires_at.checked_sub(REFRESH_MARGIN).unwrap_or(now);
+        guard.cached = Some(Cached {
+            token: token.clone(),
+            refresh_at,
+            expires_at,
+        });
+        Ok(token)
+    }
+
+    async fn fetch(
+        &self,
+        http: &reqwest::Client,
+        token_url: &str,
+        app_id: &str,
+        secret: &str,
+    ) -> Result<(AccessToken, Duration), TokenError> {
         if !crate::notify::config::endpoint_allowed(token_url) {
             // Never post the AppSecret to an unparsed or plain-http host.
             return Err(TokenError {
@@ -132,7 +166,6 @@ impl TokenCache {
                 reason: "Token 地址无效".to_string(),
             });
         }
-        *self.last_fetch.lock().unwrap_or_else(|e| e.into_inner()) = Some(now);
         #[cfg(test)]
         self.fetches
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -182,22 +215,7 @@ impl TokenCache {
             });
         };
         let lifetime = Duration::from_secs(body.expires_in.unwrap_or(7200).clamp(60, 7200));
-        let mut expires_at = now + lifetime;
-        if let Some(previous) = guard.as_ref() {
-            // Same token back: keep the earlier expiry in case QQ reported a
-            // full lifetime for a token it issued earlier.
-            if previous.token.expose() == token {
-                expires_at = expires_at.min(previous.expires_at);
-            }
-        }
-        let refresh_at = expires_at.checked_sub(REFRESH_MARGIN).unwrap_or(now);
-        let token = AccessToken(Zeroizing::new(token));
-        *guard = Some(Cached {
-            token: token.clone(),
-            refresh_at,
-            expires_at,
-        });
-        Ok(token)
+        Ok((AccessToken(Zeroizing::new(token)), lifetime))
     }
 
     /// Drop the cached token, but only if it is still the one that failed
@@ -205,17 +223,16 @@ impl TokenCache {
     pub async fn invalidate(&self, seen: &AccessToken) {
         let mut guard = self.inner.lock().await;
         if guard
+            .cached
             .as_ref()
             .is_some_and(|cached| cached.token.expose() == seen.expose())
         {
-            *guard = None;
-            *self.last_fetch.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            *guard = TokenState::default();
         }
     }
 
     pub async fn clear(&self) {
-        *self.inner.lock().await = None;
-        *self.last_fetch.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *self.inner.lock().await = TokenState::default();
     }
 }
 
@@ -280,12 +297,52 @@ mod tests {
         assert_eq!(get!(&a, 91).expose(), "shared-test-token");
         assert_eq!(get!(&b, 91).expose(), "shared-test-token");
         let expiry = epoch + Duration::from_secs(120);
-        assert_eq!(a.inner.lock().await.as_ref().unwrap().expires_at, expiry);
-        assert_eq!(b.inner.lock().await.as_ref().unwrap().expires_at, expiry);
+        assert_eq!(
+            a.inner.lock().await.cached.as_ref().unwrap().expires_at,
+            expiry
+        );
+        assert_eq!(
+            b.inner.lock().await.cached.as_ref().unwrap().expires_at,
+            expiry
+        );
         assert_eq!(mock.state.lock().unwrap().token_calls, 4);
         // The larger lifetime did not turn the reused token into a new one.
         assert_eq!(get!(&a, 121).expose(), "next-test-token");
         assert_eq!(get!(&b, 121).expose(), "next-test-token");
         assert_eq!(mock.state.lock().unwrap().token_calls, 6);
+    }
+
+    #[tokio::test]
+    async fn failed_fetch_is_shared_until_retry_time_and_recovers_without_clearing() {
+        crate::install_crypto_provider();
+        let mock = MockQq::start().await;
+        mock.state.lock().unwrap().token_reply = Some((503, json!({})));
+        let cache = TokenCache::default();
+        let http = reqwest::Client::new();
+        let url = mock.token_url();
+        let epoch = Instant::now();
+        let results = futures_util::future::join_all(
+            (0..50).map(|_| cache.get_with_clock(&http, &url, "test-app", "test-secret", || epoch)),
+        )
+        .await;
+        let first = results[0].as_ref().unwrap_err();
+        assert!(results
+            .iter()
+            .all(|result| result.as_ref().unwrap_err() == first));
+        assert_eq!(mock.state.lock().unwrap().token_calls, 1);
+        mock.state.lock().unwrap().token_reply = None;
+        assert!(cache
+            .get_with_clock(&http, &url, "test-app", "test-secret", || epoch
+                + MIN_FETCH_GAP
+                - Duration::from_millis(1))
+            .await
+            .is_err());
+        assert_eq!(mock.state.lock().unwrap().token_calls, 1);
+        assert!(cache
+            .get_with_clock(&http, &url, "test-app", "test-secret", || epoch
+                + MIN_FETCH_GAP)
+            .await
+            .is_ok());
+        assert_eq!(mock.state.lock().unwrap().token_calls, 2);
     }
 }

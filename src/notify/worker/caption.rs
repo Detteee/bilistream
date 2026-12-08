@@ -263,10 +263,6 @@ impl Pending {
         &self.episode
     }
 
-    pub(super) fn name(&self) -> &str {
-        &self.name
-    }
-
     /// The answer if the model is done, `None` while it is still thinking.
     pub(super) fn settled(&self) -> Option<Result<String, Miss>> {
         self.rx.borrow().as_ref().map(|result| match result {

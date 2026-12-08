@@ -7,7 +7,7 @@
 //! 2. While a cooldown is running nothing is sent at all: a 429 or one of the
 //!    platform's busy codes means the next call makes the next wait longer.
 //! 3. Past the passive window a message can only go out as an *active* push,
-//!    and those are capped per day.
+//!    subject to the shared message limiter and platform cooldown.
 //!
 //! Keeping this in one place is what stops the group, the auto-chat and the
 //! admin chat from each inventing their own idea of "one more is fine".
@@ -31,12 +31,6 @@ pub(crate) const PASSIVE_WINDOW_C2C: u64 = 3600;
 
 /// How many recent inbound messages a chat keeps as reply candidates.
 pub(crate) const TARGET_CACHE: usize = 10;
-
-/// Active pushes per chat per day.
-///
-/// This is a local guard, not a platform figure: it exists so a reply loop
-/// cannot turn into an unsolicited broadcast while nobody is watching.
-pub(crate) const ACTIVE_DAILY_MAX: u32 = 200;
 
 /// How long a cooldown lasts when QQ gives no hint.
 pub(crate) const COOLDOWN_DEFAULT: u64 = 60;
@@ -267,10 +261,7 @@ impl Gate {
         }
         self.roll_day(now);
         let sent = self.active.entry(session.to_string()).or_default();
-        if *sent >= ACTIVE_DAILY_MAX {
-            return Err(Denied::Quota);
-        }
-        *sent += 1;
+        *sent = sent.saturating_add(1);
         Ok(())
     }
 

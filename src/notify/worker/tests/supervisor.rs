@@ -45,6 +45,8 @@ mod completion;
 
 mod control;
 
+mod group_notices;
+
 mod llm;
 
 mod permit_continuity;
@@ -1340,6 +1342,7 @@ async fn group_watch_without_private_watch_reports_live_from_the_index() {
         0,
         "the private list is off, so C2C stays quiet"
     );
+    group_notices::finish(&mut worker).await;
     assert!(
         crate::notify::live::session_open(&worker.ledger, "group.stream.live:configured:主频道:1"),
         "a group-only follow must still open the group episode"
@@ -1349,15 +1352,20 @@ async fn group_watch_without_private_watch_reports_live_from_the_index() {
         status["watch"]["live_entries"],
         json!([{"kind":"configured","name":"主频道"}])
     );
+    let delivered_at = worker
+        .ledger
+        .mark("group.stream.live:configured:主频道:1")
+        .map(|mark| mark.notified_at);
     worker.channel_live(now + 15, &[]);
     assert_eq!(
         worker
             .ledger
             .mark("group.stream.live:configured:主频道:1")
             .map(|mark| mark.notified_at),
-        Some(now),
+        delivered_at,
         "the same index rows are not a second 开播"
     );
+    assert_eq!(mock.messages().len(), 1);
 }
 
 #[tokio::test]

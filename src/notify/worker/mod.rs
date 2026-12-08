@@ -43,6 +43,7 @@ mod consolidation;
 mod control;
 mod deliver;
 mod events;
+mod group_notices;
 mod image_generation;
 
 mod supervisor;
@@ -304,6 +305,7 @@ pub struct Worker {
     policy: PolicyConfig,
     tracker: Tracker,
     ledger: NotifyLedger,
+    active_messages: super::active::ActiveMessages,
     last_outcome: Option<LastOutcome>,
     binder: Binder,
     passive: Option<PassiveTarget>,
@@ -338,7 +340,6 @@ pub struct Worker {
     control_loaded: (Option<u64>, Option<u64>, Option<u64>),
     control_sync_failed: bool,
     owner_hint: Option<String>,
-    /// The single openid writer (`authority::openid_writer`).
     writer: Option<NodeRef>,
     /// Fixed diagnostic code, only while no openid writer exists.
     sender_block_reason: Option<&'static str>,
@@ -376,6 +377,7 @@ pub struct Worker {
     group_channels: Vec<live::ResolvedWatchChannel>,
     /// Group fan-out detection (its own absence clock, keyed per group).
     group_live: LiveWatch,
+    group_notices: group_notices::Pending,
     roster: super::groups::Roster,
     /// Per-group query rate limits: 3 s apart and 20 per hour.
     group_queries: HashMap<String, Budget>,
@@ -516,6 +518,7 @@ impl Worker {
     /// Off the async thread (the store fsyncs). Writes stay in order: a new
     /// save waits for the previous one; until then the state stays dirty.
     fn save_state(&mut self, now: u64) {
+        self.active_messages.reconcile(&mut self.ledger);
         if self
             .save_task
             .as_ref()
@@ -607,7 +610,7 @@ impl Worker {
             "local_last_send": self.last_outcome,
             "quota": {
                 "active_day": ledger.active_today(now),
-                "active_day_limit": super::ledger::ACTIVE_PER_DAY,
+                "active_day_limit": null,
                 "rate_limited_until": (ledger.rate_limited_until > now).then_some(ledger.rate_limited_until),
                 "wakeups_left": ledger.wakeups_left(now),
                 "admin_last_message_at": ledger.wakeup.admin_last_c2c_at,

@@ -197,6 +197,15 @@ pub struct ResolvedWatchChannel {
 }
 
 impl ResolvedWatchChannel {
+    fn answered_offline(&self, silent: &HashMap<String, u64>, notified_at: u64) -> bool {
+        !self.accounts.is_empty()
+            && self.accounts.iter().all(|(platform, id)| {
+                silent
+                    .get(&watch_account_ident(platform, id))
+                    .is_some_and(|at| *at >= notified_at)
+            })
+    }
+
     pub fn key(&self) -> String {
         ledger_key(&format!("{}:{}", self.kind, self.name))
     }
@@ -384,12 +393,7 @@ impl LiveWatch {
                 };
                 // An answer older than the announcement predates the stream it
                 // would be closing, so it says nothing about it.
-                let answered_not_live = channel.accounts.iter().all(|(platform, id)| {
-                    silent
-                        .get(&watch_account_ident(platform, id))
-                        .is_some_and(|at| *at >= notified_at)
-                });
-                if !answered_not_live {
+                if !channel.answered_offline(silent, notified_at) {
                     self.absent_since.remove(&channel_key);
                     continue;
                 }
@@ -414,8 +418,7 @@ impl LiveWatch {
     /// Group fan-out: one episode key per (channel, group), so an announced
     /// group never suppresses the admin's private list or another group.
     /// Groups only get the opening notice; the mark closes silently. The
-    /// caller records the mark on an event after it charges the active
-    /// quota, so an exhausted quota never swallows an episode.
+    /// caller records the mark only after successful delivery to that group.
     #[allow(clippy::too_many_arguments)]
     pub fn group_live(
         &mut self,
@@ -424,6 +427,7 @@ impl LiveWatch {
         groups: &[(u32, &str)],
         watched: &[ResolvedWatchChannel],
         seen: &[LiveObservation],
+        silent: &HashMap<String, u64>,
         ledger: &mut NotifyLedger,
         can_send: bool,
     ) -> GroupEvents {
@@ -447,6 +451,13 @@ impl LiveWatch {
                     continue;
                 }
                 if !can_send || !session_open(ledger, &key) {
+                    self.absent_since.remove(&absence);
+                    continue;
+                }
+                if !ledger
+                    .mark(&key)
+                    .is_some_and(|mark| channel.answered_offline(silent, mark.notified_at))
+                {
                     self.absent_since.remove(&absence);
                     continue;
                 }
@@ -1521,6 +1532,136 @@ mod tests {
     }
 
     #[test]
+    fn group_missing_observations_never_close_an_announced_episode() {
+        let mut watch = LiveWatch::default();
+        let watched = named_watch("主频道");
+        let groups = [(11, "synthetic-group")];
+        let mut ledger = NotifyLedger::default();
+        let key = group_live_key(&watched[0], 11);
+        ledger.record_notified(&key, 1000);
+        for now in [1001, 1700, 2400] {
+            let events = watch.group_live(
+                now,
+                true,
+                &groups,
+                &watched,
+                &[],
+                &no_answer(),
+                &mut ledger,
+                true,
+            );
+            assert!(
+                !events.resolved,
+                "missing source evidence at {now} is not offline"
+            );
+        }
+        assert!(session_open(&ledger, &key));
+    }
+
+    #[test]
+    fn group_offline_grace_requires_current_answers_from_every_account() {
+        let mut watch = LiveWatch::default();
+        let watched = named_watch("主频道");
+        let groups = [(11, "synthetic-group")];
+        let mut ledger = NotifyLedger::default();
+        let key = group_live_key(&watched[0], 11);
+        ledger.record_notified(&key, 1000);
+        for answers in [
+            quiet(&watched, 999),
+            HashMap::from([("twitch:somelogin".into(), 1001)]),
+        ] {
+            for now in [1001, 1700] {
+                assert!(
+                    !watch
+                        .group_live(
+                            now,
+                            true,
+                            &groups,
+                            &watched,
+                            &[],
+                            &answers,
+                            &mut ledger,
+                            true
+                        )
+                        .resolved
+                );
+            }
+        }
+        assert!(
+            !watch
+                .group_live(
+                    2000,
+                    true,
+                    &groups,
+                    &watched,
+                    &[],
+                    &quiet(&watched, 2000),
+                    &mut ledger,
+                    true
+                )
+                .resolved
+        );
+        assert!(
+            !watch
+                .group_live(
+                    2300,
+                    true,
+                    &groups,
+                    &watched,
+                    &[],
+                    &no_answer(),
+                    &mut ledger,
+                    true
+                )
+                .resolved
+        );
+        assert!(
+            !watch
+                .group_live(
+                    2600,
+                    true,
+                    &groups,
+                    &watched,
+                    &[],
+                    &quiet(&watched, 2600),
+                    &mut ledger,
+                    true
+                )
+                .resolved
+        );
+        assert!(
+            watch
+                .group_live(
+                    3200,
+                    true,
+                    &groups,
+                    &watched,
+                    &[],
+                    &quiet(&watched, 3200),
+                    &mut ledger,
+                    true
+                )
+                .resolved
+        );
+        assert_eq!(
+            watch
+                .group_live(
+                    3201,
+                    true,
+                    &groups,
+                    &watched,
+                    &live("next"),
+                    &no_answer(),
+                    &mut ledger,
+                    true
+                )
+                .events
+                .len(),
+            1
+        );
+    }
+
+    #[test]
     fn group_fanout_keeps_its_own_marks_and_obeys_its_own_switch() {
         let mut lw = LiveWatch::default();
         let mut ledger = NotifyLedger::default();
@@ -1530,7 +1671,16 @@ mod tests {
         ledger.record_notified(&private[0].dedup_key(), 1_000);
 
         let groups = [(11u32, "openid-11"), (22u32, "openid-22")];
-        let tick = lw.group_live(1_000, true, &groups, &w, &live("t"), &mut ledger, true);
+        let tick = lw.group_live(
+            1_000,
+            true,
+            &groups,
+            &w,
+            &live("t"),
+            &no_answer(),
+            &mut ledger,
+            true,
+        );
         let events = tick.events;
         assert_eq!(events.len(), 2);
         assert_eq!(events[0].0, 11);
@@ -1551,13 +1701,31 @@ mod tests {
             .is_some());
         assert!(ledger.mark("stream.live:configured:主频道").is_some());
         assert!(lw
-            .group_live(1_001, true, &groups, &w, &live("t"), &mut ledger, true)
+            .group_live(
+                1_001,
+                true,
+                &groups,
+                &w,
+                &live("t"),
+                &no_answer(),
+                &mut ledger,
+                true
+            )
             .events
             .is_empty());
 
         let fresh = [(33u32, "openid-33")];
         assert!(lw
-            .group_live(1_002, false, &fresh, &w, &live("t"), &mut ledger, true)
+            .group_live(
+                1_002,
+                false,
+                &fresh,
+                &w,
+                &live("t"),
+                &no_answer(),
+                &mut ledger,
+                true
+            )
             .events
             .is_empty());
         assert!(ledger

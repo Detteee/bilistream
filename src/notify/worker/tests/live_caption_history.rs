@@ -148,6 +148,48 @@ async fn delayed_caption_enters_the_next_reply_at_its_delivery_time_without_repl
 }
 
 #[tokio::test]
+async fn a_pending_caption_does_not_block_another_channels_opening() {
+    let mock = MockQq::start().await;
+    let relay = Relay::with_delay(
+        [(200, answer("第一场附句")), (200, answer("第二场附句"))],
+        Duration::from_millis(500),
+    )
+    .await;
+    let (_temp, store) = store();
+    configure(&store, &mock, OPENID);
+    configure_assistant(&store, &relay, true);
+    configure_captions(&store, 0);
+    store
+        .write(
+            "channels.json",
+            json!({"channels":[
+                {"name":"主频道", "aliases":[], "platforms":{"twitch":"caption_channel"}},
+                {"name":"第二频道", "aliases":[], "platforms":{"twitch":"second_channel"}}
+            ]}),
+        )
+        .unwrap();
+    let (mut cfg, revision) = store::load_config(&store).unwrap();
+    cfg.group_watch
+        .channels
+        .push(crate::notify::config::WatchChannel::Configured {
+            name: "第二频道".into(),
+        });
+    store::save_config(&store, &cfg, revision).unwrap();
+    tick_the_assistant(&store);
+    let (mut worker, now) = worker_with(&store).await;
+    worker.channel_live(now, &live());
+    wait_notices(&worker, GROUP, 1).await;
+    let mut second = live()[0].clone();
+    second.channel_id = "second_channel".into();
+    second.channel_name = "第二频道".into();
+    worker.channel_live(now + 1, &[live()[0].clone(), second]);
+    let lines = wait_notices(&worker, GROUP, 2).await;
+    assert!(lines[0].text.contains("主频道 开播了"));
+    assert!(lines[1].text.contains("第二频道 开播了"), "{:?}", lines[1]);
+    assert_eq!(mock.messages().len(), 2);
+}
+
+#[tokio::test]
 async fn each_group_remembers_only_the_card_and_caption_it_actually_received() {
     const SECOND: &str = "caption-group-2";
     const THIRD: &str = "caption-group-3";

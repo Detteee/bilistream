@@ -377,6 +377,7 @@ impl Worker {
             token_url: self.cfg.qq.token_url.clone(),
             permit: Some(self.owner_permit.clone()?),
             current: None,
+            active: Some(self.active_messages.clone()),
         })
     }
 
@@ -1181,7 +1182,7 @@ impl Worker {
     ///
     /// `None` means "not now": the caller returns without spawning a job. A
     /// spent passive window is not the end for a group — an active push is
-    /// allowed as long as the daily cap holds — but it is the end in private
+    /// allowed through the shared message limiter — but it is the end in private
     /// chat, where an unprompted message would be a different kind of thing.
     pub(super) fn open_reply(
         &mut self,

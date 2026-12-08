@@ -13,7 +13,7 @@ fn takeover_preserves_day_and_cooldown_but_never_replays_passive_tickets() {
         .unwrap();
     let mut source = Gate::new();
     source.record(1000, Chat::Group, GROUP, "old-passive-ticket");
-    for _ in 0..ACTIVE_DAILY_MAX {
+    for _ in 0..200 {
         source.admit_active(1000, GROUP).unwrap();
     }
     source.observe(1001, None, 429, Some(120));
@@ -26,7 +26,7 @@ fn takeover_preserves_day_and_cooldown_but_never_replays_passive_tickets() {
     target.restore_control(&control, &roster, 1020);
     target.restore_control(&control, &roster, 1030);
     assert_eq!(target.cooldown(1030), Some(91));
-    assert_eq!(target.admit_active(1121, GROUP), Err(Denied::Quota));
+    assert!(target.admit_active(1121, GROUP).is_ok());
     assert_eq!(
         target.admit_passive(1121, Chat::Group, GROUP, None),
         Err(Denied::Window)
@@ -231,12 +231,13 @@ fn an_ordinary_refusal_leaves_the_gate_open() {
 }
 
 #[test]
-fn active_pushes_are_capped_per_day_and_reset_next_day() {
+fn active_pushes_have_no_artificial_daily_cap_and_keep_daily_counts() {
     let mut gate = Gate::new();
-    for _ in 0..ACTIVE_DAILY_MAX {
+    for _ in 0..500 {
         assert!(gate.admit_active(0, GROUP).is_ok());
     }
-    assert_eq!(gate.admit_active(0, GROUP), Err(Denied::Quota));
+    assert_eq!(gate.active.get(GROUP), Some(&500));
+    assert!(gate.admit_active(0, GROUP).is_ok());
     assert!(gate.admit_active(DAY, GROUP).is_ok());
     assert_eq!(
         gate.admit_active(DAY, "another-group"),

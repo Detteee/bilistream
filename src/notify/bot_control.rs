@@ -258,11 +258,7 @@ impl Snapshot {
             || self.outbound.day > self.at / DAY
             || self.outbound.cooldown_until > self.at.saturating_add(super::outbound::COOLDOWN_MAX)
             || self.outbound.active.len() > MAX_GROUPS
-            || self
-                .outbound
-                .active
-                .iter()
-                .any(|(id, used)| *id == 0 || *used > super::outbound::ACTIVE_DAILY_MAX)
+            || self.outbound.active.iter().any(|(id, _)| *id == 0)
             || [self.unknown.direct, self.unknown.passive, self.unknown.talk]
                 .iter()
                 .any(|until| *until > self.at.saturating_add(HOUR))

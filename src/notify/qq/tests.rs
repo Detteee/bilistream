@@ -9,6 +9,7 @@ const OPENID: &str = "E4F0A1B2C3D4E5F60718293A4B5C6D7E";
 fn sink(mock: &MockQq) -> QqSink {
     crate::install_crypto_provider();
     QqSink {
+        active: None,
         permit: None,
         current: None,
         http: reqwest::Client::new(),
