@@ -98,6 +98,17 @@ pub(crate) fn resolve(input: OwnerInput<'_>, recovery: &mut Recovery) -> Resolut
                 })
         })
     };
+    let available = |id: &str| {
+        if !d.members.is_empty() && !d.members.iter().any(|member| member == id) {
+            return false;
+        }
+        if id == d.local {
+            !d.local_draining && !d.local_fault_latched
+        } else {
+            d.node(id)
+                .is_some_and(|node| member(node) && !node.draining)
+        }
+    };
     // Empty retains the operator's existing “follow the stream owner” choice;
     // it observes the same stable recovery and close-before-identify boundary.
     let preferred = if d.notify_node.trim().is_empty() {
@@ -113,8 +124,8 @@ pub(crate) fn resolve(input: OwnerInput<'_>, recovery: &mut Recovery) -> Resolut
         .iter()
         .filter(|node| node.id != d.local && member(node) && node.gateway_held == Some(false))
         .filter_map(|node| node.bot_owner.as_ref()?.relinquish_to.as_deref())
-        .filter(|id| eligible(id))
-        .chain(recovery.released_to.as_deref().filter(|id| eligible(id)))
+        .filter(|id| available(id))
+        .chain(recovery.released_to.as_deref().filter(|id| available(id)))
         .collect();
     let holders: std::collections::BTreeSet<&str> = d
         .nodes
@@ -122,12 +133,13 @@ pub(crate) fn resolve(input: OwnerInput<'_>, recovery: &mut Recovery) -> Resolut
         .filter(|node| {
             node.id != d.local
                 && member(node)
-                && (node.notify_authority || node.gateway_held == Some(true))
+                && (node.notify_authority
+                    || (node.gateway_held == Some(true) && eligible(&node.id)))
         })
-        .filter(|node| eligible(&node.id))
+        .filter(|node| available(&node.id))
         .map(|node| node.id.as_str())
         .chain(
-            (input.was_holder && eligible(&d.local) && recovery.released_to.is_none())
+            (input.was_holder && available(&d.local) && recovery.released_to.is_none())
                 .then_some(d.local.as_str()),
         )
         .collect();
@@ -148,12 +160,22 @@ pub(crate) fn resolve(input: OwnerInput<'_>, recovery: &mut Recovery) -> Resolut
         return resolved(
             &input,
             Some(target.into()),
-            true,
+            eligible(target),
             None,
             recovery.released_to.clone(),
         );
     }
     if let Some(holder) = holders.first().copied() {
+        if holder == d.local && !input.capable && preferred != holder && available(preferred) {
+            recovery.released_to = Some(preferred.into());
+            return resolved(
+                &input,
+                Some(preferred.into()),
+                eligible(preferred),
+                None,
+                recovery.released_to.clone(),
+            );
+        }
         if holder == d.local && preferred_ready && preferred != holder {
             let since = match &recovery.preferred_since {
                 Some((id, since)) if id == preferred => *since,
@@ -175,13 +197,13 @@ pub(crate) fn resolve(input: OwnerInput<'_>, recovery: &mut Recovery) -> Resolut
         } else {
             recovery.preferred_since = None;
         }
-        return resolved(&input, Some(holder.into()), true, None, None);
+        return resolved(&input, Some(holder.into()), eligible(holder), None, None);
     }
     recovery.preferred_since = None;
     if recovery
         .released_to
         .as_ref()
-        .is_some_and(|id| !eligible(id))
+        .is_some_and(|id| !available(id))
     {
         recovery.released_to = None;
     }
@@ -200,8 +222,8 @@ pub(crate) fn resolve(input: OwnerInput<'_>, recovery: &mut Recovery) -> Resolut
         };
     }
     if let Some(hint) = hints.first().copied() {
-        if eligible(hint) {
-            return resolved(&input, Some(hint.into()), true, None, None);
+        if available(hint) {
+            return resolved(&input, Some(hint.into()), eligible(hint), None, None);
         }
         // A known stale source can be replaced; an unknown source requires its
         // existing source-fence proof before another node identifies.
@@ -212,19 +234,26 @@ pub(crate) fn resolve(input: OwnerInput<'_>, recovery: &mut Recovery) -> Resolut
             };
         }
     }
-    let selected = if preferred_ready {
-        Some(preferred.to_owned())
-    } else if d.owner.as_deref().is_some_and(eligible) {
-        d.owner.clone()
-    } else {
-        d.nodes
-            .iter()
-            .filter(|node| eligible(&node.id))
-            .map(|node| node.id.clone())
-            .min()
-    };
-    if selected.is_some() {
-        return resolved(&input, selected, true, None, None);
+    let candidate = d
+        .nodes
+        .iter()
+        .map(|node| node.id.as_str())
+        .chain(std::iter::once(d.local.as_str()))
+        .filter(|id| available(id))
+        .min_by_key(|id| {
+            (
+                if *id == preferred {
+                    0
+                } else if Some(*id) == d.owner.as_deref() {
+                    1
+                } else {
+                    2
+                },
+                *id,
+            )
+        });
+    if let Some(selected) = candidate.filter(|id| eligible(id)) {
+        return resolved(&input, Some(selected.to_owned()), true, None, None);
     }
     // Repair must be possible before a model/key/profile exists. Do not let a
     // new empty peer seed over a former holder's missing canonical profile.
@@ -307,7 +336,15 @@ pub(crate) fn resolve(input: OwnerInput<'_>, recovery: &mut Recovery) -> Resolut
     } else {
         super::sender_block_reason(d, input.membership_blocked, false)
     };
-    resolved(&input, writer, false, reason, None)
+    if candidate.is_some_and(|id| id != d.local) {
+        Resolution {
+            writer,
+            reason: Some("qq_owner_pending"),
+            ..Default::default()
+        }
+    } else {
+        resolved(&input, writer, false, reason, None)
+    }
 }
 
 fn resolved(
@@ -418,6 +455,101 @@ mod tests {
     }
 
     #[test]
+    fn newly_enabled_nodes_do_not_each_elect_themselves_from_older_heartbeats() {
+        for (preferred, owner, expected) in [("a", "b", "a"), ("", "b", "b")] {
+            for change in ["profile", "credentials", "capability", "readiness"] {
+                let mut senders = Vec::new();
+                for local in ["a", "b", "c"] {
+                    let mut latest = profile();
+                    let generation = if change == "credentials" { 2 } else { 1 };
+                    if change == "profile" {
+                        latest.revision += 1;
+                    }
+                    let digest = ClusterDigest {
+                        enabled: true,
+                        local: local.into(),
+                        owner: Some(owner.into()),
+                        notify_node: preferred.into(),
+                        quorum: true,
+                        owner_agreed: Some(true),
+                        members: ["a", "b", "c"].map(str::to_owned).to_vec(),
+                        nodes: ["a", "b", "c"]
+                            .into_iter()
+                            .map(|id| {
+                                let mut member = node(id, false);
+                                member.notify_capable = change == "readiness";
+                                if change == "readiness" {
+                                    member.bot_profile.as_mut().unwrap().profile_current = false;
+                                }
+                                member
+                            })
+                            .collect(),
+                        ..Default::default()
+                    };
+                    let result = resolve(
+                        OwnerInput {
+                            digest: &digest,
+                            membership_blocked: false,
+                            capable: true,
+                            credentials_ready: true,
+                            generation,
+                            profile: &latest,
+                            was_holder: false,
+                            recovery_secs: 30,
+                            observed_at: std::time::Instant::now(),
+                        },
+                        &mut Recovery::default(),
+                    );
+                    if result.send {
+                        senders.push(local);
+                    } else {
+                        assert!(
+                            !result.gateway && !result.assistant,
+                            "{preferred}/{change}/{local}"
+                        );
+                    }
+                }
+                assert_eq!(senders, [expected], "{preferred}/{change}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_older_preferred_profile_waits_for_evidence_without_blocking_real_failover() {
+        let mut nodes = vec![node("a", false), node("b", false), node("c", false)];
+        nodes[0].notify_capable = false;
+        nodes[1].bot_profile.as_mut().unwrap().revision = 2;
+        let waiting = run("b", 100, nodes.clone(), &mut Recovery::default(), false);
+        assert!(!waiting.send && !waiting.gateway && !waiting.assistant);
+
+        let mut unavailable = nodes.clone();
+        unavailable[0].bot_profile.as_mut().unwrap().revision = 2;
+        assert!(
+            !run(
+                "b",
+                101,
+                unavailable.clone(),
+                &mut Recovery::default(),
+                false
+            )
+            .send
+        );
+        unavailable[0].draining = true;
+        assert!(run("b", 102, unavailable, &mut Recovery::default(), false).send);
+
+        let mut offline = nodes.clone();
+        offline[0].fresh = false;
+        offline[0].stale = true;
+        assert!(run("b", 101, offline, &mut Recovery::default(), false).send);
+
+        nodes[0].bot_profile.as_mut().unwrap().revision = 2;
+        nodes[0].notify_capable = true;
+        let synchronized = run("b", 101, nodes, &mut Recovery::default(), false);
+        assert_eq!(synchronized.selected.as_deref(), Some("a"));
+        assert!(!synchronized.send && !synchronized.gateway);
+    }
+
+    #[test]
     fn recovered_preferred_waits_for_current_holders_release() {
         let mut b = Recovery::default();
         let mut a = Recovery::default();
@@ -470,10 +602,11 @@ mod tests {
         let mut nodes = vec![node("a", true), node("b", false), node("c", false)];
         nodes[0].bot_profile.as_mut().unwrap().profile_current = false;
         let waiting = run("b", 100, nodes.clone(), &mut Recovery::default(), false);
-        assert_eq!(waiting.selected.as_deref(), Some("b"));
+        assert_eq!(waiting.selected.as_deref(), Some("a"));
         assert!(!waiting.send && !waiting.assistant);
-        assert_eq!(waiting.reason, Some("qq_gateway_pending"));
         nodes[0].gateway_held = Some(false);
+        nodes[0].notify_authority = false;
+        nodes[0].draining = true;
         assert!(run("b", 101, nodes, &mut Recovery::default(), false).send);
     }
 

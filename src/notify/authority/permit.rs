@@ -339,7 +339,7 @@ impl Permit {
                 && assistant_current
                 && !writing
                 && !self.assistant
-                && super::decide(&super::DecideInput {
+                && super::fallback(&super::FallbackInput {
                     digest: &digest,
                     membership_blocked: crate::cluster::membership::membership_block_reason()
                         .is_some(),
@@ -390,7 +390,7 @@ impl Permit {
                 || (if self.assistant {
                     result.assistant
                 } else {
-                    result.send || result.gateway
+                    result.send
                 }))
     }
 }

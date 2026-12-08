@@ -1,11 +1,8 @@
 //! One sender per event (design §8, review §7).
 //!
-//! The sender is the node the streaming fence already lets execute
-//! (`state_monitoring_block_reason` is `None`: active owner, not drained, no
-//! latched fault, no handoff hold, fresh quorum, owner agreement), with no
-//! membership hold, and with complete notifier settings. Single-node mode is
-//! always its own sender. When no node has had authority for the grace
-//! period, the lowest fresh capable node sends, labelled （无多数派）.
+//! The owner resolver selects the QQ holder independently of local readiness.
+//! Quorum, membership, source fencing and final permits govern ordinary sends.
+//! The minority fallback is restricted to its existing fault-event policy.
 
 use super::observer::{ClusterDigest, NodeSlot};
 use crate::config::Config;
@@ -121,87 +118,6 @@ pub fn credentials_current(node: &NodeSlot, latest: u64) -> bool {
         .is_some_and(|generation| generation >= latest)
 }
 
-/// The single openid writer (contract "Single writer" / "Writer edge
-/// cases", Architect 17:43 and 18:12): the node with SENDER AUTHORITY, the
-/// same node `/status.authority_node_id` names.
-/// - Cluster off: the local node.
-/// - The fenced owner (execution primary, `state_monitoring_block_reason`)
-///   while it is fully configured, or while no fully configured node exists
-///   (a fresh cluster binds its first openid there; no openid or gateway is
-///   needed for that).
-/// - The delegate while one is sending for an owner without the openid
-///   (H2 rule, mirrored from `delegate`): it holds the gateway, so it can bind.
-/// - Null without quorum (the no-quorum fallback is never a writer), during
-///   a handoff hold or a membership change.
-///
-/// `local_capable` is this node's own "fully configured"; peers come from
-/// their heartbeats. Returns `(node_id, is_local)`.
-pub fn openid_writer(
-    digest: &ClusterDigest,
-    membership_blocked: bool,
-    local_capable: bool,
-    local_generation: u64,
-) -> Option<(String, bool)> {
-    let local = || Some((digest.local.clone(), true));
-    if !digest.enabled {
-        return local();
-    }
-    if common_writer_block(digest, membership_blocked).is_some() {
-        return None;
-    }
-    let owner_id = digest.owner.as_deref()?;
-    let latest = latest_generation(digest, local_generation);
-    let local_current = local_generation >= latest;
-    let local_primary = execution_primary(digest, membership_blocked);
-    let owner_capable = if local_primary {
-        local_capable && local_current
-    } else {
-        let owner = digest.node(owner_id)?;
-        if owner.id == digest.local || !owner.fresh || owner.draining {
-            // Not executing here, and the owner is not a live peer.
-            return None;
-        }
-        credentials_current(owner, latest) && (owner.notify_capable || owner.notify_authority)
-    };
-    let owner = || {
-        if local_primary {
-            local()
-        } else {
-            Some((owner_id.to_string(), false))
-        }
-    };
-    if owner_capable {
-        return owner();
-    }
-    // Owner without the openid: the lowest fully configured, non-draining
-    // other node is the delegate (same set as `delegate`).
-    let delegate = digest
-        .nodes
-        .iter()
-        .filter(|node| node.id != owner_id && !node.draining)
-        .filter(|node| {
-            if node.id == digest.local {
-                local_capable && local_current && !digest.local_draining
-            } else {
-                node.fresh && node.notify_capable && credentials_current(node, latest)
-            }
-        })
-        .map(|node| node.id.as_str())
-        .min();
-    match delegate {
-        Some(id) => Some((id.to_string(), id == digest.local)),
-        None if local_primary && local_current => owner(),
-        None if !local_primary
-            && digest
-                .node(owner_id)
-                .is_some_and(|node| credentials_current(node, latest)) =>
-        {
-            owner()
-        }
-        None => None,
-    }
-}
-
 fn common_writer_block(digest: &ClusterDigest, membership_blocked: bool) -> Option<&'static str> {
     if membership_blocked {
         Some("membership_change")
@@ -241,7 +157,7 @@ pub fn sender_block_reason(
     })
 }
 
-pub struct DecideInput<'a> {
+pub struct FallbackInput<'a> {
     pub digest: &'a ClusterDigest,
     pub membership_blocked: bool,
     /// Enabled, AppID + AppSecret + admin openid present on this node.
@@ -253,17 +169,11 @@ pub struct DecideInput<'a> {
     pub last_authority_seen: u64,
 }
 
-pub fn decide(input: &DecideInput<'_>) -> Authority {
+pub fn fallback(input: &FallbackInput<'_>) -> Authority {
     let digest = input.digest;
     let latest = latest_generation(digest, input.local_generation);
     if !input.capable || input.local_generation < latest {
         return Authority::None;
-    }
-    if execution_primary(digest, input.membership_blocked) {
-        return Authority::Primary;
-    }
-    if let Some(authority) = delegate(input) {
-        return authority;
     }
     // The fallback is for a node that really has no quorum. With a quorum
     // (owner without notifier settings, or a long handoff) nobody else
@@ -274,6 +184,8 @@ pub fn decide(input: &DecideInput<'_>) -> Authority {
         || input.strict_single_sender
         || input.membership_blocked
         || digest.local_draining
+        || digest.local_fault_latched
+        || digest.handoff_pending
         || digest.now.saturating_sub(input.last_authority_seen) < input.no_quorum_grace_secs
     {
         return Authority::None;
@@ -285,6 +197,9 @@ pub fn decide(input: &DecideInput<'_>) -> Authority {
             node.id == digest.local
                 || (node.fresh && node.notify_capable && credentials_current(node, latest))
         })
+        .filter(|node| {
+            !node.draining && (digest.members.is_empty() || digest.members.contains(&node.id))
+        })
         .map(|node| node.id.as_str())
         .min();
     if lowest == Some(digest.local.as_str()) {
@@ -292,39 +207,6 @@ pub fn decide(input: &DecideInput<'_>) -> Authority {
     } else {
         Authority::None
     }
-}
-
-/// Full-scope stand-in for a fresh primary that cannot send.
-fn delegate(input: &DecideInput<'_>) -> Option<Authority> {
-    let digest = input.digest;
-    let latest = latest_generation(digest, input.local_generation);
-    if !digest.enabled
-        || !digest.quorum
-        || input.membership_blocked
-        || digest.local_draining
-        || digest.handoff_pending
-    {
-        return None;
-    }
-    let owner = digest.node(digest.owner.as_deref()?)?;
-    if owner.id == digest.local
-        || !owner.fresh
-        || owner.draining
-        || (credentials_current(owner, latest) && (owner.notify_capable || owner.notify_authority))
-    {
-        return None;
-    }
-    let lowest = digest
-        .nodes
-        .iter()
-        .filter(|node| node.id != owner.id && !node.draining)
-        .filter(|node| {
-            node.id == digest.local
-                || (node.fresh && node.notify_capable && credentials_current(node, latest))
-        })
-        .map(|node| node.id.as_str())
-        .min()?;
-    (lowest == digest.local).then_some(Authority::Delegate)
 }
 
 /// Does any fresh peer currently advertise authority?
@@ -536,6 +418,43 @@ pub fn read_digest(cfg: &Config, now: u64) -> ClusterDigest {
 }
 
 #[cfg(test)]
+pub(crate) fn test_resolution(
+    digest: &ClusterDigest,
+    capable: bool,
+    generation: u64,
+) -> Resolution {
+    let profile = super::bot_profile::Status {
+        schema: Some(super::bot_profile::SCHEMA),
+        revision: 1,
+        writer: digest.owner.clone().unwrap_or_else(|| digest.local.clone()),
+        send_revision: 1,
+        credentials_generation: generation,
+        profile_current: true,
+        ..Default::default()
+    };
+    let mut digest = digest.clone();
+    for node in &mut digest.nodes {
+        node.bot_profile.get_or_insert_with(|| profile.clone());
+    }
+    resolve(
+        OwnerInput {
+            digest: &digest,
+            membership_blocked: false,
+            capable,
+            credentials_ready: capable,
+            generation,
+            profile: &profile,
+            was_holder: digest
+                .node(&digest.local)
+                .is_some_and(|node| node.notify_authority || node.gateway_held == Some(true)),
+            recovery_secs: 30,
+            observed_at: std::time::Instant::now(),
+        },
+        &mut Recovery::default(),
+    )
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -653,7 +572,19 @@ mod tests {
     }
 
     fn run(d: &ClusterDigest, last_seen: u64, strict: bool, capable: bool) -> Authority {
-        decide(&DecideInput {
+        if d.quorum || !d.enabled {
+            let result = test_resolution(d, capable, 0);
+            return if result.send {
+                if d.owner.as_deref().is_none_or(|owner| owner == d.local) {
+                    Authority::Primary
+                } else {
+                    Authority::Delegate
+                }
+            } else {
+                Authority::None
+            };
+        }
+        fallback(&FallbackInput {
             digest: d,
             membership_blocked: false,
             capable,
@@ -682,11 +613,12 @@ mod tests {
 
     #[test]
     fn fault_latched_owner_and_incapable_nodes_never_send() {
-        let latched = digest(
+        let mut latched = digest(
             "a",
             vec![node("a", true), node("b", true)],
             Some("本节点已被判定故障 (network_isolated)"),
         );
+        latched.local_fault_latched = true;
         // Recently saw authority elsewhere: no fallback either.
         assert_eq!(run(&latched, 9_990, false, true), Authority::None);
         let owner = digest("a", vec![node("a", true), node("b", true)], None);
@@ -709,11 +641,12 @@ mod tests {
         // b and c lost the owner a; until they agree, neither is primary and
         // the grace period has not passed.
         let nodes = || vec![node("a", false), node("b", true), node("c", true)];
-        let b = digest(
+        let mut b = digest(
             "b",
             nodes(),
             Some("集群活跃节点存在分歧或尚未获得多数节点确认"),
         );
+        b.owner_agreed = Some(false);
         assert_eq!(run(&b, 9_950, false, true), Authority::None);
         let mut b_owner = digest("b", nodes(), None);
         b_owner.owner = Some("b".into());
@@ -780,7 +713,7 @@ mod tests {
     }
 
     #[test]
-    fn an_incapable_primary_gets_exactly_one_delegate() {
+    fn a_live_incapable_primary_does_not_trigger_self_promotion() {
         let nodes = || {
             let mut nodes = vec![node("a", true), node("b", true), node("c", true)];
             nodes[0].notify_capable = false;
@@ -795,7 +728,7 @@ mod tests {
             .collect();
         assert_eq!(
             results,
-            vec![Authority::None, Authority::Delegate, Authority::None]
+            vec![Authority::None, Authority::None, Authority::None]
         );
         // Once the owner is capable again, the delegate stands down.
         let mut b2 = digest("b", nodes(), Some("x"));
@@ -828,6 +761,7 @@ mod tests {
             snapshot.last_seen = Some(now);
             snapshot.health = ClusterHealth::healthy();
             snapshot.notify_capable = id == "jp";
+            snapshot.notify_authority = id == "jp";
             snapshot.notify_credentials_generation = Some(0);
             snapshot.notify_gateway_held = Some(false);
             state.nodes.insert(id.into(), snapshot);
@@ -835,7 +769,7 @@ mod tests {
                 state.peer_qq.insert(
                     id.into(),
                     crate::cluster::PeerQq {
-                        authority: false,
+                        authority: id == "jp",
                         gateway_held: Some(false),
                         observed_at: std::time::Instant::now(),
                     },
@@ -871,8 +805,8 @@ mod tests {
             assert!(!digest.handoff_pending);
             let capable = local == "jp";
             senders.push(run(&digest, now, false, capable));
-            let writer = openid_writer(&digest, false, capable, 0);
-            assert_eq!(writer, Some(("jp".into(), capable)));
+            let writer = test_resolution(&digest, capable, 0).writer;
+            assert_eq!(writer.as_deref(), Some("jp"));
             assert_eq!(sender_block_reason(&digest, false, writer.is_some()), None);
             if local != "ca" {
                 assert!(
@@ -988,7 +922,7 @@ mod tests {
             assert!(digest.quorum);
             assert!(digest.handoff_pending);
             assert_eq!(run(&digest, now, false, true), Authority::None);
-            assert_eq!(openid_writer(&digest, false, true, 0), None);
+            assert!(test_resolution(&digest, true, 0).writer.is_none());
             assert_eq!(sender_block_reason(&digest, false, false), Some("handoff"));
         }
         let cfg = demoted_cluster("jp", now);
@@ -998,7 +932,7 @@ mod tests {
         let digest = read_digest(&cfg, now);
         assert!(!digest.quorum);
         assert_eq!(run(&digest, now, false, true), Authority::None);
-        assert_eq!(openid_writer(&digest, false, true, 0), None);
+        assert!(test_resolution(&digest, true, 0).writer.is_none());
         assert_eq!(
             sender_block_reason(&digest, false, false),
             Some("no_quorum")
@@ -1027,7 +961,7 @@ mod tests {
             for slot in &mut nodes {
                 slot.credentials_generation = Some(if slot.id == "c" { 3 } else { 2 });
             }
-            nodes[0].notify_authority = true;
+            nodes[2].notify_authority = true;
             if local == "c" {
                 // The local commit is newer than its last heartbeat.
                 nodes[2].credentials_generation = Some(1);
@@ -1035,35 +969,24 @@ mod tests {
             let d = digest(local, nodes, (local != "a").then_some("standby"));
             let generation = if local == "c" { 3 } else { 2 };
             assert_eq!(
-                openid_writer(&d, false, true, generation),
-                Some(("c".into(), local == "c"))
+                test_resolution(&d, true, generation).writer.as_deref(),
+                Some("c")
             );
-            assert!(!peer_has_authority(&d, generation));
-            senders.push(decide(&DecideInput {
-                digest: &d,
-                membership_blocked: false,
-                capable: true,
-                local_generation: generation,
-                strict_single_sender: false,
-                no_quorum_grace_secs: 120,
-                last_authority_seen: d.now,
-            }));
+            senders.push(test_resolution(&d, true, generation).send);
         }
-        assert_eq!(
-            senders,
-            vec![Authority::None, Authority::None, Authority::Delegate]
-        );
+        assert_eq!(senders, vec![false, false, true]);
 
         let mut nodes = vec![node("a", true), node("b", true), node("c", true)];
         nodes[0].credentials_generation = Some(2);
         nodes[1].credentials_generation = None;
         let mut d = digest("c", nodes, Some("standby"));
-        assert_eq!(openid_writer(&d, false, true, 3), Some(("c".into(), true)));
+        d.nodes[2].notify_authority = true;
+        assert_eq!(test_resolution(&d, true, 3).writer.as_deref(), Some("c"));
         assert!(!credentials_current(&d.nodes[1], 3));
         d.nodes[0].draining = true;
-        assert_eq!(openid_writer(&d, false, true, 3), None);
+        assert_eq!(test_resolution(&d, true, 3).writer.as_deref(), Some("c"));
         assert_eq!(
-            decide(&DecideInput {
+            fallback(&FallbackInput {
                 digest: &d,
                 membership_blocked: false,
                 capable: true,

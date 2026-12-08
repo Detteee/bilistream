@@ -190,8 +190,8 @@ async fn a_worker_applies_one_credential_snapshot_and_uses_its_new_generation_be
     nodes[0].gateway_held = Some(false);
     let digest = cluster("b", "a", nodes);
     worker.apply_digest(&digest, false, 102);
-    assert_eq!(worker.authority, Authority::Delegate);
-    assert_eq!(worker.writer.as_ref().unwrap().node_id, "b");
+    assert_eq!(worker.authority, Authority::None);
+    assert_eq!(worker.writer.as_ref().unwrap().node_id, "a");
     assert_eq!(worker.capable_nodes, (1, 2));
 }
 
@@ -2055,7 +2055,7 @@ fn writer_diagnostics_distinguish_handoff_and_missing_quorum_without_flagging_a_
     worker.apply_digest(&digest, false, now);
     let status = worker.status(now, &digest);
     assert_eq!(status["cluster_quorum"], true);
-    assert_eq!(status["sender_block_reason"], "profile_pending");
+    assert_eq!(status["sender_block_reason"], "qq_owner_pending");
     assert_eq!(status["openid_writer"]["node_id"], "a");
 
     digest.handoff_pending = true;
@@ -2089,7 +2089,7 @@ fn writer_diagnostics_distinguish_handoff_and_missing_quorum_without_flagging_a_
     worker.apply_digest(&digest, false, now);
     assert_eq!(
         worker.status(now, &digest)["sender_block_reason"],
-        "owner_unavailable"
+        "qq_owner_pending"
     );
 
     worker.apply_digest(&single_node(), false, now);
@@ -2327,6 +2327,11 @@ async fn while_a_delegate_sends_it_is_the_writer_and_can_bind() {
     let (_ta, _sa, mut a) = worker_on(&mock, "a", "", true).await;
     let (_tb, _sb, mut b) = worker_on(&mock, "b", OPENID, true).await;
     let (_tc, _sc, mut c) = worker_on(&mock, "c", "", true).await;
+    let mut takeover = cluster("b", "a", delegate_nodes(false));
+    takeover.nodes[0].fresh = false;
+    takeover.nodes[0].stale = true;
+    b.apply_digest(&takeover, false, now - 1);
+    assert_eq!(b.authority, Authority::Delegate);
     let digest_for = |local: &str| {
         let mut digest = cluster(local, "a", delegate_nodes(false));
         // b advertises its authority in its heartbeat.
@@ -2390,6 +2395,12 @@ async fn the_writer_moves_back_to_the_owner_when_the_delegate_state_ends() {
     let now = now_secs();
     let (_ta, store_a, mut a) = worker_on(&mock, "a", "", false).await;
     let (_tb, _sb, mut b) = worker_on(&mock, "b", OPENID, false).await;
+    let mut takeover = cluster("b", "a", delegate_nodes(false));
+    advertise_worker(&mut takeover, &a);
+    takeover.nodes[0].fresh = false;
+    takeover.nodes[0].stale = true;
+    b.apply_digest(&takeover, false, now - 1);
+    assert_eq!(b.authority, Authority::Delegate);
     let mut ad = cluster("a", "a", delegate_nodes(false));
     let mut bd = cluster("b", "a", delegate_nodes(false));
     advertise_worker(&mut ad, &b);
@@ -2745,6 +2756,10 @@ async fn delegate_handoff_back_to_the_owner_closes_before_identify() {
         }
         digest
     };
+    let mut takeover = digest("b", false, Some(false));
+    takeover.nodes[0].fresh = false;
+    takeover.nodes[0].stale = true;
+    b.apply_digest(&takeover, false, now - 1);
     b.apply_digest(&digest("b", false, Some(false)), false, now);
     b.manage_gateway(now);
     a.apply_digest(&digest("a", false, Some(true)), false, now);

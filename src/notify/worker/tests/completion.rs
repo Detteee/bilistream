@@ -1154,8 +1154,8 @@ async fn qq_failures_do_not_delay_cluster_status_or_a_running_relay_process() {
         if scenario == "wrong_secret" {
             assert_eq!(
                 mock.state.lock().unwrap().token_calls,
-                3,
-                "each newly selected sender discovers the invalid secret once"
+                1,
+                "invalid shared credentials must not rotate through every node"
             );
             assert!(
                 mock.messages().is_empty(),
@@ -1165,14 +1165,18 @@ async fn qq_failures_do_not_delay_cluster_status_or_a_running_relay_process() {
                 log.lines()
                     .filter(|line| line.contains("WARN") && line.contains("100016"))
                     .count(),
-                3
+                1
             );
             for node in nodes.nodes.values() {
-                assert!(node.worker.bad_credentials);
-                assert_eq!(
-                    node.worker.last_outcome.as_ref().unwrap().code,
-                    Some(100016)
-                );
+                assert_eq!(node.worker.bad_credentials, node.worker.node_id == "a");
+                if node.worker.node_id == "a" {
+                    assert_eq!(
+                        node.worker.last_outcome.as_ref().unwrap().code,
+                        Some(100016)
+                    );
+                } else {
+                    assert!(node.worker.last_outcome.is_none());
+                }
             }
             assert!(nodes
                 .facts()

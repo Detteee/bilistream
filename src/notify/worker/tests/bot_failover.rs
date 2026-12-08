@@ -79,6 +79,121 @@ fn install_view(cfg: &crate::config::Config, nodes: &[ClusterNodeSnapshot]) {
 }
 
 #[test]
+fn newly_enabled_workers_send_one_live_start_while_heartbeats_catch_up() {
+    let _cluster = crate::cluster::tests::ClusterStateGuard::new();
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        crate::install_crypto_provider();
+        for change in ["profile", "capability", "readiness"] {
+            let mut senders = Vec::new();
+            let mut delivered = None;
+            let started_at = now_secs();
+            for local in ["a", "b", "c"] {
+                let mock = MockQq::start().await;
+                let (_temporary, store) = store();
+                configure(&store, &mock, OPENID);
+                let mut worker = ready_worker(&store, local).await;
+                let config = config_for(local);
+                store
+                    .write("config.json", serde_json::to_value(&config).unwrap())
+                    .unwrap();
+                store
+                    .write(
+                        crate::cluster::membership::LOCAL_RECORD,
+                        serde_json::to_value(crate::cluster::membership::LocalState {
+                            lifecycle: crate::cluster::membership::Lifecycle::Managed,
+                            ..Default::default()
+                        })
+                        .unwrap(),
+                    )
+                    .unwrap();
+                worker.cluster_cfg = Some(config.clone());
+                worker.reload_settings();
+                worker.gateway_owner = false;
+                let now = now_secs();
+                let mut older_profile = worker.bot_profile.clone();
+                if change == "readiness" {
+                    older_profile.profile_current = false;
+                }
+                if change == "profile" {
+                    let mut profile = store.read(bot_profile::RECORD).unwrap().unwrap().value;
+                    let revision = profile["stamp"]["revision"].as_u64().unwrap();
+                    profile["stamp"]["revision"] = (revision + 1).into();
+                    profile["stamp"]["writer"] = "a".into();
+                    store.write(bot_profile::RECORD, profile).unwrap();
+                }
+                worker.refresh_profile(now).await;
+                let peers = ["a", "b", "c"].map(|id| {
+                    let mut member = snapshot(&worker, now, false);
+                    member.node_id = id.into();
+                    member.name = id.into();
+                    member.notify_capable = change == "readiness";
+                    member.notify_authority = false;
+                    member.notify_gateway_held = Some(false);
+                    member.notify_bot_profile = Some(older_profile.clone());
+                    member.notify_bot_owner = Some(Default::default());
+                    member
+                });
+                install_view(&config, &peers);
+                let digest = worker.digest(now);
+                assert!(digest.quorum && digest.source_fence_pending.is_none());
+                worker.apply_digest(&digest, false, now);
+                if local == "a" {
+                    assert!(worker.capable());
+                    let permit = worker.owner_permit.as_ref().unwrap();
+                    assert!(
+                        permit.is_current(),
+                        "selected node must retain its HTTP permit"
+                    );
+                }
+                worker.on_live_signal(
+                    crate::notify::live_events::LiveSignal::Source(
+                        crate::notify::live_events::LiveSource {
+                            stream_key: "youtube:synthetic-same-stream".into(),
+                            platform: "YouTube".into(),
+                            channel: "synthetic".into(),
+                            title: "same broadcast".into(),
+                        },
+                    ),
+                    started_at,
+                );
+                worker.deliver_live(now).await;
+                if local == "a" {
+                    assert_eq!(
+                        mock.messages().len(),
+                        1,
+                        "selected node delivery: {:?}",
+                        worker.ledger.live.delivery
+                    );
+                }
+                if !mock.messages().is_empty() {
+                    assert_eq!(mock.messages().len(), 1);
+                    senders.push(local);
+                    delivered = Some(worker.ledger.clone());
+                }
+                assert_eq!(worker.gateway_owner, local == "a");
+                let current = peers.map(|mut member| {
+                    member.notify_capable = true;
+                    member.notify_bot_profile = Some(worker.bot_profile.clone());
+                    member
+                });
+                install_view(&config, &current);
+                let mut digest = worker.digest(now + 1);
+                digest.peer_ledgers.push(delivered.clone().unwrap());
+                worker.apply_digest(&digest, false, now + 1);
+                worker.deliver_live(now + 1).await;
+                assert_eq!(mock.messages().len(), usize::from(local == "a"));
+                assert_eq!(
+                    worker.ledger.live.delivery[&crate::notify::live_events::LiveEventKey::start()]
+                        .state,
+                    crate::notify::live_events::DeliveryState::Delivered
+                );
+            }
+            assert_eq!(senders, ["a"], "{change}");
+        }
+    });
+}
+
+#[test]
 fn permit_continuity_rejects_observed_loss_epoch_changes_and_stale_evidence() {
     let _cluster = crate::cluster::tests::ClusterStateGuard::new();
     tokio::runtime::Runtime::new().unwrap().block_on(async {
@@ -89,6 +204,7 @@ fn permit_continuity_rejects_observed_loss_epoch_changes_and_stale_evidence() {
             "epoch",
             "stale",
             "gateway",
+            "profile",
         ] {
             crate::install_crypto_provider();
             let mock = MockQq::start().await;
@@ -163,6 +279,20 @@ fn permit_continuity_rejects_observed_loss_epoch_changes_and_stale_evidence() {
                     assert!(!original.is_current());
                     assert!(original.publication_current());
                 }
+                "profile" => {
+                    let mut newer = nodes.clone();
+                    newer
+                        .iter_mut()
+                        .find(|node| node.node_id == "b")
+                        .unwrap()
+                        .notify_bot_profile
+                        .as_mut()
+                        .unwrap()
+                        .revision += 1;
+                    pulse(&config, "b", &newer);
+                    assert!(!original.is_current());
+                    assert!(original.publication_current());
+                }
                 "stale" => original.refresh(authority::PermitEvidence {
                     profile: worker.bot_profile.clone(),
                     recovery: worker.owner_recovery.clone(),
@@ -190,7 +320,7 @@ fn permit_continuity_rejects_observed_loss_epoch_changes_and_stale_evidence() {
             let current = worker.owner_permit.as_ref().unwrap();
             assert_eq!(
                 current.assistant().is_current(),
-                change != "gateway",
+                !matches!(change, "gateway" | "profile"),
                 "{change}"
             );
             assert!(current.publication_current(), "{change}");

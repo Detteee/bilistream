@@ -726,7 +726,7 @@ impl Worker {
             }
         } else {
             // Keep only the preexisting incident-only minority exception.
-            match authority::decide(&DecideInput {
+            match authority::fallback(&FallbackInput {
                 digest,
                 membership_blocked,
                 capable: self.capable(),

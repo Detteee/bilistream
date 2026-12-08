@@ -5,7 +5,7 @@
 //! cluster wake-up, commands, gateway events and its own next deadline.
 //! Retries are deadlines, never inline sleeps.
 
-use super::authority::{self, Authority, DecideInput};
+use super::authority::{self, Authority, FallbackInput};
 use super::bind::{BindDecision, BindMode, BindVia, Binder};
 use super::commands;
 use super::config::NotifyConfig;

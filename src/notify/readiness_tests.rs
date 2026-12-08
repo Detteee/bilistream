@@ -208,8 +208,8 @@ fn a_stale_node_is_stale_never_able_to_send_and_never_the_sender() {
     // Failover: tk owns but lacks the openid; the stale ny must not become
     // the delegate sender / writer / gateway holder.
     let d = digest("tk", "tk", nodes.clone());
-    let picked = authority::openid_writer(&d, false, false, 0);
-    assert_ne!(picked.as_ref().map(|(id, _)| id.as_str()), Some("ny"));
+    let picked = authority::test_resolution(&d, false, 0).writer;
+    assert_ne!(picked.as_deref(), Some("ny"));
     // Seen from a third node: a stale owner with openid_set is no writer.
     let third = vec![
         slot("x", true, ALL),
@@ -217,16 +217,20 @@ fn a_stale_node_is_stale_never_able_to_send_and_never_the_sender() {
         slot("tk", true, (true, true, false)),
     ];
     let d = digest("x", "ny", third);
-    assert_eq!(authority::openid_writer(&d, false, true, 0), None);
+    assert_ne!(
+        authority::test_resolution(&d, true, 0).writer.as_deref(),
+        Some("ny")
+    );
     // And a fresh delegate is picked instead of the stale one.
     let with_fresh = vec![
         slot("tk", true, (true, true, false)),
         ny,
         slot("zz", true, ALL),
     ];
-    let d = digest("tk", "tk", with_fresh);
+    let mut d = digest("tk", "tk", with_fresh);
+    d.nodes[2].notify_authority = true;
     assert_eq!(
-        authority::openid_writer(&d, false, false, 0).map(|(id, _)| id),
+        authority::test_resolution(&d, false, 0).writer,
         Some("zz".to_string())
     );
 }
