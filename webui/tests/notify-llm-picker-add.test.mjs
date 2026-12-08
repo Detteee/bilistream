@@ -177,6 +177,7 @@ function notifyData(providers = [providerFixture()]) {
     secret_revision: 4,
     config: { llm: { enabled: true, providers } },
     llm: { providers },
+    local_probe: { providers: structuredClone(providers), search: null, decide: null },
   };
 }
 
@@ -274,6 +275,19 @@ test('添加所选：关窗清空 selected 之前必须先钉住勾选项', asyn
     );
     assert.ok(draft.models.some(model => model.id === 'keep-me'), '原有模型应保留');
     assert.match(els.providerResult.textContent, /已添加 1 个模型/);
+  });
+});
+
+test('获取模型需要本机快照，不能用共用配置的密钥状态代替', async () => {
+  await withPanel(async ({ doc, panel, els, calls }) => {
+    const data = notifyData();
+    delete data.local_probe;
+    panel.update(data);
+    doc.getElementById('notify-llm-provider-edit-p1').click();
+    doc.getElementById('notify-llm-provider-fetch-models-p1').click();
+    assert.equal(panel.state.picker.open, false);
+    assert.match(els.providerError.textContent, /尚未读取本机测试快照/);
+    assert.equal(calls.some(call => call.url === LLM_PICKER_PATH), false);
   });
 });
 
