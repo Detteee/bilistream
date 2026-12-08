@@ -81,6 +81,9 @@ fn writeback_requires_both_source_window_and_doc_authority() {
     for (index, (quote, invalid_window, rejection)) in [
         ("林神是夢野あかり", false, None),
         ("林神是八雲べに", false, Some(Rejection::DocAuthority)),
+        ("林神是八云贝妮", false, Some(Rejection::DocAuthority)),
+        ("林神是Yakumo Beni", false, Some(Rejection::DocAuthority)),
+        ("林神是Kamibeni", false, Some(Rejection::DocAuthority)),
         (
             "林神是夢野あかり",
             true,

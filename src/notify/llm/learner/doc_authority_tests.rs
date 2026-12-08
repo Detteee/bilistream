@@ -133,3 +133,85 @@ fn pending_comparison_row_cannot_override_granted_document() {
         1
     );
 }
+
+#[test]
+fn granted_person_aliases_and_pairing_names_cannot_receive_an_opposing_appellation() {
+    for name in [
+        "八云贝妮",
+        "Yakumo Beni",
+        "yakumo beni",
+        "Kamibeni",
+        "かみべに",
+    ] {
+        for appellation in ["林神", "邪恶林神", "善良林神"] {
+            let quote = format!("{appellation}就是{name}");
+            let parsed = parse(
+                &document_texts(),
+                &[],
+                &[(&quote, "m0")],
+                vec![fact_json(appellation, &format!("是{name}"), &quote, "m0")],
+            );
+            assert!(parsed.proposals.is_empty(), "{quote}");
+            assert_eq!(parsed.diagnostics.rejected[&Rejection::DocAuthority], 1);
+        }
+    }
+    let quote = "林神就是Yakumo Beni";
+    let parsed = parse(
+        &document_texts(),
+        &[],
+        &[(quote, "m0")],
+        vec![
+            json!({"kind":"term","content":{"term":"林神","aliases":[],"meaning":"Yakumo Beni","context":"群内称呼"},"sources":[{"id":"m0","quote":quote}],"replaces":null,"expires_at":null}),
+        ],
+    );
+    assert!(parsed.proposals.is_empty());
+    assert_eq!(parsed.diagnostics.rejected[&Rejection::DocAuthority], 1);
+}
+
+#[test]
+fn documented_correct_aliases_and_pairing_definitions_remain_separate() {
+    for (subject, statement) in [
+        ("林神", "是Yumeno Akari，也叫邪恶林神"),
+        ("林神", "是Akarin"),
+        ("善良林神", "是Shishido Akari"),
+        ("善良林神", "是うぉうぉ"),
+        ("八云贝妮", "英文名是Yakumo Beni"),
+        ("Kamibeni", "指Kamito与八云贝妮的组合"),
+        ("林神", "是夢野あかり，检索词MyYakumo BeniFan"),
+        ("林神", "是夢野あかり，检索词Kamibenissimo"),
+    ] {
+        let quote = format!("{subject}{statement}");
+        let parsed = parse(
+            &document_texts(),
+            &[],
+            &[(&quote, "m0")],
+            vec![fact_json(subject, statement, &quote, "m0")],
+        );
+        assert_eq!(parsed.proposals.len(), 1, "{quote}");
+        assert!(parsed.diagnostics.rejected.is_empty());
+    }
+}
+
+#[test]
+fn opposition_names_come_only_from_the_granted_document_text() {
+    let changed = KAMI_BENI
+        .replace("八云贝妮", "示例译名")
+        .replace("Kamibeni", "ExampleDuo");
+    for (documents, pending, name, rejected) in [
+        (vec![KAMI_AKA, changed.as_str()], vec![], "示例译名", true),
+        (vec![KAMI_AKA, changed.as_str()], vec![], "ExampleDuo", true),
+        (vec![KAMI_AKA, changed.as_str()], vec![], "八云贝妮", false),
+        (vec![KAMI_AKA, changed.as_str()], vec![], "Kamibeni", false),
+        (vec![KAMI_AKA], vec![KAMI_BENI], "Yakumo Beni", false),
+        (vec![], vec![], "Yakumo Beni", false),
+    ] {
+        let quote = format!("林神就是{name}");
+        let parsed = parse(
+            &documents,
+            &pending,
+            &[(&quote, "m0")],
+            vec![fact_json("林神", &format!("是{name}"), &quote, "m0")],
+        );
+        assert_eq!(parsed.proposals.is_empty(), rejected, "{quote}");
+    }
+}
