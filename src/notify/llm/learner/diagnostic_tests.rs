@@ -229,7 +229,7 @@ fn cancelled_or_inconsistent_writeback_rolls_back_diagnostics_and_content() {
         .unwrap()
         .items
         .is_empty());
-    storage::abandon(&temp.1, &run.id, storage::Outcome::Revoked, &|| true).unwrap();
+    storage::abandon(&temp.1, &run.id, storage::Outcome::Revoked, None, &|| true).unwrap();
     let cancelled = storage::get_in(&knowledge::open(&temp.1).unwrap(), &run.id)
         .unwrap()
         .unwrap();
@@ -253,7 +253,7 @@ fn historical_unknown_and_new_diagnostics_replicate_without_digest_changes() {
         let (temp, config, binding) = setup("learner-diagnostic-original");
         let run = admitted_run(&temp.1, &config, &binding, "replica");
         if historical {
-            storage::abandon(&temp.1, &run.id, storage::Outcome::Failed, &|| true).unwrap();
+            storage::abandon(&temp.1, &run.id, storage::Outcome::Failed, None, &|| true).unwrap();
         } else {
             storage::finish(&temp.1, &run.id, &[], Diagnostics::default(), &|| true).unwrap();
         }

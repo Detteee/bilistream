@@ -25,6 +25,47 @@ pub(crate) enum Outcome {
     Revoked,
     Capacity,
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum FailureReason {
+    Cancelled,
+    BindingChanged,
+    AlreadyConsumed,
+    Timeout,
+    Revoked,
+    InputBudget,
+    ResponseSize,
+    ResponseJson,
+    Store,
+    Capacity,
+    Commit,
+    Model,
+    SourceCapacity,
+    Other,
+}
+
+impl FailureReason {
+    pub(super) fn from_code(reason: &'static str) -> Self {
+        match reason {
+            "cancelled" => Self::Cancelled,
+            "binding_changed" => Self::BindingChanged,
+            "already_consumed" => Self::AlreadyConsumed,
+            "timeout" => Self::Timeout,
+            "revoked" => Self::Revoked,
+            "input_budget" => Self::InputBudget,
+            "response_size" => Self::ResponseSize,
+            "response_json" => Self::ResponseJson,
+            "store" => Self::Store,
+            "capacity" => Self::Capacity,
+            "commit" => Self::Commit,
+            "model" => Self::Model,
+            "source_capacity" => Self::SourceCapacity,
+            _ => Self::Other,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Run {
@@ -35,6 +76,8 @@ pub(crate) struct Run {
     pub started_at: u64,
     pub finished_at: Option<u64>,
     pub outcome: Outcome,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_reason: Option<FailureReason>,
     pub pending_ids: Vec<String>,
     pub accepted_ids: Vec<String>,
     pub received: u64,
@@ -171,6 +214,8 @@ fn validate(record: &Record) -> Result<(), Error> {
                 || run.revision == 0
                 || run.epoch == 0
                 || run.finished_at.is_some_and(|at| at < run.started_at)
+                || run.failure_reason.is_some()
+                    && !matches!(run.outcome, Outcome::Failed | Outcome::Revoked)
                 || (run.outcome != Outcome::Running
                     && (run.reserved_slots != 0
                         || run.reserved_source_bytes != 0
@@ -443,6 +488,7 @@ pub(super) fn begin(
         for mut old in running(tx)? {
             if at.saturating_sub(old.started_at) >= RUN_SECONDS {
                 old.outcome = Outcome::Failed;
+                old.failure_reason = Some(FailureReason::Timeout);
                 old.finished_at = Some(at);
                 old.reserved_slots = 0;
                 old.reserved_bytes = 0;
@@ -623,6 +669,7 @@ pub(super) fn abandon(
     store: &Store,
     id: &str,
     outcome: Outcome,
+    reason: Option<FailureReason>,
     current: &dyn Fn() -> bool,
 ) -> Result<(), Error> {
     knowledge::replication::edit_accounting_with(store, |tx| {
@@ -636,6 +683,7 @@ pub(super) fn abandon(
             return Ok(());
         }
         run.outcome = outcome;
+        run.failure_reason = reason;
         run.finished_at = Some(crate::storage::now());
         run.reserved_slots = 0;
         run.reserved_bytes = 0;
@@ -751,6 +799,13 @@ pub(crate) fn restore_in(
                     && after.diagnostics != before.diagnostics =>
             {
                 return Err(Error::Invalid("learning_diagnostics_changed"))
+            }
+            (Record::Run(before), Record::Run(after))
+                if before.outcome != Outcome::Running
+                    && (before.model_attempts > 0 || after.outcome != Outcome::Running)
+                    && after.failure_reason != before.failure_reason =>
+            {
+                return Err(Error::Invalid("learning_failure_reason_changed"))
             }
             (
                 Record::Budget {
@@ -1045,6 +1100,7 @@ mod tests {
             started_at: at,
             finished_at: Some(at),
             outcome: Outcome::Failed,
+            failure_reason: None,
             pending_ids: vec![],
             accepted_ids: vec![],
             received: 1,

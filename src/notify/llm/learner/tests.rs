@@ -16,6 +16,9 @@ mod refinement;
 #[path = "diagnostic_tests.rs"]
 mod diagnostic_tests;
 
+#[path = "failure_tests.rs"]
+mod failure_tests;
+
 fn setup(
     label: &str,
 ) -> (
@@ -211,6 +214,7 @@ fn run_draft(binding: &memory_binding::MemoryBinding, origin: Origin, seed: &str
         started_at: crate::storage::now(),
         finished_at: None,
         outcome: storage::Outcome::Running,
+        failure_reason: None,
         pending_ids: vec![],
         accepted_ids: vec![],
         received: 1,
@@ -448,6 +452,10 @@ async fn failed_dispatched_admission_is_not_replayed() {
     assert_eq!(seen.load(Ordering::SeqCst), 1);
     let runs = storage::catalogue(&temp.1, &storage::Query::default()).unwrap();
     assert_eq!(runs.items[0].outcome, storage::Outcome::Failed);
+    assert_eq!(
+        serde_json::to_value(&runs.items[0]).unwrap()["failure_reason"],
+        "response_json"
+    );
     assert_eq!(runs.items[0].reserved_slots, 0);
     assert!(runs.items[0].diagnostics.is_none());
     server.abort();
@@ -518,7 +526,7 @@ fn near_capacity_operator_writes_and_second_run_respect_reserved_slots() {
             .model_attempts,
         0
     );
-    storage::abandon(&temp.1, &held.id, storage::Outcome::Failed, &|| true).unwrap();
+    storage::abandon(&temp.1, &held.id, storage::Outcome::Failed, None, &|| true).unwrap();
     let held_after: usize = conn
         .query_row("SELECT SUM(reserved_slots) FROM learning_runs", [], |row| {
             row.get(0)

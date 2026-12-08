@@ -128,6 +128,7 @@ impl Drop for Flight {
                     &saved.store,
                     &saved.run_id,
                     storage::Outcome::Failed,
+                    Some(storage::FailureReason::Cancelled),
                     &|| (saved.accounting_current)(),
                 );
             });
@@ -253,6 +254,7 @@ pub(crate) async fn run(request: Request<'_>) -> Result<memory::ConsolidationCou
         started_at: crate::storage::now(),
         finished_at: None,
         outcome: storage::Outcome::Running,
+        failure_reason: None,
         pending_ids: vec![],
         accepted_ids: vec![],
         received: request.window.received,
@@ -293,24 +295,38 @@ pub(crate) async fn run(request: Request<'_>) -> Result<memory::ConsolidationCou
         };
     }
     prepared.maximum = run.reserved_slots;
+    run_flight(&request, &session, prepared).await
+}
+
+async fn run_flight(
+    request: &Request<'_>,
+    session: &Session,
+    prepared: extract::Prepared,
+) -> Result<memory::ConsolidationCounts, &'static str> {
     let mut flight = Flight {
         session: session.clone(),
         finished: false,
     };
-    let result = tokio::time::timeout_at(session.deadline, execute(&request, &session, prepared))
+    let result = tokio::time::timeout_at(session.deadline, execute(request, session, prepared))
         .await
         .unwrap_or(Err("timeout"));
-    if result.is_err() {
+    if let Err(reason) = result {
         let saved = session.clone();
         let _ = tokio::task::spawn_blocking(move || {
+            let authorized = saved.writing_current();
             storage::abandon(
                 &saved.store,
                 &saved.run_id,
-                if saved.writing_current() {
+                if authorized {
                     storage::Outcome::Failed
                 } else {
                     storage::Outcome::Revoked
                 },
+                Some(if authorized {
+                    storage::FailureReason::from_code(reason)
+                } else {
+                    storage::FailureReason::Revoked
+                }),
                 &|| (saved.accounting_current)(),
             )
         })
