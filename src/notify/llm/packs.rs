@@ -718,15 +718,6 @@ pub fn list_view(store: &Store) -> serde_json::Value {
     })
 }
 
-/// Parse a VSPO-compatible manifest from bytes (tests + future remote index).
-#[cfg(test)]
-pub fn parse_manifest_bytes(raw: &[u8], dir_name: &str) -> Result<PackManifest, Error> {
-    let text = std::str::from_utf8(raw).map_err(|_| Error::BadManifest("非 UTF-8".into()))?;
-    let parsed: PackManifest =
-        serde_json::from_str(text).map_err(|e| Error::BadManifest(e.to_string()))?;
-    Ok(parsed.normalize(dir_name))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -874,7 +865,9 @@ mod tests {
           "attribution": "wiki",
           "files": [{"path": "a.md", "title": "a", "uploadable": true}]
         }"#;
-        let m = parse_manifest_bytes(raw, "vspo").unwrap();
+        let m = serde_json::from_slice::<PackManifest>(raw)
+            .unwrap()
+            .normalize("vspo");
         assert_eq!(m.id, "vspo-custom-knowledge");
         assert_eq!(m.version, "0");
         assert_eq!(m.title, "vspo-custom-knowledge");

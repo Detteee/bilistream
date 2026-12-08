@@ -10,9 +10,7 @@
 //! contract's 409 body `{success:false, message, data:{code, ...}}`.
 
 use super::ApiResponse;
-use crate::notify::{
-    self, bind::BindMode, config::validate, store, Command, NotifyConfig, Refusal,
-};
+use crate::notify::{self, bind::BindMode, config::validate, store, Command, NotifyConfig, Refusal};
 use crate::webui::listen::{AuthGeneration, AuthState};
 use axum::http::HeaderMap;
 use axum::{http::StatusCode, response::IntoResponse, response::Response, Extension, Json};
@@ -2016,57 +2014,6 @@ pub(crate) async fn update_notify_groups(
             StatusCode::INTERNAL_SERVER_ERROR,
             Some(json!({"code": "group_roster_store"})),
             "群列表保存失败",
-        ),
-    }
-}
-
-/// `PUT /api/notify/fonts`: download the checked fonts (if needed) and use
-/// them for the 「查询」 card. Long request: a few fonts are a few tens of MB.
-pub(crate) async fn update_card_fonts(
-    Extension(auth): Extension<Arc<AuthState>>,
-    generation: Option<Extension<AuthGeneration>>,
-    headers: HeaderMap,
-    Json(body): Json<notify::card_font::FontsUpdate>,
-) -> Response {
-    if !mutation_allowed(&auth, &headers, generation) {
-        return forbidden_origin();
-    }
-    let store = match crate::storage::global() {
-        Ok(store) => store,
-        Err(error) => return reply(io_status(&error), None, error.to_string()),
-    };
-    let http = match reqwest::Client::builder()
-        .user_agent(concat!("bilistream/", env!("CARGO_PKG_VERSION")))
-        .connect_timeout(std::time::Duration::from_secs(10))
-        .timeout(std::time::Duration::from_secs(180))
-        .build()
-    {
-        Ok(http) => http,
-        Err(error) => {
-            return reply(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Some(json!({"code": "card_font_http"})),
-                format!("无法创建下载客户端：{error}"),
-            );
-        }
-    };
-    // Browser/tunnel disconnect must not abort the write: a retry then finds
-    // the file already on disk, same idea as config persistence.
-    match tokio::spawn(async move { notify::card_font::apply(&http, &store, body).await }).await {
-        Ok(Ok(status)) => reply(
-            StatusCode::OK,
-            Some(json!({"card_font": status})),
-            "查询图字体已更新",
-        ),
-        Ok(Err(error)) => reply(
-            error.status,
-            Some(json!({"code": error.code})),
-            error.message,
-        ),
-        Err(_) => reply(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Some(json!({"code": "card_font_store"})),
-            "字体安装中断",
         ),
     }
 }

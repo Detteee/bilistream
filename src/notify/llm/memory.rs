@@ -146,12 +146,6 @@ const BOT_IDS: usize = 16;
 pub(crate) enum Scope {
     Group(u32),
     Bilibili(u64),
-    /// Only the private-chat branch of `run` constructs this, and that branch
-    /// arrives after the group one. The variant is part of the contract the
-    /// orchestrator is written against, so it stays rather than being added
-    /// back later: every bucket here is keyed by `Scope` and a missing variant
-    /// would mean a second memory map for direct chat.
-    #[allow(dead_code)]
     Direct,
 }
 

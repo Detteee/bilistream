@@ -401,12 +401,7 @@ pub(crate) fn build_app(state: AppState, auth: std::sync::Arc<super::listen::Aut
             "/notify/llm/stickers/{file}",
             get(api::get_llm_sticker).delete(api::delete_llm_sticker),
         )
-        .route(
-            "/notify/fonts",
-            get(api::get_fonts)
-                .post(api::create_font)
-                .put(api::update_card_fonts),
-        )
+        .route("/notify/fonts", get(api::get_fonts).post(api::create_font))
         .route("/notify/fonts/selection", put(api::select_fonts))
         .route(
             "/notify/fonts/{id}",

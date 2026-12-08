@@ -13,8 +13,8 @@ pub use model::{
     LibraryView, TemplateView,
 };
 pub use ops::{
-    adopt, apply, create_entry, delete_entry, install_entry, library, patch_entry, preview_png,
-    select_fonts, status, status_lossy, upload_file, CreateFontBody, FontsUpdate, InstallFontBody,
+    adopt, create_entry, delete_entry, install_entry, library, patch_entry, preview_png,
+    select_fonts, status, status_lossy, upload_file, CreateFontBody, InstallFontBody,
     PatchFontBody, SelectFontsBody,
 };
 

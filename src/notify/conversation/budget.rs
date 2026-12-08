@@ -116,14 +116,6 @@ impl Budget {
         gap.into_iter().chain(hourly).filter(|at| *at > now).max()
     }
 
-    /// Undo a same-`now` booking if a later gate failed before spawn/send.
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) fn rollback(&mut self, now: u64) {
-        if self.sent.back().copied() == Some(now) {
-            self.sent.pop_back();
-        }
-    }
-
     fn prune(&mut self, now: u64) {
         while self
             .sent
@@ -189,15 +181,6 @@ mod tests {
         budget.commit(1_000);
         assert_eq!(budget.count(), 1);
         assert_eq!(budget.try_allow(1_010, 45, 10), Allowed::TooSoon);
-    }
-
-    #[test]
-    fn rollback_clears_a_same_instant_booking() {
-        let mut budget = Budget::default();
-        assert_eq!(budget.allow(1_000, 45, 10), Allowed::Ok);
-        budget.rollback(1_000);
-        assert_eq!(budget.count(), 0);
-        assert_eq!(budget.allow(1_000, 45, 10), Allowed::Ok);
     }
 
     #[test]

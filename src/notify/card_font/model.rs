@@ -236,11 +236,12 @@ pub(super) fn parse_manifest(bytes: &[u8], store: &Store) -> Result<FontLibrary,
     if value.get("version").and_then(|v| v.as_u64()) == Some(LIBRARY_VERSION as u64)
         || value.get("entries").is_some()
     {
+        if value.get("version").and_then(|version| version.as_u64()) != Some(LIBRARY_VERSION.into())
+        {
+            return Err("字体设置版本不受支持".into());
+        }
         let mut library: FontLibrary =
             serde_json::from_value(value).map_err(|error| format!("字体设置无法解析：{error}"))?;
-        if library.version != LIBRARY_VERSION {
-            library.version = LIBRARY_VERSION;
-        }
         sanitize_library(&mut library);
         return Ok(library);
     }
@@ -660,6 +661,19 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.contains("损坏") || err.contains("无法解析"));
+    }
+
+    #[test]
+    fn unsupported_entry_format_is_not_relabelled_as_current() {
+        let store = crate::notify::test_support::TestStore::new("font-version");
+        for version in [None, Some(1), Some(3)] {
+            let value = serde_json::json!({"version":version,"entries":[],"active":[]});
+            assert!(
+                parse_manifest(&serde_json::to_vec(&value).unwrap(), &store.1)
+                    .unwrap_err()
+                    .contains("版本")
+            );
+        }
     }
 
     #[test]

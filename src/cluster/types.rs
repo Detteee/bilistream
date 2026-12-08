@@ -97,24 +97,10 @@ pub struct ClusterNodeSnapshot {
     pub notify_appid_set: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notify_openid_set: Option<bool>,
-    /// Addendum F: this node takes the synced credential set on the openid
-    /// route; its set generation; its openid is bound under another AppID.
-    /// Never any value. `None` = an older node.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub notify_credentials_sync: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notify_credentials_generation: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notify_openid_rebind: Option<bool>,
-    /// This build replicates the shared follow list on the openid route.
-    /// Heartbeats carry only the flag, never the channel list. `None` means
-    /// an older node: it must not be sent the list.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub notify_watch_sync: Option<bool>,
-    /// This build replicates the group roster and group follow list on the
-    /// openid route. Older nodes never receive those fields.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub notify_group_watch_sync: Option<bool>,
     /// Full bot settings/text-state capability. Unknown older peers cannot
     /// claim to be synchronized assistant standbys.
     #[serde(default, skip_serializing_if = "Option::is_none")]

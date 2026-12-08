@@ -273,41 +273,6 @@ impl DoorPolicy {
     }
 }
 
-/// Pipeline terminal / intermediate outcome for one `(group, msg_id)`.
-/// Shapes are part of the PRD contract (Stylist observation strip); the ring
-/// still stores [`super::participation::DecisionOutcome`] for now.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[allow(dead_code)] // exercised in unit tests; ring migration is follow-up
-pub(crate) enum Outcome {
-    Silent(Reason),
-    PendingJudge,
-    Spawned,
-    Sent,
-    Failed(Reason),
-}
-
-impl Outcome {
-    #[allow(dead_code)]
-    pub(crate) fn id(self) -> &'static str {
-        match self {
-            Self::Silent(_) => "silent",
-            Self::PendingJudge => "pending_judge",
-            Self::Spawned => "spawned",
-            Self::Sent => "sent",
-            Self::Failed(_) => "failed",
-        }
-    }
-
-    #[allow(dead_code)]
-    pub(crate) fn reason(self) -> Option<Reason> {
-        match self {
-            Self::Silent(r) | Self::Failed(r) => Some(r),
-            Self::Sent => Some(Reason::Sent),
-            Self::PendingJudge | Self::Spawned => None,
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -365,17 +330,5 @@ mod tests {
             assert!(!door.needs_auto);
             assert_eq!(Purpose::for_trigger(trigger), Purpose::Conversation);
         }
-    }
-
-    #[test]
-    fn outcome_shapes_match_prd() {
-        assert_eq!(Outcome::Silent(Reason::AutoOff).id(), "silent");
-        assert_eq!(Outcome::PendingJudge.id(), "pending_judge");
-        assert_eq!(Outcome::Spawned.id(), "spawned");
-        assert_eq!(Outcome::Sent.id(), "sent");
-        assert_eq!(Outcome::Failed(Reason::SendFailed).id(), "failed");
-        assert_eq!(Outcome::Silent(Reason::Muted).reason(), Some(Reason::Muted));
-        assert_eq!(Outcome::Sent.reason(), Some(Reason::Sent));
-        assert_eq!(Outcome::PendingJudge.reason(), None);
     }
 }

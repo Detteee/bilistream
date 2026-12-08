@@ -74,8 +74,8 @@ pub(crate) mod notify_character_profiles;
 pub(crate) mod notify_domain;
 mod notify_learned;
 mod notify_learning_runs;
-pub(crate) mod notify_rules;
 pub(crate) mod notify_publication;
+pub(crate) mod notify_rules;
 pub(crate) use notify::fonts_api::{
     create_font, delete_font, get_fonts, install_font, patch_font, preview_font, select_fonts,
     upload_font,
@@ -92,8 +92,7 @@ pub(crate) use notify::llm_api::{
 pub use notify::notify_status;
 pub(crate) use notify::{
     notify_bind, notify_cancel_bind, notify_test, notify_unbind, peer_bot_text,
-    peer_credentials_save, peer_openid_pull, peer_openid_push, update_card_fonts, update_notify,
-    update_notify_groups,
+    peer_credentials_save, peer_openid_pull, peer_openid_push, update_notify, update_notify_groups,
 };
 pub use setup::*;
 pub use setup_data::{get_area_catalog, preview_setup_favorites, resolve_youtube_channel};
@@ -497,11 +496,8 @@ mod tests {
             notify_appsecret_set: None,
             notify_appid_set: None,
             notify_openid_set: None,
-            notify_credentials_sync: None,
             notify_credentials_generation: None,
             notify_openid_rebind: None,
-            notify_watch_sync: None,
-            notify_group_watch_sync: None,
             notify_bot_profile_sync_version: None,
             danmaku_bot_version: None,
             notify_bot_profile: None,

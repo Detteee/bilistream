@@ -1,6 +1,6 @@
 //! FontLibrary v2 HTTP surface for 「我的字体」.
 //!
-//! Routes live next to the legacy `PUT /api/notify/fonts` adapter. Scout owns
+//! Routes provide the current FontLibrary operations. Scout owns
 //! `src/` only — Stylist stacks the panel against these readbacks.
 
 use super::{forbidden_origin, io_status, mutation_allowed, reply};
