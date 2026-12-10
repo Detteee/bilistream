@@ -387,21 +387,33 @@ impl UseTracker {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .clone();
-        uses_current(store, &held)
+        if held.is_empty() && learned.is_empty() && comparison.is_empty() {
+            return true;
+        }
+        let Ok(database) = super::read(store) else {
+            return false;
+        };
+        let Ok(conn) = database.unchecked_transaction() else {
+            return false;
+        };
+        let at = super::now_secs();
+        uses_current_in(store, &conn, &held, at)
             && learned.iter().all(|(audience, reference)| {
-                super::super::learned::references_current(
+                super::super::learned::references_current_in(
                     store,
+                    &conn,
                     std::slice::from_ref(reference),
                     audience,
-                    super::now_secs(),
+                    at,
                 )
             })
             && comparison.iter().all(|(audience, reference)| {
-                super::super::learned::comparison_references_current(
+                super::super::learned::comparison_references_current_in(
                     store,
+                    &conn,
                     std::slice::from_ref(reference),
                     audience,
-                    super::now_secs(),
+                    at,
                 )
             })
     }
@@ -551,7 +563,7 @@ pub(crate) fn validate_corpus(conn: &Connection) -> Result<(), Error> {
 
 pub(crate) fn document_view(store: &Store, id: &str) -> Result<Option<serde_json::Value>, Error> {
     let identities = super::super::identities::Snapshot::read(store).map_err(Error::Publication)?;
-    let mut conn = super::open(store)?;
+    let mut conn = super::read(store)?;
     let tx = conn.transaction().map_err(Error::Db)?;
     let document = super::documents::read(&tx, id)?.ok_or(Error::NotFound)?;
     let Some(publication) = load_for_doc(&tx, &document.meta, &document.body)? else {
@@ -605,7 +617,7 @@ pub(crate) fn entry_current(
         && matches!(entry.content.kind(), Kind::Fact | Kind::Term)
         && entry.state == State::Enabled
         && entry.expires_at.is_none_or(|end| end > at)
-        && learned::sources_current(store, &entry))
+        && learned::sources_current_in(store, conn, &entry, false))
 }
 
 pub(crate) fn block_current(
@@ -675,10 +687,16 @@ pub(crate) fn uses_current(store: &Store, uses: &[DocumentUse]) -> bool {
     if uses.is_empty() {
         return true;
     }
-    let Ok(conn) = super::open(store) else {
+    let Ok(conn) = super::read(store) else {
         return false;
     };
-    let at = super::now_secs();
+    let Ok(tx) = conn.unchecked_transaction() else {
+        return false;
+    };
+    uses_current_in(store, &tx, uses, super::now_secs())
+}
+
+fn uses_current_in(store: &Store, conn: &Connection, uses: &[DocumentUse], at: u64) -> bool {
     for selected in uses {
         if selected.block_id.is_none() {
             if !conn
@@ -693,13 +711,13 @@ pub(crate) fn uses_current(store: &Store, uses: &[DocumentUse]) -> bool {
             }
             continue;
         }
-        let Ok(Some(doc)) = super::documents::read(&conn, &selected.document_id) else {
+        let Ok(Some(doc)) = super::documents::read(conn, &selected.document_id) else {
             return false;
         };
         if doc.meta.revision != selected.document_revision {
             return false;
         }
-        let Ok(Some(publication)) = load_for_doc(&conn, &doc.meta, &doc.body) else {
+        let Ok(Some(publication)) = load_for_doc(conn, &doc.meta, &doc.body) else {
             return false;
         };
         let Some(block) = publication.blocks.iter().find(|block| {
@@ -708,7 +726,7 @@ pub(crate) fn uses_current(store: &Store, uses: &[DocumentUse]) -> bool {
         }) else {
             return false;
         };
-        if !block_current(store, &conn, block, at).unwrap_or(false) {
+        if !block_current(store, conn, block, at).unwrap_or(false) {
             return false;
         }
     }

@@ -572,7 +572,6 @@ async fn receiver_progress(directory: &Path) {
     cfg.youtube.channel_id = "UC-runa".into();
     cfg.youtube.area_v2 = 235;
     cfg.history.enabled = true;
-    cfg.history.capture = false;
     crate::config::save_config(&mut cfg).await.unwrap();
     cluster_observations(&cfg);
     let revision = store.revision("config.json").unwrap();

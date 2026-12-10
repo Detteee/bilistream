@@ -34,7 +34,7 @@ export function createStickerFixture(now) {
   const picture=readFileSync(new URL('../src/icon.png',import.meta.url));
   const blobs=new Map();let nextId=1;
   const gallery={revision:1,packs:[
-    {id:'local',name:'本地收藏',version:'1.0.0',enabled:true,categories:{legacy:{description:'按原来的名字或标签选择表情'}}},
+    {id:'local',name:'本地收藏',version:'1.0.0',enabled:true,categories:{general:{description:'日常聊天与常用回应'}}},
     {id:'reactions',name:'日常反应',version:'1.0.0',enabled:true,license:'MIT',categories:{happy:{description:'开心、庆祝或积极回应'},sad:{description:'遗憾或安慰'}}},
   ],items:[],rules:{default_packs:['local'],groups:{}},groups:[{local_id:1,label:'示例群 001'},{local_id:2,label:'示例群 002'}]};
   const add=(pack,category,name,bytes=picture,tags=[])=>{
@@ -43,7 +43,7 @@ export function createStickerFixture(now) {
     if(existing){if(tags.length)existing.tags=tags;return existing;}
     const item={id:`mock-image-${nextId++}`,pack_id:pack,category,name,file,bytes:bytes.length,tags,at:now()};gallery.items.push(item);return item;
   };
-  add('local','legacy','开心',picture,['庆祝']);add('local','legacy','猫猫');add('reactions','happy','点赞');add('reactions','sad','抱抱');
+  add('local','general','开心',picture,['庆祝']);add('local','general','猫猫');add('reactions','happy','点赞');add('reactions','sad','抱抱');
   let pending=Array.from({length:27},(_,index)=>({id:`mock-review-${index+1}`,local_id:index===26?3:index%2+1,group_label:index===26?'示例群 003（已解绑）':`示例群 00${index%2+1}`,group_bound:index!==26,
     file:gallery.items[0].file,bytes:picture.length,first_seen_at:now()-index*60,expires_at:now()+7*86400,
     facts:{visible_text:index%2?'你又熬夜了':'我先睡了',visual:'示例图片中的困倦表情',suggested_usage:'熬夜后的困倦表达',perspective:index%2?'other':'self'},
@@ -90,7 +90,7 @@ export function createStickerFixture(now) {
     if(path===PREFIX) {
       if(method==='GET')return ok(view());
       if(method==='POST') {
-        const pack=query.get('pack_id') || 'local',category=query.get('category') || 'legacy',name=query.get('name') || '';
+        const pack=query.get('pack_id'),category=query.get('category'),name=query.get('name') || '';
         if(!gallery.packs.some(held=>held.id===pack&&held.categories[category]) || !name.trim())return failure('选择表情包、分类和图片名字');
         return ok({sticker:add(pack,category,name,Buffer.isBuffer(body)?body:picture,String(query.get('tags') || '').split(',').filter(Boolean))});
       }
@@ -101,7 +101,7 @@ export function createStickerFixture(now) {
       gallery.packs.push({id:body.id,name:body.name,version:'1.0.0',enabled:true,categories:{general:{description:'适合日常聊天'}}});return ok(view());
     }
     if(path===`${PREFIX}/tags`&&method==='PUT') {
-      const item=gallery.items.find(item=>body.id ? item.id===body.id : item.file===body.file && item.pack_id==='local');
+      const item=gallery.items.find(item=>item.id===body.id);
       if(!item)return failure('图片不存在',404);item.tags=body.tags || [];return ok({sticker:item});
     }
     if(path===`${PREFIX}/rules`&&method==='PUT') {gallery.rules=JSON.parse(JSON.stringify(body));return ok(view());}

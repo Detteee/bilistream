@@ -132,11 +132,11 @@ fn advance(revision: u64) -> Result<u64, Error> {
 }
 
 pub(crate) fn list(store: &Store) -> Result<Vec<Rule>, Error> {
-    storage::list_in(&knowledge::open(store)?, false)
+    storage::list_in(&knowledge::read(store)?, false)
 }
 
 pub(crate) fn fingerprints(store: &Store) -> Result<BTreeMap<String, String>, Error> {
-    fingerprints_in(&knowledge::open(store)?)
+    fingerprints_in(&knowledge::read(store)?)
 }
 
 fn fingerprints_in(conn: &Connection) -> Result<BTreeMap<String, String>, Error> {
@@ -163,7 +163,7 @@ pub(crate) fn for_audience(store: &Store, audience: &Audience) -> Result<Vec<Rul
     if !valid_scope(audience) || !scope::audience_current(store, audience) {
         return Err(Error::Revoked);
     }
-    let conn = knowledge::open(store)?;
+    let conn = knowledge::read(store)?;
     let result = storage::list_in(&conn, false)?
         .into_iter()
         .filter(|rule| rule.enabled && rule.audience.permits(audience))

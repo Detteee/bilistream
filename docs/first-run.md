@@ -96,6 +96,10 @@ Back up your data before replacing the application and follow the release's upgr
 
 替换程序前备份数据，并按发布版本的升级说明操作。常规替换程序前须停止旧进程；支持保流重启的 Linux 安装在需要保持推流时使用面板提供的保流重启。若提示数据格式不受支持，请按发布版本说明迁移，不要删除数据来绕过错误。
 
+The panel updater verifies the package against `SHA256SUMS` from the same official release before installing it. If that file is missing or verification fails, the installed program stays in place. Use a complete release package or follow the manual update instructions for that release.
+
+面板更新器会先用同一官方发布版本中的 `SHA256SUMS` 校验更新包，再开始安装。缺少校验文件或校验失败时，保留当前安装。请使用完整的发布包，或按该版本说明手动更新。
+
 ## Next steps / 后续设置
 
 - [Remote access and password](remote-access.md) · [远程访问与密码](remote-access.zh_CN.md)

@@ -375,7 +375,7 @@ pub(crate) fn command(
             }
             Decision::Accept => {
                 source_record::require_reviewable_in(tx, &item)?;
-                if !super::sources_current_for_publication(store, &item)
+                if !super::sources_current_in(store, tx, &item, true)
                     || item.expires_at.is_some_and(|expires| expires <= at)
                 {
                     return Err(Error::Revoked);
@@ -495,7 +495,7 @@ pub(crate) fn item_for_receipt(
     let Some(version) = entries.first() else {
         return Ok(None);
     };
-    let item = storage::item_in(&knowledge::open(store)?, &version.id)?;
+    let item = storage::item_in(&knowledge::read(store)?, &version.id)?;
     Ok(item.filter(|item| item.revision == version.revision))
 }
 

@@ -1,4 +1,4 @@
-import { STICKER_IDS, STICKER_PATH, STICKER_PAGE_SIZE, stickerUiState, stickerBrowseItems,
+import { STICKER_IDS, STICKER_PATH, STICKER_PAGE_SIZE, stickerUiState, stickerBrowseItems, stickerCategoryLabel,
   stickerRuleSelection, normalizeStickerRules, filterStickerCommunity, stickerReviewDraft, STICKER_PERSPECTIVES, STICKER_SOURCE_LABELS } from './notify-llm-sticker-view.js';
 import { indexHealthLine } from './notify-llm-resource.js';
 import { modelRoleValues, modelRolePlan } from './notify-llm-view.js';
@@ -66,7 +66,7 @@ export function renderStickerManager(doc,state,current,handlers,disabled = false
   if(els['collect-budget']){els['collect-budget'].value=String(collection.budget);els['collect-budget'].disabled=disabled||!collection.enabled;}
   renderStickerCollectionStatus(doc,state,current);
   options(els['browse-pack'],gallery.packs.map(pack=>[pack.id,`${pack.name}${pack.enabled?'':'（停用）'}`]),ui.pack);
-  options(els['browse-category'],[['*','全部分类'],...categories.map(([id])=>[id,id])],ui.category);
+  options(els['browse-category'],[['*','全部分类'],...categories.map(([id])=>[id,stickerCategoryLabel(id)])],ui.category);
   set('pack-title',pack?.name || '我的图库');
   els['pack-list']?.replaceChildren(...gallery.packs.map(entry=>{
     const row=button('',()=>{
@@ -79,7 +79,7 @@ export function renderStickerManager(doc,state,current,handlers,disabled = false
     row.append(content,node('span',String(count),'notify-sticker-pack-count'));return row;
   }));
   if(els['pack-list']&&!gallery.packs.length)els['pack-list'].append(node('p','新建表情包，开始整理图片。','notify-resource-empty'));
-  els['category-list']?.replaceChildren(...[['*','全部图片'],...categories.map(([id])=>[id,id])].map(([id,label])=>{
+  els['category-list']?.replaceChildren(...[['*','全部图片'],...categories.map(([id])=>[id,stickerCategoryLabel(id)])].map(([id,label])=>{
     const row=button(label,()=>{
       handlers.stickerBrowseCategory?.(id);
       [...els['category-list'].children].find(choice=>choice.dataset.category===ui.category)?.focus?.({preventScroll:true});
@@ -109,6 +109,7 @@ export function renderStickerManager(doc,state,current,handlers,disabled = false
   ui.selected=new Set([...ui.selected].filter(id=>gallery.items.some(item=>item.id===id && item.pack_id===ui.pack)));
   const selectionStatus=()=>{
     set('selected-count',ui.selected.size ? `已选 ${ui.selected.size} 张` : '未选择图片');
+    if(els.bulk)els.bulk.hidden=!ui.selected.size;
     for(const key of ['move','delete'])els[key].disabled=disabled || !ui.selected.size;
     els['select-page'].checked=shown.length>0 && shown.every(item=>ui.selected.has(item.id));
     els['select-page'].indeterminate=shown.some(item=>ui.selected.has(item.id)) && !els['select-page'].checked;
@@ -135,7 +136,7 @@ export function renderStickerManager(doc,state,current,handlers,disabled = false
       if(content.children.length)return;
       const original=node('img');original.src=image.src;original.alt=item.name;original.decoding='async';
       const metadata=node('dl');
-      const values=[['所属包',pack?.name || '未记录'],['分类',item.category],['标签',item.tags.join('、') || '无'],
+      const values=[['所属包',pack?.name || '未记录'],['分类',stickerCategoryLabel(item.category)],['标签',item.tags.join('、') || '无'],
         ['所属包来源',pack?.source ? [pack.source.repo,pack.source.ref].filter(Boolean).join(' · ') || '未记录' : '未记录'],
         ...(item.generated ? [['图片来源',item.generated.source || '群内图片生成']] : []),
         ['群内用途',item.understanding?.usage || '未记录'],
@@ -159,7 +160,7 @@ export function renderStickerManager(doc,state,current,handlers,disabled = false
     });
     const open=button('',()=>{detail.open=true;showDetail();summary.focus();},'notify-sticker-image-button');
     open.setAttribute('aria-label',`查看 ${item.name} 的完整图片与用途`);open.append(image,missing);
-    tile.append(open,selection,title);if(ui.category==='*')tile.append(node('small',item.category,'settings-help-text'));
+    tile.append(open,selection,title);if(ui.category==='*')tile.append(node('small',stickerCategoryLabel(item.category),'settings-help-text'));
     if(item.tags.length)tile.append(node('small',item.tags.join(' · '),'settings-help-text'));
     const states=node('div','','notify-resource-image-states');
     if(item.generated)states.append(node('small','生成图片'));
@@ -187,10 +188,14 @@ export function renderStickerManager(doc,state,current,handlers,disabled = false
   selectionStatus();set('count',`${all.length} 张${ui.category==='*'?'':` · ${pack?.categories[ui.category]?.description || ''}`}`);
   set('page-label',`${ui.page+1} / ${pages}`);els['page-prev'].disabled=disabled || ui.page===0;els['page-next'].disabled=disabled || ui.page>=pages-1;
   if(!gallery.packs.some(pack=>pack.id===ui.targetPack))ui.targetPack=ui.pack;
-  options(els['target-pack'],gallery.packs.map(pack=>[pack.id,`移到 ${pack.name}`]),ui.targetPack);
+  options(els['target-pack'],gallery.packs.map(pack=>[pack.id,pack.name]),ui.targetPack);
   const target=gallery.packs.find(pack=>pack.id===ui.targetPack), targetCategories=Object.keys(target?.categories || {});
   if(!targetCategories.includes(ui.targetCategory))ui.targetCategory=targetCategories[0] || '';
-  options(els['target-category'],targetCategories.map(id=>[id,id]),ui.targetCategory);
+  options(els['target-category'],targetCategories.map(id=>[id,stickerCategoryLabel(id)]),ui.targetCategory);
+  const uploadCategory=ui.category==='*' ? categories[0]?.[0] : ui.category;
+  if(els['upload-open'])els['upload-open'].disabled=disabled||!pack;
+  if(els.upload)els.upload.disabled=disabled||!pack||!uploadCategory||!els['upload-file']?.files?.length;
+  set('upload-destination',pack && uploadCategory ? `保存到 ${pack.name} / ${stickerCategoryLabel(uploadCategory)}` : '新建一个表情包后即可上传图片。');
 
   const groups=gallery.groups.length ? gallery.groups : current?.participation?.groups || [];
   options(els['rule-scope'],[['default','默认（未单独设置的会话）'],...groups.map(group=>[String(group.local_id),group.label || `群 ${group.local_id}`])],ui.ruleScope);

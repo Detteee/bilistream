@@ -14,7 +14,9 @@
 //! index peers answer from (see `cluster::yt_index`).
 
 use super::stream_item::StreamItem;
-use super::youtube_data::{classify, fetch_videos, lane_book, YtLiveState, YtVideo, MAX_IDS_PER_CALL};
+use super::youtube_data::{
+    classify, fetch_videos, lane_book, YtLiveState, YtVideo, MAX_IDS_PER_CALL,
+};
 use crate::cluster::YtIndexPayload;
 use crate::config::{load_config, Config};
 use crate::logging::{human_elapsed, safe_diagnostic, safe_text, FailureReport};

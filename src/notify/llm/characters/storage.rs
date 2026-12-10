@@ -350,23 +350,6 @@ pub(crate) fn initialize_fresh_in(tx: &Transaction<'_>) -> Result<(), Error> {
     }
     let at = crate::storage::now();
     write_state_in(tx, &State { initialized_at: at })?;
-    for profile in profiles::seeds() {
-        write_profile_in(
-            tx,
-            &profiles::StoredProfile {
-                entry_id: profiles::entry_id(&profile.id),
-                profile,
-                revision: 1,
-                status: Status::UserConfirmed,
-                created_at: at,
-                updated_at: at,
-                author: Authorship {
-                    principal: "installation".into(),
-                    operation_id: "initial_characters".into(),
-                },
-            },
-        )?;
-    }
     validate_inventory_in(tx)
 }
 

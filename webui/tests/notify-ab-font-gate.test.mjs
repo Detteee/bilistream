@@ -28,7 +28,8 @@ test('U-A install_state Owner copy', () => {
   assert.equal(installStateLabel('not_installed'), '未安装');
 });
 
-test('libraryFromCard prefers entries over legacy fonts', () => {
+test('libraryFromCard requires the current format and reads its entries', () => {
+  assert.equal(libraryFromCard({fonts:[]}),null);
   const lib = libraryFromCard({
     version: 2,
     revision: 3,
@@ -45,7 +46,6 @@ test('libraryFromCard prefers entries over legacy fonts', () => {
     templates: [{ id: 'wenkai', label: 'LXGW', size: 1, urls: [], expected_sha256: '' }],
     installing: [],
     emoji: { id: 'openmoji', label: 'OpenMoji', active: false, installed: true },
-    fonts: [{ id: 'legacy', label: '旧', installed: true, active: false }],
   });
   assert.equal(lib.entries.length, 1);
   assert.equal(lib.entries[0].label, '圆体（直播）');
@@ -53,7 +53,7 @@ test('libraryFromCard prefers entries over legacy fonts', () => {
   assert.equal(lib.revision, 3);
 });
 
-test('mergeLibraryIntoCard keeps fullwidth label and maps fonts=entries', () => {
+test('mergeLibraryIntoCard keeps fullwidth labels without a second font list', () => {
   const next = mergeLibraryIntoCard({}, {
     version: 2,
     revision: 1,
@@ -67,7 +67,7 @@ test('mergeLibraryIntoCard keeps fullwidth label and maps fonts=entries', () => 
     installing: [],
     emoji: { id: 'openmoji', label: 'OpenMoji', active: false, installed: false },
   });
-  assert.equal(next.fonts[0].label, '名（括）');
+  assert.equal(Object.hasOwn(next,'fonts'), false);
   assert.equal(next.entries[0].label, '名（括）');
 });
 

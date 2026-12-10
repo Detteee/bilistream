@@ -121,6 +121,7 @@ pub(crate) fn build_app(state: AppState, auth: std::sync::Arc<super::listen::Aut
             "/cluster/apply-node-mode",
             post(api::cluster_apply_node_mode),
         )
+        .route("/cluster/handoff", post(api::cluster_handoff))
         .route("/cluster/sync-config", post(api::cluster_sync_config))
         .route(
             "/cluster/cache-active-monitor-state",
@@ -397,10 +398,7 @@ pub(crate) fn build_app(state: AppState, auth: std::sync::Arc<super::listen::Aut
             "/notify/llm/stickers/tags",
             put(api::update_llm_sticker_tags),
         )
-        .route(
-            "/notify/llm/stickers/{file}",
-            get(api::get_llm_sticker).delete(api::delete_llm_sticker),
-        )
+        .route("/notify/llm/stickers/{file}", get(api::get_llm_sticker))
         .route("/notify/fonts", get(api::get_fonts).post(api::create_font))
         .route("/notify/fonts/selection", put(api::select_fonts))
         .route(

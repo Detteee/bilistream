@@ -692,11 +692,12 @@ fn schedule_auto_owner_transition(
         stop_handoff_report(handoff_report, cfg, "自动切换已关闭");
         return;
     }
-    let previous_owner = cluster_state_read()
-        .pending_handoffs
-        .first()
-        .cloned()
-        .or(previous_owner);
+    let previous_owner = status.active_owner.as_deref().and_then(|target| {
+        let state = cluster_state_read();
+        super::handoff::monitor_source(&state, target)
+            .map(str::to_owned)
+            .or(previous_owner)
+    });
     let Some(previous_owner) = previous_owner else {
         if handoff_report
             .as_ref()
@@ -716,7 +717,7 @@ fn schedule_auto_owner_transition(
         }
         return;
     };
-    if previous_owner == new_owner {
+    if previous_owner == new_owner && cluster_state_read().pending_handoffs.is_empty() {
         if handoff_report
             .as_ref()
             .is_some_and(|report| !report.lock().in_flight)
@@ -876,6 +877,7 @@ pub(crate) fn record_heartbeat(cfg: &Config, mut node: ClusterNodeSnapshot) -> b
         state.stopped_peers.remove(&node.node_id);
     }
     state.nodes.insert(node.node_id.clone(), node);
+    super::status::cache_current_owner_monitor_state(&mut state);
     true
 }
 
@@ -1431,6 +1433,9 @@ mod handoff_log_tests {
         *cluster_state_write() = ClusterState {
             active_owner: Some("ca".into()),
             pending_handoffs: vec!["jp".into()],
+            last_known_active_node: Some("jp".into()),
+            last_known_active_toggles: Some(monitor_toggle_state_from_config(&cfg)),
+            last_known_active_channel_targets: Some(channel_target_state_from_config(&cfg)),
             nodes: before
                 .nodes
                 .iter()

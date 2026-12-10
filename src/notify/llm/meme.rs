@@ -104,8 +104,8 @@ impl Error {
     }
 }
 
-fn open(store: &Store) -> Result<Connection, Error> {
-    knowledge::open(store).map_err(Error::Knowledge)
+fn read(store: &Store) -> Result<Connection, Error> {
+    knowledge::read(store).map_err(Error::Knowledge)
 }
 
 /// Lower/trim/collapse whitespace for exact match keys.
@@ -252,7 +252,7 @@ fn matched_name_chars(entry: &MemeEntry, texts: &[&str]) -> usize {
 }
 
 fn by_id(store: &Store, id: &str) -> Result<MemeEntry, Error> {
-    let conn = open(store)?;
+    let conn = read(store)?;
     let mut entry = conn
         .query_row(
             &format!("{ENTRY_SELECT} WHERE e.id=?1"),
@@ -445,7 +445,7 @@ pub(crate) fn delete_guarded(
 }
 
 pub fn list(store: &Store) -> Result<Vec<MemeEntry>, Error> {
-    let conn = open(store)?;
+    let conn = read(store)?;
     let mut statement = conn
         .prepare(&format!(
             "{ENTRY_SELECT} ORDER BY d.updated_at DESC,e.source_line LIMIT 1000"

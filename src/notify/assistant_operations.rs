@@ -135,7 +135,7 @@ pub(crate) fn operation_receipt(
     store: &Store,
     key: &OperationKey,
 ) -> Result<OperationReceipt, Error> {
-    let conn = knowledge::open(store)?;
+    let conn = knowledge::read(store)?;
     match storage::receipt_in(&conn, key)? {
         Some(receipt) => Ok(receipt),
         None if state_in(&conn)?.is_some_and(|state| state.epoch != key.epoch) => {
@@ -153,7 +153,7 @@ pub(crate) fn ensure_operation_capacity(
     if !current() {
         return Err(Error::Revoked);
     }
-    let conn = knowledge::open(store)?;
+    let conn = knowledge::read(store)?;
     let state = state_in(&conn)?.ok_or(Error::LifecycleInactive)?;
     if storage::receipt_in(&conn, key)?.is_some() {
         return Ok(());

@@ -307,6 +307,7 @@ mod tests {
 
     fn sample_node() -> ClusterNodeSnapshot {
         ClusterNodeSnapshot {
+            monitor_revision: None,
             execution: None,
             restart: None,
             self_check: None,

@@ -53,22 +53,19 @@ const fixtures = [
   ['twitch', true, 'https://www.twitch.tv/example_channel_001', 'example_channel_001'],
   ['niconico', true, 'https://live.nicovideo.jp/watch/lv001', null],
 ];
-function rowFor(platform, isPlaceholder, link, legacy) {
+function rowFor(platform, isPlaceholder, link) {
   return {
     id: 'example_video_001', title: '示例直播 001', status: 'live',
     channel_id: 'UC_EXAMPLE_001', channel_name: '示例频道 001',
     suggested_area_id: 371, suggested_area_name: '示例分区',
-    ...(legacy
-      ? { external_link: link, topic_id: 'singing', stream_type: isPlaceholder ? 'placeholder' : 'stream' }
-      : { link, topic: 'singing', is_placeholder: isPlaceholder }),
+    link, topic: 'singing', is_placeholder: isPlaceholder,
     placeholder_type: platform === 'twitch' ? 'twitch' : null,
   };
 }
 
-for (const legacy of [false, true]) {
-  for (const [platform, placeholder, link, twitchId] of fixtures) {
-    test(`${legacy ? 'legacy' : 'current'} ${platform} card carries switch and crop action data`, () => {
-      const model = toCardModel(rowFor(platform, placeholder, link, legacy));
+for (const [platform, placeholder, link, twitchId] of fixtures) {
+    test(`${platform} card carries switch and crop action data`, () => {
+      const model = toCardModel(rowFor(platform, placeholder, link));
       const card = createStreamCard(model);
       const action = readStreamActionData(card.querySelector('.switch-button'));
       const expected = {
@@ -83,13 +80,11 @@ for (const legacy of [false, true]) {
       if (platform === 'niconico') assert.equal(crop, null);
       else assert.deepEqual(readStreamActionData(crop), action);
     });
-  }
 }
 
-for (const legacy of [false, true]) {
-  test(`${legacy ? 'legacy' : 'current'} row retains optional data through manual area selection`, () => {
+test('row retains optional data through manual area selection', () => {
     const model = toCardModel({
-      ...rowFor('twitch', true, ' https://WWW.TWITCH.TV/Example_Channel_001/videos?x=1#live ', legacy),
+      ...rowFor('twitch', true, ' https://WWW.TWITCH.TV/Example_Channel_001/videos?x=1#live '),
       title: null, status: 'upcoming', suggested_area_id: null,
     });
     const action = toAdminStreamAction(model);
@@ -106,9 +101,9 @@ for (const legacy of [false, true]) {
     });
   });
 
-  test(`${legacy ? 'legacy' : 'current'} channel candidate produces IDs and matches configured channels`, () => {
+test('channel candidate produces IDs and matches configured channels', () => {
     const candidate = toAdminChannelCandidate(toCardModel(rowFor(
-      'twitch', true, 'https://WWW.TWITCH.TV/Example_Channel_001', legacy,
+      'twitch', true, 'https://WWW.TWITCH.TV/Example_Channel_001',
     )));
     assert.deepEqual(buildHolodexAddChannelPayload(candidate), {
       name: '示例频道 001', aliases: [],
@@ -122,7 +117,6 @@ for (const legacy of [false, true]) {
     assert.equal(hasConfiguredChannel(candidate, null), false);
     assert.equal(sameChannelCandidate(candidate, { name: '', twitchId: 'EXAMPLE_CHANNEL_001' }), true);
   });
-}
 
 test('absent action fields serialize as the existing optional POST values', () => {
   assert.deepEqual(createSwitchPayload(toAdminStreamAction(toCardModel({})), 235), {
@@ -138,7 +132,7 @@ test('absent action fields serialize as the existing optional POST values', () =
 test('YouTube and Niconico candidates retain the Holodex channel ID, without a Twitch ID', () => {
   for (const platform of ['youtube', 'niconico']) {
     const link = platform === 'youtube' ? '' : 'https://live.nicovideo.jp/watch/lv001';
-    const model = toCardModel(rowFor(platform, platform === 'niconico', link, false));
+    const model = toCardModel(rowFor(platform, platform === 'niconico', link));
     assert.deepEqual(buildHolodexAddChannelPayload(toAdminChannelCandidate(model)), {
       name: '示例频道 001', aliases: [], platforms: { youtube: 'UC_EXAMPLE_001' }, riot_puuid: null,
     });
@@ -147,7 +141,7 @@ test('YouTube and Niconico candidates retain the Holodex channel ID, without a T
 
 test('two YouTube videos on one channel retain distinct identity through card actions', () => {
   for (const id of ['SM4HBbF7kBY', '4s6dVkahNzM']) {
-    const model = toCardModel({ ...rowFor('youtube', false, null, false), id });
+    const model = toCardModel({ ...rowFor('youtube', false, null), id });
     const card = createStreamCard(model);
     const action = readStreamActionData(card.querySelector('.switch-button'));
     assert.equal(action.videoId, id);

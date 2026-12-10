@@ -19,9 +19,8 @@ export function fontBytesLabel(bytes) {
 
 export function libraryFromCard(card) {
   if (!card || typeof card !== 'object') return null;
-  const entries = Array.isArray(card.entries)
-    ? card.entries
-    : (Array.isArray(card.fonts) ? card.fonts.map(legacyEntry) : []);
+  if (card.version !== 2 || !Array.isArray(card.entries)) return null;
+  const entries = card.entries;
   return {
     version: Number(card.version) || 0,
     revision: Number(card.revision) || 0,
@@ -34,22 +33,6 @@ export function libraryFromCard(card) {
     templates: Array.isArray(card.templates) ? card.templates.map(normalizeTemplate) : [],
     installing: Array.isArray(card.installing) ? card.installing.map(String) : [],
     emoji: normalizeEmoji(card.emoji),
-  };
-}
-
-function legacyEntry(font) {
-  const row = font && typeof font === 'object' ? font : {};
-  return {
-    id: String(row.id || ''),
-    label: String(row.label || ''),
-    source: { kind: 'download', urls: [] },
-    install_state: row.installed ? 'installed' : 'not_installed',
-    installed: row.installed
-      ? { bytes: Number(row.installed_bytes || row.size) || 0 }
-      : null,
-    active: row.active === true,
-    source_hint: '',
-    last_error: null,
   };
 }
 
@@ -113,16 +96,5 @@ export function mergeLibraryIntoCard(card, library) {
   next.templates = view.templates;
   next.installing = view.installing;
   next.emoji = view.emoji;
-  // Legacy list = entries only (templates live under templates).
-  next.fonts = view.entries.map(entry => ({
-    id: entry.id,
-    label: entry.label,
-    size: entry.installed?.bytes || 0,
-    installed: entry.install_state === 'installed',
-    active: entry.active,
-    installed_bytes: entry.installed?.bytes ?? null,
-    install_state: entry.install_state,
-    source_hint: entry.source_hint,
-  }));
   return next;
 }

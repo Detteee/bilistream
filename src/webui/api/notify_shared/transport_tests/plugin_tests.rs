@@ -146,6 +146,7 @@ fn design(raw: &str) -> Value {
 #[tokio::test]
 async fn signed_plugin_design_draft_preview_and_lost_save_preserve_exact_text_and_receipt() {
     let (writer, source, binding, epoch) = ready(crate::notify::NotifyConfig::default()).await;
+    crate::notify::llm::characters::fixtures::install(writer.store());
     assert!(crate::notify::llm::characters::profiles::initialized(writer.store()).unwrap());
     assert_eq!(
         bot_profile::active_schema(writer.store()).unwrap(),
@@ -153,7 +154,7 @@ async fn signed_plugin_design_draft_preview_and_lost_save_preserve_exact_text_an
     );
     let raw = include_str!(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/src/notify/assistant_plugins/tests/gemini-design.txt"
+        "/tests/fixtures/character-design.txt"
     ));
     let draft = design(raw);
     let current_request = "只画一个角色在雨后街边喝咖啡，保留异色瞳方向";

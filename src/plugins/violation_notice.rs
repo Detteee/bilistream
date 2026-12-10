@@ -131,7 +131,10 @@ mod tests {
             text(&idle, false, "示例甲频道"),
             "🚫挂机判定，暂停转播 示例甲频道，请换台。"
         );
-        assert_eq!(text(&idle, true, "示例甲频道"), "🚫挂机判定，稍后自动恢复。");
+        assert_eq!(
+            text(&idle, true, "示例甲频道"),
+            "🚫挂机判定，稍后自动恢复。"
+        );
 
         let mode = ids(&[ReasonId::GameModeOff]);
         assert_eq!(

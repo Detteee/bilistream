@@ -156,39 +156,6 @@ impl Profile {
     }
 }
 
-pub(crate) fn seeds() -> Vec<Profile> {
-    super::catalog()
-        .iter()
-        .map(|character| Profile {
-            id: character.id.clone(),
-            name: character.name.clone(),
-            aliases: character.aliases.clone(),
-            context_aliases: character.context_aliases.clone(),
-            description: character.description.clone(),
-            sources: vec![Source {
-                id: "original".into(),
-                url: character.source.clone(),
-                version: character.version.clone(),
-            }],
-            variants: character
-                .reference
-                .as_ref()
-                .map(|reference| Variant {
-                    id: "original".into(),
-                    name: character.version.clone(),
-                    description: String::new(),
-                    source_ids: vec!["original".into()],
-                    reference: Some(Reference {
-                        url: reference.url.clone(),
-                        sha256: reference.sha256.clone(),
-                    }),
-                })
-                .into_iter()
-                .collect(),
-        })
-        .collect()
-}
-
 /// Stable IDs are retained through the one-time conversion, including handles
 /// held by Gallery and plugins. The tuple is a fixed character-domain identity.
 pub(crate) fn entry_id(id: &str) -> String {
@@ -216,7 +183,7 @@ pub(crate) struct StoredProfile {
 }
 
 pub(crate) fn initialized(store: &Store) -> Result<bool, Error> {
-    Ok(storage::state_in(&knowledge::open(store)?)?.is_some())
+    Ok(storage::state_in(&knowledge::read(store)?)?.is_some())
 }
 
 pub(crate) fn inventory_in(conn: &Connection) -> Result<Vec<(String, String)>, Error> {
@@ -229,7 +196,7 @@ pub(crate) fn inventory_in(conn: &Connection) -> Result<Vec<(String, String)>, E
 
 #[cfg(test)]
 pub(crate) fn stamp(store: &Store) -> Result<String, Error> {
-    let conn = knowledge::open(store)?;
+    let conn = knowledge::read(store)?;
     let tx = conn.unchecked_transaction()?;
     stamp_in(&tx)
 }
@@ -387,7 +354,7 @@ pub(crate) fn names_snapshot_with(
 ) -> Result<Arc<Names>, Error> {
     #[cfg(test)]
     tests::names_read_checkpoint(tests::NameReadStage::BeforeOpen);
-    let conn = knowledge::open(store)?;
+    let conn = knowledge::read(store)?;
     let tx = conn.unchecked_transaction()?;
     let stamp = stamp_in(&tx)?;
     if let Some(previous) = previous.filter(|previous| previous.stamp == stamp) {
@@ -457,7 +424,7 @@ pub(crate) fn lookup(store: &Store, id: &str) -> Result<Option<Record>, Error> {
     if !valid_id(id) {
         return Err(Error::Invalid("character_id"));
     }
-    let conn = knowledge::open(store)?;
+    let conn = knowledge::read(store)?;
     let tx = conn.unchecked_transaction()?;
     let Some(stored) = storage::profile_in(&tx, id)? else {
         return Ok(None);
@@ -504,7 +471,7 @@ pub(crate) fn qualifications_current(
     if records.len() > 8 {
         return Err(Error::Capacity("character_selection"));
     }
-    let conn = knowledge::open(store)?;
+    let conn = knowledge::read(store)?;
     let tx = conn.unchecked_transaction()?;
     let initialized = storage::state_in(&tx)?.is_some();
     for (id, record) in records {
@@ -552,7 +519,7 @@ pub(crate) fn reference_summaries(
     if ids.len() > 4096 * 4 {
         return Err(Error::Capacity("character_references"));
     }
-    let conn = knowledge::open(store)?;
+    let conn = knowledge::read(store)?;
     let tx = conn.unchecked_transaction()?;
     ids.iter().collect::<BTreeSet<_>>().into_iter().map(|id|{
         Ok(match storage::profile_in(&tx,id)? {

@@ -15,6 +15,7 @@ import { checkQqMemoryAdministrators } from './qq-admin-checks.mjs';
 import { checkCharacterPublication, checkCharacters, checkCharacterUploads } from './character-checks.mjs';
 import { checkDisclosures } from './disclosure-checks.mjs';
 import { checkPlugins } from './plugin-checks.mjs';
+import { checkGallery } from './gallery-checks.mjs';
 
 const server = createMockServer();
 await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
@@ -119,6 +120,7 @@ try {
   else if (process.env.MOCK_CHECKS === 'qq-admin') await checkQqMemoryAdministrators(tools);
   else if (process.env.MOCK_CHECKS === 'resources') await checkResourceDetails(tools);
   else if (process.env.MOCK_CHECKS === 'sticker-install') await checkStickerInstall(tools);
+  else if (process.env.MOCK_CHECKS === 'gallery') await checkGallery(tools);
   else {
     await checkNotifyBot(tools);
     await checkSettingsEditors(tools);

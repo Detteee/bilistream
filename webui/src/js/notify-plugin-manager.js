@@ -331,7 +331,7 @@ export function createPluginManager({doc=document,getView,getConfig=()=>globalTh
     element('content-characters')?.addEventListener('click',()=>{state.content='characters';artworks.close();view.layout();});
     element('content-design')?.addEventListener('click',()=>{state.content='design';artworks.close();view.layout();});
     element('saved-works')?.addEventListener('click',async()=>{if(!state.loaded)await refresh({keepDetail:false});if(state.loaded)openSaved();});
-    element('browse-memes')?.addEventListener('click',()=>openSource({types:['meme'],character_id:'deepseek.whale'}));
+    element('browse-memes')?.addEventListener('click',()=>openSource({types:['meme'],character_id:''}));
     element('return-usage')?.addEventListener('click',()=>doc.dispatchEvent?.(new CustomEvent('bilistream:show-ai-usage')));
     doc.addEventListener?.('bilistream:notify-page-change',event=>{state.visible=event.detail?.page==='resources/plugins';if(state.visible&&!state.loaded)refresh();});
     doc.addEventListener?.('bilistream:open-plugin',event=>open(event.detail||{}));

@@ -80,7 +80,7 @@ pub(crate) async fn item(
             }
             let store = auth.store();
             let result = (|| {
-                let conn = crate::notify::llm::knowledge::open(&store)?;
+                let conn = crate::notify::llm::knowledge::read(&store)?;
                 let item = learned::item_in(&conn, &request.id)?.ok_or(Error::NotFound)?;
                 let source_review = learned::source_record::review_in(&conn, &item)?;
                 let mut view = json!(item);

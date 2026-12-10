@@ -125,7 +125,7 @@ fn execute(auth: &Mutation, request: plugins::WriteRequest) -> Response {
             let mut data = json!({"receipt":receipt});
             let cleanup = match &request.command {
                 plugins::Command::Uninstall { plugin_id, .. } => Some(plugin_id.clone()),
-                plugins::Command::DeleteArtwork { id } => knowledge::open(&auth.store())
+                plugins::Command::DeleteArtwork { id } => knowledge::read(&auth.store())
                     .ok()
                     .and_then(|conn| plugins::artwork_in(&conn, id).ok().flatten())
                     .and_then(|artwork| artwork.plugin_id),

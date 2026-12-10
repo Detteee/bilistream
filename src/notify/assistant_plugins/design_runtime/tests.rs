@@ -187,7 +187,7 @@ fn raw_description_and_reference_changes_revoke_only_the_used_design() {
     let store = &fixture.1;
     let first = reference(store, 71, "first_reference");
     let second = reference(store, 72, "second_reference");
-    let raw = include_str!("../tests/gemini-design.txt");
+    let raw = include_str!("../../../../tests/fixtures/character-design.txt");
     let mut primary = design("design-a", raw);
     primary.reference_bindings = vec![
         DesignReference {

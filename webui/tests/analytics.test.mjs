@@ -401,7 +401,7 @@ test('B2b: the 频道 sub-line counts 段 only when the channel switched', () =>
 });
 
 test('B3: 段 switches are 中断 marks in one 场 chart, not paging', async () => {
-  const view = await readFile(new URL('../src/js/analytics.js', import.meta.url), 'utf8');
+  const view = (await Promise.all(['analytics.js', 'analytics-charts.js'].map(name => readFile(new URL(`../src/js/${name}`, import.meta.url), 'utf8')))).join('\n');
   const html = await readFile(new URL('../src/index.html', import.meta.url), 'utf8');
   const format = await readFile(new URL('../src/js/analytics-format.js', import.meta.url), 'utf8');
   // One 场, one page: the switch shows as a dashed warn line inside the plot.
@@ -421,7 +421,7 @@ test('B3: 段 switches are 中断 marks in one 场 chart, not paging', async () 
   assert.match(drawHooks[1], /drawInterrupts\(u,\s*host\._spec\?\.marks\)/, 'the 中断 marks draw hook is wired');
   assert.match(clearHooks[1], /drawBroadcastBand\(u,\s*host\._spec\?\.broadcastBand \?\? null\)/, 'the 场次 band draw hook is wired');
   assert.doesNotMatch(drawHooks[1], /drawBroadcastBand/, 'the band never shares the draw pass with the marks');
-  assert.match(view, /\bbandRange, plotX,/, 'plotX is the shared canvas mapper, not a local CSS+bbox mix');
+  assert.match(view, /import \{[^}]*\bbandRange\b[^}]*\bplotX\b[^}]*\} from '\.\/analytics-format\.js'/, 'the chart imports the shared canvas mapper');
   assert.doesNotMatch(view, /function plotX\(/, 'analytics.js must not reimplement plotX');
   assert.match(view, /ctx\.setLineDash\(\[4, 3\]\)/);
   assert.match(view, /cssVar\('--warn'\)/);
@@ -1044,7 +1044,7 @@ test('④ 非破坏刷新: an identical payload and a foreign-range payload pain
 });
 
 test('⑤ 图表复用: a stale hit repaints the mounted chart instead of rebuilding it', async () => {
-  const view = await readFile(new URL('../src/js/analytics.js', import.meta.url), 'utf8');
+  const view = (await Promise.all(['analytics.js', 'analytics-charts.js'].map(name => readFile(new URL(`../src/js/${name}`, import.meta.url), 'utf8')))).join('\n');
 
   // Same panel, same span, same series/marks: only the samples move.
   assert.match(view, /function sameChartShape\(old, next\) \{/);
@@ -1056,7 +1056,8 @@ test('⑤ 图表复用: a stale hit repaints the mounted chart instead of rebuil
   // A range or epoch switch is the one legitimate rebuild: another span fails
   // the shape check, and the epoch path drops every cached signature.
   assert.match(view, /&& old\.span === next\.span/);
-  assert.match(view, /painted\.clear\(\);/);
+  assert.match(view, /onReset: \(\) => painted\.clear\(\)/);
+  assert.match(view, /onReset\(\);/);
   // …and destroyChartsIn stays a detail-dialog teardown, never a panel repaint.
   const targets = [...view.matchAll(/destroyChartsIn\(([^)]*)\);/g)].map(m => m[1]);
   assert.ok(targets.length > 0, 'the detail dialog still tears its charts down');

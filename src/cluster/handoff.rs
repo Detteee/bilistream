@@ -49,6 +49,10 @@ pub(crate) struct Recovery {
     pending: Vec<String>,
     held: bool,
     owed: Vec<String>,
+    #[serde(default)]
+    monitor_source: Option<String>,
+    #[serde(default)]
+    monitor_revision: Option<u64>,
     toggles: Option<MonitorToggleState>,
     targets: Option<ChannelTargetState>,
     prepared: Option<Prepared>,
@@ -77,6 +81,8 @@ impl Recovery {
             pending: state.pending_handoffs.clone(),
             held: state.local_execution_held,
             owed: state.unconfirmed_demotions.clone(),
+            monitor_source: state.last_known_active_node.clone(),
+            monitor_revision: state.last_known_active_revision,
             toggles: state.last_known_active_toggles.clone(),
             targets: state.last_known_active_channel_targets.clone(),
             prepared: state.prepared_handoff.clone(),
@@ -93,6 +99,8 @@ pub(crate) fn checkpoint_current(state: &ClusterState, cfg: &Config) -> bool {
             && saved.pending == state.pending_handoffs
             && saved.held == state.local_execution_held
             && saved.owed == state.unconfirmed_demotions
+            && saved.monitor_source == state.last_known_active_node
+            && saved.monitor_revision == state.last_known_active_revision
             && saved.toggles == state.last_known_active_toggles
             && saved.targets == state.last_known_active_channel_targets
             && saved.prepared == state.prepared_handoff
@@ -176,6 +184,29 @@ pub(crate) fn confirmed_stopped(node: &ClusterNodeSnapshot) -> bool {
         })
 }
 
+pub(crate) fn confirmed_monitor_owner(node: &ClusterNodeSnapshot) -> bool {
+    node.execution.as_ref().is_some_and(|execution| {
+        !execution.held
+            && execution.stamp.node_id == node.node_id
+            && execution.stamp.owner.as_deref() == Some(node.node_id.as_str())
+            && (node.ffmpeg_running
+                || execution.receipt.as_ref().is_some_and(|receipt| {
+                    receipt.active
+                        && receipt.completed
+                        && receipt.completed_epoch == execution.stamp.epoch
+                }))
+    })
+}
+
+pub(crate) fn monitor_source<'a>(state: &'a ClusterState, target: &str) -> Option<&'a str> {
+    state
+        .prepared_handoff
+        .as_ref()
+        .filter(|prepared| prepared.target == target)
+        .map(|prepared| prepared.source.as_str())
+        .or(state.last_known_active_node.as_deref())
+}
+
 pub(crate) fn validate_request(
     state: &ClusterState,
     cfg: &Config,
@@ -248,6 +279,7 @@ pub(crate) async fn reconcile_startup() -> Result<(), String> {
         if state.restart_continuation.is_some() {
             return Ok(());
         }
+        let local_plan = startup_monitor_plan(&state, &cfg);
         for peer in &cfg.cluster.peers {
             if !state.pending_handoffs.contains(&peer.node_id) {
                 state.pending_handoffs.push(peer.node_id.clone());
@@ -261,32 +293,64 @@ pub(crate) async fn reconcile_startup() -> Result<(), String> {
             state.node_mode_receipt = None;
             state.execution_epoch = state.execution_epoch.wrapping_add(1);
         }
-        if state.prepared_handoff.is_none()
-            && monitor_toggles_any_enabled(&monitor_toggle_state_from_config(&cfg))
-            && state
-                .active_owner
-                .as_deref()
-                .is_none_or(|owner| owner == cfg.cluster.node_id)
-        {
-            if let Some(source) = state.pending_handoffs.first().cloned() {
-                state.prepared_handoff = Some(Prepared {
-                    source,
-                    target: cfg.cluster.node_id.clone(),
-                    monitored_config: serde_json::to_value(
-                        super::version::monitored_config_from_config(&cfg),
-                    )
-                    .map_err(|error| error.to_string())?,
-                    toggles: monitor_toggle_state_from_config(&cfg),
-                    targets: channel_target_state_from_config(&cfg),
-                    source_mode: None,
-                    source_preserve_drain: true,
-                    target_mode: None,
-                    confirmed_sources: state.pending_handoffs.clone(),
-                });
-            }
+        if let Some((toggles, targets)) = local_plan.filter(|_| state.prepared_handoff.is_none()) {
+            state.prepared_handoff = Some(Prepared {
+                source: cfg.cluster.node_id.clone(),
+                target: cfg.cluster.node_id.clone(),
+                monitored_config: serde_json::to_value(
+                    super::version::monitored_config_from_config(&cfg),
+                )
+                .map_err(|error| error.to_string())?,
+                toggles,
+                targets,
+                source_mode: None,
+                source_preserve_drain: true,
+                target_mode: None,
+                confirmed_sources: state.pending_handoffs.clone(),
+            });
         }
     }
     persist(&cfg).await
+}
+
+fn startup_monitor_plan(
+    state: &ClusterState,
+    cfg: &Config,
+) -> Option<(MonitorToggleState, ChannelTargetState)> {
+    if state
+        .active_owner
+        .as_deref()
+        .is_some_and(|owner| owner != cfg.cluster.node_id)
+        || state
+            .last_known_active_node
+            .as_deref()
+            .is_some_and(|owner| owner != cfg.cluster.node_id)
+    {
+        return None;
+    }
+    let known_local = state.last_known_active_node.as_deref() == Some(cfg.cluster.node_id.as_str());
+    if state
+        .node_mode_receipt
+        .as_ref()
+        .is_some_and(|receipt| !receipt.active)
+    {
+        return known_local
+            .then(|| {
+                Some((
+                    state.last_known_active_toggles.clone()?,
+                    state.last_known_active_channel_targets.clone()?,
+                ))
+            })
+            .flatten();
+    }
+    let toggles = monitor_toggle_state_from_config(cfg);
+    (known_local
+        || monitor_toggles_any_enabled(&toggles)
+        || state
+            .node_mode_receipt
+            .as_ref()
+            .is_some_and(|receipt| receipt.active && receipt.completed))
+    .then(|| (toggles, channel_target_state_from_config(cfg)))
 }
 
 #[cfg(target_os = "linux")]
@@ -328,6 +392,8 @@ fn restore(store: &Store, state: &mut ClusterState, cfg: &Config) -> io::Result<
         state.prepared_handoff = saved.prepared.clone();
         state.execution_epoch = saved.epoch;
         state.node_mode_receipt = saved.operation.clone();
+        state.last_known_active_node = saved.monitor_source.clone();
+        state.last_known_active_revision = saved.monitor_revision;
         state.last_known_active_toggles = saved.toggles.clone();
         state.last_known_active_channel_targets = saved.targets.clone();
         state.handoff_checkpoint = Some(saved);
@@ -371,7 +437,7 @@ async fn save(store: Arc<Store>, saved: Recovery) -> Result<(), String> {
     .map_err(|error| error.to_string())
 }
 
-#[cfg(test)]
-mod tests;
 #[cfg(all(test, target_os = "linux"))]
 mod process_tests;
+#[cfg(test)]
+mod tests;

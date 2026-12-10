@@ -237,6 +237,9 @@ async fn startup_monitor_wait_preserves_owner_agreement_and_handoff_fencing() {
 
 #[tokio::test]
 async fn failed_source_demotion_never_sends_target_promotion() {
+    if !handoff_test_process("failed_source_demotion_never_sends_target_promotion") {
+        return;
+    }
     use axum::{
         routing::{get, post},
         Json, Router,
@@ -342,12 +345,31 @@ async fn failed_source_demotion_never_sends_target_promotion() {
     assert_eq!(demotions.load(Ordering::SeqCst), 0);
     assert_eq!(promotions.load(Ordering::SeqCst), 0);
     capable.store(true, Ordering::SeqCst);
+    let unsupported = finalize_cluster_node_switch(&cfg, &before, "source", "target", false).await;
+    assert!(unsupported.is_err());
+    assert_eq!(demotions.load(Ordering::SeqCst), 0);
+    assert_eq!(promotions.load(Ordering::SeqCst), 0);
+    cfg.cluster.node_id = "target".into();
+    cfg.cluster.peers.retain(|peer| peer.node_id == "source");
+    apply_monitor_toggle_state_to_config(&mut cfg, &all_monitor_toggles_off());
+    before.local_node_id = "target".into();
+    crate::storage::global()
+        .unwrap()
+        .write("config.json", serde_json::to_value(&cfg).unwrap())
+        .unwrap();
+    super::handoff::initialize().await.unwrap();
+    let cfg = crate::config::load_config().await.unwrap();
     let result = finalize_cluster_node_switch(&cfg, &before, "source", "target", false).await;
     server.abort();
     assert!(result.is_err());
     assert!(demotions.load(Ordering::SeqCst) > 0);
     assert_eq!(promotions.load(Ordering::SeqCst), 0);
-    assert_eq!(current_active_owner().as_deref(), Some("source"));
+    assert!(cluster_state_read().local_execution_held);
+    assert!(cluster_state_read().node_mode_receipt.is_none());
+    assert_eq!(
+        monitor_toggle_state_from_config(&crate::config::load_config().await.unwrap()),
+        all_monitor_toggles_off()
+    );
 
     // A success envelope with a still-running process also cannot confirm demotion.
     before.local_node_id = "source".into();
@@ -359,6 +381,11 @@ async fn failed_source_demotion_never_sends_target_promotion() {
 
 #[tokio::test]
 async fn automatic_handoff_confirms_source_shutdown_despite_a_third_party_owner() {
+    if !handoff_test_process(
+        "automatic_handoff_confirms_source_shutdown_despite_a_third_party_owner",
+    ) {
+        return;
+    }
     use axum::{
         routing::{get, post},
         Json, Router,
@@ -367,8 +394,7 @@ async fn automatic_handoff_confirms_source_shutdown_despite_a_third_party_owner(
 
     let _guard = ClusterStateGuard::new();
     crate::install_crypto_provider();
-    let mut source_cfg = config("jp", 100);
-    source_cfg.bililive.enable_danmaku_command = true;
+    let source_cfg = config("jp", 100);
     let source_toggles = monitor_toggle_state_from_config(&source_cfg);
     let source_targets = channel_target_state_from_config(&source_cfg);
     let mut exported = cluster_sync_config_from_config(&source_cfg);
@@ -386,7 +412,7 @@ async fn automatic_handoff_confirms_source_shutdown_despite_a_third_party_owner(
     us.health = ClusterHealth::healthy();
     let before = ClusterStatus {
         enabled: true,
-        local_node_id: "coordinator".into(),
+        local_node_id: "us".into(),
         // Both elections have already moved off JP, but its configuration
         // still has the old monitor toggles enabled until demotion is applied.
         active_owner: Some("us".into()),
@@ -401,18 +427,43 @@ async fn automatic_handoff_confirms_source_shutdown_despite_a_third_party_owner(
     source_reply.active_owner = Some("ny".into());
     source_reply.nodes[0].monitor_toggles = all_monitor_toggles_off();
     source_reply.nodes[0].ffmpeg_running = false;
-    let mut target_reply = source_reply.clone();
-    target_reply.local_node_id = "us".into();
-    target_reply.active_owner = Some("us".into());
 
     let calls = Arc::new(Mutex::new(
         Vec::<(String, ClusterApplyNodeModeRequest)>::new(),
     ));
     let source_calls = calls.clone();
-    let target_calls = calls.clone();
+    let observer_calls = calls.clone();
     let reachable = Arc::new(AtomicBool::new(false));
     let source_reachable = reachable.clone();
     let app = Router::new()
+        .route(
+            "/observer/api/cluster/export-config",
+            get(|| async {
+                Json(serde_json::json!({"success": true, "data": cluster_sync_config_from_config(&config("observer", 0))}))
+            }),
+        )
+        .route(
+            "/observer/api/cluster/apply-node-mode",
+            post(move |Json(payload): Json<ClusterApplyNodeModeRequest>| {
+                let calls = observer_calls.clone();
+                async move {
+                    let mut reply = ClusterStatus {
+                        enabled: true,
+                        local_node_id: "observer".into(),
+                        active_owner: Some("us".into()),
+                        lease_until: None,
+                        config_version: String::new(),
+                        auto_failover: true,
+                        public_status: Default::default(),
+                        nodes: vec![empty_node("observer", "observer", "", 0, true, now_secs())],
+                    };
+                    reply.nodes[0].monitor_toggles = all_monitor_toggles_off();
+                    acknowledge_mode(&mut reply, &payload);
+                    calls.lock().unwrap().push(("observer".into(), payload));
+                    Json(serde_json::json!({"success": true, "data": reply}))
+                }
+            }),
+        )
         .route(
             "/jp/api/cluster/export-config",
             get(move || {
@@ -420,9 +471,15 @@ async fn automatic_handoff_confirms_source_shutdown_despite_a_third_party_owner(
                 let reachable = source_reachable.load(Ordering::SeqCst);
                 async move {
                     if reachable {
-                        (axum::http::StatusCode::OK, Json(serde_json::json!({"success": true, "data": payload})))
+                        (
+                            axum::http::StatusCode::OK,
+                            Json(serde_json::json!({"success": true, "data": payload})),
+                        )
                     } else {
-                        (axum::http::StatusCode::GATEWAY_TIMEOUT, Json(serde_json::json!({"success": false})))
+                        (
+                            axum::http::StatusCode::GATEWAY_TIMEOUT,
+                            Json(serde_json::json!({"success": false})),
+                        )
                     }
                 }
             }),
@@ -439,7 +496,11 @@ async fn automatic_handoff_confirms_source_shutdown_despite_a_third_party_owner(
                         local_fault_latched: true,
                         ..Default::default()
                     };
-                    if let Err(error) = super::handoff::validate_request(&source_state, &config("jp", 100), &payload) {
+                    if let Err(error) = super::handoff::validate_request(
+                        &source_state,
+                        &config("jp", 100),
+                        &payload,
+                    ) {
                         return Json(serde_json::json!({"success": false, "message": error}));
                     }
                     acknowledge_mode(&mut reply, &payload);
@@ -447,41 +508,15 @@ async fn automatic_handoff_confirms_source_shutdown_despite_a_third_party_owner(
                     Json(serde_json::json!({"success": true, "data": reply}))
                 }
             }),
-        )
-        .route(
-            "/us/api/cluster/export-config",
-            get(|| async {
-                Json(serde_json::json!({"success": true, "data": cluster_sync_config_from_config(&config("us", 50))}))
-            }),
-        )
-        .route(
-            "/us/api/cluster/capabilities",
-            get(|| async {
-                Json(serde_json::json!({"config_sync":2,"node_local_credentials":true,"node_mode_version":1}))
-            }),
-        )
-        .route(
-            "/us/api/cluster/apply-node-mode",
-            post(move |Json(payload): Json<ClusterApplyNodeModeRequest>| {
-                let calls = target_calls.clone();
-                let mut reply = target_reply.clone();
-                async move {
-                    assert_eq!(calls.lock().unwrap().len(), 1, "source must confirm first");
-                    reply.nodes[1].monitor_toggles = payload.monitor_toggles.clone().unwrap();
-                    reply.nodes[1].channel_targets = payload.channel_targets.clone().unwrap();
-                    acknowledge_mode(&mut reply, &payload);
-                    calls.lock().unwrap().push(("us".into(), payload));
-                    Json(serde_json::json!({"success": true, "data": reply}))
-                }
-            }),
         );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    let mut cfg = config("coordinator", 0);
+    let mut cfg = config("us", 50);
     cfg.cluster.peers = before
         .nodes
         .iter()
+        .filter(|node| node.node_id != cfg.cluster.node_id)
         .map(|node| crate::config::ClusterPeer {
             node_id: node.node_id.clone(),
             name: node.name.clone(),
@@ -489,10 +524,25 @@ async fn automatic_handoff_confirms_source_shutdown_despite_a_third_party_owner(
             priority: node.priority,
         })
         .collect();
+    cfg.cluster.peers.push(crate::config::ClusterPeer {
+        node_id: "observer".into(),
+        name: "observer".into(),
+        api_url: format!("http://{address}/observer"),
+        priority: 0,
+    });
+    crate::storage::global()
+        .unwrap()
+        .write("config.json", serde_json::to_value(&cfg).unwrap())
+        .unwrap();
+    let cfg = crate::config::load_config().await.unwrap();
     {
         let mut state = cluster_state_write();
         *state = ClusterState {
             active_owner: Some("us".into()),
+            pending_handoffs: vec!["jp".into()],
+            last_known_active_node: Some("jp".into()),
+            last_known_active_toggles: Some(source_toggles.clone()),
+            last_known_active_channel_targets: Some(source_targets.clone()),
             nodes: before
                 .nodes
                 .iter()
@@ -501,24 +551,61 @@ async fn automatic_handoff_confirms_source_shutdown_despite_a_third_party_owner(
             ..Default::default()
         };
     }
+    super::handoff::initialize().await.unwrap();
 
-    let initial = finalize_cluster_node_switch(&cfg, &before, "jp", "us", false).await;
+    let initial =
+        super::sync::finalize_cluster_node_switch_inner(&cfg, &before, "jp", "us", false, true)
+            .await;
     assert!(initial.is_err());
     assert!(calls.lock().unwrap().is_empty());
+    cluster_state_write()
+        .pending_handoffs
+        .insert(0, "observer".into());
     reachable.store(true, Ordering::SeqCst);
-    let result = finalize_cluster_node_switch(&cfg, &before, "jp", "us", false).await;
+    let result =
+        super::sync::finalize_cluster_node_switch_inner(&cfg, &before, "jp", "us", false, true)
+            .await;
     server.abort();
     result.unwrap();
+    let saved = crate::config::load_config().await.unwrap();
     let calls = calls.lock().unwrap();
     assert_eq!(calls.len(), 2);
     assert_eq!(calls[0].0, "jp");
     assert!(!calls[0].1.active);
     assert_eq!(calls[0].1.monitor_toggles, Some(all_monitor_toggles_off()));
-    assert_eq!(calls[1].0, "us");
-    assert!(calls[1].1.active);
-    assert_eq!(calls[1].1.monitor_toggles, Some(source_toggles));
-    assert_eq!(calls[1].1.channel_targets, Some(source_targets));
+    assert_eq!(calls[1].0, "observer");
+    assert!(!calls[1].1.active);
+    assert_eq!(monitor_toggle_state_from_config(&saved), source_toggles);
+    assert_eq!(channel_target_state_from_config(&saved), source_targets);
+    assert!(cluster_state_read()
+        .node_mode_receipt
+        .as_ref()
+        .is_some_and(|receipt| receipt.active && receipt.completed));
     assert_eq!(current_active_owner().as_deref(), Some("us"));
+}
+
+fn handoff_test_process(name: &str) -> bool {
+    if std::env::var("BILISTREAM_HANDOFF_TEST").as_deref() == Ok(name) {
+        return true;
+    }
+    let child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", &format!("cluster::tests::{name}"), "--nocapture"])
+        .env("BILISTREAM_HANDOFF_TEST", name)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let pid = child.id();
+    let output = child.wait_with_output().unwrap();
+    let _ =
+        std::fs::remove_dir_all(std::env::temp_dir().join(format!("bilistream-unit-store-{pid}")));
+    assert!(
+        output.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    false
 }
 
 pub(crate) struct ClusterStateGuard {
@@ -1515,6 +1602,24 @@ fn known_active_all_off_snapshot_updates_cached_monitor_state() {
     let mut owner = empty_node("owner", "owner", "http://owner", 10, false, now);
     owner.last_seen = Some(now);
     owner.monitor_toggles = all_monitor_toggles_off();
+    let execution = super::handoff::ExecutionStamp {
+        node_id: "owner".into(),
+        boot_id: "synthetic-boot".into(),
+        epoch: 4,
+        publisher_generation: 0,
+        owner: Some("owner".into()),
+    };
+    owner.execution = Some(super::handoff::ExecutionSnapshot {
+        stamp: execution.clone(),
+        held: false,
+        receipt: Some(super::handoff::ModeReceipt {
+            precondition: super::handoff::precondition(execution).unwrap(),
+            active: true,
+            fingerprint: "synthetic-activation".into(),
+            completed_epoch: 4,
+            completed: true,
+        }),
+    });
     state.nodes.insert("owner".to_string(), owner);
 
     cache_current_owner_monitor_state(&mut state);
@@ -1523,6 +1628,7 @@ fn known_active_all_off_snapshot_updates_cached_monitor_state() {
         state.last_known_active_toggles,
         Some(all_monitor_toggles_off())
     );
+    assert_eq!(state.last_known_active_node.as_deref(), Some("owner"));
 }
 
 #[test]
@@ -2110,18 +2216,27 @@ fn last_known_active_toggles_preserves_all_off_cache() {
         niconico_enable_monitor: true,
     };
 
-    {
-        let mut state = cluster_state_write();
-        state.last_known_active_toggles = Some(previous.clone());
-    }
-
-    assert_eq!(last_known_active_toggles(), Some(previous));
-
-    {
-        let mut state = cluster_state_write();
-        state.last_known_active_toggles = Some(all_monitor_toggles_off());
-    }
-    assert_eq!(last_known_active_toggles(), Some(all_monitor_toggles_off()));
+    cluster_state_write().active_owner = Some("owner".into());
+    assert!(cache_active_monitor_state_from_peer(
+        "owner",
+        None,
+        previous.clone(),
+        None
+    ));
+    assert_eq!(
+        cluster_state_read().last_known_active_toggles,
+        Some(previous)
+    );
+    assert!(cache_active_monitor_state_from_peer(
+        "owner",
+        None,
+        all_monitor_toggles_off(),
+        None
+    ));
+    assert_eq!(
+        cluster_state_read().last_known_active_toggles,
+        Some(all_monitor_toggles_off())
+    );
 }
 
 #[test]
@@ -2233,11 +2348,22 @@ fn cached_toggles_fallback_when_previous_owner_snapshot_missing() {
 
     {
         let mut state = cluster_state_write();
+        state.last_known_active_node = Some("source".into());
         state.last_known_active_toggles = Some(cached.clone());
+        state.last_known_active_channel_targets = Some(ChannelTargetState::default());
     }
 
-    let from_cache = last_known_active_toggles().expect("cached toggles should be available");
-    assert_eq!(from_cache, cached);
+    let cfg = config("target", 50);
+    let before = disabled_cluster_status(&cfg, String::new());
+    let synced = monitored_config_from_config(&cfg);
+    assert_eq!(
+        resolve_source_monitor_plan(&cfg, &before, "source", &synced, false),
+        Some((cached, ChannelTargetState::default()))
+    );
+    assert_eq!(
+        resolve_source_monitor_plan(&cfg, &before, "other", &synced, false),
+        None
+    );
 }
 
 #[test]
@@ -2631,10 +2757,13 @@ async fn enroll_member(
 /// 180s wait, FINISH is the only reason a downed source can be skipped.
 #[tokio::test]
 async fn removal_finish_lets_the_replacement_resume_while_the_source_stays_down() {
+    if !handoff_test_process(
+        "removal_finish_lets_the_replacement_resume_while_the_source_stays_down",
+    ) {
+        return;
+    }
     use super::membership::{Change, DecisionKind, FencingPolicy, Runtime};
     use super::peer_auth::PeerClient;
-    use axum::{routing::post, Json, Router};
-    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
 
     let _state = ClusterStateGuard::new();
@@ -2684,64 +2813,26 @@ async fn removal_finish_lets_the_replacement_resume_while_the_source_stays_down(
     assert!(!a.engine.removed_source_stopped("c").unwrap());
     let _store = HandoffStoreGuard::set(Arc::clone(a.engine.store()));
 
-    let promotions = Arc::new(AtomicUsize::new(0));
-    let seen = promotions.clone();
-    let app = Router::new()
-        .route(
-            "/a/api/cluster/export-config",
-            axum::routing::get(|| async {
-                Json(serde_json::json!({"success": true, "data": cluster_sync_config_from_config(&config("a", 10))}))
-            }),
-        )
-        .route(
-            "/a/api/cluster/capabilities",
-            axum::routing::get(|| async {
-                Json(serde_json::json!({"config_sync": 2, "node_local_credentials": true,"node_mode_version":1}))
-            }),
-        )
-        .route(
-            "/a/api/cluster/apply-node-mode",
-            post(move |Json(payload): Json<ClusterApplyNodeModeRequest>| {
-                let seen = seen.clone();
-                async move {
-                    seen.fetch_add(1, Ordering::SeqCst);
-                    let mut reply = ClusterStatus {
-                        enabled: true,
-                        local_node_id: "a".into(),
-                        active_owner: Some("a".into()),
-                        lease_until: None,
-                        config_version: String::new(),
-                        auto_failover: true,
-                        public_status: Default::default(),
-                        nodes: vec![empty_node("a", "a", "", 10, true, now_secs())],
-                    };
-                    reply.nodes[0].health = ClusterHealth::healthy();
-                    reply.nodes[0].monitor_toggles =
-                        payload.monitor_toggles.clone().unwrap_or_default();
-                    assert!(payload.active);
-                    assert_eq!(payload.expected_active_owner.as_deref(), Some("c"));
-                    acknowledge_mode(&mut reply, &payload);
-                    Json(serde_json::json!({"success": true, "data": reply}))
-                }
-            }),
-        );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    let mut cfg = config("coordinator", 0);
+    let mut cfg = config("a", 10);
     cfg.cluster.peers = vec![crate::config::ClusterPeer {
-        node_id: "a".into(),
-        name: "a".into(),
-        api_url: format!("http://{address}/a"),
-        priority: 10,
+        node_id: "b".into(),
+        name: "b".into(),
+        api_url: "http://127.0.0.1:9".into(),
+        priority: 0,
     }];
+    cfg.bililive.enable_danmaku_command = false;
+    crate::storage::global()
+        .unwrap()
+        .write("config.json", serde_json::to_value(&cfg).unwrap())
+        .unwrap();
+    let cfg = crate::config::load_config().await.unwrap();
     let now = now_secs();
-    let mut replacement = empty_node("a", "a", "", 10, false, now);
+    let mut replacement = empty_node("a", "a", "", 10, true, now);
     replacement.last_seen = Some(now);
     replacement.health = ClusterHealth::healthy();
     let before = ClusterStatus {
         enabled: true,
-        local_node_id: "coordinator".into(),
+        local_node_id: "a".into(),
         active_owner: Some("a".into()),
         lease_until: None,
         config_version: String::new(),
@@ -2753,15 +2844,19 @@ async fn removal_finish_lets_the_replacement_resume_while_the_source_stays_down(
         let mut state = cluster_state_write();
         state.active_owner = Some("a".into());
         state.pending_handoffs = vec!["c".into()];
+        state.last_known_active_node = Some("c".into());
+        state.last_known_active_toggles = Some(monitor_toggle_state_from_config(&cfg));
+        state.last_known_active_channel_targets = Some(channel_target_state_from_config(&cfg));
         state.nodes.insert("a".into(), replacement);
     }
+    super::handoff::initialize().await.unwrap();
 
     let blocked =
         super::sync::finalize_cluster_node_switch_inner(&cfg, &before, "c", "a", false, true)
             .await
             .expect_err("commit must still refuse to resume without the stop proof");
     assert!(blocked.contains("尚未确认停止"), "{blocked}");
-    assert_eq!(promotions.load(Ordering::SeqCst), 0);
+    assert!(cluster_state_read().node_mode_receipt.is_none());
     assert_eq!(
         cluster_state_read()
             .pending_handoffs
@@ -2801,15 +2896,12 @@ async fn removal_finish_lets_the_replacement_resume_while_the_source_stays_down(
     super::sync::finalize_cluster_node_switch_inner(&cfg, &before, "c", "a", false, true)
         .await
         .expect("FINISH lets the replacement resume while c is down");
-    assert_eq!(promotions.load(Ordering::SeqCst), 1);
-    assert_eq!(
-        cluster_state_read()
-            .pending_handoffs
-            .first()
-            .map(String::as_str),
-        Some("c")
-    );
-    server.abort();
+    assert!(cluster_state_read()
+        .node_mode_receipt
+        .as_ref()
+        .is_some_and(|receipt| receipt.active && receipt.completed));
+    assert!(cluster_state_read().pending_handoffs.is_empty());
+    assert!(!cluster_state_read().local_execution_held);
 }
 
 /// Neither peer settings route carries the Niconico cookie file: 28a20792 put

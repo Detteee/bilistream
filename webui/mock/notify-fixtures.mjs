@@ -87,19 +87,30 @@ export function createNotifyState(now = () => Math.floor(Date.now() / 1000)) {
   // entries, so the screenshot harness can exercise the new picker without a
   // real /api/notify/fonts route.
   const cardFont = () => ({
+    version: 2,
+    revision: 1,
     available: true,
     emoji_available: true,
     managed: true,
     active: ['wenkai', 'yozai'],
-    installed_bytes: 25_928_940 + 15_605_374 + 1_475_052,
-    fonts: [
-      { id: 'marker_gothic', label: '霞鹜漫黑（MarkerGothic）', size: 3_082_908, installed: false, active: false, installed_bytes: null },
-      { id: 'wenkai', label: '霞鹜文楷（WenKai）', size: 25_928_940, installed: true, active: true, installed_bytes: 25_928_940 },
-      { id: 'yuan975', label: '975 圆体（975Yuan）', size: 14_525_950, installed: false, active: false, installed_bytes: null },
-      { id: 'yozai', label: '悠哉字体（Yozai）', size: 15_605_374, installed: true, active: true, installed_bytes: 15_605_374 },
-      { id: 'kose', label: '小赖字体（Kose/Xiaolai）', size: 22_220_806, installed: false, active: false, installed_bytes: null },
-      { id: 'custom', label: '自定义字体 URL', size: 0, installed: false, active: false, installed_bytes: null },
-    ],
+    installed_bytes: 25_928_940 + 15_605_374,
+    installing: [],
+    entries: [
+      ['wenkai', '霞鹜文楷（WenKai）', 25_928_940, 'a'],
+      ['yozai', '悠哉字体（Yozai）', 15_605_374, 'b'],
+    ].map(([id, label, bytes, hash]) => ({
+      id, label, active: true, install_state: 'installed',
+      source: { kind: 'download', urls: [`https://example.invalid/fonts/${id}.ttf`] },
+      source_hint: 'example.invalid',
+      installed: { asset: `assets/${hash.repeat(64)}.ttf`, sha256: hash.repeat(64), bytes, installed_at: now() - 86400 },
+    })),
+    templates: [
+      ['marker_gothic', '霞鹜漫黑（MarkerGothic）', 3_082_908],
+      ['wenkai', '霞鹜文楷（WenKai）', 25_928_940],
+      ['yuan975', '975 圆体（975Yuan）', 14_525_950],
+      ['yozai', '悠哉字体（Yozai）', 15_605_374],
+      ['kose', '小赖字体（Kose/Xiaolai）', 22_220_806],
+    ].map(([id, label, size]) => ({ id, label, size, urls: [`https://example.invalid/fonts/${id}.ttf`], expected_sha256: 'c'.repeat(64) })),
     emoji: { id: 'openmoji', label: 'OpenMoji（标题符号）', size: 1_475_052, installed: true, active: true, installed_bytes: 1_475_052 },
   });
   // Populated panel and memory actions for compiled browser checks.

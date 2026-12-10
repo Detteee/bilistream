@@ -1,10 +1,10 @@
 use super::*;
 use crate::notify::assistant_operations::OperationKey;
-use crate::notify::llm::{knowledge, learned};
 use crate::notify::llm::knowledge::reference_usage::{self, Capture};
 use crate::notify::llm::learned::source_record::{
     MessageRole, SourceMessage, SourceReference, SourceWindow,
 };
+use crate::notify::llm::{knowledge, learned};
 use crate::notify::scope::{Audience, Domain};
 use crate::notify::test_support::TestStore;
 

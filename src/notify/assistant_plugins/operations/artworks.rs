@@ -66,9 +66,7 @@ pub(super) fn save(
             .is_some_and(|before| before.reference.as_ref() == Some(handle))
         {
             if !reference_stamp(store, handle)?.is_empty() {
-                return Err(Error::Invalid(
-                    "artwork_reference_owned_elsewhere",
-                ));
+                return Err(Error::Invalid("artwork_reference_owned_elsewhere"));
             }
             crate::notify::llm::characters::assets::authorized(store, handle)?;
         }
@@ -141,8 +139,10 @@ pub(super) fn bind(
         &crate::notify::scope::Audience::Global,
         false,
     )?;
-    let association_id =
-        crate::notify::llm::characters::association_id(&association, &crate::notify::scope::Audience::Global)?;
+    let association_id = crate::notify::llm::characters::association_id(
+        &association,
+        &crate::notify::scope::Audience::Global,
+    )?;
     let existing = crate::notify::llm::characters::storage::association_in(tx, &association_id)?;
     let (entry, owned) = if let Some(entry) = existing {
         for record in records_in(tx, "plugin_artwork", 4097)? {
@@ -154,9 +154,7 @@ pub(super) fn bind(
                         .as_ref()
                         .is_some_and(|handle| handle.entry_id == entry.id)
                 {
-                    return Err(Error::Invalid(
-                        "artwork_reference_owned_elsewhere",
-                    ));
+                    return Err(Error::Invalid("artwork_reference_owned_elsewhere"));
                 }
             }
         }

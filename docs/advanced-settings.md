@@ -37,7 +37,7 @@ keeps its separate selection.
 **图片生成** is off by default. Select a provider supporting the OpenAI-compatible
 Images API, enter its image model, and configure the planner group. The image model
 is independent of the text model catalogue; for example, relay URL
-`https://api.api.example.invalid` and model `example-image-model` use that provider's saved
+`https://images.example.com` and model `example-image-model` use that provider's saved
 key. The per-group hourly limit defaults to three and allows 1–30. Admission counts
 before planning, including incomplete plans and timeouts. Planning can fall back
 within its group; image generation sends one request without automatic retry.
@@ -87,8 +87,8 @@ To use an artwork in chat, select it in the catalogue or **已保存作品**, ch
 **确认导入到表情图库**. If no destination exists, use its management link to create a
 pack and category on that node, then **重新读取目标**. The source must remain installed
 and enabled; unavailable imports show the specific reason. Afterwards, save chat
-pack selection under that node's **图库与素材 → 使用规则**. The Gallery shortcut starts
-with DeepSeek memes and allows other characters.
+pack selection under that node's **图库与素材 → 使用规则**. The Gallery shortcut shows
+memes from the installed source; choose a character filter when needed.
 
 Plugin, appearance and saved-artwork metadata synchronize between members. Gallery
 packs, image files and usage rules belong to each node. Import destinations come
@@ -112,7 +112,7 @@ updates do not overwrite user edits. Kept artworks remain under **已保存作�
 Unknown imports use the original result lookup: committed metadata with missing
 local images can be recovered explicitly; an uncommitted staged image can be
 cancelled. There is no fabricated default public marketplace URL. Import a ZIP or
-use a real HTTPS package/index address; see the [optional package guide](../plugin-packs/bluedafeiyu-characters/README.md).
+use a real HTTPS package/index address; see the [optional package guide](https://github.com/Detteee/bilistream/tree/main/plugin-packs/bluedafeiyu-characters).
 
 ## Learning, memory and knowledge documents
 
@@ -125,10 +125,9 @@ changes a draft; **保存人格关联** saves the bot's character association, w
 **保存素材人物** labels the people, positions and actions in one image. Image
 dialogue, clothes and interactions do not become the bot's identity or real experiences.
 
-Before editing profiles for the first time, activate knowledge management, then
-preview and initialize the original nine profiles. All cluster members must be
-upgraded and synchronized. Initialization preserves existing profiles and choices;
-afterwards profiles can be added, edited, disabled or deleted. Restarting does not
+New installations start with an empty character catalogue. Add profiles or explicitly
+adopt them from an optional plugin. Existing saved profiles, persona choices and
+references survive upgrades. Profiles can be edited, disabled or deleted. Restarting does not
 restore deleted profiles. Existing references show unavailable content and can be
 explicitly replaced, disabled or removed. Keep drafts and reread the saved result
 when an operation is uncertain or publication remains pending.

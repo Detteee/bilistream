@@ -62,6 +62,12 @@ pub(crate) mod routes {
         MAX_BODY_BYTES,
         MAX_BODY_BYTES,
     );
+    pub(crate) const HANDOFF: RoutePolicy = route(
+        "POST",
+        "/api/cluster/handoff",
+        OPERATION_BODY_BYTES,
+        MAX_BODY_BYTES,
+    );
     pub(crate) const SYNC_CONFIG: RoutePolicy = route(
         "POST",
         "/api/cluster/sync-config",
@@ -234,6 +240,7 @@ const TABLE: &[(RoutePolicy, RouteClass)] = &[
     (routes::NOTIFY_SHARED, RouteClass::PeerOnly),
     (routes::HISTORY_CLEAN, RouteClass::PeerOnly),
     (routes::APPLY_NODE_MODE, RouteClass::PeerOnly),
+    (routes::HANDOFF, RouteClass::PeerOnly),
     (routes::SYNC_CONFIG, RouteClass::PeerOnly),
     (routes::CACHE_MONITOR_STATE, RouteClass::PeerOnly),
     (routes::APPLY_PUBLIC_STATUS, RouteClass::PeerOnly),

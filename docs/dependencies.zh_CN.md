@@ -33,6 +33,8 @@ curl -fsSL https://deno.land/install.sh | sh
 
 其他发行版请使用其 ffmpeg 软件包，并参考 [yt-dlp](https://github.com/yt-dlp/yt-dlp#installation) 和 [streamlink](https://streamlink.github.io/install.html) 的安装说明。仓库中的 Debian `install.sh` 也会安装 Deno 和其他依赖。
 
+Debian 脚本将 Python 工具安装到 `/usr/local/lib/bilistream-tools`，通过 `/usr/local/bin` 提供命令。脚本只安装所需软件包，不升级其他系统软件，也不修改系统 Python 环境。可用 `BILISTREAM_TOOLS_DIR` 指定其他虚拟环境目录。
+
 下载的 Bilistream 文件没有执行权限时，请先运行 `chmod +x bilistream`，再运行 `./bilistream`。
 
 ## macOS

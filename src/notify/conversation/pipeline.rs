@@ -174,29 +174,28 @@ impl Reason {
         }
     }
 
-    /// Parse a stable id (including a few legacy aliases from older drops).
     pub(crate) fn from_id(id: &str) -> Option<Self> {
         Some(match id {
             "muted" => Self::Muted,
             "stop_phrase" => Self::StopPhrase,
-            "sticker_streak" | "sticker" => Self::StickerStreak,
-            "sampled_out" | "attention_low" | "low_attention" => Self::SampledOut,
-            "budget" | "density" | "judged_burst" | "burst" => Self::Budget,
-            "auto_off" | "disabled" => Self::AutoOff,
+            "sticker_streak" => Self::StickerStreak,
+            "sampled_out" => Self::SampledOut,
+            "budget" => Self::Budget,
+            "auto_off" => Self::AutoOff,
             "wake_miss" => Self::WakeMiss,
             "judge_off" => Self::JudgeOff,
             "judge_short" => Self::JudgeShort,
             "judge_soon" => Self::JudgeSoon,
             "judge_hourly" => Self::JudgeHourly,
             "judge_no" => Self::JudgeNo,
-            "judge_fail" | "judge_error" => Self::JudgeFail,
+            "judge_fail" => Self::JudgeFail,
             "budget_soon" => Self::BudgetSoon,
             "budget_hourly" => Self::BudgetHourly,
             "busy" => Self::Busy,
             "no_route" => Self::NoRoute,
             "no_sender" => Self::NoSender,
             "outbound" => Self::Outbound,
-            "already_asked" | "already_answered" => Self::AlreadyAsked,
+            "already_asked" => Self::AlreadyAsked,
             "empty_reply" => Self::EmptyReply,
             "send_failed" => Self::SendFailed,
             "sent" => Self::Sent,
@@ -294,18 +293,19 @@ mod tests {
     }
 
     #[test]
-    fn legacy_drop_aliases_map() {
-        assert_eq!(Reason::from_id("disabled"), Some(Reason::AutoOff));
-        assert_eq!(
-            Reason::from_id("already_answered"),
-            Some(Reason::AlreadyAsked)
-        );
-        assert_eq!(Reason::from_id("judge_error"), Some(Reason::JudgeFail));
-        assert_eq!(Reason::from_id("burst"), Some(Reason::Budget));
-        assert_eq!(Reason::from_id("density"), Some(Reason::Budget));
-        assert_eq!(Reason::from_id("judged_burst"), Some(Reason::Budget));
-        assert_eq!(Reason::from_id("sticker"), Some(Reason::StickerStreak));
-        assert_eq!(Reason::from_id("low_attention"), Some(Reason::SampledOut));
+    fn unknown_drop_ids_are_not_interpreted_as_current_decisions() {
+        for id in [
+            "disabled",
+            "already_answered",
+            "judge_error",
+            "burst",
+            "density",
+            "judged_burst",
+            "sticker",
+            "low_attention",
+        ] {
+            assert_eq!(Reason::from_id(id), None);
+        }
     }
 
     #[test]

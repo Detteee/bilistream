@@ -5,7 +5,9 @@ use super::election::{
     configured_node_ids, is_stale,
 };
 use super::fencing::{collect_local_snapshot, notify_monitoring_changed};
-use super::state::{cluster_state_read, cluster_state_write, now_secs, ClusterState, PeerOwnerView};
+use super::state::{
+    cluster_state_read, cluster_state_write, now_secs, ClusterState, PeerOwnerView,
+};
 use super::types::*;
 use super::version::monitored_config_version;
 use crate::config::Config;
@@ -22,15 +24,16 @@ pub(crate) fn cache_current_owner_monitor_state(state: &mut ClusterState) {
     let Some(node) = state.nodes.get(owner) else {
         return;
     };
-
-    let channel_targets =
-        channel_targets_configured(&node.channel_targets).then(|| node.channel_targets.clone());
+    if !super::handoff::confirmed_monitor_owner(node) {
+        return;
+    }
 
     if node_monitor_toggles_are_known(node) {
-        state.last_known_active_toggles = Some(node.monitor_toggles.clone());
-    }
-    if let Some(channel_targets) = channel_targets {
-        state.last_known_active_channel_targets = Some(channel_targets);
+        let owner = owner.to_owned();
+        let revision = node.monitor_revision;
+        let toggles = node.monitor_toggles.clone();
+        let targets = node.channel_targets.clone();
+        super::sync::cache_active_monitor_state(state, &owner, revision, &toggles, Some(&targets));
     }
 }
 
@@ -212,6 +215,7 @@ pub(crate) fn build_status_from_state(
     normalize_node_health(state, cfg, now);
     clear_invalid_forced_owner(state, cfg, now, &configured);
 
+    cache_current_owner_monitor_state(state);
     let chosen = choose_owner_with_configured(state, cfg, now, &configured);
     retain_handoff_obligations(state, &chosen, cfg);
     state.set_active_owner(chosen.clone());
@@ -348,6 +352,7 @@ pub(crate) fn empty_node(
 ) -> ClusterNodeSnapshot {
     ClusterNodeSnapshot {
         execution: None,
+        monitor_revision: None,
         restart: None,
         self_check: None,
         node_id: node_id.to_string(),
@@ -611,6 +616,7 @@ pub(crate) fn merge_cluster_status_into(
         state.nodes.insert(node.node_id.clone(), node);
     }
     let previous_owner = state.active_owner.clone();
+    cache_current_owner_monitor_state(state);
     adopt_owner_view(
         state,
         status.active_owner,
@@ -628,33 +634,21 @@ pub(crate) fn merge_cluster_status_into(
 }
 
 fn retain_handoff_obligations(state: &mut ClusterState, chosen: &Option<String>, cfg: &Config) {
+    if chosen
+        .as_deref()
+        .is_some_and(|owner| owner != cfg.cluster.node_id)
+        && chosen
+            .as_ref()
+            .and_then(|owner| state.nodes.get(owner))
+            .is_some_and(super::handoff::confirmed_monitor_owner)
+        && state.prepared_handoff.as_ref().is_some_and(|prepared| {
+            prepared.target == cfg.cluster.node_id
+                && chosen.as_deref() != Some(prepared.source.as_str())
+        })
+    {
+        state.prepared_handoff = None;
+    }
     if state.active_owner != *chosen {
-        if chosen
-            .as_deref()
-            .is_some_and(|owner| owner != cfg.cluster.node_id)
-            && chosen
-                .as_ref()
-                .and_then(|owner| state.nodes.get(owner))
-                .is_some_and(|node| {
-                    node.ffmpeg_running
-                        || node.execution.as_ref().is_some_and(|execution| {
-                            !execution.held
-                                && execution.stamp.owner.as_deref() == Some(node.node_id.as_str())
-                                && execution.receipt.as_ref().is_some_and(|receipt| {
-                                    receipt.completed
-                                        && receipt.active
-                                        && receipt.completed_epoch == execution.stamp.epoch
-                                })
-                        })
-                })
-            && state.prepared_handoff.as_ref().is_some_and(|prepared| {
-                prepared.target == cfg.cluster.node_id
-                    && prepared.source_mode.is_none()
-                    && prepared.target_mode.is_none()
-            })
-        {
-            state.prepared_handoff = None;
-        }
         if let Some(source) = state.active_owner.as_ref() {
             if source != &cfg.cluster.node_id && !state.pending_handoffs.contains(source) {
                 state.pending_handoffs.push(source.clone());

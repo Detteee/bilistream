@@ -23,7 +23,9 @@ use storage::{advance, check_revision, default_in, design_in, remove_sources_in,
 pub(crate) use storage::{artwork_in, source_in};
 pub(crate) use storage::{baseline_in, validate_record, validate_transition_in};
 pub(crate) use storage::{initialize, restore_in, retain_staged_in};
-pub(crate) use storage::{record_in, records_in, registry, registry_in, save_in, validate_inventory_in};
+pub(crate) use storage::{
+    record_in, records_in, registry, registry_in, save_in, validate_inventory_in,
+};
 #[cfg(test)]
 pub(crate) use test_support::impact;
 pub(crate) use types::*;
@@ -48,7 +50,7 @@ pub(crate) fn image_configuration(store: &Store) -> Result<ImageConfiguration, E
 }
 
 pub(crate) fn plugin_current(store: &Store, id: &str, generation: u64) -> bool {
-    crate::notify::llm::knowledge::open(store).is_ok_and(|conn| {
+    crate::notify::llm::knowledge::read(store).is_ok_and(|conn| {
         conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM plugin_registry AS registry,json_each(registry.body,'$.value.plugins') AS plugin WHERE plugin.key=?1 AND json_extract(plugin.value,'$.installed')=1 AND json_extract(plugin.value,'$.enabled')=1 AND json_extract(plugin.value,'$.generation')=?2)",
             rusqlite::params![id,generation], |row|row.get::<_,bool>(0),

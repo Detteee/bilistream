@@ -964,7 +964,7 @@ mod tests {
 
         fn approval(&self) -> Value {
             json!({"action":"approve","expected_revision":stickers::library(&self.store.1).unwrap().revision,
-                "pack_id":"local","category":"legacy","name":"困猫","tags":["熬夜"],
+                "pack_id":"local","category":"general","name":"困猫","tags":["熬夜"],
                 "usage":"本群熬夜自嘲","perspective":"self"})
         }
     }

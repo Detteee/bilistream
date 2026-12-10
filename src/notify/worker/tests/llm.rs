@@ -61,6 +61,7 @@ type RelayState = (
     Duration,
     Arc<Mutex<Vec<String>>>,
     Arc<AtomicUsize>,
+    Arc<Mutex<Option<Arc<crate::notify::test_support::RequestGate>>>>,
 );
 
 /// A loopback stand-in for an OpenAI-compatible relay. Records every request
@@ -70,6 +71,7 @@ struct Relay {
     seen: Arc<Mutex<Vec<(String, Value)>>>,
     moved: Arc<Mutex<Vec<String>>>,
     downloads: Arc<AtomicUsize>,
+    gate: Arc<Mutex<Option<Arc<crate::notify::test_support::RequestGate>>>>,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -89,12 +91,14 @@ impl Relay {
         let seen = Arc::new(Mutex::new(Vec::new()));
         let moved = Arc::new(Mutex::new(Vec::new()));
         let downloads = Arc::new(AtomicUsize::new(0));
+        let gate = Arc::new(Mutex::new(None));
         let state: RelayState = (
             Arc::clone(&seen),
             Arc::new(Mutex::new(steps.into_iter().collect())),
             delay,
             Arc::clone(&moved),
             Arc::clone(&downloads),
+            Arc::clone(&gate),
         );
         let app = Router::new()
             .route("/chat/completions", post(any))
@@ -112,6 +116,7 @@ impl Relay {
             seen,
             moved,
             downloads,
+            gate,
             task,
         }
     }
@@ -130,6 +135,12 @@ impl Relay {
 
     fn requests(&self) -> Vec<(String, Value)> {
         self.seen.lock().unwrap().clone()
+    }
+
+    fn hold_next(&self) -> Arc<crate::notify::test_support::RequestGate> {
+        let gate = Arc::new(crate::notify::test_support::RequestGate::default());
+        *self.gate.lock().unwrap() = Some(Arc::clone(&gate));
+        gate
     }
 }
 
@@ -188,12 +199,17 @@ async fn judge_any(State((seen, queue)): State<JudgeState>, body: Bytes) -> Resp
 }
 
 async fn any(
-    State((seen, queue, delay, _moved, _downloads)): State<RelayState>,
+    State((seen, queue, delay, _moved, _downloads, gate)): State<RelayState>,
     uri: Uri,
     body: Bytes,
 ) -> Response {
     let value: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
     seen.lock().unwrap().push((uri.path().to_string(), value));
+    let gate = gate.lock().unwrap().take();
+    if let Some(gate) = gate {
+        gate.entered.notify_one();
+        gate.release.notified().await;
+    }
     if !delay.is_zero() {
         tokio::time::sleep(delay).await;
     }
@@ -220,12 +236,12 @@ async fn redirect() -> Response {
         .into_response()
 }
 
-async fn record_moved(State((_, _, _, moved, _)): State<RelayState>, uri: Uri) -> Response {
+async fn record_moved(State((_, _, _, moved, _, _)): State<RelayState>, uri: Uri) -> Response {
     moved.lock().unwrap().push(uri.path().to_string());
     axum::Json(answer("转过去了")).into_response()
 }
 
-async fn image(State((_, _, _, _, downloads)): State<RelayState>, uri: Uri) -> Response {
+async fn image(State((_, _, _, _, downloads, _)): State<RelayState>, uri: Uri) -> Response {
     downloads.fetch_add(1, Ordering::Relaxed);
     if uri
         .query()
@@ -291,6 +307,15 @@ fn catalog() -> crate::notify::config::Provider {
 /// Turn the assistant on and point it at `relay`; nothing else about the
 /// worker changes.
 fn configure_assistant(store: &Store, relay: &Relay, enabled: bool) {
+    let (mut personas, persona_revision) = store::load_personas(store).unwrap();
+    let selected = personas.default_id.clone();
+    personas
+        .cards
+        .iter_mut()
+        .find(|card| Some(&card.id) == selected.as_ref())
+        .unwrap()
+        .aliases = vec!["大肥鱼".into(), "肥鱼".into(), "小助手".into()];
+    store::save_personas(store, &personas, persona_revision, "fixture", 1).unwrap();
     let (mut cfg, revision) = store::load_config(store).unwrap();
     cfg.llm.enabled = enabled;
     cfg.llm.members = false;
@@ -766,6 +791,7 @@ async fn a_jev_approved_question_assembles_transcript_facts_glossary_and_documen
     let relay = Relay::start([(200, answer("可以把这些资料连起来聊"))]).await;
     let judge = JudgeMock::start([]).await;
     let (_temp, store) = store();
+    crate::notify::llm::characters::fixtures::install(&store);
     configure(&store, &mock, OPENID);
     configure_assistant(&store, &relay, true);
     configure_judge(&store, &judge);
@@ -1823,7 +1849,8 @@ async fn the_explicit_reply_pair_selects_its_provider_independently_of_card_orde
 #[tokio::test]
 async fn image_preparation_reserves_reply_time_and_uses_one_deadline() {
     let writer = Relay::start([]).await;
-    let eyes = Relay::with_delay([(200, answer("不该等到这句"))], Duration::from_secs(1)).await;
+    let eyes = Relay::start([(200, answer("不该等到这句"))]).await;
+    let held = eyes.hold_next();
     let (_temp, store) = store();
     configure_image_roles(&store, &writer, &eyes, false);
     let cfg = store::load_config(&store).unwrap().0;
@@ -1838,7 +1865,21 @@ async fn image_preparation_reserves_reply_time_and_uses_one_deadline() {
     let started = tokio::time::Instant::now();
     let deadline =
         started + crate::notify::llm::complete::REQUEST_TIMEOUT + Duration::from_millis(100);
-    let prepared = crate::notify::llm::visual::prepare(&http, &plan, Some(&url), deadline).await;
+    tokio::time::pause();
+    let pending = tokio::spawn(async move {
+        crate::notify::llm::visual::prepare(&http, &plan, Some(&url), deadline).await
+    });
+    let wait_until = std::time::Instant::now() + Duration::from_secs(3);
+    while eyes.calls() == 0 {
+        assert!(
+            std::time::Instant::now() < wait_until,
+            "image request did not reach its barrier"
+        );
+        tokio::task::yield_now().await;
+    }
+    tokio::time::advance(Duration::from_millis(100)).await;
+    let prepared = pending.await.unwrap();
+    held.release.notify_one();
     assert!(!prepared.seen());
     assert_eq!(eyes.downloads.load(Ordering::Relaxed), 1);
     assert_eq!(eyes.calls(), 1);

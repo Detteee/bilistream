@@ -82,8 +82,8 @@ pub(crate) use notify::fonts_api::{
 };
 pub(crate) use notify::llm_api::{
     bulk_llm_meme, community_llm_packs, create_llm_meme, delete_llm_knowledge, delete_llm_member,
-    delete_llm_meme, delete_llm_memory, delete_llm_sticker, get_llm_sticker, import_llm_pack,
-    install_llm_pack, install_persona_preset, list_llm_knowledge, list_llm_meme, list_llm_packs,
+    delete_llm_meme, delete_llm_memory, get_llm_sticker, import_llm_pack, install_llm_pack,
+    install_persona_preset, list_llm_knowledge, list_llm_meme, list_llm_packs,
     list_llm_provider_models, list_persona_presets, preview_persona_preset, test_llm_decide,
     test_llm_search, unmute_llm_group, update_llm_decide, update_llm_member_name, update_llm_meme,
     update_llm_personas, update_llm_providers, update_llm_search, update_llm_sticker_tags,
@@ -134,9 +134,8 @@ mod tests {
     use crate::cluster::{
         all_monitor_toggles_off, apply_monitor_toggle_state_to_config,
         monitor_toggle_state_from_config, monitored_config_from_config,
-        resolve_source_channel_targets, resolve_source_monitor_toggles,
-        resolve_source_monitor_toggles_with_cache, ChannelTargetState, ClusterHealth,
-        ClusterNodeRole, ClusterNodeSnapshot, MonitorToggleState,
+        resolve_source_monitor_plan, resolve_source_monitor_plan_with_cache, ChannelTargetState,
+        ClusterHealth, ClusterNodeRole, ClusterNodeSnapshot, MonitorToggleState,
     };
     use crate::config::ClusterPeer;
     use crate::StatusData;
@@ -460,6 +459,7 @@ mod tests {
     ) -> ClusterNodeSnapshot {
         ClusterNodeSnapshot {
             execution: None,
+            monitor_revision: None,
             restart: None,
             self_check: None,
             node_id: node_id.to_string(),
@@ -556,9 +556,10 @@ mod tests {
         ));
         let exported = monitored_config_from_config(&status_cache_test_config());
 
-        let resolved = resolve_source_monitor_toggles(&cfg, &before, "source", &exported, true);
+        let resolved = resolve_source_monitor_plan(&cfg, &before, "source", &exported, true)
+            .map(|plan| plan.0);
 
-        assert_eq!(resolved, all_monitor_toggles_off());
+        assert_eq!(resolved, Some(all_monitor_toggles_off()));
     }
 
     #[test]
@@ -574,9 +575,10 @@ mod tests {
         apply_monitor_toggle_state_to_config(&mut source_cfg, &expected_toggles);
         let exported = monitored_config_from_config(&source_cfg);
 
-        let resolved = resolve_source_monitor_toggles(&cfg, &before, "source", &exported, true);
+        let resolved = resolve_source_monitor_plan(&cfg, &before, "source", &exported, true)
+            .map(|plan| plan.0);
 
-        assert_eq!(resolved, expected_toggles);
+        assert_eq!(resolved, Some(expected_toggles));
     }
 
     #[test]
@@ -589,16 +591,17 @@ mod tests {
         ));
         let exported = monitored_config_from_config(&status_cache_test_config());
 
-        let resolved = resolve_source_monitor_toggles_with_cache(
+        let resolved = resolve_source_monitor_plan_with_cache(
             &cfg,
             &before,
             "source",
             &exported,
             false,
-            Some(all_monitor_toggles_off()),
-        );
+            Some((all_monitor_toggles_off(), ChannelTargetState::default())),
+        )
+        .map(|plan| plan.0);
 
-        assert_eq!(resolved, all_monitor_toggles_off());
+        assert_eq!(resolved, Some(all_monitor_toggles_off()));
     }
 
     #[test]
@@ -621,13 +624,14 @@ mod tests {
         };
         let exported = monitored_config_from_config(&status_cache_test_config());
 
-        let resolved = resolve_source_monitor_toggles(&cfg, &before, "local", &exported, true);
+        let resolved =
+            resolve_source_monitor_plan(&cfg, &before, "local", &exported, true).map(|plan| plan.0);
 
-        assert_eq!(resolved, monitor_toggle_state_from_config(&cfg));
+        assert_eq!(resolved, Some(monitor_toggle_state_from_config(&cfg)));
     }
 
     #[test]
-    fn node_switch_toggle_resolution_falls_back_to_local_desired_state() {
+    fn node_switch_without_source_evidence_does_not_invent_an_all_off_plan() {
         let cfg = status_cache_test_config();
         let before = ClusterStatus {
             enabled: true,
@@ -641,11 +645,10 @@ mod tests {
         };
         let exported = monitored_config_from_config(&status_cache_test_config());
 
-        let resolved = resolve_source_monitor_toggles_with_cache(
-            &cfg, &before, "source", &exported, false, None,
-        );
+        let resolved =
+            resolve_source_monitor_plan_with_cache(&cfg, &before, "source", &exported, false, None);
 
-        assert_eq!(resolved, monitor_toggle_state_from_config(&cfg));
+        assert_eq!(resolved, None);
     }
 
     #[test]
@@ -663,11 +666,10 @@ mod tests {
         };
         let exported = monitored_config_from_config(&status_cache_test_config());
 
-        let resolved = resolve_source_monitor_toggles_with_cache(
-            &cfg, &before, "source", &exported, true, None,
-        );
+        let resolved =
+            resolve_source_monitor_plan_with_cache(&cfg, &before, "source", &exported, true, None);
 
-        assert_eq!(resolved, all_monitor_toggles_off());
+        assert_eq!(resolved.map(|plan| plan.0), Some(all_monitor_toggles_off()));
     }
 
     #[test]
@@ -747,7 +749,9 @@ mod tests {
             current_targets.priority_twitch_channel_id.clone();
         let exported = monitored_config_from_config(&exported_cfg);
 
-        let resolved = resolve_source_channel_targets(&cfg, &before, "source", &exported);
+        let resolved = resolve_source_monitor_plan(&cfg, &before, "source", &exported, true)
+            .unwrap()
+            .1;
 
         assert_eq!(resolved, current_targets);
     }

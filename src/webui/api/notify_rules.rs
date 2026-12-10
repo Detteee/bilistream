@@ -71,7 +71,7 @@ pub(crate) async fn list(permit: ResourceReadPermit, auth: Mutation) -> Response
                 value["available"]=json!(available);
                 Ok(value)
             }).collect::<Result<Vec<_>,Error>>()?;
-            Ok::<_,Error>(json!({"items":items,"operation_epoch":operations::epoch_in(&knowledge::open(&store)?)?,"scopes":scopes(&store)?}))
+            Ok::<_,Error>(json!({"items":items,"operation_epoch":operations::epoch_in(&knowledge::read(&store)?)?,"scopes":scopes(&store)?}))
         })();
         match result {Ok(data) if auth.current()=>reply(StatusCode::OK,Some(data),""),Ok(_)=>error(Error::Revoked),Err(problem)=>error(problem)}
     }).await

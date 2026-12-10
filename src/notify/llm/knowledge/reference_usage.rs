@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
 
-use rusqlite::{params, OptionalExtension};
+use rusqlite::params;
 use serde::Serialize;
 use serde_json::Value;
 
@@ -276,6 +276,15 @@ pub(crate) async fn flush() {
     ready.await.unwrap();
 }
 
+pub(super) fn initialize(conn: &rusqlite::Connection) -> Result<(), Error> {
+    conn.execute_batch("CREATE TABLE IF NOT EXISTS assistant_reference_counts (
+        kind TEXT NOT NULL,id TEXT NOT NULL,revision INTEGER NOT NULL,
+        model_requests INTEGER NOT NULL DEFAULT 0,delivered_replies INTEGER NOT NULL DEFAULT 0,
+        observed_at INTEGER NOT NULL,PRIMARY KEY(kind,id,revision));
+        CREATE TABLE IF NOT EXISTS assistant_reference_events (id TEXT PRIMARY KEY,observed_at INTEGER NOT NULL);")
+        .map_err(Error::Db)
+}
+
 fn record(
     store: &Store,
     event: &str,
@@ -287,12 +296,6 @@ fn record(
     }
     let mut conn = super::open(store)?;
     let tx = conn.transaction().map_err(Error::Db)?;
-    tx.execute_batch("CREATE TABLE IF NOT EXISTS assistant_reference_counts (
-        kind TEXT NOT NULL,id TEXT NOT NULL,revision INTEGER NOT NULL,
-        model_requests INTEGER NOT NULL DEFAULT 0,delivered_replies INTEGER NOT NULL DEFAULT 0,
-        observed_at INTEGER NOT NULL,PRIMARY KEY(kind,id,revision));
-        CREATE TABLE IF NOT EXISTS assistant_reference_events (id TEXT PRIMARY KEY,observed_at INTEGER NOT NULL);")
-        .map_err(Error::Db)?;
     let at = crate::storage::now().min(i64::MAX as u64);
     if tx
         .execute(
@@ -320,18 +323,7 @@ fn record(
 /// The bounded local observation window. Reading a panel does not create tables
 /// or change source metadata, digests, receipts, or counters.
 pub(crate) fn snapshot(store: &Store) -> Result<BTreeMap<(String, String, u64), Counts>, Error> {
-    let conn = super::open(store)?;
-    let exists: Option<u8> = conn
-        .query_row(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='assistant_reference_counts'",
-            [],
-            |row| row.get(0),
-        )
-        .optional()
-        .map_err(Error::Db)?;
-    if exists.is_none() {
-        return Ok(BTreeMap::new());
-    }
+    let conn = super::read(store)?;
     let mut statement=conn.prepare("SELECT kind,id,revision,model_requests,delivered_replies FROM assistant_reference_counts ORDER BY observed_at DESC,rowid DESC LIMIT ?1").map_err(Error::Db)?;
     let rows = statement
         .query_map([MAX_SOURCES], |row| {

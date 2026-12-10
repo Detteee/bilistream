@@ -18,12 +18,14 @@ pub(crate) use commands::{
     command, correct, create, item_for_receipt, proposal_current_for_publication, propose_in,
     validate_proposal, Command, Correction, Create, Proposal, ProposalWrite,
 };
-pub(crate) use references::{
-    candidate_rows, comparison_references_current, comparison_rows, references_current,
-    ComparisonUse, ItemUse,
-};
+#[cfg(test)]
+pub(crate) use references::references_current;
+pub(crate) use references::{candidate_rows, comparison_rows, ComparisonUse, ItemUse};
+pub(crate) use references::{comparison_references_current_in, references_current_in};
 pub(crate) use storage::{collect_sources_in, restore_sources_in};
-pub(crate) use storage::{initialize, item_in, restore_in, retain_staged_in, validate_inventory_in};
+pub(crate) use storage::{
+    initialize, item_in, restore_in, retain_staged_in, validate_inventory_in,
+};
 pub(crate) use storage::{source_cost, used_bytes_in};
 
 pub(crate) const MAX_ITEMS: usize = 4096;
@@ -447,15 +449,34 @@ pub(crate) fn sources_current_for_publication(store: &Store, item: &Item) -> boo
 
 fn sources_current_with(store: &Store, item: &Item, publication: bool) -> bool {
     if source_record::reference(&item.content).is_some() {
-        let Ok(conn) = knowledge::open(store) else {
+        let Ok(conn) = knowledge::read(store) else {
             return false;
         };
-        if !source_record::window_in(&conn, item)
-            .is_ok_and(|window| window.is_some_and(|window| window.current(store, publication)))
-        {
+        let Ok(tx) = conn.unchecked_transaction() else {
             return false;
-        }
+        };
+        return sources_current_in(store, &tx, item, publication);
     }
+    evidence_current(store, item, publication)
+}
+
+pub(crate) fn sources_current_in(
+    store: &Store,
+    conn: &rusqlite::Connection,
+    item: &Item,
+    publication: bool,
+) -> bool {
+    if source_record::reference(&item.content).is_some()
+        && !source_record::window_in(conn, item).is_ok_and(|window| {
+            window.is_some_and(|window| window.current_in(store, conn, publication))
+        })
+    {
+        return false;
+    }
+    evidence_current(store, item, publication)
+}
+
+fn evidence_current(store: &Store, item: &Item, publication: bool) -> bool {
     crate::notify::scope::audience_current(store, &item.audience)
         && item.evidence.iter().all(|evidence| {
             crate::notify::scope::audience_current(store, &evidence.audience)
@@ -578,7 +599,7 @@ pub(crate) fn catalogue(store: &Store, query: &Query) -> Result<Page, Error> {
     {
         return Err(Error::Revoked);
     }
-    let conn = knowledge::open(store)?;
+    let conn = knowledge::read(store)?;
     let limit = query.limit.unwrap_or(25);
     let mut items = storage::query_in(&conn, query, limit + 1)?;
     let total = storage::count_in(&conn, query)?;

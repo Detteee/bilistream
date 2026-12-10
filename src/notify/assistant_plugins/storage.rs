@@ -14,7 +14,9 @@ use knowledge::replication::valid_receipt as digest;
 mod records;
 mod replication;
 use records::enforce_caps;
-pub(crate) use records::{initialize, record_in, records_in, restore_in, retain_staged_in, save_in};
+pub(crate) use records::{
+    initialize, record_in, records_in, restore_in, retain_staged_in, save_in,
+};
 pub(super) use records::{metadata, remove_sources_in, sources_in};
 pub(crate) use replication::{adopt_pristine_in, baseline_in, pristine_in, validate_transition_in};
 
@@ -48,7 +50,7 @@ pub(crate) fn registry_in(conn: &Connection) -> Result<Option<PluginRegistry>, E
 }
 
 pub(crate) fn registry(store: &Store) -> Result<Option<PluginRegistry>, Error> {
-    registry_in(&knowledge::open(store)?)
+    registry_in(&knowledge::read(store)?)
 }
 
 fn text(value: &str, maximum: usize, empty: bool) -> bool {

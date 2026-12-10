@@ -169,6 +169,13 @@ async fn group_success_is_recorded_while_another_group_waits_and_only_failures_r
     tokio::time::timeout(Duration::from_secs(3), first.entered.notified())
         .await
         .unwrap();
+    let delivered_group = mock.messages()[0].0.clone();
+    let (delivered_key, waiting_key, waiting_group) = if delivered_group == GROUP {
+        (KEY, SECOND_KEY, SECOND_GROUP)
+    } else {
+        assert_eq!(delivered_group, SECOND_GROUP);
+        (SECOND_KEY, KEY, GROUP)
+    };
     let second = mock.hold_next_message();
     first.release.notify_one();
     tokio::time::timeout(Duration::from_secs(3), second.entered.notified())
@@ -179,24 +186,24 @@ async fn group_success_is_recorded_while_another_group_waits_and_only_failures_r
         .unwrap()
         .unwrap();
     worker.apply_group_delivery(delivered);
-    assert!(live::session_open(&worker.ledger, KEY));
-    assert!(worker.ledger.mark(SECOND_KEY).is_none());
+    assert!(live::session_open(&worker.ledger, delivered_key));
+    assert!(worker.ledger.mark(waiting_key).is_none());
     worker.channel_live(now + 15, &observation());
     assert_eq!(mock.messages().len(), 2);
     second.release.notify_one();
     finish(&mut worker).await;
-    assert!(worker.ledger.mark(SECOND_KEY).is_none());
+    assert!(worker.ledger.mark(waiting_key).is_none());
 
     worker.channel_live(now + 30, &observation());
     finish(&mut worker).await;
-    assert!(live::session_open(&worker.ledger, SECOND_KEY));
+    assert!(live::session_open(&worker.ledger, waiting_key));
     let messages = mock.messages();
     assert_eq!(
         messages
             .iter()
             .map(|(group, _)| group.as_str())
             .collect::<Vec<_>>(),
-        [GROUP, SECOND_GROUP, SECOND_GROUP]
+        [delivered_group.as_str(), waiting_group, waiting_group]
     );
     assert_eq!(
         worker

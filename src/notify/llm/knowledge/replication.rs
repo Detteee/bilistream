@@ -241,7 +241,7 @@ pub(crate) fn refresh_receipt(tx: &Transaction<'_>) -> Result<String, Error> {
 }
 
 pub(crate) fn receipt(store: &Store) -> io::Result<String> {
-    let conn = super::open(store).map_err(domain)?;
+    let conn = super::read(store).map_err(domain)?;
     let held = held_receipt(&conn)?.ok_or_else(|| invalid("knowledge_receipt_missing"))?;
     if !valid_receipt(&held) {
         return Err(invalid("knowledge_receipt_invalid"));
@@ -251,7 +251,7 @@ pub(crate) fn receipt(store: &Store) -> io::Result<String> {
 
 #[cfg(test)]
 pub(crate) fn documents_stamp(store: &Store) -> io::Result<String> {
-    documents_stamp_in(&super::open(store).map_err(domain)?)
+    documents_stamp_in(&super::read(store).map_err(domain)?)
 }
 
 #[cfg(test)]
@@ -455,7 +455,7 @@ pub(crate) fn manifest(
     if after.is_some_and(|id| !valid_id(id)) {
         return Err(invalid("knowledge_cursor_invalid"));
     }
-    let mut conn = super::open(store).map_err(domain)?;
+    let mut conn = super::read(store).map_err(domain)?;
     let tx = conn.transaction().map_err(sql)?;
     expect_receipt(&tx, expected)?;
     let (count, bytes): (u64, u64) = tx
@@ -510,7 +510,7 @@ pub(crate) fn body(store: &Store, expected: &str, id: &str) -> io::Result<Body> 
     if !valid_id(id) {
         return Err(invalid("knowledge_document_invalid"));
     }
-    let mut conn = super::open(store).map_err(domain)?;
+    let mut conn = super::read(store).map_err(domain)?;
     let tx = conn.transaction().map_err(sql)?;
     expect_receipt(&tx, expected)?;
     let (digest, body): (String, String) = tx.query_row("SELECT h.digest,d.body FROM docs d JOIN knowledge_digests h ON h.doc_id=d.id WHERE d.id=?1 UNION ALL SELECT digest,body FROM plugin_inventory WHERE id=?1 UNION ALL SELECT digest,body FROM assistant_operation_inventory WHERE id=?1 UNION ALL SELECT digest,body FROM assistant_rule_inventory WHERE id=?1 UNION ALL SELECT digest,body FROM learned_inventory WHERE id=?1 UNION ALL SELECT digest,body FROM publication_inventory WHERE id=?1 UNION ALL SELECT digest,body FROM character_inventory WHERE id=?1 UNION ALL SELECT digest,body FROM learning_run_inventory WHERE id=?1", [id], |row| Ok((row.get(0)?, row.get(1)?))).optional().map_err(sql)?.ok_or_else(|| invalid("knowledge_document_missing"))?;
@@ -1425,6 +1425,10 @@ mod tests {
             .unwrap();
         conn.execute("DELETE FROM knowledge_meta WHERE name=?1", [RECEIPT])
             .unwrap();
+        assert!(receipt(&store).is_err());
+        drop(conn);
+        drop(store);
+        let store = root.open();
         assert_eq!(receipt(&store).unwrap(), expected);
         super::super::reference_usage::successful_fixture(Arc::clone(&store)).await;
         assert!(!super::super::reference_usage::snapshot(&store)

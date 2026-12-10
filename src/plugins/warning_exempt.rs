@@ -535,7 +535,13 @@ mod tests {
     fn the_cooldown_allows_one_restart_per_channel_episode_within_thirty_minutes() {
         let mut cooldown = ExemptCooldown::default();
         let now = 1_000;
-        cooldown.start("TW", "example_channel_a", Some("ep-1"), "idle_recording", now);
+        cooldown.start(
+            "TW",
+            "example_channel_a",
+            Some("ep-1"),
+            "idle_recording",
+            now,
+        );
         assert!(cooldown.is_active("TW", "EXAMPLE_CHANNEL_A", Some("ep-1"), now + 1));
         assert!(
             !cooldown.is_active("TW", "example_channel_a", Some("ep-2"), now + 1),
@@ -556,12 +562,23 @@ mod tests {
             "inside the window"
         );
         assert!(
-            !cooldown.is_active("TW", "example_channel_a", Some("ep-1"), now + EXEMPT_COOLDOWN_SECS),
+            !cooldown.is_active(
+                "TW",
+                "example_channel_a",
+                Some("ep-1"),
+                now + EXEMPT_COOLDOWN_SECS
+            ),
             "expired at the edge"
         );
 
         // A second restart replaces the channel's entry; other channels add.
-        cooldown.start("TW", "example_channel_a", Some("ep-2"), "game_mode_off", now + 10);
+        cooldown.start(
+            "TW",
+            "example_channel_a",
+            Some("ep-2"),
+            "game_mode_off",
+            now + 10,
+        );
         assert_eq!(cooldown.entries.len(), 1);
         assert!(!cooldown.is_active("TW", "example_channel_a", Some("ep-1"), now + 11));
         assert!(cooldown.is_active("TW", "example_channel_a", Some("ep-2"), now + 11));

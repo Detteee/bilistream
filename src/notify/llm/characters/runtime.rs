@@ -17,13 +17,22 @@ fn matches_name(query: &str, name: &str) -> bool {
 
 fn match_candidates(names: &profiles::Names, query: &str) -> Vec<String> {
     let lower = identities::normalized(query);
-    let contextual = ["拟人", "同人", "角色", "娘", "表情"]
+    let explicit = |name: &str| matches_name(&lower, name);
+    let role_context = ["拟人", "同人", "角色", "娘", "表情", "形象", "造型"]
         .iter()
-        .any(|word| lower.contains(word))
-        || names.items.iter().any(|name| {
-            name.id == "deepseek.whale"
-                && name.aliases.iter().any(|alias| matches_name(&lower, alias))
-        });
+        .any(|word| lower.contains(word));
+    if !role_context
+        && ["api", "token", "模型", "接口", "便宜", "价格"]
+            .iter()
+            .any(|word| lower.contains(word))
+    {
+        return Vec::new();
+    }
+    let contextual = role_context
+        || names
+            .items
+            .iter()
+            .any(|name| explicit(&name.name) || name.aliases.iter().any(|alias| explicit(alias)));
     let mut matched = names
         .items
         .iter()
@@ -33,22 +42,7 @@ fn match_candidates(names: &profiles::Names, query: &str) -> Vec<String> {
             }
             let score = if matches_name(&lower, &name.id) || matches_name(&lower, &name.name) {
                 0
-            } else if name.aliases.iter().any(|alias| {
-                matches_name(&lower, alias)
-                    && (contextual
-                        || ![
-                            "ai",
-                            "gemini",
-                            "谷歌gemini",
-                            "deepseek",
-                            "gpt",
-                            "chatgpt",
-                            "claude",
-                            "glm",
-                            "qwen",
-                        ]
-                        .contains(&identities::normalized(alias).as_str()))
-            }) {
+            } else if name.aliases.iter().any(|alias| matches_name(&lower, alias)) {
                 1
             } else if contextual
                 && name
@@ -366,7 +360,7 @@ impl Snapshot {
                 return Err(Error::Capacity("character_hash_selection"));
             }
         }
-        let conn = knowledge::open(store)?;
+        let conn = knowledge::read(store)?;
         let entries = hash_associations_in(&conn, hash, self.0.requested.as_ref())?;
         let mut held = self
             .0
@@ -393,7 +387,7 @@ impl Snapshot {
                 return Err(Error::Capacity("character_selection"));
             }
         }
-        let conn = knowledge::open(store)?;
+        let conn = knowledge::read(store)?;
         let entries = reference_associations_in(&conn, id, self.0.requested.as_ref())?;
         let mut held = self
             .0
@@ -505,7 +499,7 @@ impl Snapshot {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .clone();
-        let Ok(conn) = knowledge::open(store) else {
+        let Ok(conn) = knowledge::read(store) else {
             return false;
         };
         let Ok(tx) = conn.unchecked_transaction() else {

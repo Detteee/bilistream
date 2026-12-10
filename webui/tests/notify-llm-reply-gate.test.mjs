@@ -7,7 +7,6 @@ if (!globalThis.document) globalThis.document = { addEventListener() {} };
 const {
   PARTICIPATION_LAYER_ORDER,
   PARTICIPATION_LAYER_LABELS,
-  PARTICIPATION_REASON_ALIASES,
   resolveParticipationReasonId,
   participationLayerLabel,
   groupReasonsByLayer,
@@ -53,21 +52,12 @@ test('layer ladder order is hard→wake→rate→jev→reply', () => {
   assert.equal(participationLayerLabel('jev'), '快判');
 });
 
-test('legacy reason aliases resolve to current ids', () => {
-  assert.equal(resolveParticipationReasonId('disabled'), 'auto_off');
-  assert.equal(resolveParticipationReasonId('already_answered'), 'already_asked');
-  assert.equal(resolveParticipationReasonId('judge_error'), 'judge_fail');
-  assert.equal(resolveParticipationReasonId('burst'), 'budget');
-  assert.equal(resolveParticipationReasonId('density'), 'budget');
-  assert.equal(resolveParticipationReasonId('judged_burst'), 'budget');
-  assert.equal(resolveParticipationReasonId('sticker'), 'sticker_streak');
-  assert.equal(resolveParticipationReasonId('low_attention'), 'sampled_out');
-  assert.equal(resolveParticipationReasonId('attention_low'), 'sampled_out');
+test('reason ids retain current and unknown meanings without legacy remapping', () => {
+  assert.equal(resolveParticipationReasonId('disabled'), 'disabled');
+  assert.equal(resolveParticipationReasonId('new_reason'), 'new_reason');
+  assert.equal(resolveParticipationReasonId(' auto_off '), 'auto_off');
+  assert.equal(resolveParticipationReasonId(null), '');
   assert.equal(resolveParticipationReasonId('budget_hourly'), 'budget_hourly');
-  assert.deepEqual(
-    Object.keys(PARTICIPATION_REASON_ALIASES).sort(),
-    ['already_answered', 'attention_low', 'burst', 'density', 'disabled', 'judge_error', 'judged_burst', 'low_attention', 'sticker'],
-  );
 });
 
 test('groupReasonsByLayer keeps ladder columns and auto_off in 硬过滤', () => {
@@ -129,11 +119,11 @@ test('decisionStripRow maps pending / sent / dropped with reason_zh why', () => 
   assert.equal(dropped.layer, 'rate');
 });
 
-test('legacy drop id in decision normalizes via catalog', () => {
+test('current drop id in decision resolves its catalog label', () => {
   const row = decisionStripRow({
     local_id: 3,
-    outcome: 'disabled',
-    reason: 'disabled',
+    outcome: 'auto_off',
+    reason: 'auto_off',
     trigger: 'name',
   }, CATALOG);
   assert.equal(row.reason, 'auto_off');

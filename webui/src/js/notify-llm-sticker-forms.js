@@ -107,20 +107,23 @@ export function bindStickerManager({doc,state,getView,render,setBusy,reload,noti
     const els=elements(), files=[...(els['upload-file']?.files || [])];
     const tags=parseStickerTags(els['upload-tags']?.value || ''),problem=stickerTagsProblem(tags);
     const name=String(els['upload-name']?.value || '').trim();
-    if(ui.category==='*' || !files.length || problem){showError(new Error(problem || '选择一个分类和要上传的图片。'));return;}
+    const pack=gallery().packs.find(pack=>pack.id===ui.pack);
+    const category=ui.category==='*' ? Object.keys(pack?.categories||{})[0] : ui.category;
+    if(!category || !files.length || problem){showError(new Error(problem || '选择一个分类和要上传的图片。'));return;}
     for(const file of files) {const problem=stickerImageProblem(file);if(problem){showError(new Error(`${file.name}：${problem}`));return;}}
     await run(async()=>{
       let uploaded=0;
       try {
         for(const file of files) {
           const label=name || Array.from(file.name.replace(/\.[^.]+$/,'')).slice(0,64).join('');
-          await raw(stickerUploadTo(ui.pack,ui.category,label,tags),file);uploaded++;
+          await raw(stickerUploadTo(ui.pack,category,label,tags),file);uploaded++;
         }
       } catch(error) {
         if(uploaded){await reload();throw new Error(`已上传 ${uploaded} 张，其余未完成：${message(error)}`);}
         throw error;
       }
       els['upload-file'].value='';els['upload-name'].value='';els['upload-tags'].value='';
+      if(els['upload-selection'])els['upload-selection'].textContent='尚未选择文件';
     },'图片已上传。');
   }
   async function exportPack() {
@@ -285,6 +288,18 @@ export function bindStickerManager({doc,state,getView,render,setBusy,reload,noti
     });
     on('browse-pack','change',()=>browsePack(els['browse-pack'].value));
     on('browse-category','change',()=>browseCategory(els['browse-category'].value));
+    on('upload-open','click',()=>{
+      if(!ready())return;
+      const panel=els['upload-panel'];
+      if(panel){panel.open=true;panel.scrollIntoView?.({block:'nearest'});}
+      els['upload-file']?.focus?.();
+    });
+    on('upload-file','change',()=>{
+      const files=[...(els['upload-file'].files||[])];
+      if(els['upload-selection'])els['upload-selection'].textContent=files.length ? `已选择 ${files.length} 张 · ${(files.reduce((total,file)=>total+file.size,0)/1024/1024).toFixed(1)} MiB` : '尚未选择文件';
+      render();
+    });
+    on('clear-selection','click',()=>{ui.selected.clear();render();els['select-page']?.focus?.();});
     on('filter','input',()=>{ui.filter=els.filter.value;ui.page=0;render();});
     on('pack-new','click',()=>editPack(false));on('pack-edit','click',()=>editPack(true));
     for(const [key,field] of [['pack-id','id'],['pack-name','name']])on(key,'input',()=>{if(ui.packDraft)ui.packDraft[field]=els[key].value;scopeChanged();});

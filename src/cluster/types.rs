@@ -58,6 +58,8 @@ pub struct ClusterNodeSnapshot {
     pub failed_restarts: u32,
     #[serde(default)]
     pub monitor_toggles: MonitorToggleState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub monitor_revision: Option<u64>,
     #[serde(default)]
     pub channel_targets: ChannelTargetState,
     /// Version of the YouTube index this node serves while it answers for the
@@ -288,8 +290,19 @@ pub struct ClusterActiveMonitorStateRequest {
     #[serde(default)]
     pub sender_node_id: String,
     pub monitor_toggles: MonitorToggleState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub monitor_revision: Option<u64>,
     #[serde(default)]
     pub channel_targets: Option<ChannelTargetState>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ClusterHandoffRequest {
+    pub execution: super::handoff::ExecutionStamp,
+    pub source_node_id: String,
+    pub pending_sources: Vec<String>,
+    pub preserve_source_drain: bool,
+    pub automatic: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -533,14 +546,4 @@ pub(crate) fn node_monitor_toggles_are_known(node: &ClusterNodeSnapshot) -> bool
         || node.is_local
         || node.status.is_some()
         || !node.config_version.is_empty()
-}
-
-pub(crate) fn channel_targets_configured(targets: &ChannelTargetState) -> bool {
-    !targets.youtube_channel_name.is_empty()
-        || !targets.youtube_channel_id.is_empty()
-        || !targets.twitch_channel_name.is_empty()
-        || !targets.twitch_channel_id.is_empty()
-        || !targets.priority_channel_name.is_empty()
-        || !targets.priority_youtube_channel_id.is_empty()
-        || !targets.priority_twitch_channel_id.is_empty()
 }

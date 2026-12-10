@@ -35,6 +35,7 @@ async fn published_character_edits_and_deletes_revoke_actual_held_reply() {
         let mut barrier =
             BarrierServer::start("chat/completions", (200, answer("使用旧角色资料的回答"))).await;
         let (_temp, store) = store();
+        crate::notify::llm::characters::fixtures::install(&store);
         configure(&store, &mock, OPENID);
         configure_assistant(&store, &relay, true);
         tick_the_assistant(&store);
@@ -107,6 +108,7 @@ async fn character_context_survives_accounting_and_usage_updates_during_actual_h
     let mut barrier =
         BarrierServer::start("chat/completions", (200, answer("角色资料仍然有效"))).await;
     let (_temp, store) = store();
+    crate::notify::llm::characters::fixtures::install(&store);
     configure(&store, &mock, OPENID);
     configure_assistant(&store, &relay, true);
     tick_the_assistant(&store);
@@ -158,6 +160,7 @@ async fn character_disable_during_image_view_blocks_reply_and_fallback() {
     let mut barrier =
         BarrierServer::start("chat/completions", (200, answer(&response.to_string()))).await;
     let (_temp, store) = store();
+    crate::notify::llm::characters::fixtures::install(&store);
     configure(&store, &mock, OPENID);
     configure_image_roles(&store, &writer, &eyes, false);
     tick_the_assistant(&store);
@@ -231,6 +234,7 @@ async fn selected_image_association_disable_blocks_held_native_reply_and_fallbac
         let mut barrier =
             BarrierServer::start("chat/completions", (status, answer("旧图片角色资料回答"))).await;
         let (_temp, store) = store();
+        crate::notify::llm::characters::fixtures::install(&store);
         configure(&store, &mock, OPENID);
         configure_image_roles(&store, &writer, &eyes, true);
         tick_the_assistant(&store);

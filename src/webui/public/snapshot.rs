@@ -174,6 +174,7 @@ mod tests {
 
     fn node(node_id: &str, is_local: bool, stale: bool, title: &str) -> ClusterNodeSnapshot {
         ClusterNodeSnapshot {
+            monitor_revision: None,
             execution: None,
             restart: None,
             self_check: None,

@@ -128,6 +128,9 @@ pub(crate) async fn cluster_heartbeat(
             message: Some("集群心跳节点未被本机成员配置接受".to_string()),
         }));
     }
+    crate::cluster::handoff::persist(&cfg)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     let status = crate::cluster::get_cluster_status_for_config(&cfg).await;
 
     Ok(Json(ApiResponse {
@@ -559,6 +562,23 @@ pub async fn cluster_yt_index() -> Json<ApiResponse<crate::cluster::YtIndexPaylo
     }
 }
 
+pub async fn cluster_handoff(
+    Json(payload): Json<crate::cluster::ClusterHandoffRequest>,
+) -> Json<ApiResponse<ClusterStatus>> {
+    match crate::cluster::coordinate_cluster_handoff(payload).await {
+        Ok(status) => Json(ApiResponse {
+            success: true,
+            data: Some(without_heartbeat_only_fields(status)),
+            message: None,
+        }),
+        Err(message) => Json(ApiResponse {
+            success: false,
+            data: None,
+            message: Some(message),
+        }),
+    }
+}
+
 pub async fn cluster_apply_node_mode(
     Json(payload): Json<ClusterApplyNodeModeRequest>,
 ) -> Result<Json<ApiResponse<ClusterStatus>>, StatusCode> {
@@ -814,7 +834,21 @@ pub(crate) async fn cluster_cache_active_monitor_state(
             message: Some("监控状态缓存请求不是来自当前活跃节点".to_string()),
         }));
     }
-    cache_active_monitor_state_from_peer(payload.monitor_toggles, payload.channel_targets);
+    if !cache_active_monitor_state_from_peer(
+        &payload.sender_node_id,
+        payload.monitor_revision,
+        payload.monitor_toggles,
+        payload.channel_targets,
+    ) {
+        return Ok(Json(ApiResponse {
+            success: false,
+            data: Some(without_heartbeat_only_fields(status)),
+            message: Some("监控状态缓存已过期或活跃节点已变化".to_string()),
+        }));
+    }
+    crate::cluster::handoff::persist(&cfg)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
     Ok(Json(ApiResponse {
         success: true,

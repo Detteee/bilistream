@@ -80,7 +80,7 @@
     min-height: 44px;
   }
 
-  :is(.btn-primary, .btn-secondary, .btn-fill, .btn-success, .btn-danger, .area-modal-confirm-btn, .area-modal-cancel-btn):not(.notify-llm-sticker-delete),
+  :is(.btn-primary, .btn-secondary, .btn-fill, .btn-success, .btn-danger, .area-modal-confirm-btn, .area-modal-cancel-btn),
   .control-group > :is(input:not([type="checkbox"]), select),
   .management-field-input,
   .public-command-input,

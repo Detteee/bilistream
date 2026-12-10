@@ -234,7 +234,7 @@ fn impact_in(store: &Store, conn: &Connection, target: &Target) -> Result<Impact
 }
 
 pub(crate) fn delete_preview(store: &Store, target: &Target) -> Result<Impact, Error> {
-    impact_in(store, &knowledge::open(store)?, target)
+    impact_in(store, &knowledge::read(store)?, target)
 }
 
 pub(crate) fn retire_profile_in(

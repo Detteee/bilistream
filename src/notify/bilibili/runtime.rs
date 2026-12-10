@@ -274,6 +274,11 @@ async fn maintenance(room: &Arc<Mutex<Room>>, alive: &Arc<AtomicBool>) {
             window,
         })
         .await;
+        if let Err(reason) = &result {
+            if !matches!(*reason, "cancelled" | "revoked") {
+                tracing::warn!(reason = *reason, "Bili 学习整理未完成");
+            }
+        }
         flight.finish(if guard() { result } else { Err("cancelled") });
     });
     room.lock().unwrap_or_else(|p| p.into_inner()).consolidation = Some(task.abort_handle());

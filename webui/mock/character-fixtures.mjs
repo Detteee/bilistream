@@ -1,11 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 
-const seeds = JSON.parse(readFileSync(new URL('../../src/notify/llm/characters/catalog.json',import.meta.url),'utf8')).map(card => ({
-  id:card.id,name:card.name,aliases:card.aliases,context_aliases:card.context_aliases,description:card.description,
-  sources:[{id:'original',url:card.source,version:card.version}],
-  variants:card.reference?[{id:'original',name:card.version,description:'',source_ids:['original'],reference:card.reference}]:[],
-}));
+const seeds = JSON.parse(readFileSync(new URL('../../tests/fixtures/character-profiles.json',import.meta.url),'utf8'));
 
 export function createCharacterFixture(associations) {
   let stamp = 1;

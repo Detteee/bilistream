@@ -8,8 +8,8 @@ use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use serde::{Deserialize, Serialize};
 use unicode_normalization::UnicodeNormalization;
 
-use super::{comparison, lineage, DocKind, Error, Selection, SourcePlan, Store};
 use super::presentation::{Layout, REFERENCE_CHARS, REFERENCE_SLOTS};
+use super::{comparison, lineage, DocKind, Error, Selection, SourcePlan, Store};
 use crate::ai_usage::{Omission, OmissionKind};
 use crate::notify::config::KnowledgeReply;
 
@@ -532,7 +532,7 @@ pub(super) fn documents(
     let terms = terms(raw);
     let ids = serde_json::to_string(&docs.iter().map(|doc| &doc.id).collect::<Vec<_>>())
         .map_err(|_| Error::BadScope)?;
-    let mut conn = super::open(store)?;
+    let mut conn = super::read(store)?;
     let tx = conn.transaction().map_err(Error::Db)?;
     let pending:u64=tx.query_row("SELECT count(*) FROM docs WHERE id IN (SELECT value FROM json_each(?1)) AND NOT EXISTS (SELECT 1 FROM knowledge_meta WHERE name='retrieval:'||docs.id AND value=?2)",params![ids,INDEX_VERSION],|row|row.get(0)).map_err(Error::Db)?;
     if pending > 0 {
@@ -1064,7 +1064,7 @@ pub(super) fn preview(
     let mut candidates = match documents(store, plan, raw, local_id, purpose) {
         Ok(candidates) => candidates,
         Err(Error::Publication("retrieval_index_pending")) => {
-            let conn = super::open(store)?;
+            let conn = super::read(store)?;
             let mut omitted = Vec::new();
             for doc in eligible {
                 let ready = conn

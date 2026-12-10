@@ -460,6 +460,7 @@ async fn three_panels_enroll_and_offline_removal_revokes_every_peer_route() {
             routes::EXPORT_CONFIG,
             routes::YT_INDEX,
             routes::APPLY_NODE_MODE,
+            routes::HANDOFF,
             routes::SYNC_CONFIG,
             routes::CACHE_MONITOR_STATE,
             routes::APPLY_PUBLIC_STATUS,
@@ -866,15 +867,10 @@ async fn invalid_or_node_authorization_never_reaches_browser_authority() {
         assert_eq!(response.status(), 401, "{path}");
     }
     // Browser cookies never satisfy a peer-only route.
-    let (status, _) = browser(
-        &a,
-        &cookie,
-        "POST",
-        "/api/cluster/heartbeat",
-        Some(json!({})),
-    )
-    .await;
-    assert_eq!(status, 401);
+    for route in [routes::HEARTBEAT, routes::HANDOFF] {
+        let (status, _) = browser(&a, &cookie, "POST", route.path, Some(json!({}))).await;
+        assert_eq!(status, 401, "{}", route.path);
+    }
     // Byte caps apply before authentication or parsing.
     let response = http()
         .post(format!("{}/api/cluster/self-check", a.url()))

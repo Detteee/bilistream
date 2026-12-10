@@ -65,7 +65,7 @@ pub(crate) fn catalogue(
             cursor.offset
         }
     };
-    let conn = knowledge::open(store)?;
+    let conn = knowledge::read(store)?;
     let tx = conn.unchecked_transaction()?;
     if stamp_in(&tx)? != names.stamp {
         return Err(Error::Revoked);

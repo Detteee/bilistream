@@ -3,6 +3,11 @@ on:
   push:
     branches: [main, dev]
   pull_request:
+  workflow_call:
+    inputs:
+      ref:
+        required: true
+        type: string
 permissions:
   contents: read
 jobs:
@@ -12,6 +17,8 @@ jobs:
       # Pinned to the commit a tag resolved to on 2026-10-18, so a moved tag
       # cannot change what runs in CI. Bump deliberately (or via Dependabot).
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref || github.sha }}
       # Deliberately not pinned: for this action the ref *is* the toolchain
       # selector (`@stable` means "install stable"), so a SHA pin would silently
       # stop selecting one. Pinning it means moving to `toolchain: stable` as an
@@ -33,4 +40,6 @@ jobs:
       # warning fails here instead of piling up for the next review.
       - run: cargo clippy --locked -p bilistream --all-targets -- -D warnings
       - run: cargo test --locked -p bilistream
+      - run: |
+          cargo test --locked -p bilistream --lib --features diagnostic-capture history::capture::
       - run: cargo build --locked -p bilistream --bin bilistream

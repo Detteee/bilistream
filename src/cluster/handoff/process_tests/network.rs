@@ -17,11 +17,14 @@ pub(super) struct Faults {
     pub blocked_stops: HashSet<String>,
     pub drop_stop_replies: usize,
     pub dropped_replies: usize,
+    pub drop_handoff_replies: usize,
+    pub dropped_handoff_replies: usize,
     pub blocked_requests: usize,
     pub signed_requests: usize,
     pub stop_request_ids: HashMap<String, usize>,
     pub mode_events: Vec<Value>,
     pub mode_payloads: Vec<Value>,
+    pub handoff_requests: Vec<Value>,
 }
 
 #[derive(Default, Serialize)]
@@ -86,6 +89,13 @@ async fn forward(State(proxy): State<Proxy>, request: Request) -> Response {
                 return StatusCode::GATEWAY_TIMEOUT.into_response();
             }
         }
+        if parts.uri.path() == "/api/cluster/handoff" {
+            faults.handoff_requests.push(json!({
+                "sender": sender,
+                "target": proxy.target,
+                "payload": serde_json::from_slice::<Value>(&body).unwrap()
+            }));
+        }
         if is_mode {
             if mode["active"] == false && faults.blocked_stops.contains(&proxy.target) {
                 faults.blocked_requests += 1;
@@ -120,6 +130,16 @@ async fn forward(State(proxy): State<Proxy>, request: Request) -> Response {
     };
     {
         let mut faults = proxy.faults.lock().unwrap();
+        if parts.uri.path() == "/api/cluster/handoff"
+            && faults.drop_handoff_replies > 0
+            && serde_json::from_slice::<Value>(&body)
+                .ok()
+                .is_some_and(|value| value["success"] == true)
+        {
+            faults.drop_handoff_replies -= 1;
+            faults.dropped_handoff_replies += 1;
+            return StatusCode::GATEWAY_TIMEOUT.into_response();
+        }
         if proxy.target == "jp"
             && is_mode
             && mode["active"] == false

@@ -16,6 +16,7 @@ pub struct MockState {
     pub messages: Vec<(String, Value)>,
     /// Scripted replies for message calls; empty → success.
     pub replies: VecDeque<(u16, Value)>,
+    pub target_replies: std::collections::HashMap<String, VecDeque<(u16, Value)>>,
     pub token_reply: Option<(u16, Value)>,
     pub token_replies: VecDeque<(u16, Value)>,
     /// Delay a captured request to exercise cancellation and caller isolation.
@@ -73,6 +74,16 @@ impl MockQq {
         self.state.lock().unwrap().replies.extend(replies);
     }
 
+    pub fn script_for(&self, openid: &str, replies: impl IntoIterator<Item = (u16, Value)>) {
+        self.state
+            .lock()
+            .unwrap()
+            .target_replies
+            .entry(openid.to_owned())
+            .or_default()
+            .extend(replies);
+    }
+
     pub fn messages(&self) -> Vec<(String, Value)> {
         self.state.lock().unwrap().messages.clone()
     }
@@ -110,8 +121,13 @@ async fn message(
 ) -> (axum::http::StatusCode, Json<Value>) {
     let (status, body, delay, gate) = {
         let mut state = state.lock().unwrap();
+        let selected = state
+            .target_replies
+            .get_mut(&openid)
+            .and_then(VecDeque::pop_front)
+            .or_else(|| state.replies.pop_front());
         state.messages.push((openid, body));
-        let (status, body) = state.replies.pop_front().unwrap_or((
+        let (status, body) = selected.unwrap_or((
             200,
             json!({"id": "msg-1", "timestamp": 1, "ext_info": {"ref_idx": "REFIDX_msg-1"}}),
         ));
@@ -452,6 +468,12 @@ pub(crate) fn transfer_text(source: &crate::storage::Store, destination: &crate:
 pub struct TestStore(pub std::path::PathBuf, pub Arc<crate::storage::Store>);
 
 impl TestStore {
+    pub fn with_characters(prefix: &str) -> Self {
+        let fixture = Self::new(prefix);
+        super::llm::characters::fixtures::install(&fixture.1);
+        fixture
+    }
+
     pub fn new(prefix: &str) -> Self {
         let mut bytes = [0u8; 8];
         getrandom::fill(&mut bytes).unwrap();

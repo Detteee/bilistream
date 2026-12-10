@@ -13,16 +13,18 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Tag to build and publish, e.g. v0.8.0
+        description: Tag to build and publish, e.g. v0.8.1
         required: true
 permissions:
-  contents: write
+  contents: read
 concurrency:
   group: release-${{ inputs.tag || github.ref_name }}
   cancel-in-progress: false
 jobs:
   guard:
     runs-on: ubuntu-22.04
+    outputs:
+      commit: ${{ steps.revision.outputs.commit }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -38,15 +40,22 @@ jobs:
             echo "::error::$TAG is not the latest tag ($latest); only the latest release may be published"
             exit 1
           fi
+      - id: revision
+        run: echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+  checks:
+    needs: guard
+    uses: ./.github/workflows/check.yml
+    with:
+      ref: ${{ needs.guard.outputs.commit }}
   # Ubuntu 22.04 keeps both Linux binaries on glibc 2.35. Building on a newer
   # image would silently raise that floor, and the release notes state it.
   linux:
-    needs: guard
+    needs: [guard, checks]
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ inputs.tag || github.ref_name }}
+          ref: ${{ needs.guard.outputs.commit }}
       - uses: dtolnay/rust-toolchain@stable
       # The webkit2gtk/gtk packages are what the desktop wrapper links against
       # on Linux; without them `bilistream-tauri` does not build at all.
@@ -72,12 +81,12 @@ jobs:
             target/release/bilistream
             target/release/bilistream-tauri
   windows:
-    needs: guard
+    needs: [guard, checks]
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ inputs.tag || github.ref_name }}
+          ref: ${{ needs.guard.outputs.commit }}
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-pc-windows-gnu
@@ -107,17 +116,22 @@ jobs:
             # deliberately not tracked in the repository.
             target/x86_64-pc-windows-gnu/release/WebView2Loader.dll
   publish:
-    needs: [linux, windows]
+    needs: [guard, checks, linux, windows]
     runs-on: ubuntu-22.04
+    permissions:
+      contents: write
     env:
       TAG: ${{ inputs.tag || github.ref_name }}
+      RELEASE_COMMIT: ${{ needs.guard.outputs.commit }}
     steps:
       # The notes are generated from the commits between this tag and the
       # previous one, so the whole tag history has to be present.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ inputs.tag || github.ref_name }}
+          ref: ${{ needs.guard.outputs.commit }}
           fetch-depth: 0
+      - name: Verify release tag
+        run: test "$(git rev-parse "${TAG}^{commit}")" = "$RELEASE_COMMIT"
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: bin-*
@@ -132,16 +146,19 @@ jobs:
           root="release/v${TAG#v}"
           stage() {
             local dir=$1
-            mkdir -p "$dir/assets/icons" "$dir/webui/mock" "$dir/docs/images"
+            mkdir -p "$dir/assets/icons" "$dir/webui" "$dir/docs/images"
             cp README.md README.zh_CN.md LICENSE "$dir/"
             cp assets/icons/icon.png assets/icons/icon.svg "$dir/assets/icons/"
             cp -R webui/dist webui/public-dist "$dir/webui/"
-            cp webui/mock/*.mjs "$dir/webui/mock/"
             cp docs/index.md docs/first-run.md docs/dependencies.md docs/dependencies.zh_CN.md \
               docs/remote-access.md docs/remote-access.zh_CN.md docs/build.md docs/build.zh_CN.md \
               docs/advanced-settings.md docs/advanced-settings.zh_CN.md docs/niconico-session.md \
               docs/public-status.md docs/websub-tunnel.md docs/youtube-discovery.md "$dir/docs/"
-            cp docs/images/*.png "$dir/docs/images/"
+            for image in area-picker cluster-membership data-backup holodex-favorites \
+              niconico-session panel-password-settings panel-password-wizard public-status \
+              screenshot_of_webui settings setup youtube-cookies; do
+              cp "docs/images/$image.png" "$dir/docs/images/"
+            done
           }
           stage "${root}/bilistream_linux"
           stage "${root}/bilistream_windows"

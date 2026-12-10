@@ -97,12 +97,10 @@ pub(super) fn https_url(raw: &str) -> bool {
 }
 
 fn parse_market(bytes: &[u8]) -> Result<Vec<Value>, Error> {
-    let index: MarketIndex = serde_json::from_slice(bytes)
-        .map_err(|_| Error::Invalid("plugin_market_format"))?;
+    let index: MarketIndex =
+        serde_json::from_slice(bytes).map_err(|_| Error::Invalid("plugin_market_format"))?;
     if index.version != 1 || index.plugins.len() > 256 {
-        return Err(Error::Invalid(
-            "plugin_market_version_or_capacity",
-        ));
+        return Err(Error::Invalid("plugin_market_version_or_capacity"));
     }
     let mut ids = std::collections::BTreeSet::new();
     index
@@ -125,8 +123,8 @@ fn parse_market(bytes: &[u8]) -> Result<Vec<Value>, Error> {
             {
                 return Err(Error::Invalid("plugin_market_entry"));
             }
-            let mut value = serde_json::to_value(plugin)
-                .map_err(|_| Error::Invalid("plugin_market_entry"))?;
+            let mut value =
+                serde_json::to_value(plugin).map_err(|_| Error::Invalid("plugin_market_entry"))?;
             value["kind"] = json!("characters");
             value["origin"] = json!("external");
             value["installed"] = json!(false);

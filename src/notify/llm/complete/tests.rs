@@ -12,9 +12,9 @@ use serde_json::json;
 use std::sync::{Arc, Mutex};
 
 mod knowledge_flow;
-mod source_windows;
 #[path = "live_tests.rs"]
 mod live;
+mod source_windows;
 #[path = "video_tests.rs"]
 mod video;
 

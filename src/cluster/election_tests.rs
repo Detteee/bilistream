@@ -3,6 +3,105 @@ use super::*;
 use crate::test_support::config as test_config;
 
 #[test]
+fn returning_source_follows_the_completed_majority_owner_without_bypassing_execution_fences() {
+    let now = now_secs();
+    for local in ["source", "target", "observer"] {
+        let mut cfg = test_config(local, 0);
+        cfg.cluster.peers = ["source", "target", "observer"]
+            .into_iter()
+            .filter(|node| *node != local)
+            .map(|node| crate::config::ClusterPeer {
+                node_id: node.into(),
+                name: node.into(),
+                api_url: format!("http://{node}"),
+                priority: 0,
+            })
+            .collect();
+        let owner = if local == "source" {
+            "source"
+        } else {
+            "target"
+        };
+        let mut state = ClusterState {
+            active_owner: Some(owner.into()),
+            forced_owner: Some(owner.into()),
+            execution_epoch: 4,
+            ..Default::default()
+        };
+        for (name, priority) in [("source", 100), ("target", 50), ("observer", 0)] {
+            let mut node = empty_node(name, name, "", priority, name == local, now);
+            node.last_seen = Some(now);
+            node.health = ClusterHealth::healthy();
+            let stamp = handoff::ExecutionStamp {
+                node_id: name.into(),
+                boot_id: format!("synthetic-{name}"),
+                epoch: 4,
+                publisher_generation: 1,
+                owner: Some(name.into()),
+            };
+            node.execution = Some(handoff::ExecutionSnapshot {
+                stamp: stamp.clone(),
+                held: false,
+                receipt: Some(handoff::ModeReceipt {
+                    precondition: handoff::precondition(stamp).unwrap(),
+                    active: true,
+                    fingerprint: "synthetic-activation".into(),
+                    completed_epoch: 4,
+                    completed: true,
+                }),
+            });
+            state.nodes.insert(name.into(), node);
+            if name != local {
+                state.peer_owner_views.insert(
+                    name.into(),
+                    PeerOwnerView {
+                        owner: Some(if name == "source" { "source" } else { "target" }.into()),
+                        received_at: now,
+                        members: ["source", "target", "observer"]
+                            .into_iter()
+                            .map(str::to_owned)
+                            .collect(),
+                        confirmed_by_heartbeat: true,
+                    },
+                );
+            }
+        }
+        let configured = configured_node_ids(&cfg);
+        if local == owner {
+            state.local_execution_held = true;
+            clear_invalid_forced_owner(&mut state, &cfg, now, &configured);
+            assert_eq!(state.forced_owner.as_deref(), Some(owner));
+            state.local_execution_held = false;
+            state.execution_epoch += 1;
+            clear_invalid_forced_owner(&mut state, &cfg, now, &configured);
+            assert_eq!(state.forced_owner.as_deref(), Some(owner));
+            state.execution_epoch = 4;
+        }
+        clear_invalid_forced_owner(&mut state, &cfg, now, &configured);
+        assert!(state.forced_owner.is_none());
+        assert_eq!(
+            choose_owner(&state, &cfg, now).as_deref(),
+            Some("target"),
+            "{local}"
+        );
+        assert!(!state_has_owner_agreement(&state, &cfg, now));
+        state
+            .nodes
+            .get_mut("target")
+            .unwrap()
+            .execution
+            .as_mut()
+            .unwrap()
+            .held = true;
+        assert_eq!(
+            choose_owner(&state, &cfg, now).as_deref(),
+            Some("source"),
+            "{local}"
+        );
+    }
+}
+
+#[test]
 fn indirect_quorum_can_keep_peer_eligible_without_refreshing_heartbeat() {
     let mut cfg = test_config("a", 1);
     cfg.cluster.peers = vec![

@@ -345,6 +345,7 @@ async fn signed_reference_upload_recovers_by_content_and_reads_only_current_asso
     use crate::notify::llm::characters;
     use base64::Engine;
     let (writer, source) = paired().await;
+    characters::fixtures::install(writer.store());
     notify_store::save_config(
         writer.store(),
         &crate::notify::NotifyConfig::default(),
@@ -903,6 +904,7 @@ async fn signed_character_profile_crud_keeps_receipts_cas_and_reference_summarie
     use crate::notify::llm::characters::profiles;
     use crate::notify::{assistant_operations, persona};
     let (writer, source) = paired().await;
+    crate::notify::llm::characters::fixtures::install(writer.store());
     notify_store::save_config(
         writer.store(),
         &crate::notify::NotifyConfig::default(),

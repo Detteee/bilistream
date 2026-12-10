@@ -284,8 +284,8 @@ pub(crate) struct StickerQuery {
     /// 逗号 / 顿号 / 空白分隔，可省略。
     #[serde(default)]
     tags: String,
-    pack_id: Option<String>,
-    category: Option<String>,
+    pack_id: String,
+    category: String,
 }
 
 /// `POST /api/notify/llm/stickers?name=xx&tags=a,b` with the raw image as the
@@ -316,13 +316,14 @@ pub(crate) async fn upload_llm_sticker(
             return forbidden_origin();
         }
         let tags = parse_sticker_tags(&query.tags);
-        let result = match (query.pack_id, query.category) {
-            (Some(pack), Some(category)) => {
-                stickers::add_to(&store, &pack, &category, &query.name, &tags, &body)
-            }
-            (None, None) => stickers::add_with_tags(&store, &query.name, &tags, &body),
-            _ => Err(stickers::Error::Invalid("同时选择表情包和分类".into())),
-        };
+        let result = stickers::add_to(
+            &store,
+            &query.pack_id,
+            &query.category,
+            &query.name,
+            &tags,
+            &body,
+        );
         match result {
             Ok(item) => reply(
                 StatusCode::OK,
@@ -339,9 +340,7 @@ pub(crate) async fn upload_llm_sticker(
 /// One manual tag edit.
 #[derive(Deserialize)]
 pub(crate) struct StickerTagsUpdate {
-    id: Option<String>,
-    #[serde(default)]
-    file: String,
+    id: String,
     #[serde(default)]
     tags: Vec<String>,
     #[serde(default)]
@@ -350,8 +349,8 @@ pub(crate) struct StickerTagsUpdate {
     expected_revision: Option<u64>,
 }
 
-/// `PUT /api/notify/llm/stickers/tags` body `{"file": "...", "tags": [...]}`.
-/// An unknown `file` is the same 404 the preview gives; an empty tag list
+/// `PUT /api/notify/llm/stickers/tags` body `{"id": "...", "tags": [...]}`.
+/// An unknown membership is a 404; an empty tag list
 /// clears the tags.
 pub(crate) async fn update_llm_sticker_tags(
     Extension(auth): Extension<Arc<AuthState>>,
@@ -365,22 +364,14 @@ pub(crate) async fn update_llm_sticker_tags(
     let store = Arc::clone(auth.runtime().membership.store());
     let result = tokio::task::spawn_blocking(move || {
         let current = || mutation_allowed(&auth, &headers, generation);
-        let item = match update.id {
-            Some(id) => stickers::set_item_edit(
-                &store,
-                &id,
-                &update.tags,
-                update.disabled,
-                update.expected_revision,
-                &current,
-            ),
-            None if update.disabled.is_none() && current() => {
-                stickers::set_tags(&store, &update.file, &update.tags)
-            }
-            None => Err(stickers::Error::Invalid(
-                "逐项启停需要图片标识和原图库修订".into(),
-            )),
-        }?;
+        let item = stickers::set_item_edit(
+            &store,
+            &update.id,
+            &update.tags,
+            update.disabled,
+            update.expected_revision,
+            &current,
+        )?;
         let revision = stickers::library(&store)?.revision;
         Ok((item, revision))
     })
@@ -428,35 +419,6 @@ pub(crate) async fn get_llm_sticker(Path(file): Path<String>, _headers: HeaderMa
         bytes,
     )
         .into_response()
-}
-
-/// `DELETE /api/notify/llm/stickers/{file}`.
-pub(crate) async fn delete_llm_sticker(
-    Extension(auth): Extension<Arc<AuthState>>,
-    generation: Option<Extension<AuthGeneration>>,
-    headers: HeaderMap,
-    Path(file): Path<String>,
-) -> Response {
-    if !mutation_allowed(&auth, &headers, generation) {
-        return forbidden_origin();
-    }
-    let store = match crate::storage::global() {
-        Ok(store) => store,
-        Err(error) => return super::store_error_reply(error),
-    };
-    let deleted = file.clone();
-    let result = tokio::task::spawn_blocking(move || stickers::remove(&store, &file))
-        .await
-        .unwrap_or_else(|_| {
-            Err(stickers::Error::Io(std::io::Error::other(
-                "表情包操作未完成",
-            )))
-        });
-    match result {
-        Ok(true) => reply(StatusCode::OK, Some(json!({ "deleted": deleted })), ""),
-        Ok(false) => reply(StatusCode::NOT_FOUND, None, "没有这张表情包"),
-        Err(error) => crate::webui::api::notify_stickers::error_reply(error),
-    }
 }
 
 /// One provider as the panel submits it.

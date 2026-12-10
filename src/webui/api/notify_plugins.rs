@@ -1,9 +1,9 @@
 use axum::{http::StatusCode, response::Response};
 use serde_json::{json, Value};
 
-use crate::notify::llm::knowledge;
 use crate::notify::assistant_error::Error;
 use crate::notify::assistant_operations as operations;
+use crate::notify::llm::knowledge;
 use crate::notify::{assistant_plugins as plugins, bot_profile};
 use crate::storage::Store;
 
@@ -60,8 +60,8 @@ fn descriptor(
     plugin_id: &str,
     source_id: &str,
 ) -> Result<plugins::source::SourceDescriptor, Error> {
-    let source = plugins::source_in(&knowledge::open(store)?, plugin_id, "")?
-        .ok_or(Error::NotFound)?;
+    let source =
+        plugins::source_in(&knowledge::read(store)?, plugin_id, "")?.ok_or(Error::NotFound)?;
     if !source_id.is_empty() && source.descriptor.id != source_id {
         return Err(Error::Invalid("plugin_source_identity"));
     }

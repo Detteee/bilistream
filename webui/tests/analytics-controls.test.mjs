@@ -13,6 +13,7 @@ import { ControllerElement, controllerDocument } from './helpers/controller-dom.
 
 const source = await readFile(new URL('../src/js/analytics-usage.js', import.meta.url), 'utf8');
 const relaySource = await readFile(new URL('../src/js/analytics.js', import.meta.url), 'utf8');
+const chartSource = await readFile(new URL('../src/js/analytics-charts.js', import.meta.url), 'utf8');
 const markup = await readFile(new URL('../src/index.html', import.meta.url), 'utf8');
 const DAY = 86400;
 const NOW = Math.floor(Date.now() / 60000) * 60;
@@ -197,7 +198,7 @@ test('relay restored range fields preserve exact seconds and captions use respon
   const figure = new Element('figure', controllerDocument());
   const stats = { resolution: '1h', step: 3600, requested_range: range, effective_range: { from: range.from - 123, to: range.from - 123 + 3600 } };
   const renderContext = vm.createContext({ ...format, ...calendar, el: (tag, className, text = '') => { const node = new Element(tag, figure.ownerDocument); node.className = className; node.textContent = text; return node; }, figure, stats });
-  vm.runInContext(relaySource.slice(relaySource.indexOf('function paintChartCoverage('), relaySource.indexOf('\nfunction chartReadout(')) + '\npaintChartCoverage(figure, stats);', renderContext);
+  vm.runInContext(chartSource.slice(chartSource.indexOf('function paintChartCoverage('), chartSource.indexOf('\nfunction chartReadout(')) + '\npaintChartCoverage(figure, stats);', renderContext);
   assert.match(figure.textContent, /图表汇总覆盖/);
   assert.match(figure.textContent, /事件与请求按所选范围查询/);
   assert.deepEqual(stats.requested_range, range);
@@ -251,8 +252,8 @@ test('chart selection exposes a new-query action and reports the effective bucke
   const original = { from: NOW - DAY, to: NOW };
   const host = { _intervalButton: {} };
   const chart = { scales: { x: { min: NOW - 7200.2, max: NOW - 3600.7 } } };
-  const context = vm.createContext({ ...format, ...calendar, view: { range: original }, host, chart });
-  const selection = relaySource.slice(relaySource.indexOf('function selectChartInterval('), relaySource.indexOf('// A 段 switch'));
+  const context = vm.createContext({ ...format, ...calendar, getRange: () => original, host, chart });
+  const selection = chartSource.slice(chartSource.indexOf('function selectChartInterval('), chartSource.indexOf('// A 段 switch'));
   vm.runInContext(`${selection}\nselectChartInterval(host, chart);`, context);
   assert.deepEqual({ ...host._interval }, { from: NOW - 7200, to: NOW - 3601 });
   assert.equal(host._intervalButton.hidden, false);
@@ -261,13 +262,13 @@ test('chart selection exposes a new-query action and reports the effective bucke
   assert.equal(host._intervalButton.hidden, true);
   const spec = { stats: { ts: [1000], step: 3600, effective_range: { from: 1100, to: 4000 }, series: { online: { mean: [15], min: [3], max: [24] } } }, live: {}, series: [{ key: 'online', label: '在线' }] };
   context.spec = spec;
-  vm.runInContext(relaySource.slice(relaySource.indexOf('function chartReadout('), relaySource.indexOf('\nfunction selectChartInterval(')) + '\nchartReadout(spec, 0);', context);
+  vm.runInContext(chartSource.slice(chartSource.indexOf('function chartReadout('), chartSource.indexOf('\nfunction selectChartInterval(')) + '\nchartReadout(spec, 0);', context);
   assert.match(spec.live.textContent, /均值 15（最小 3，最大 24）/);
   assert.ok(spec.live.textContent.startsWith(calendar.calendarRangeLabel(1100, 4000)));
 });
 
 test('long chart axes reserve label spacing, distinguish years and regain precise time labels after zoom', () => {
-  const optionsSource = relaySource.slice(relaySource.indexOf('function uplotOptions('), relaySource.indexOf('\nfunction chartData('));
+  const optionsSource = chartSource.slice(chartSource.indexOf('function uplotOptions('), chartSource.indexOf('\nfunction chartData('));
   const context = vm.createContext({ ...format, ...calendar, DAY, cssVar: () => '#808080' });
   vm.runInContext(optionsSource, context);
   const seconds = (year, month, day, hour = 0) => new Date(year, month - 1, day, hour).getTime() / 1000;

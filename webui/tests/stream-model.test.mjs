@@ -6,10 +6,10 @@ test('toCardModel maps admin field vocabulary', () => {
   const model = toCardModel({
     id: 'vid1',
     title: '示例直播',
-    topic_id: 'singing',
+    topic: 'singing',
     status: 'LIVE',
-    external_link: 'https://www.twitch.tv/example_channel_001',
-    stream_type: 'placeholder',
+    link: 'https://www.twitch.tv/example_channel_001',
+    is_placeholder: true,
     placeholder_type: 'twitch',
     thumbnail: '',
     channel_name: '示例频道 001',
@@ -80,9 +80,9 @@ test('streamStartMs prefers the live clock then the schedule', () => {
 test('fallbackThumbnailUrl is the admin-only YouTube/Twitch still', () => {
   assert.equal(
     fallbackThumbnailUrl(toCardModel({
-      stream_type: 'placeholder',
+      is_placeholder: true,
       placeholder_type: 'twitch',
-      external_link: 'https://www.twitch.tv/example_channel_001',
+      link: 'https://www.twitch.tv/example_channel_001',
     })),
     'https://static-cdn.jtvnw.net/previews-ttv/live_user_example_channel_001-640x360.jpg',
   );
@@ -93,8 +93,8 @@ test('fallbackThumbnailUrl is the admin-only YouTube/Twitch still', () => {
   assert.equal(
     fallbackThumbnailUrl(toCardModel({
       id: 'lv123',
-      stream_type: 'placeholder',
-      external_link: 'https://live.nicovideo.jp/watch/lv123',
+      is_placeholder: true,
+      link: 'https://live.nicovideo.jp/watch/lv123',
     })),
     '',
   );

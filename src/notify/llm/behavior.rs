@@ -769,7 +769,7 @@ pub(crate) async fn correct_receipt(input: CorrectionInput) -> Option<Receipt> {
         return None;
     }
     let receipt_store = Arc::clone(&input.store);
-    let operation_epoch = match super::knowledge::open(&input.store)
+    let operation_epoch = match super::knowledge::read(&input.store)
         .map_err(Error::from)
         .and_then(|conn| operations::epoch_in(&conn))
     {

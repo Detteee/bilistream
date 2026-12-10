@@ -31,12 +31,16 @@ pub(crate) fn supported_schema(schema: u8) -> bool {
 pub(crate) fn active_schema(store: &Store) -> io::Result<u8> {
     super::persona::persona_copy(store.read(super::persona::PERSONA_RECORD)?)?;
     let conn =
-        super::llm::knowledge::open(store).map_err(|error| io::Error::other(error.to_string()))?;
+        super::llm::knowledge::read(store).map_err(|error| io::Error::other(error.to_string()))?;
+    let conn = conn
+        .unchecked_transaction()
+        .map_err(|error| io::Error::other(error.to_string()))?;
     super::assistant_operations::state_in(&conn)
         .map_err(|error| io::Error::other(error.to_string()))?
         .ok_or_else(|| write_refused("assistant_state_incomplete"))?;
-    if !super::llm::characters::profiles::initialized(store)
+    if super::llm::characters::storage::state_in(&conn)
         .map_err(|error| io::Error::other(error.to_string()))?
+        .is_none()
     {
         return Err(write_refused("assistant_state_incomplete"));
     }

@@ -36,7 +36,8 @@ async fn independent_live_character_evidence_retires_after_profile_publication()
         llm::{characters, knowledge, memory},
     };
     crate::install_crypto_provider();
-    let fixture = crate::notify::test_support::TestStore::new("live-character-revision");
+    let fixture =
+        crate::notify::test_support::TestStore::with_characters("live-character-revision");
     let store = &fixture.1;
     let epoch = operations::epoch_in(&knowledge::open(store).unwrap()).unwrap();
     let character_snapshot =
@@ -64,7 +65,7 @@ async fn independent_live_character_evidence_retires_after_profile_publication()
     .unwrap()
     .with_characters(Arc::clone(store), &character_snapshot, "GPT娘");
     let mut evidence = turn.freeze("当前直播间", &|| true).await.unwrap();
-    assert!(evidence.message(true).content.contains("ChatGPT白龙娘"));
+    assert!(evidence.message(true).content.contains("GPT娘 测试白龙"));
     assert!(evidence.is_current());
     let record = characters::profiles::lookup(store, "gpt.dragon")
         .unwrap()

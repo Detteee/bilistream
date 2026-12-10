@@ -134,6 +134,7 @@ fn newly_enabled_workers_send_one_live_start_while_heartbeats_catch_up() {
                     member
                 });
                 install_view(&config, &peers);
+                let now = now_secs();
                 let digest = worker.digest(now);
                 assert!(digest.quorum && digest.source_fence_pending.is_none());
                 worker.apply_digest(&digest, false, now);
@@ -177,6 +178,7 @@ fn newly_enabled_workers_send_one_live_start_while_heartbeats_catch_up() {
                     member
                 });
                 install_view(&config, &current);
+                let now = now_secs();
                 let mut digest = worker.digest(now + 1);
                 digest.peer_ledgers.push(delivered.clone().unwrap());
                 worker.apply_digest(&digest, false, now + 1);

@@ -314,7 +314,7 @@ pub(crate) fn epoch_in(conn: &Connection) -> Result<u64, Error> {
     }
 }
 pub(crate) fn epoch(store: &Store) -> Result<u64, Error> {
-    epoch_in(&knowledge::open_uncontended(store)?)
+    epoch_in(&knowledge::read(store)?)
 }
 
 /// Bootstrap is an explicit corpus-adoption decision. Only an untouched local
@@ -715,7 +715,7 @@ pub(crate) fn catalogue(store: &Store, query: &Query) -> Result<Page, Error> {
     {
         return Err(Error::Invalid("learning_runs_query"));
     }
-    let conn = knowledge::open(store)?;
+    let conn = knowledge::read(store)?;
     let cursor = query.cursor.as_deref().unwrap_or("");
     let (before, id) = if cursor.is_empty() {
         (u64::MAX, String::new())
@@ -929,7 +929,7 @@ pub(super) fn consumed_keys(
     store: &Store,
     origin: &Origin,
 ) -> Result<std::collections::HashSet<String>, Error> {
-    let conn = knowledge::open(store)?;
+    let conn = knowledge::read(store)?;
     let mut stmt = conn.prepare("SELECT body FROM learning_runs WHERE source=?1")?;
     let mut keys = std::collections::HashSet::new();
     for row in stmt.query_map([hash_json(origin)], |row| row.get::<_, String>(0))? {

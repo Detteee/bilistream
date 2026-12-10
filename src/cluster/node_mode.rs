@@ -4,18 +4,24 @@ use super::state::{cluster_state_read, cluster_state_write, node_mode_apply_lock
 use super::status::{get_cluster_status, set_local_drain_state_preserving_fault};
 use super::sync::{
     apply_danmaku_command_runtime_state, apply_monitored_config_to_config,
-    apply_node_mode_config_state, cache_active_monitor_state_from_owner,
+    apply_node_mode_config_state, cache_active_monitor_state,
 };
 use super::types::*;
 use crate::config::load_config;
 use crate::plugins::{set_config_updated, set_manual_restart, stop_ffmpeg};
 use crate::webui::state::refresh_status_cache_config_from;
 
+#[cfg(test)]
+mod tests;
+
 pub async fn apply_cluster_node_mode_locally(
     payload: ClusterApplyNodeModeRequest,
 ) -> Result<ClusterStatus, String> {
     // The hold, commit, runtime changes and acknowledgement form one owned task.
-    tokio::spawn(apply_cluster_node_mode_inner(payload))
+    let work = apply_cluster_node_mode_inner(payload);
+    #[cfg(test)]
+    let work = tests::carry_checkpoint(work);
+    tokio::spawn(work)
         .await
         .map_err(|e| format!("节点模式更新任务失败：{e}"))?
 }
@@ -116,15 +122,17 @@ async fn apply_cluster_node_mode_inner(
         }
         state.execution_epoch = state.execution_epoch.wrapping_add(1);
         state.local_execution_held = true;
-        if !active {
-            if let Some(target) = payload.handoff_target_node_id.as_ref() {
-                if state.active_owner.as_deref() == Some(cfg.cluster.node_id.as_str()) {
-                    state.forced_owner = Some(target.clone());
-                    state.set_active_owner(Some(target.clone()));
-                }
-                if !state.pending_handoffs.contains(target) {
-                    state.pending_handoffs.push(target.clone());
-                }
+        if active {
+            super::fencing::set_drain_state_in(&mut state, &cfg, None, false, true);
+            state.forced_owner = Some(cfg.cluster.node_id.clone());
+            state.set_active_owner(Some(cfg.cluster.node_id.clone()));
+        } else if let Some(target) = payload.handoff_target_node_id.as_ref() {
+            if state.active_owner.as_deref() == Some(cfg.cluster.node_id.as_str()) {
+                state.forced_owner = Some(target.clone());
+                state.set_active_owner(Some(target.clone()));
+            }
+            if !state.pending_handoffs.contains(target) {
+                state.pending_handoffs.push(target.clone());
             }
         }
         state.node_mode_receipt = Some(super::handoff::ModeReceipt {
@@ -162,7 +170,7 @@ async fn apply_cluster_node_mode_inner(
 
     if config_changed {
         let channels_changed = documents.iter().any(|(name, _)| *name == "channels.json");
-        crate::config::save_config_with_channels_if_current(
+        let saved = crate::config::save_config_with_channels_if_current(
             &mut cfg,
             channels_changed,
             move |tx| {
@@ -174,32 +182,40 @@ async fn apply_cluster_node_mode_inner(
             },
         )
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|error| error.to_string());
+        if let Err(message) = saved {
+            if active && !crate::config::config_is_current(&cfg) {
+                retire_promotion(&cfg, operation_epoch).await?;
+            }
+            return Err(message);
+        }
         refresh_status_cache_config_from(&cfg);
         set_config_updated();
         crate::webui::state::request_status_refresh();
     }
 
-    // Promoting to active clears drain and latched faults. Demoting to standby
-    // only clears draining so the node stays eligible; disabled state is /drain only.
+    #[cfg(test)]
+    tests::checkpoint(tests::Stage::ConfigCommitted).await;
+
     if active {
-        if cluster_state_read().execution_epoch != operation_epoch {
-            return Err("取消过期节点启用：配置写入期间执行代际已变化".into());
+        let valid = crate::config::with_current_config(&cfg, || {
+            validate_active_operation(
+                &cluster_state_read(),
+                &cfg,
+                operation_epoch,
+                &payload.confirmed_sources,
+            )
+        })
+        .unwrap_or_else(|| Err("取消过期节点启用：配置已变化".into()));
+        if let Err(error) = valid {
+            retire_promotion(&cfg, operation_epoch).await?;
+            return Err(error);
         }
-        super::fencing::set_drain_state_inner(&cfg, None, false, true);
     } else if !preserve_drain {
         set_local_drain_state_preserving_fault(&cfg, false);
     }
 
     apply_danmaku_command_runtime_state(active && cfg.bililive.enable_danmaku_command).await;
-
-    if active {
-        if let Some(monitor_toggles) = monitor_toggles.as_ref() {
-            let cache_targets =
-                channel_targets.unwrap_or_else(|| channel_target_state_from_config(&cfg));
-            cache_active_monitor_state_from_owner(monitor_toggles, Some(&cache_targets));
-        }
-    }
 
     if !active || restart {
         set_manual_restart();
@@ -207,18 +223,23 @@ async fn apply_cluster_node_mode_inner(
         stop_ffmpeg().await;
     }
 
-    if active {
+    #[cfg(test)]
+    tests::checkpoint(tests::Stage::BeforeCompletion).await;
+
+    let complete = || {
         let mut state = cluster_state_write();
-        if state.execution_epoch != operation_epoch {
-            return Err("取消过期节点启用：执行代际已变化".into());
+        if active {
+            validate_active_operation(&state, &cfg, operation_epoch, &payload.confirmed_sources)?;
+            state.pending_handoffs.clear();
+            state.local_execution_held = false;
+            cache_active_monitor_state(
+                &mut state,
+                &cfg.cluster.node_id,
+                Some(crate::config::config_data_revision(&cfg)),
+                &monitor_toggle_state_from_config(&cfg),
+                Some(&channel_target_state_from_config(&cfg)),
+            );
         }
-        state.forced_owner = Some(cfg.cluster.node_id.clone());
-        state.set_active_owner(Some(cfg.cluster.node_id.clone()));
-        state.pending_handoffs.clear();
-        state.local_execution_held = false;
-    }
-    {
-        let mut state = cluster_state_write();
         state.node_mode_receipt = Some(super::handoff::ModeReceipt {
             precondition: payload.precondition,
             active,
@@ -226,9 +247,56 @@ async fn apply_cluster_node_mode_inner(
             completed_epoch: state.execution_epoch,
             completed: true,
         });
+        Ok(())
+    };
+    let completed = if active {
+        crate::config::with_current_config(&cfg, complete)
+            .unwrap_or_else(|| Err("取消过期节点启用：配置已变化".into()))
+    } else {
+        complete()
+    };
+    if let Err(error) = completed {
+        if active {
+            retire_promotion(&cfg, operation_epoch).await?;
+        }
+        return Err(error);
     }
     super::handoff::persist(&cfg).await?;
     get_cluster_status().await
+}
+
+fn validate_active_operation(
+    state: &super::state::ClusterState,
+    cfg: &crate::config::Config,
+    epoch: u64,
+    confirmed_sources: &[String],
+) -> Result<(), String> {
+    if state.execution_epoch != epoch
+        || !state.local_execution_held
+        || state.local_draining
+        || state.local_fault_latched
+        || state.active_owner.as_deref() != Some(cfg.cluster.node_id.as_str())
+    {
+        return Err("取消过期节点启用：执行代际或节点状态已变化".into());
+    }
+    if state
+        .pending_handoffs
+        .iter()
+        .any(|source| !confirmed_sources.contains(source))
+    {
+        return Err("取消过期节点启用：存在新的未确认交接源".into());
+    }
+    Ok(())
+}
+
+async fn retire_promotion(cfg: &crate::config::Config, epoch: u64) -> Result<(), String> {
+    {
+        let mut state = cluster_state_write();
+        if state.execution_epoch == epoch {
+            state.execution_epoch = state.execution_epoch.wrapping_add(1);
+        }
+    }
+    super::handoff::persist(cfg).await
 }
 
 pub(crate) fn validate_promotion_owner(

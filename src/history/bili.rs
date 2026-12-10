@@ -1,7 +1,7 @@
 //! Bilibili live-key and best-effort summary orchestration. Hot paths only
 //! record observations; HTTP work, ownership checks, and recovery run here.
 
-use super::{capture, emit, enrich, live_book, now, recording_enabled, EventKind};
+use super::{emit, enrich, live_book, now, recording_enabled, EventKind};
 use crate::config::Config;
 use live_book::{BiliLiveMark, SummaryPhase};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -161,7 +161,8 @@ pub(super) async fn adopt_room_live_key_for_observation(
             return None;
         }
     };
-    capture::room_info(&reply);
+    #[cfg(feature = "diagnostic-capture")]
+    super::capture::room_info(&reply);
     let current_generation = room_generation(room);
     let key = getinfo_key_for_observation(&reply, room, generation, current_generation)?;
     // A peer may have supplied it during the lookup. Merge preserves its

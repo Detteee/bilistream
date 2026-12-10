@@ -198,6 +198,7 @@ test('a 304 without a retained representation retries once without a validator',
 });
 
 const source = await readFile(new URL('../src/js/analytics.js', import.meta.url), 'utf8');
+const chartSource = await readFile(new URL('../src/js/analytics-charts.js', import.meta.url), 'utf8');
 const refreshSource = source.slice(source.indexOf('async function refresh('), source.indexOf('\nfunction selectRange('));
 const historySource = source.slice(source.indexOf('async function history('), source.indexOf('\nfunction roundedRange('));
 const retentionSource = source.slice(source.indexOf('let retentionSeen ='), source.indexOf('\nfunction applyMissing('));
@@ -218,7 +219,7 @@ function presentationHarness() {
   const nodes=new Map();
   const node=key=>{if(!nodes.has(key))nodes.set(key,new Element());return nodes.get(key);};
   const values={...format,generation:0,view:{range:{from:1,to:2}},prefs:{scope:''},charts:new Map(),painted:new Map(),refresh(){values.retries++;},retries:0,
-    bodyOf:node,$:node,el:(tag,className,text)=>new Element(tag,className,text),svg:tag=>new Element(tag),applyStripToggle(){},destroyChart(){}};
+    bodyOf:node,$:node,el:(tag,className,text)=>new Element(tag,className,text),svg:tag=>new Element(tag),applyStripToggle(){},destroyChart(){},chartHostsIn:container=>[...values.charts.keys()].filter(host=>container.contains(host))};
   const context=vm.createContext(values);
   const helpers=source.slice(source.indexOf('function setBody('),source.indexOf('function valueWithUnit('));
   const rangeKeySource=source.slice(source.indexOf('const moduleRangeKey ='),source.indexOf('\nfunction setBody('));
@@ -340,7 +341,7 @@ function dialogHarness(reply = async () => ({ ts: [] })) {
     history: async (name, params, options) => { calls.push({ name, params, options });return reply(name, params, options); },
   });
   const selected = source.slice(source.indexOf('function selectedBroadcast('), source.indexOf('function renderAudience('));
-  const pages = source.slice(source.indexOf('function paintSessionPage('), source.indexOf('// ---------- uPlot'));
+  const pages = source.slice(source.indexOf('function paintSessionPage('), source.indexOf('// ---------- 5 推流质量'));
   const details = source.slice(source.indexOf('function clearDetailState('), source.indexOf('// ---------- orchestration'));
   vm.runInContext(`${selected}\n${pages}\n${details}`, context);
   return { context, doc, calls, paints, session };
@@ -497,7 +498,7 @@ test('node availability uses recorded coverage and leaves zero or unknown covera
 });
 
 test('the real uPlot options draw isolated retained samples without joining gaps', () => {
-  const optionsSource = source.slice(source.indexOf('function uplotOptions('), source.indexOf('\nfunction mountChart('));
+  const optionsSource = chartSource.slice(chartSource.indexOf('function uplotOptions('), chartSource.indexOf('\nfunction mountChart('));
   const options = vm.runInNewContext(`${optionsSource}\nuplotOptions([{ label: '码率', tone: '--brand' }], 600, 600)`, {
     ...format, DAY: 86400, cssVar: () => '#00aa00', mix: x => x,
   });

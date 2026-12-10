@@ -7,11 +7,14 @@ export const STICKER_REVIEW_PAGE_SIZE = 24;
 export const STICKER_PERSPECTIVES = { self:'自己 / 自嘲',other:'对方 / 指责',neutral:'中性',unknown:'不确定' };
 export const STICKER_SOURCE_LABELS = { current:'当前消息的图片',quote:'引用的图片',previous:'紧邻上一条图片' };
 export const STICKER_APPROVAL_HELP = '收录到所选表情包，仅供本群使用；是否参与回复仍由使用规则决定。';
+export function stickerCategoryLabel(category) {
+  return ({ general:'常用', happy:'开心', sad:'难过', angry:'生气' })[category] || category;
+}
 export const STICKER_IDS = Object.fromEntries([
   'library','market','rules','collection','scope','browse-pack','browse-category','pack-list','category-list','pack-title','filter','grid','count','info',
   'pack-new','pack-edit','pack-delete','pack-export','pack-editor','pack-id','pack-name','pack-enabled','pack-save','pack-cancel',
   'category-new','category-edit','category-delete','category-editor','category-name','category-description','category-save','category-cancel',
-  'upload-name','upload-tags','upload-file','upload','select-page','selected-count','target-pack','target-category','move','delete',
+  'upload-name','upload-tags','upload-file','upload','upload-open','upload-panel','upload-selection','upload-destination','bulk','clear-selection','select-page','selected-count','target-pack','target-category','move','delete',
   'page-prev','page-next','page-label','community-health','community-refresh','community-search','community-list','github-repo','github-ref','github-subpath','github-install','import-file','import',
   'rule-scope','rule-inherit-row','rule-inherit','rule-packs','rule-save','rule-reset','rule-dirty','rule-summary','error','result',
   'collect-enabled','collect-budget','collect-state','export-note',
@@ -39,8 +42,8 @@ export function normalizeStickerGallery(raw = {}) {
   const packs = (Array.isArray(raw?.packs) ? raw.packs : []).filter(pack => typeof pack?.id === 'string' && pack.id)
     .map(pack => ({ ...pack, name: String(pack.name || pack.id), enabled: pack.enabled !== false,
       categories: Object.fromEntries(Object.entries(pack.categories || {}).map(([id,meta]) => [id,{description:String(meta?.description ?? meta ?? '')}])) }));
-  const items = (Array.isArray(raw?.items) ? raw.items : []).filter(item => item && typeof item.file === 'string')
-    .map(item => ({ ...item, id: String(item.id || ''), pack_id: String(item.pack_id || 'local'), category: String(item.category || 'legacy'), name: String(item.name || '表情'), tags: order(item.tags) }));
+  const items = (Array.isArray(raw?.items) ? raw.items : []).filter(item => item && typeof item.file === 'string' && item.id && item.pack_id && item.category)
+    .map(item => ({ ...item, id: String(item.id), pack_id: String(item.pack_id), category: String(item.category), name: String(item.name || '图片'), tags: order(item.tags) }));
   return { revision: Number.isSafeInteger(raw?.revision) ? raw.revision : null, packs, items, rules: normalizeStickerRules(raw?.rules), groups: Array.isArray(raw?.groups) ? raw.groups : [], error: String(raw?.error || '') };
 }
 export function stickerReviewPath(page=1,group='') {

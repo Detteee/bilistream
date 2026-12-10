@@ -710,7 +710,7 @@ pub async fn download_update(
         }));
     }
 
-    tracing::info!("开始下载更新：{}", download_url);
+    tracing::info!("开始校验并下载更新");
 
     // Spawn update task in background
     tokio::spawn(async move {

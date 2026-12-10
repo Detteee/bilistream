@@ -632,7 +632,11 @@ mod tests {
             revision.unwrap(),
         );
         assert!(matches!(result, Err(Error::Committed(_))));
-        assert!(store::load_personas(&temp.1).unwrap().0.card(&card.id).is_none());
+        assert!(store::load_personas(&temp.1)
+            .unwrap()
+            .0
+            .card(&card.id)
+            .is_none());
     }
 
     struct TempStore(PathBuf, Arc<Store>);

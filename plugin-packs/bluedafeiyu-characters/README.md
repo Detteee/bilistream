@@ -12,7 +12,9 @@ python3 plugin-packs/bluedafeiyu-characters/build.py --output /tmp/bluedafeiyu-c
 
 作品库按来源完整公开目录筛选和分页，用户可跨页选择，没有每角色几张示例的限制。包中一份来源设计文字只是可编辑介绍的起点，不限制浏览范围、外观版本或实际参考选择。查看作品、收藏、设为参考和导入表情分别操作；图片像素按需取得，不打包整站原图。
 
-`characters.json` 是人工整理的短身份和来源设计；`source.json` 保留源站与稳定映射；构建脚本生成正式Profile文件及带SHA256的manifest。构建不联网，来源更新应先审阅并修改包源，再递增版本。
+`package.json` 声明包的身份、版本和兼容性；`characters.json` 是人工整理的短身份和来源设计；`source.json` 保留源站与稳定映射。构建脚本生成正式Profile文件及带SHA256的manifest。构建不联网，来源更新应先审阅并修改包源，再递增版本。
+
+程序的 `bluedafeiyu_archive_v1` 适配器负责目录格式和受信地址规则，数据包只声明来源、角色和作品映射。更新数据包不会改变网络访问范围；更改源站协议或媒体站点需要相应的程序适配器支持。其他角色资料包可以复用同一适配器，包ID和角色ID由包自己定义。
 
 资料来源：
 

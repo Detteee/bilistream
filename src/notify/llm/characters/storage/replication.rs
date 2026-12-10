@@ -142,31 +142,7 @@ pub(crate) fn baseline_in(conn: &Connection, pristine: bool) -> Result<Baseline,
             records.insert(id, (meta.revision, digest));
         }
     }
-    let mut default_only = false;
-    if let Some(state) = &state {
-        let seeds = profiles::seeds();
-        if pristine && denials.is_empty() && records.len() == seeds.len() {
-            default_only = true;
-            for profile in seeds {
-                let expected = profiles::StoredProfile {
-                    entry_id: profiles::entry_id(&profile.id),
-                    profile,
-                    revision: 1,
-                    status: Status::UserConfirmed,
-                    created_at: state.initialized_at,
-                    updated_at: state.initialized_at,
-                    author: Authorship {
-                        principal: "installation".into(),
-                        operation_id: "initial_characters".into(),
-                    },
-                };
-                if profile_in(conn, &expected.profile.id)?.as_ref() != Some(&expected) {
-                    default_only = false;
-                    break;
-                }
-            }
-        }
-    }
+    let default_only = pristine && state.is_some() && denials.is_empty() && records.is_empty();
     Ok(Baseline {
         state,
         records,

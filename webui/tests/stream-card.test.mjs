@@ -10,7 +10,7 @@ test('placeholderKind is Niconico first, then Twitch, else radio', () => {
     placeholder_type: 'twitch',
   })), 'niconico');
   assert.equal(placeholderKind(toCardModel({
-    external_link: 'https://www.twitch.tv/example_channel_001',
+    link: 'https://www.twitch.tv/example_channel_001',
   })), 'twitch');
   assert.equal(placeholderKind(toCardModel({
     is_placeholder: true,

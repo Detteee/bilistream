@@ -168,7 +168,8 @@ fn selected_items(
     } else {
         &[State::Enabled]
     };
-    let conn = knowledge::open(store)?;
+    let database = knowledge::read(store)?;
+    let conn = database.unchecked_transaction()?;
     let mut allowed = vec![Audience::Global, audience.clone()];
     if let Audience::Member { domain, .. } = audience {
         allowed.push(Audience::Community {
@@ -271,7 +272,7 @@ fn selected_items(
             if index >= limit {
                 continue;
             }
-            if !sources.current(store, &item) {
+            if !sources.current(store, &conn, &item) {
                 continue;
             }
             rows.insert(index, RankedItem { item, score, text });
@@ -287,8 +288,28 @@ fn selected_items(
 #[cfg(test)]
 mod tests;
 
+#[cfg(test)]
 pub(crate) fn references_current(
     store: &Store,
+    uses: &[ItemUse],
+    audience: &Audience,
+    now: u64,
+) -> bool {
+    if uses.is_empty() {
+        return true;
+    }
+    let Ok(conn) = knowledge::read(store) else {
+        return false;
+    };
+    let Ok(tx) = conn.unchecked_transaction() else {
+        return false;
+    };
+    references_current_in(store, &tx, uses, audience, now)
+}
+
+pub(crate) fn references_current_in(
+    store: &Store,
+    conn: &rusqlite::Connection,
     uses: &[ItemUse],
     audience: &Audience,
     now: u64,
@@ -296,26 +317,43 @@ pub(crate) fn references_current(
     if uses.len() > 32 {
         return false;
     }
-    let Ok(conn) = knowledge::open(store) else {
-        return false;
-    };
     uses.iter().all(|held| {
-        storage::item_in(&conn, &held.id).is_ok_and(|item| {
+        storage::item_in(conn, &held.id).is_ok_and(|item| {
             item.is_some_and(|item| {
                 item.revision == held.revision
                     && item.state == State::Enabled
                     && item.audience.permits(audience)
                     && item.expires_at.is_none_or(|at| at > now)
                     && item.evidence == held.evidence_refs
-                    && sources_current(store, &item)
+                    && sources_current_in(store, conn, &item, false)
                     && (!item.is_chat_fact() || source_record::reference(&item.content).is_some())
             })
         })
     })
 }
 
+#[cfg(test)]
 pub(crate) fn comparison_references_current(
     store: &Store,
+    uses: &[ComparisonUse],
+    audience: &Audience,
+    now: u64,
+) -> bool {
+    if uses.is_empty() {
+        return true;
+    }
+    let Ok(conn) = knowledge::read(store) else {
+        return false;
+    };
+    let Ok(tx) = conn.unchecked_transaction() else {
+        return false;
+    };
+    comparison_references_current_in(store, &tx, uses, audience, now)
+}
+
+pub(crate) fn comparison_references_current_in(
+    store: &Store,
+    conn: &rusqlite::Connection,
     uses: &[ComparisonUse],
     audience: &Audience,
     now: u64,
@@ -323,19 +361,16 @@ pub(crate) fn comparison_references_current(
     if uses.len() > 32 {
         return false;
     }
-    let Ok(conn) = knowledge::open(store) else {
-        return false;
-    };
     uses.iter().all(|held| {
         matches!(held.state, State::Pending | State::Enabled)
-            && storage::item_in(&conn, &held.id).is_ok_and(|item| {
+            && storage::item_in(conn, &held.id).is_ok_and(|item| {
                 item.is_some_and(|item| {
                     item.revision == held.revision
                         && item.state == held.state
                         && item.audience.permits(audience)
                         && item.expires_at.is_none_or(|at| at > now)
                         && item.evidence == held.evidence_refs
-                        && sources_current(store, &item)
+                        && sources_current_in(store, conn, &item, false)
                         && (!item.is_chat_fact()
                             || source_record::reference(&item.content).is_some())
                 })

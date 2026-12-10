@@ -39,7 +39,8 @@ pub const MAX_KEY_CHARS: usize = 129;
 pub const PROMPT_NAMES: usize = 32;
 pub const PROMPT_CHARS: usize = 2400;
 pub const LOCAL_PACK: &str = "local";
-const LEGACY_CATEGORY: &str = "legacy";
+pub const DEFAULT_CATEGORY: &str = "general";
+const LIBRARY_VERSION: u32 = 6;
 const DIR: &str = "stickers";
 const MANIFEST: &str = "stickers.json";
 const MAX_MANIFEST_BYTES: usize = 8 * 1024 * 1024;
@@ -54,11 +55,8 @@ pub struct Item {
     pub at: u64,
     #[serde(default)]
     pub tags: Vec<String>,
-    #[serde(default)]
     pub id: String,
-    #[serde(default = "local_pack")]
     pub pack_id: String,
-    #[serde(default = "legacy_category")]
     pub category: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub understanding: Option<understand::ReviewedMeaning>,
@@ -132,15 +130,10 @@ impl Default for Rules {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Library {
-    #[serde(default = "legacy_version")]
     version: u32,
-    #[serde(default)]
     pub revision: u64,
-    #[serde(default)]
     pub items: Vec<Item>,
-    #[serde(default)]
     pub packs: Vec<Pack>,
-    #[serde(default)]
     pub rules: Rules,
     #[serde(default)]
     pub pending: Vec<understand::PendingImage>,
@@ -150,7 +143,7 @@ pub struct Library {
 impl Default for Library {
     fn default() -> Self {
         Self {
-            version: 3,
+            version: LIBRARY_VERSION,
             revision: 0,
             items: Vec::new(),
             packs: vec![local_default()],
@@ -163,19 +156,13 @@ impl Default for Library {
 fn local_pack() -> String {
     LOCAL_PACK.into()
 }
-fn legacy_category() -> String {
-    LEGACY_CATEGORY.into()
-}
-fn legacy_version() -> u32 {
-    1
-}
 fn local_default() -> Pack {
     Pack {
         manifest: PackManifest::local(
             LOCAL_PACK,
             "本地收藏",
-            LEGACY_CATEGORY,
-            "按原来的名字或标签选择表情",
+            DEFAULT_CATEGORY,
+            "日常聊天与常用回应",
         ),
         enabled: true,
         at: 0,
@@ -267,81 +254,8 @@ pub fn library(store: &Store) -> Result<Library, Error> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Library::default()),
         Err(error) => return Err(error.into()),
     };
-    let raw: serde_json::Value = serde_json::from_slice(&bytes).map_err(|_| Error::Corrupt)?;
-    if !raw.get("items").is_some_and(serde_json::Value::is_array) {
-        return Err(Error::Corrupt);
-    }
-    if (raw.get("version").is_none() || raw.get("version") == Some(&serde_json::json!(1)))
-        && (raw.get("packs").is_some() || raw.get("rules").is_some())
-    {
-        return Err(Error::Corrupt);
-    }
-    if matches!(
-        raw.get("version").and_then(serde_json::Value::as_u64),
-        Some(2..=6)
-    ) && (!raw.get("packs").is_some_and(serde_json::Value::is_array)
-        || !raw.get("rules").is_some_and(serde_json::Value::is_object))
-    {
-        return Err(Error::Corrupt);
-    }
-    // v3 is the compatibility fence for group-private learned memberships.
-    // A downgraded version field must never turn them into ordinary pack items.
-    if !matches!(raw["version"].as_u64(), Some(3..=6))
-        && (raw
-            .get("pending")
-            .is_some_and(|value| value.as_array().is_none_or(|rows| !rows.is_empty()))
-            || raw["items"].as_array().is_some_and(|items| {
-                items.iter().any(|item| {
-                    item.get("understanding")
-                        .is_some_and(|value| !value.is_null())
-                })
-            }))
-    {
-        return Err(Error::Corrupt);
-    }
-    if !matches!(raw["version"].as_u64(), Some(4..=6))
-        && (raw
-            .get("generated_artifacts")
-            .is_some_and(|value| value.as_array().is_none_or(|rows| !rows.is_empty()))
-            || raw["items"].as_array().is_some_and(|items| {
-                items
-                    .iter()
-                    .any(|item| item.get("generated").is_some_and(|value| !value.is_null()))
-            }))
-    {
-        return Err(Error::Corrupt);
-    }
-    if !matches!(raw["version"].as_u64(), Some(5 | 6))
-        && raw["items"]
-            .as_array()
-            .is_some_and(|items| items.iter().any(|item| item["reference_only"] == true))
-    {
-        return Err(Error::Corrupt);
-    }
-    if raw["version"].as_u64() != Some(6)
-        && raw["items"].as_array().is_some_and(|items| {
-            items.iter().any(|item| {
-                item.get("plugin_owner")
-                    .is_some_and(|owner| !owner.is_null())
-                    || item["disabled"] == true
-                    || item["state_revision"]
-                        .as_u64()
-                        .is_some_and(|revision| revision > 0)
-            })
-        })
-    {
-        return Err(Error::Corrupt);
-    }
-    let mut lib: Library = serde_json::from_value(raw).map_err(|_| Error::Corrupt)?;
-    if lib.version == 1 {
-        lib.packs = vec![local_default()];
-        lib.rules = Rules::default();
-        for item in &mut lib.items {
-            item.pack_id = local_pack();
-            item.category = legacy_category();
-            item.id = membership_id(&item.pack_id, &item.category, &item.name, &item.file);
-        }
-    } else if !matches!(lib.version, 2..=6) || lib.packs.is_empty() && !lib.items.is_empty() {
+    let lib: Library = serde_json::from_slice(&bytes).map_err(|_| Error::Corrupt)?;
+    if lib.version != LIBRARY_VERSION || lib.packs.is_empty() && !lib.items.is_empty() {
         return Err(Error::Corrupt);
     }
     let mut ids = HashSet::new();
@@ -438,27 +352,6 @@ fn quota(lib: &Library) -> Result<(), Error> {
     }
     Ok(())
 }
-fn backup_legacy(store: &Store, old: &Library) -> Result<(), Error> {
-    if !matches!(old.version, 1 | 2) {
-        return Ok(());
-    }
-    let backup = store
-        .data_dir()
-        .join(format!("stickers.v{}.json.bak", old.version));
-    // MUTATION serializes this check and publication. An interrupted write
-    // must never leave a partial .bak that the next attempt treats as complete.
-    match fs::symlink_metadata(&backup) {
-        Ok(meta) if meta.is_file() => return Ok(()),
-        Ok(_) => return Err(Error::Corrupt),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error.into()),
-    }
-    let bytes = fs::read(manifest_path(store))?;
-    crate::config::write_file_atomic(&backup, &bytes)?;
-    sync_data_dir(store)?;
-    Ok(())
-}
-
 fn publish<B: AsRef<[u8]>>(
     store: &Store,
     old: &Library,
@@ -510,24 +403,7 @@ fn publish_iter_locked<'a, B: AsRef<[u8]>>(
         .retain(|artifact| artifact.expires_at > now());
     quota(next)?;
     references::protect_pins(store, old, next)?;
-    backup_legacy(store, old)?;
-    next.version = if old.version == 6
-        || next
-            .items
-            .iter()
-            .any(|item| item.plugin_owner.is_some() || item.disabled || item.state_revision > 0)
-    {
-        6
-    } else if old.version == 5 || next.items.iter().any(|item| item.reference_only) {
-        5
-    } else if old.version == 4
-        || !next.generated_artifacts.is_empty()
-        || next.items.iter().any(|item| item.generated.is_some())
-    {
-        4
-    } else {
-        3
-    };
+    next.version = LIBRARY_VERSION;
     next.revision = old.revision.checked_add(1).ok_or(Error::Corrupt)?;
     let bytes = serde_json::to_vec_pretty(next).map_err(|_| Error::Corrupt)?;
     if bytes.len() > MAX_MANIFEST_BYTES {
@@ -860,9 +736,11 @@ pub fn add_to(
     publish(store, &old, &mut next, &[(asset, bytes)])?;
     Ok(item)
 }
+#[cfg(test)]
 pub fn add(store: &Store, name: &str, bytes: &[u8]) -> Result<Item, Error> {
     add_with_tags(store, name, &[], bytes)
 }
+#[cfg(test)]
 pub fn add_with_tags(
     store: &Store,
     name: &str,
@@ -870,7 +748,7 @@ pub fn add_with_tags(
     bytes: &[u8],
 ) -> Result<Item, Error> {
     let name = check_name(name)?;
-    add_to(store, LOCAL_PACK, LEGACY_CATEGORY, &name, tags, bytes)
+    add_to(store, LOCAL_PACK, DEFAULT_CATEGORY, &name, tags, bytes)
 }
 pub fn set_item_tags(store: &Store, id: &str, tags: &[String]) -> Result<Option<Item>, Error> {
     let tags = check_tags(tags)?;
@@ -913,6 +791,7 @@ pub fn set_item_edit(
         Ok(Some(result))
     })
 }
+#[cfg(test)]
 pub fn set_tags(store: &Store, file: &str, tags: &[String]) -> Result<Option<Item>, Error> {
     let tags = check_tags(tags)?;
     mutate(store, |lib| {
@@ -927,6 +806,7 @@ pub fn set_tags(store: &Store, file: &str, tags: &[String]) -> Result<Option<Ite
         Ok(Some(item.clone()))
     })
 }
+#[cfg(test)]
 pub fn remove(store: &Store, file: &str) -> Result<bool, Error> {
     mutate(store, |lib| {
         let Some(index) = lib
@@ -1157,7 +1037,7 @@ pub fn catalog_for(store: &Store, local_id: Option<u32>, query: &str) -> Catalog
             })
             .cloned()
             .collect::<Vec<_>>();
-        // Old names/tags remain usable, scoped to the old local pack.
+        // Named reactions are scoped to the selected local collection.
         if id == LOCAL_PACK {
             for item in &members {
                 for key in std::iter::once(&item.name).chain(item.tags.iter()) {
@@ -1199,12 +1079,15 @@ pub fn catalog_for(store: &Store, local_id: Option<u32>, query: &str) -> Catalog
     out
 }
 
+#[cfg(test)]
 pub fn names(store: &Store) -> Vec<String> {
     catalog(store, None).keys
 }
+#[cfg(test)]
 pub fn keys(store: &Store) -> Vec<String> {
     names(store)
 }
+#[cfg(test)]
 pub fn by_name(store: &Store, name: &str) -> Option<Item> {
     pick_rotating(items(store).into_iter().filter(|item| {
         item.name == name
@@ -1215,6 +1098,7 @@ pub fn by_name(store: &Store, name: &str) -> Option<Item> {
             && plugin::visible(store, item)
     }))
 }
+#[cfg(test)]
 pub fn by_key(store: &Store, key: &str) -> Option<Item> {
     catalog(store, None).pick(key)
 }
@@ -1232,6 +1116,7 @@ fn pick_rotating(mut found: impl Iterator<Item = Item>) -> Option<Item> {
     };
     std::iter::once(first).chain(rest).nth(pick)
 }
+#[cfg(test)]
 fn check_name(name: &str) -> Result<String, Error> {
     check_text(name, MAX_NAME_CHARS, "名字需要 1–12 个字，不能含控制字符")
         .map_err(|_| Error::Name("名字需要 1–12 个字，不能含控制字符"))
@@ -1321,6 +1206,6 @@ pub fn dir_of(store: &Store) -> &Path {
 }
 
 #[cfg(test)]
-mod legacy_tests;
+mod media_tests;
 #[cfg(test)]
 mod tests;

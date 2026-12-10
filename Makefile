@@ -6,6 +6,7 @@ test:
 	cargo test --locked -p bilistream
 
 test-plugins:
+	python3 -m unittest discover -s plugin-packs/bluedafeiyu-characters -p 'test_*.py'
 	npm --prefix webui run test:plugins
 	cargo test --locked -p bilistream --lib -- \
 		notify::assistant_plugins:: \

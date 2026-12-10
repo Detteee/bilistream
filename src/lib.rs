@@ -1,5 +1,6 @@
 pub mod ai_usage;
 pub mod app_state;
+pub(crate) mod archive;
 pub mod cluster;
 pub mod config;
 pub mod crop;

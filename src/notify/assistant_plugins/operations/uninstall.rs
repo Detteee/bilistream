@@ -29,11 +29,7 @@ struct Impact {
 }
 
 impl Inventory {
-    fn load(
-        store: &Store,
-        conn: &Connection,
-        plugin: &InstalledPlugin,
-    ) -> Result<Self, Error> {
+    fn load(store: &Store, conn: &Connection, plugin: &InstalledPlugin) -> Result<Self, Error> {
         let mut characters = BTreeMap::new();
         for member in plugin.characters.values().filter(|member| !member.deleted) {
             let entry =
@@ -85,11 +81,7 @@ impl Inventory {
         })
     }
 
-    fn impact(
-        &self,
-        plugin: &InstalledPlugin,
-        conn: &Connection,
-    ) -> Result<Impact, Error> {
+    fn impact(&self, plugin: &InstalledPlugin, conn: &Connection) -> Result<Impact, Error> {
         let owned_artworks = self
             .artworks
             .iter()
@@ -291,18 +283,14 @@ impl Removal {
                 continue;
             }
             if removed.characters.contains(&design.character_id) {
-                return Err(Error::Invalid(
-                    "uninstall_retained_character_design",
-                ));
+                return Err(Error::Invalid("uninstall_retained_character_design"));
             }
             for binding in &design.reference_bindings {
                 match &binding.source {
                     DesignReferenceSource::Artwork { artwork_id, .. }
                         if removed.artworks.contains(artwork_id) =>
                     {
-                        return Err(Error::Invalid(
-                            "uninstall_retained_design_reference",
-                        ));
+                        return Err(Error::Invalid("uninstall_retained_design_reference"));
                     }
                     DesignReferenceSource::Association { handle }
                         if inventory.artworks.iter().any(|artwork| {
@@ -429,10 +417,7 @@ pub(super) fn execute(
         count += 1;
     }
     remove_sources_in(edit.tx, id)?;
-    let plugin = registry
-        .plugins
-        .get_mut(id)
-        .ok_or(Error::NotFound)?;
+    let plugin = registry.plugins.get_mut(id).ok_or(Error::NotFound)?;
     plugin.installed = false;
     plugin.enabled = false;
     plugin.revision = advance(plugin.revision)?;

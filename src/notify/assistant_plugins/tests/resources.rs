@@ -301,7 +301,7 @@ fn deleting_managed_designs_and_artworks_clears_defaults_without_resurrection() 
 fn full_user_design_preserves_utf8_whitespace_empty_edits_and_capacity_rollback() {
     let fixture = initialized("plugin-user-design-capacity");
     let store = &fixture.1;
-    let original = include_str!("gemini-design.txt").trim_end();
+    let original = include_str!("../../../../tests/fixtures/character-design.txt").trim_end();
     let mut value = design_fixture("user-gemini", "gemini.cat", original, None);
     execute(
         store,

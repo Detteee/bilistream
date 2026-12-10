@@ -1053,7 +1053,7 @@ pub const LLM_CARD_CONTENT_MAX: usize = 4096;
 
 /// The names the shipped persona answers to. Only a default: the panel owns
 /// the list, and an empty list is honoured as "no names at all".
-pub const DEFAULT_ALIASES: &[&str] = &["大肥鱼", "肥鱼", "小助手"];
+pub const DEFAULT_ALIASES: &[&str] = &["小助手"];
 
 fn default_post_bot_judge_secs() -> u64 {
     120
@@ -1110,15 +1110,12 @@ fn validate_llm(llm: &LlmConfig) -> Result<(), String> {
     if !(1..=30).contains(&llm.image_extra_hourly) {
         return Err("图片收集的额外 Image View 额度应为每小时 1–30 次".into());
     }
-    for id in [&llm.vision_provider] {
-        if id.chars().count() > 16 || id.chars().any(char::is_control) {
-            return Err("模型提供商 id 应为 1–16 字".into());
-        }
+    if llm.vision_provider.chars().count() > 16 || llm.vision_provider.chars().any(char::is_control)
+    {
+        return Err("模型提供商 id 应为 1–16 字".into());
     }
-    for id in [&llm.vision_model] {
-        if id.chars().count() > 120 || id.chars().any(char::is_control) {
-            return Err("模型 id 最多 120 字，不能含控制字符".into());
-        }
+    if llm.vision_model.chars().count() > 120 || llm.vision_model.chars().any(char::is_control) {
+        return Err("模型 id 最多 120 字，不能含控制字符".into());
     }
     if llm.vision_provider.trim().is_empty() != llm.vision_model.trim().is_empty() {
         return Err("Image View 模型需要同时选择提供商和型号".into());

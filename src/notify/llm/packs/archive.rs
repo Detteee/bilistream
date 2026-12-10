@@ -434,8 +434,9 @@ pub(super) fn install(
     if manifest_bytes.len() as u64 != manifest_entry.bytes {
         return Err(Error::BadManifest("ZIP 条目长度与声明不符".into()));
     }
-    let mut manifest: PackManifest = serde_json::from_slice(&manifest_bytes)
-        .map_err(|error| Error::BadManifest(error.to_string()))?;
+    let mut manifest = serde_json::from_slice::<PackManifest>(&manifest_bytes)
+        .map_err(|error| Error::BadManifest(error.to_string()))?
+        .normalize()?;
     if manifest.files.len() > limits.entries {
         return Err(Error::Capacity("entry_count"));
     }
@@ -443,21 +444,12 @@ pub(super) fn install(
         relative(&member.path)?;
     }
     let prefix = manifest_entry.path.strip_suffix(MANIFEST).unwrap_or("");
-    let desired = if !manifest.id.trim().is_empty() {
-        manifest.id.trim()
-    } else if !manifest.name.trim().is_empty() {
-        manifest.name.trim()
-    } else if !prefix.is_empty() {
-        prefix.trim_end_matches('/')
-    } else {
-        "pack"
-    };
+    let desired = manifest.id.trim();
     let id = if overwrite {
         super::sanitize_pack_id(desired)?
     } else {
         super::unique_dir_id(&root, desired)?
     };
-    manifest = manifest.normalize(&id);
     manifest.id.clone_from(&id);
     let encoded = serde_json::to_vec_pretty(&manifest)
         .map_err(|error| Error::BadManifest(error.to_string()))?;
@@ -564,7 +556,7 @@ mod tests {
     }
 
     const MANIFEST_BYTES: &[u8] =
-        br#"{"id":"bounded","files":[{"path":"note.md","uploadable":true}]}"#;
+        br#"{"id":"bounded","version":"1","files":[{"path":"note.md","uploadable":true}]}"#;
 
     #[test]
     fn bounded_stream_stops_before_writing_excess_even_without_a_declared_size() {

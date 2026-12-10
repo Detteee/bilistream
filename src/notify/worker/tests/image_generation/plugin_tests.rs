@@ -161,6 +161,7 @@ async fn disabled_image_plugin_has_zero_planner_and_image_requests() {
     let planner = Relay::start([]).await;
     let images = Images::start().await;
     let (_temp, store) = store();
+    crate::notify::llm::characters::fixtures::install(&store);
     configure(&store, &mock, OPENID);
     configure_assistant(&store, &planner, true);
     tick_the_assistant(&store);
@@ -200,6 +201,7 @@ async fn off_on_during_planning_never_resumes_the_captured_operation() {
     .await;
     let images = Images::start().await;
     let (_temp, store) = store();
+    crate::notify::llm::characters::fixtures::install(&store);
     configure(&store, &mock, OPENID);
     configure_assistant(&store, &planner, true);
     tick_the_assistant(&store);
@@ -238,6 +240,7 @@ async fn image_wire_preserves_full_design_current_request_and_reference_order() 
     let planner = Relay::start([(200, answer(&json!({"mode":"edit","prompt":"猫娘喝咖啡。","references":[{"id":"role_1","role":"identity"},{"id":"role_2","role":"style"}]}).to_string()))]).await;
     let images = Images::start().await;
     let (_temp, store) = store();
+    crate::notify::llm::characters::fixtures::install(&store);
     configure(&store, &mock, OPENID);
     configure_assistant(&store, &planner, true);
     tick_the_assistant(&store);
@@ -245,7 +248,7 @@ async fn image_wire_preserves_full_design_current_request_and_reference_order() 
     let (identity, first_bytes) =
         reference(&store, 17, "identity_reference", ReferencePurpose::Identity);
     let (style, second_bytes) = reference(&store, 34, "style_reference", ReferencePurpose::Style);
-    let raw = include_str!("gemini-design.txt");
+    let raw = include_str!("../../../../../tests/fixtures/character-design.txt");
     design(&store, raw, vec![identity, style]);
     upload_replies(&mock);
     let user_request = "生成一张Gemini在咖啡厅喝咖啡的单人图，眼神聪慧";
@@ -268,7 +271,7 @@ async fn image_wire_preserves_full_design_current_request_and_reference_order() 
     let text = String::from_utf8_lossy(body);
     assert!(text.contains(raw));
     assert!(text.contains(user_request));
-    assert!(text.contains("角色右眼为玫红／粉红色，角色左眼为灿金／琥珀黄色"));
+    assert!(text.contains("角色右眼为青色，角色左眼为橙色"));
     assert!(text.contains("不复制参考图的多人物排列"));
     assert!(text.contains("输入图片1：role_1，用途identity。"));
     assert!(text.contains("输入图片2：role_2，用途style。"));
@@ -311,6 +314,7 @@ async fn final_prompt_overflow_never_posts_an_image() {
     .await;
     let images = Images::start().await;
     let (_temp, store) = store();
+    crate::notify::llm::characters::fixtures::install(&store);
     configure(&store, &mock, OPENID);
     configure_assistant(&store, &planner, true);
     tick_the_assistant(&store);
@@ -343,11 +347,12 @@ async fn text_only_design_records_version_and_honors_explicit_turnaround_request
     .await;
     let images = Images::start().await;
     let (_temp, store) = store();
+    crate::notify::llm::characters::fixtures::install(&store);
     configure(&store, &mock, OPENID);
     configure_assistant(&store, &planner, true);
     tick_the_assistant(&store);
     enable_images(&store, &planner, &images);
-    let raw = include_str!("gemini-design.txt");
+    let raw = include_str!("../../../../../tests/fixtures/character-design.txt");
     design(&store, raw, Vec::new());
     upload_replies(&mock);
     let user_request = "生图 Gemini的正侧背三视图，三个视角排列在同一张图里";
@@ -390,6 +395,7 @@ async fn editing_selected_design_during_planning_discards_old_result() {
     .await;
     let images = Images::start().await;
     let (_temp, store) = store();
+    crate::notify::llm::characters::fixtures::install(&store);
     configure(&store, &mock, OPENID);
     configure_assistant(&store, &planner, true);
     tick_the_assistant(&store);
@@ -440,6 +446,7 @@ async fn ninth_saved_reference_remains_selectable_for_the_current_request() {
     }).to_string()))]).await;
     let images = Images::start().await;
     let (_temp, store) = store();
+    crate::notify::llm::characters::fixtures::install(&store);
     configure(&store, &mock, OPENID);
     configure_assistant(&store, &planner, true);
     tick_the_assistant(&store);
@@ -951,6 +958,7 @@ async fn selected_persona_identity_change_during_planning_blocks_subsequent_imag
 #[tokio::test]
 async fn used_reference_revocation_during_planning_blocks_subsequent_image_and_delivery() {
     let (mock, _planner, barrier, images, _temp, store) = image_barrier_scene().await;
+    characters::fixtures::install(&store);
     let (identity, _) = reference(&store, 17, "identity_reference", ReferencePurpose::Identity);
     design(
         &store,

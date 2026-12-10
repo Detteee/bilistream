@@ -45,8 +45,6 @@ const {
   resolveParticipationReasonId,
   participationLayerLabel,
   PARTICIPATION_LAYER_ORDER,
-  PARTICIPATION_REASON_ALIASES,
-  normalizeStickers,
   notifyLlmUpdate,
   notifyLlmStatus,
   normalizeProvider,
@@ -75,10 +73,7 @@ const {
   removeModelEffort,
   renderLlmInto,
   renderModelPicker,
-  stickerErrorMessage,
-  stickerTagsPath,
   stickerTagsProblem,
-  stickerUploadPath,
   validateLlmPatch,
   validateProviders,
 } = await import('../src/js/notify-llm.js');
@@ -103,9 +98,6 @@ const IDS = [
   'notify-llm-picker-search', 'notify-llm-picker-all', 'notify-llm-picker-count',
   'notify-llm-picker-list', 'notify-llm-picker-error', 'notify-llm-picker-cancel',
   'notify-llm-picker-add',
-  'notify-llm-sticker-groups', 'notify-llm-sticker-count', 'notify-llm-sticker-empty',
-  'notify-llm-sticker-upload', 'notify-llm-sticker-name', 'notify-llm-sticker-tags',
-  'notify-llm-sticker-file', 'notify-llm-sticker-add', 'notify-llm-sticker-error',
   'notify-llm-participation-groups', 'notify-llm-participation-count',
   'notify-llm-participation-empty', 'notify-llm-participation-legend',
   'notify-llm-participation-decisions', 'notify-llm-participation-error',
@@ -1087,9 +1079,7 @@ test('notification workspaces retain original fields and separate save scopes', 
   assert.ok(scopes[3].includes('在该卡片保存'), '独立卡片说明保留自己的保存入口');
 });
 
-test('表情包标签纯函数：分隔、去重、上限与上传 query', async () => {
-  const { stickerDeletePath, stickerPreviewPath } = await import('../src/js/notify-llm.js');
-
+test('表情包标签纯函数：分隔、去重与上限', () => {
   assert.deepEqual(parseStickerTags(' 开心、猫猫, 无语，鼓励 '), ['开心', '猫猫', '无语', '鼓励']);
   assert.deepEqual(parseStickerTags(['开心', ' 开心 ', '', '猫猫']), ['开心', '猫猫']);
   assert.deepEqual(parseStickerTags(''), []);
@@ -1104,71 +1094,6 @@ test('表情包标签纯函数：分隔、去重、上限与上传 query', async
   assert.match(stickerTagsProblem(['字'.repeat(STICKER_MAX_TAG_CHARS + 1)]), /最多/);
   assert.match(stickerTagsProblem(['开心\u0007']), /控制字符/);
 
-  const items = normalizeStickers({
-    items: [
-      { name: ' 开心 ', file: ' a.png ', bytes: 10, at: 2, tags: [' 猫猫 ', '猫猫', '', '鼓励'] },
-      { name: '无语', file: 'b.png', tags: Array.from({ length: STICKER_MAX_TAGS + 2 }, (_, i) => `t${i}`) },
-      { name: '', file: 'c.png' },
-    ],
-  });
-  assert.equal(items.length, 2);
-  assert.equal(items[0].name, '开心');
-  assert.equal(items[0].file, 'a.png');
-  assert.deepEqual(items[0].tags, ['猫猫', '鼓励']);
-  assert.deepEqual(items[1].tags, ['t0', 't1', 't2', 't3'], '多余标签在客户端截断');
-
-  assert.equal(
-    stickerUploadPath(' 开心 ', ['猫猫', '无语']),
-    '/api/notify/llm/stickers?name=%E5%BC%80%E5%BF%83&tags=%E7%8C%AB%E7%8C%AB%2C%E6%97%A0%E8%AF%AD',
-  );
-  assert.equal(stickerUploadPath('开心'), '/api/notify/llm/stickers?name=%E5%BC%80%E5%BF%83');
-  assert.equal(stickerTagsPath(), '/api/notify/llm/stickers/tags');
-  assert.equal(stickerPreviewPath('a b.png'), '/api/notify/llm/stickers/a%20b.png');
-  assert.equal(stickerDeletePath('a b.png'), '/api/notify/llm/stickers/a%20b.png');
-  assert.match(
-    stickerErrorMessage({ body: { data: { code: 'invalid_tag' } } }),
-    /标签/,
-  );
-});
-
-test('表情包卡片：tile 显示标签，改标签按钮把当前值交给回调', async () => {
-  const doc = makeDocument();
-  const els = llmElements(doc);
-  const calls = [];
-  const screen = bindCards(createCardsState(), {
-    editStickerTags: (file, name, tags) => calls.push([file, name, tags]),
-  });
-  screen.renderStickersInto(
-    doc,
-    els,
-    [
-      { name: '开心', file: 'a.png', bytes: 10, at: 1, tags: ['猫猫', '鼓励'] },
-      { name: '无语', file: 'b.png', bytes: 10, at: 2, tags: [] },
-    ],
-    false,
-  );
-
-  const groups = findByClass(els.stickerGroups, 'notify-llm-sticker-group');
-  assert.equal(groups.length, 2);
-  assert.equal(els.stickerCount.textContent, '2 个名字 · 2 张');
-  assert.equal(els.stickerEmpty.hidden, true);
-
-  const badges = findByClass(els.stickerGroups, 'notify-llm-sticker-tag');
-  assert.deepEqual(badges.map(badge => badge.textContent), ['猫猫', '鼓励']);
-  assert.equal(badges[0].getAttribute('data-tag'), '猫猫');
-
-  const edits = findByClass(els.stickerGroups, 'notify-llm-sticker-edit-tags');
-  assert.equal(edits.length, 2);
-  assert.equal(edits[0].getAttribute('data-file'), 'a.png');
-  edits[0].listeners.get('click')();
-  assert.deepEqual(calls, [['a.png', '开心', ['猫猫', '鼓励']]]);
-
-  // 第二张没有标签：徽标区隐藏，但改标签按钮仍在，回调拿到空表。
-  const tiles = findByClass(els.stickerGroups, 'notify-llm-sticker-tile');
-  const emptyTags = findByClass(tiles[1], 'notify-llm-sticker-tags')[0];
-  assert.equal(emptyTags.hidden, true);
-  edits[1].listeners.get('click')();
-  assert.deepEqual(calls[1], ['b.png', '无语', []]);
 });
 
 test('表情图库：分类、标签和单独保存使用规则的控件已接入', async () => {
@@ -1176,5 +1101,5 @@ test('表情图库：分类、标签和单独保存使用规则的控件已接�
   assert.match(html, /id="notify-sticker-upload-tags"/);
   assert.match(html, /id="notify-sticker-browse-category"/);
   assert.match(html, /id="notify-sticker-rule-save"/);
-  assert.match(html, /每张最多 4 个标签/);
+  assert.match(html, /最多 4 个标签/);
 });

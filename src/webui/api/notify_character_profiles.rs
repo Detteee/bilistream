@@ -214,7 +214,7 @@ pub(crate) async fn detail(
                     .map_err(|_| Error::Invalid("character_profile"))?;
                 data["initialized"] = json!(profiles::initialized(&store)?);
                 data["operation_epoch"] = json!(crate::notify::assistant_operations::epoch_in(
-                    &knowledge::open(&store)?
+                    &knowledge::read(&store)?
                 )?);
                 data["publication"] = json!(publication(&store)?);
                 Ok::<_, Error>(data)

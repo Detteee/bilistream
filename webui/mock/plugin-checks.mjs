@@ -61,7 +61,7 @@ export async function checkPlugins({base,context,command,evaluate,waitFor,captur
   assert.equal(await evaluate('document.activeElement.dataset.pluginDetail'),'image-generation');
   await clickText('list','查看内容');await waitFor(`${element('character-list')}.children.length===24`);
   await evaluate(`${element('browse-memes')}.click()`);await waitFor(`${element('artwork-grid')}.children.length===25 && !${element('artwork-next')}.disabled`);
-  assert.equal(await evaluate(`${element('artwork-character')}.value`),'deepseek.whale');assert.equal(await evaluate(`${element('artwork-type')}.value`),'meme');
+  assert.equal(await evaluate(`${element('artwork-character')}.value`),'');assert.equal(await evaluate(`${element('artwork-type')}.value`),'meme');
   await evaluate(`${element('artwork-grid')}.children[8].querySelector('input').click();${element('artwork-next')}.click()`);
   await waitFor(`${element('artwork-summary')}.textContent.includes('第 2 页')`);
   await evaluate(`${element('artwork-grid')}.children[0].querySelector('input').click()`);
@@ -122,7 +122,7 @@ export async function checkPlugins({base,context,command,evaluate,waitFor,captur
   await evaluate(`[...${element('character-list')}.querySelectorAll('article')].find(row=>row.textContent.includes('Gemini')).querySelectorAll('button')[1].click()`);
   await waitFor(`!${element('design-panel')}.hidden && !${element('design-new')}.disabled`);await evaluate(`${element('design-new')}.click()`);
   assert.equal(await evaluate(`${element('characters')}.checkVisibility() || ${element('artwork-panel')}.checkVisibility()`),false);
-  const description=(await readFile(new URL('./fixtures/gemini-design.txt',import.meta.url),'utf8')).trim();
+  const description=(await readFile(new URL('../../tests/fixtures/character-design.txt',import.meta.url),'utf8')).trim();
   await input('design-name','星河默认版');await input('design-text',description);
   await evaluate(`${element('design-preview-button')}.closest('details').open=true;${element('design-preview-button')}.click()`);
   await waitFor(`!${element('design-preview')}.hidden`);assert.ok((await evaluate(`${element('design-preview')}.textContent`)).includes(description));

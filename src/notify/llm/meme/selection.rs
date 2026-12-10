@@ -116,7 +116,7 @@ pub(super) fn window(
     let documents = serde_json::to_string(&documents).map_err(|_| Error::BadScope)?;
     let queries = vec![json!({"text":normalize_term(line),"weight":1})];
     let queries = serde_json::to_string(&queries).map_err(|_| Error::BadScope)?;
-    let connection = open(store)?;
+    let connection = read(store)?;
     const NAME_IN: &str = "(
         (length(e.term_norm)>=2 AND instr(json_extract(value,'$.text'),e.term_norm)>0)
         OR EXISTS (

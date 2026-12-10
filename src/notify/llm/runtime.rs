@@ -37,10 +37,7 @@ impl Runtime {
         runtime_facts::Selection::from_config(&self.config, &nodes)
     }
 
-    pub(crate) async fn read(
-        &self,
-        query: &str,
-    ) -> Result<(String, live::Guard), &'static str> {
+    pub(crate) async fn read(&self, query: &str) -> Result<(String, live::Guard), &'static str> {
         let selection = self.selection(query)?;
         let facts = runtime_facts::snapshot(&self.config, &selection)?;
         let adopted = facts.adopt();

@@ -147,7 +147,7 @@ pub(crate) fn read(conn: &Connection, id: &str) -> Result<Option<Document>, Erro
 }
 
 pub fn get_document(store: &Store, id: &str) -> Result<Document, Error> {
-    read(&super::open(store)?, id)?.ok_or(Error::NotFound)
+    read(&super::read(store)?, id)?.ok_or(Error::NotFound)
 }
 
 #[cfg(test)]

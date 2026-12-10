@@ -6,7 +6,7 @@ if (!globalThis.document) globalThis.document = { addEventListener() {} };
 const { createFontLibraryController } = await import('../src/js/notify-font-library.js');
 
 function fontCard() {
-  return { revision: 1, available: true, active: ['font_1'], installing: [], templates: [],
+  return { version: 2, revision: 1, available: true, active: ['font_1'], installing: [], templates: [],
     entries: [{ id: 'font_1', label: '示例字体 001', active: true, install_state: 'installed',
       source: { kind: 'download', urls: ['https://example.com/font.ttf'] } }],
     emoji: { id: 'openmoji', label: 'OpenMoji', active: false, installed: true } };

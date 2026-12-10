@@ -17,7 +17,7 @@ fn key(store: &Store, id: &str) -> operations::OperationKey {
 }
 
 fn fixture(label: &str) -> TestStore {
-    let fixture = TestStore::new(label);
+    let fixture = TestStore::with_characters(label);
     let mut conn = knowledge::open(&fixture.1).unwrap();
     let tx = conn.transaction().unwrap();
     let mut registry = plugins::registry_in(&tx).unwrap().unwrap();
@@ -122,7 +122,7 @@ fn request(store: &Store, id: &str, bytes: &[u8]) -> ImportRequest {
         work_id: artwork.work_id,
         content_digest: artwork.content_digest,
         pack_id: LOCAL_PACK.into(),
-        category: LEGACY_CATEGORY.into(),
+        category: DEFAULT_CATEGORY.into(),
         name: "来源梗图".into(),
         tags: vec!["开心".into()],
         sha256: image_asset(bytes).unwrap().sha256,
@@ -211,7 +211,7 @@ fn staged_import_needs_its_exact_receipt_and_preserves_rules_and_independent_mem
     let fixture = fixture("plugin-gallery-stage");
     let store = &fixture.1;
     let bytes = png();
-    let independent = add_to(store, LOCAL_PACK, LEGACY_CATEGORY, "来源梗图", &[], &bytes).unwrap();
+    let independent = add_to(store, LOCAL_PACK, DEFAULT_CATEGORY, "来源梗图", &[], &bytes).unwrap();
     let rules = library(store).unwrap().rules;
     let request = request(store, "first_import", &bytes);
     let staged = stage(store, &request, &bytes, &|| true).unwrap();
@@ -237,7 +237,7 @@ fn staged_import_needs_its_exact_receipt_and_preserves_rules_and_independent_mem
         promoted
     );
     assert_eq!(library(store).unwrap().revision, revision);
-    let readded = add_to(store, LOCAL_PACK, LEGACY_CATEGORY, "来源梗图", &[], &bytes).unwrap();
+    let readded = add_to(store, LOCAL_PACK, DEFAULT_CATEGORY, "来源梗图", &[], &bytes).unwrap();
     assert_eq!(readded.id, independent.id);
     assert_eq!(library(store).unwrap().items.len(), 2);
     let exported = export_pack(store, LOCAL_PACK).unwrap();

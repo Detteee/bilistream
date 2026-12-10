@@ -89,7 +89,7 @@ fn gallery_quota_rejects_before_reading_any_lazy_body() {
             at: 0,
             tags: Vec::new(),
             pack_id: LOCAL_PACK.into(),
-            category: LEGACY_CATEGORY.into(),
+            category: DEFAULT_CATEGORY.into(),
             understanding: None,
             generated: None,
             reference_only: false,
@@ -116,24 +116,69 @@ fn gallery_quota_rejects_before_reading_any_lazy_body() {
 }
 
 #[test]
-fn legacy_upgrade_keeps_names_tags_multiple_images_and_a_backup() {
+fn unsupported_flat_gallery_is_refused_without_overwriting_source() {
     let temp = Temp::new();
     let a = add_with_tags(&temp.1, "开心", &["猫猫".into()], &png(1)).unwrap();
     let b = add(&temp.1, "开心", &png(2)).unwrap();
     let old = serde_json::json!({"items":[{"name":a.name,"file":a.file,"bytes":a.bytes,"sha256":a.sha256,"at":a.at,"tags":a.tags},{"name":b.name,"file":b.file,"bytes":b.bytes,"sha256":b.sha256,"at":b.at}]});
     let bytes = serde_json::to_vec(&old).unwrap();
     fs::write(manifest_path(&temp.1), &bytes).unwrap();
-    let loaded = library(&temp.1).unwrap();
-    assert_eq!(loaded.items.len(), 2);
-    assert!(catalog(&temp.1, Some(1)).keys.contains(&"猫猫".into()));
-    assert_eq!(loaded.items[0].tags, ["猫猫"]);
-    edit_pack(&temp.1, LOCAL_PACK, "我的收藏", true).unwrap();
-    assert_eq!(
-        fs::read(temp.1.data_dir().join("stickers.v1.json.bak")).unwrap(),
-        bytes
-    );
-    assert_eq!(library(&temp.1).unwrap().version, 3);
-    assert!(read(&temp.1, &a.file).is_some() && read(&temp.1, &b.file).is_some());
+    assert!(matches!(library(&temp.1), Err(Error::Corrupt)));
+    assert!(edit_pack(&temp.1, LOCAL_PACK, "我的收藏", true).is_err());
+    assert_eq!(fs::read(manifest_path(&temp.1)).unwrap(), bytes);
+    assert_eq!(fs::read(dir(&temp.1).join(&a.file)).unwrap(), png(1));
+    assert_eq!(fs::read(dir(&temp.1).join(&b.file)).unwrap(), png(2));
+}
+
+#[test]
+fn incomplete_current_manifest_is_not_replaced_with_an_empty_library() {
+    let temp = Temp::new();
+    let library = serde_json::to_value(Library::default()).unwrap();
+    for field in ["revision", "items", "packs", "rules"] {
+        let mut incomplete = library.clone();
+        incomplete.as_object_mut().unwrap().remove(field);
+        let bytes = serde_json::to_vec(&incomplete).unwrap();
+        fs::write(manifest_path(&temp.1), &bytes).unwrap();
+        assert!(matches!(
+            edit_pack(&temp.1, LOCAL_PACK, "收藏", true),
+            Err(Error::Corrupt)
+        ));
+        assert_eq!(fs::read(manifest_path(&temp.1)).unwrap(), bytes);
+    }
+}
+
+#[test]
+fn chinese_categories_roundtrip_without_changing_membership_identity() {
+    let temp = Temp::new();
+    create_pack(&temp.1, "reactions", "日常表情").unwrap();
+    let item = add_to(&temp.1, "reactions", "general", "打招呼", &[], &png(21)).unwrap();
+    set_category(
+        &temp.1,
+        "reactions",
+        Some("general"),
+        "常用表情",
+        "日常招呼",
+    )
+    .unwrap();
+    let current = library(&temp.1).unwrap();
+    assert_eq!(current.items[0].id, item.id);
+    assert_eq!(current.items[0].category, "常用表情");
+    let other = Temp::new();
+    import_archive(
+        &other.1,
+        &export_pack(&temp.1, "reactions").unwrap(),
+        None,
+        None,
+    )
+    .unwrap();
+    let imported = library(&other.1).unwrap();
+    assert_eq!(imported.items[0].category, "常用表情");
+    assert_eq!(read(&other.1, &imported.items[0].file).unwrap().0, png(21));
+    let before = fs::read(manifest_path(&temp.1)).unwrap();
+    for name in ["../常用", "常用/其他", ".隐藏", "常用.", "常用\\其他"] {
+        assert!(set_category(&temp.1, "reactions", None, name, "非法路径").is_err());
+        assert_eq!(fs::read(manifest_path(&temp.1)).unwrap(), before);
+    }
 }
 
 #[test]
@@ -568,7 +613,7 @@ mod understanding {
             Approval {
                 expected_revision: library(store).unwrap().revision,
                 pack_id: LOCAL_PACK.into(),
-                category: LEGACY_CATEGORY.into(),
+                category: DEFAULT_CATEGORY.into(),
                 name: "困猫".into(),
                 tags: vec!["熬夜".into()],
                 usage: group_usage.into(),
@@ -643,7 +688,7 @@ mod understanding {
             Approval {
                 expected_revision: lib.revision,
                 pack_id: LOCAL_PACK.into(),
-                category: LEGACY_CATEGORY.into(),
+                category: DEFAULT_CATEGORY.into(),
                 name: "旧群待审".into(),
                 tags: vec![],
                 usage: "不能变成新群的含义".into(),
@@ -678,7 +723,7 @@ mod understanding {
             Approval {
                 expected_revision: lib.revision,
                 pack_id: LOCAL_PACK.into(),
-                category: LEGACY_CATEGORY.into(),
+                category: DEFAULT_CATEGORY.into(),
                 name: "旧格式".into(),
                 tags: vec![],
                 usage: "旧的待审记录".into(),
@@ -728,44 +773,29 @@ mod understanding {
     }
 
     #[test]
-    fn empty_v2_stays_empty_and_migrates_with_an_exact_one_time_backup() {
+    fn only_current_gallery_version_is_accepted_without_automatic_conversion() {
         let temp = Temp::new();
-        let original = b"{\n  \"version\":2,\"items\":[],\"packs\":[],\"rules\":{\"default_packs\":[],\"groups\":{}}\n}";
-        fs::write(manifest_path(&temp.1), original).unwrap();
-        let empty = library(&temp.1).unwrap();
-        assert!(empty.packs.is_empty() && empty.items.is_empty());
-        assert_eq!(fs::read(manifest_path(&temp.1)).unwrap(), original);
-        create_pack(&temp.1, "fresh", "新包").unwrap();
-        let migrated = library(&temp.1).unwrap();
-        assert_eq!(migrated.version, 3);
-        assert_eq!(migrated.revision, 1);
-        assert_eq!(migrated.packs.len(), 1);
-        assert_eq!(migrated.packs[0].manifest.id, "fresh");
-        assert!(migrated.rules.default_packs.is_empty());
-        let backup = temp.1.data_dir().join("stickers.v2.json.bak");
-        assert_eq!(fs::read(&backup).unwrap(), original);
-        edit_pack(&temp.1, "fresh", "新名字", false).unwrap();
-        assert_eq!(fs::read(backup).unwrap(), original);
+        for version in [1, 2, 3, 4, 5, 7] {
+            let mut value = serde_json::to_value(Library::default()).unwrap();
+            value["version"] = version.into();
+            let original = serde_json::to_vec(&value).unwrap();
+            fs::write(manifest_path(&temp.1), &original).unwrap();
+            assert!(matches!(library(&temp.1), Err(Error::Corrupt)));
+            assert!(create_pack(&temp.1, "fresh", "新包").is_err());
+            assert_eq!(fs::read(manifest_path(&temp.1)).unwrap(), original);
+        }
     }
 
     #[test]
-    fn backup_failure_keeps_v2_intact_and_an_existing_backup_is_never_replaced() {
+    fn empty_current_gallery_retains_explicitly_empty_rules_after_writes() {
         let temp = Temp::new();
         let original =
-            br#"{"version":2,"items":[],"packs":[],"rules":{"default_packs":[],"groups":{}}}"#;
+            br#"{"version":6,"revision":0,"items":[],"packs":[],"rules":{"default_packs":[],"groups":{}}}"#;
         fs::write(manifest_path(&temp.1), original).unwrap();
-        let backup = temp.1.data_dir().join("stickers.v2.json.bak");
-        // An occupied non-file backup path must fail before publishing v3.
-        fs::create_dir(&backup).unwrap();
-        assert!(create_pack(&temp.1, "fresh", "新包").is_err());
-        assert_eq!(fs::read(manifest_path(&temp.1)).unwrap(), original);
         assert!(library(&temp.1).unwrap().packs.is_empty());
-        fs::remove_dir(&backup).unwrap();
-        let prior = b"previous exact manifest backup\n";
-        fs::write(&backup, prior).unwrap();
         create_pack(&temp.1, "fresh", "新包").unwrap();
-        assert_eq!(library(&temp.1).unwrap().version, 3);
-        assert_eq!(fs::read(backup).unwrap(), prior);
+        assert_eq!(library(&temp.1).unwrap().version, LIBRARY_VERSION);
+        assert!(library(&temp.1).unwrap().rules.default_packs.is_empty());
     }
 
     #[test]
@@ -989,7 +1019,7 @@ mod understanding {
         assert!(catalog_for(&temp.1, Some(1), "").keys.is_empty());
         assert!(catalog_for(&temp.1, Some(1), "天气晴朗").keys.is_empty());
         assert!(one_catalog.read(&temp.1, &key_two).is_none());
-        assert!(one_catalog.read(&temp.1, "local:legacy").is_none());
+        assert!(one_catalog.read(&temp.1, "local:general").is_none());
         assert!(by_name(&temp.1, "困猫").is_none());
         assert!(by_key(&temp.1, "熬夜").is_none());
         assert_eq!(
@@ -1099,7 +1129,7 @@ mod understanding {
         }
         let ordinary = add(&temp.1, "普通", &png(1)).unwrap();
         let catalog = catalog_for(&temp.1, Some(1), "熬夜");
-        assert_eq!(catalog.pick("local:legacy").unwrap().id, ordinary.id);
+        assert_eq!(catalog.pick("local:general").unwrap().id, ordinary.id);
     }
 
     #[test]

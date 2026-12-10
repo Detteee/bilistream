@@ -1,42 +1,63 @@
-use lazy_static::lazy_static;
 use md5::{Digest, Md5};
 use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
-use serde_json::Value;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::error::Error;
 use std::fmt::Write as _;
-use std::fs;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::sync::{Arc, LazyLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const WBI_CACHE_DURATION: u64 = 12 * 60 * 60; // 12 hours in seconds
+const WBI_CACHE_RECORD: &str = "bilibili-wbi-cache";
+const NAV_URL: &str = "https://api.bilibili.com/x/web-interface/nav";
+const MAX_NAV_BYTES: usize = 256 * 1024;
+static REFRESH: LazyLock<Arc<tokio::sync::Mutex<()>>> =
+    LazyLock::new(|| Arc::new(tokio::sync::Mutex::new(())));
+
+#[derive(Deserialize, Serialize)]
+struct Keys {
+    img: String,
+    sub: String,
+    fetched_at: u64,
+}
+
+impl Keys {
+    fn valid(&self, now: u64) -> bool {
+        [self.img.as_str(), self.sub.as_str()]
+            .iter()
+            .all(|key| key.len() == 32 && key.bytes().all(|byte| byte.is_ascii_hexdigit()))
+            && now
+                .checked_sub(self.fetched_at)
+                .is_some_and(|age| age < WBI_CACHE_DURATION)
+    }
+
+    fn mixin(&self) -> io::Result<String> {
+        gen_mixin_key(format!("{}{}", self.img, self.sub))
+    }
+}
+
+#[derive(Deserialize)]
+struct Nav {
+    data: NavData,
+}
+
+#[derive(Deserialize)]
+struct NavData {
+    wbi_img: WbiImages,
+}
+
+#[derive(Deserialize)]
+struct WbiImages {
+    img_url: String,
+    sub_url: String,
+}
 
 const MIXIN_KEY_ENC_TAB: [u8; 64] = [
     46, 47, 18, 2, 53, 8, 23, 32, 15, 50, 10, 31, 58, 3, 45, 35, 27, 43, 5, 49, 33, 9, 42, 19, 29,
     28, 14, 39, 12, 38, 41, 13, 37, 48, 7, 16, 24, 55, 40, 61, 26, 17, 0, 1, 60, 51, 30, 4, 22, 25,
     54, 21, 56, 59, 6, 63, 57, 62, 11, 36, 20, 34, 44, 52,
 ];
-
-lazy_static! {
-    static ref WBI_CACHE_DIR: PathBuf = wbi_cache_dir(&executable_path());
-}
-
-fn executable_path() -> PathBuf {
-    std::env::current_exe().unwrap_or_else(|_| PathBuf::from("bilistream"))
-}
-
-fn executable_parent_dir(path: &Path) -> Option<PathBuf> {
-    path.parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .map(Path::to_path_buf)
-}
-
-fn wbi_cache_dir(executable: &Path) -> PathBuf {
-    executable_parent_dir(executable)
-        .map(|parent| parent.join(".wbi_cache"))
-        .unwrap_or_else(|| std::env::temp_dir().join("bilistream-wbi-cache"))
-}
 
 fn unix_time_secs(time: SystemTime) -> u64 {
     time.duration_since(UNIX_EPOCH)
@@ -87,70 +108,69 @@ fn calculate_w_rid(params: &BTreeMap<&str, String>, mixin_key: &str) -> String {
 }
 
 fn wbi_key_from_url(url: &str, field: &str) -> Result<String, io::Error> {
-    url.split('/')
-        .next_back()
-        .and_then(|segment| segment.split('.').next())
-        .filter(|key| !key.is_empty())
-        .map(str::to_string)
-        .ok_or_else(|| invalid_data(format!("invalid {field} WBI URL: {url}")))
+    let parsed =
+        reqwest::Url::parse(url).map_err(|_| invalid_data(format!("invalid {field} WBI URL")))?;
+    parsed
+        .path_segments()
+        .and_then(|mut parts| parts.next_back())
+        .and_then(|segment| segment.strip_suffix(".png"))
+        .filter(|key| key.len() == 32 && key.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        .map(str::to_owned)
+        .ok_or_else(|| invalid_data(format!("invalid {field} WBI key")))
 }
 
-async fn get_wbi_keys(agent: &reqwest::Client) -> Result<(String, String), Box<dyn Error>> {
-    fs::create_dir_all(&*WBI_CACHE_DIR)?;
+fn cached(store: &crate::storage::Store) -> Option<Keys> {
+    let record = store.read(WBI_CACHE_RECORD).ok()??;
+    let keys: Keys = serde_json::from_value(record.value).ok()?;
+    keys.valid(current_unix_time_secs()).then_some(keys)
+}
 
-    let img_key_path = WBI_CACHE_DIR.join("img_key");
-    let sub_key_path = WBI_CACHE_DIR.join("sub_key");
-    let timestamp_path = WBI_CACHE_DIR.join("timestamp");
-
-    if img_key_path.exists() && sub_key_path.exists() && timestamp_path.exists() {
-        if let Ok(timestamp_str) = fs::read_to_string(&timestamp_path) {
-            if let Ok(timestamp) = timestamp_str.parse::<u64>() {
-                let current_time = current_unix_time_secs();
-
-                if current_time >= timestamp && current_time - timestamp < WBI_CACHE_DURATION {
-                    if let (Ok(img_key), Ok(sub_key)) = (
-                        fs::read_to_string(&img_key_path),
-                        fs::read_to_string(&sub_key_path),
-                    ) {
-                        return Ok((img_key.trim().to_string(), sub_key.trim().to_string()));
-                    }
-                }
-            }
-        }
+async fn get_mixin_key(
+    agent: &reqwest::Client,
+    store: Arc<crate::storage::Store>,
+    refresh: Arc<tokio::sync::Mutex<()>>,
+    nav_url: &str,
+) -> io::Result<String> {
+    if let Some(keys) = cached(&store) {
+        return keys.mixin();
     }
-
-    let nav_data: Value = agent
-        .get("https://api.bilibili.com/x/web-interface/nav")
+    let refresh = refresh.lock_owned().await;
+    if let Some(keys) = cached(&store) {
+        return keys.mixin();
+    }
+    let response = agent
+        .get(nav_url)
         .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/58.0.3029.110 Safari/537.3")
         .header("Referer", "https://www.bilibili.com/")
+        .timeout(std::time::Duration::from_secs(15))
         .send()
-        .await?
-        .json()
-        .await?;
-
-    let wbi_img = nav_data
-        .get("data")
-        .and_then(|d| d.get("wbi_img"))
-        .ok_or("Missing wbi_img in nav response")?;
-
-    let img_url = wbi_img
-        .get("img_url")
-        .and_then(|v| v.as_str())
-        .ok_or("Missing img_url in wbi_img")?;
-
-    let sub_url = wbi_img
-        .get("sub_url")
-        .and_then(|v| v.as_str())
-        .ok_or("Missing sub_url in wbi_img")?;
-
-    let img_key = wbi_key_from_url(img_url, "img_url")?;
-    let sub_key = wbi_key_from_url(sub_url, "sub_url")?;
-
-    fs::write(&img_key_path, &img_key)?;
-    fs::write(&sub_key_path, &sub_key)?;
-    fs::write(&timestamp_path, current_unix_time_secs().to_string())?;
-
-    Ok((img_key, sub_key))
+        .await.and_then(reqwest::Response::error_for_status)
+        .map_err(|error| io::Error::other(error.without_url()))?;
+    if !response.status().is_success() {
+        return Err(io::Error::other(format!(
+            "WBI API 返回 HTTP {}",
+            response.status()
+        )));
+    }
+    let bytes = super::http::response_bytes_limited(response, MAX_NAV_BYTES).await?;
+    let nav: Nav =
+        serde_json::from_slice(&bytes).map_err(|_| invalid_data("invalid WBI response"))?;
+    let keys = Keys {
+        img: wbi_key_from_url(&nav.data.wbi_img.img_url, "img_url")?,
+        sub: wbi_key_from_url(&nav.data.wbi_img.sub_url, "sub_url")?,
+        fetched_at: current_unix_time_secs(),
+    };
+    let mixin = keys.mixin()?;
+    tokio::task::spawn_blocking(move || {
+        let _refresh = refresh;
+        store.write(
+            WBI_CACHE_RECORD,
+            serde_json::to_value(keys).map_err(io::Error::other)?,
+        )?;
+        Ok::<_, io::Error>(mixin)
+    })
+    .await
+    .map_err(io::Error::other)?
 }
 
 /// Sign `params` with WBI (`wts` + `w_rid`) and return the query string.
@@ -158,8 +178,13 @@ pub(crate) async fn signed_query(
     agent: &reqwest::Client,
     mut params: BTreeMap<&str, String>,
 ) -> Result<String, Box<dyn Error>> {
-    let (img_key, sub_key) = get_wbi_keys(agent).await?;
-    let mixin_key = gen_mixin_key(format!("{}{}", img_key, sub_key))?;
+    let mixin_key = get_mixin_key(
+        agent,
+        crate::storage::global()?,
+        Arc::clone(&REFRESH),
+        NAV_URL,
+    )
+    .await?;
     let wts = current_unix_time_secs().to_string();
     params.insert("wts", wts);
     let w_rid = calculate_w_rid(&params, &mixin_key);
@@ -213,20 +238,19 @@ mod tests {
     #[test]
     fn wbi_key_from_url_extracts_file_stem() {
         assert_eq!(
-            wbi_key_from_url("https://i0.hdslb.com/bfs/wbi/example-key.png", "img_url").unwrap(),
-            "example-key"
+            wbi_key_from_url(
+                "https://i0.hdslb.com/bfs/wbi/0123456789abcdef0123456789abcdef.png",
+                "img_url"
+            )
+            .unwrap(),
+            "0123456789abcdef0123456789abcdef"
         );
         assert!(wbi_key_from_url("https://i0.hdslb.com/bfs/wbi/", "img_url").is_err());
     }
-
-    #[test]
-    fn wbi_cache_dir_falls_back_without_executable_parent() {
-        assert_eq!(
-            wbi_cache_dir(Path::new("bilistream")),
-            std::env::temp_dir().join("bilistream-wbi-cache")
-        );
-    }
 }
+
+#[cfg(test)]
+mod cache_tests;
 
 #[cfg(test)]
 mod md5_hex_tests {

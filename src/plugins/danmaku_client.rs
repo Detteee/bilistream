@@ -42,6 +42,7 @@ pub(crate) fn capture_warning_message(
     if let Some(line) = violation_log_line(message) {
         warn!("{}", line);
     }
+    #[cfg(feature = "diagnostic-capture")]
     if cmd != "ROOM_LOCK" {
         let mut keys: Vec<String> = message
             .data
@@ -1578,59 +1579,17 @@ impl BilibiliDanmakuClient {
                     });
                 }
             }
-            "WELCOME_GUARD" => {
-                // if let Some(data) = &message.data {
-                //     let username = data["username"].as_str().unwrap_or("Guard");
-                //     info!("Guard {} entered the room", username);
-                // }
-            }
-            "SEND_GIFT" => {
-                // if let Some(data) = &message.data {
-                //     let username = data["uname"].as_str().unwrap_or("User");
-                //     let gift_name = data["giftName"].as_str().unwrap_or("gift");
-                //     let num = data["num"].as_u64().unwrap_or(1);
-                //     info!("{} sent {} x{}", username, gift_name, num);
-                //     let cfg = self.app_config.clone();
-                //     let thank_msg = format!("谢谢{}送的{}", username, gift_name);
-                //     tokio::spawn(async move {
-                //         if let Err(e) = send_danmaku(&cfg, &thank_msg).await {
-                //             error!("Failed to send thank you danmaku: {}", e);
-                //         }
-                //     });
-                // }
-            }
-            "SUPER_CHAT_MESSAGE" | "SUPER_CHAT_MESSAGE_JP" => {
-                // if let Some(data) = &message.data {
-                //     let username = data["user_info"]["uname"].as_str().unwrap_or("User");
-                //     let message_text = data["message"].as_str().unwrap_or("");
-                //     let price = data["price"].as_u64().unwrap_or(0);
-                //     info!(
-                //         "{} sent Super Chat (¥{}): {}",
-                //         username, price, message_text
-                //     );
-                // }
-            }
-            "GUARD_BUY" => {
-                // if let Some(data) = &message.data {
-                //     let username = data["username"].as_str().unwrap_or("User");
-                //     let gift_name = data["gift_name"].as_str().unwrap_or("Guard");
-                //     let num = data["num"].as_u64().unwrap_or(1);
-                //     info!("{} purchased {} x{}", username, gift_name, num);
-                // }
-            }
-            "INTERACT_WORD" | "INTERACT_WORD_V2" => {
-                // User interaction (enter room, follow, etc.) - suppress (too frequent)
-            }
-            "NOTICE_MSG" => {
-                // Notice messages - suppress
-            }
-            "GIFT_TOP" => {
-                // Gift ranking - suppress
-            }
-            "ROOM_REAL_TIME_MESSAGE_UPDATE" => {
-                // Room stats update - suppress (too frequent)
-            }
-            "COVER_AUDIT_STATUS_CHANGED"
+            "WELCOME_GUARD"
+            | "SEND_GIFT"
+            | "SUPER_CHAT_MESSAGE"
+            | "SUPER_CHAT_MESSAGE_JP"
+            | "GUARD_BUY"
+            | "INTERACT_WORD"
+            | "INTERACT_WORD_V2"
+            | "NOTICE_MSG"
+            | "GIFT_TOP"
+            | "ROOM_REAL_TIME_MESSAGE_UPDATE"
+            | "COVER_AUDIT_STATUS_CHANGED"
             | "PLAYURL_RELOAD_MASTER"
             | "VOICE_JOIN_SWITCH"
             | "VOICE_JOIN_SWITCH_V2"

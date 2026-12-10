@@ -9,7 +9,9 @@ use super::state::{
 };
 use super::status::{current_active_owner, force_failover, merge_cluster_status_from_direct_peer};
 use super::types::*;
-use super::version::{monitored_config_from_config, monitored_config_integrity_version_from_payload};
+use super::version::{
+    monitored_config_from_config, monitored_config_integrity_version_from_payload,
+};
 use crate::config::{load_config, save_config, Config};
 use crate::logging::{safe_diagnostic, safe_text};
 use crate::plugins::set_config_updated;
@@ -70,6 +72,8 @@ pub async fn apply_monitor_toggle_state(payload: MonitorToggleState) -> Result<(
         || current_active_owner().as_deref() == Some(cfg.cluster.node_id.as_str())
     {
         cache_active_monitor_state_from_owner(
+            &cfg.cluster.node_id,
+            Some(crate::config::config_data_revision(&cfg)),
             &payload,
             Some(&channel_target_state_from_config(&cfg)),
         );
@@ -79,29 +83,59 @@ pub async fn apply_monitor_toggle_state(payload: MonitorToggleState) -> Result<(
 }
 
 pub fn cache_active_monitor_state_from_owner(
+    node_id: &str,
+    revision: Option<u64>,
     toggles: &MonitorToggleState,
     channel_targets: Option<&ChannelTargetState>,
 ) {
     let mut state = cluster_state_write();
-    cache_active_monitor_state(&mut state, toggles, channel_targets);
+    if state.active_owner.as_deref() == Some(node_id) {
+        cache_active_monitor_state(&mut state, node_id, revision, toggles, channel_targets);
+    }
 }
 
 pub fn cache_active_monitor_state_from_peer(
+    node_id: &str,
+    revision: Option<u64>,
     toggles: MonitorToggleState,
     channel_targets: Option<ChannelTargetState>,
-) {
-    cache_active_monitor_state_from_owner(&toggles, channel_targets.as_ref());
+) -> bool {
+    let mut state = cluster_state_write();
+    if state.active_owner.as_deref() != Some(node_id) {
+        return false;
+    }
+    cache_active_monitor_state(
+        &mut state,
+        node_id,
+        revision,
+        &toggles,
+        channel_targets.as_ref(),
+    )
 }
 
 pub(crate) fn cache_active_monitor_state(
     state: &mut ClusterState,
+    node_id: &str,
+    revision: Option<u64>,
     toggles: &MonitorToggleState,
     channel_targets: Option<&ChannelTargetState>,
-) {
+) -> bool {
+    if state.last_known_active_node.as_deref() == Some(node_id)
+        && state.last_known_active_revision.is_some()
+        && revision < state.last_known_active_revision
+    {
+        return false;
+    }
+    if state.last_known_active_node.as_deref() != Some(node_id) {
+        state.last_known_active_channel_targets = None;
+    }
+    state.last_known_active_node = Some(node_id.to_owned());
+    state.last_known_active_revision = revision;
     state.last_known_active_toggles = Some(toggles.clone());
-    if let Some(targets) = channel_targets.filter(|targets| channel_targets_configured(targets)) {
+    if let Some(targets) = channel_targets {
         state.last_known_active_channel_targets = Some(targets.clone());
     }
+    true
 }
 
 pub async fn push_active_monitor_state_to_peers(cfg: &Config) -> Result<usize, String> {
@@ -115,11 +149,18 @@ pub async fn push_active_monitor_state_to_peers(cfg: &Config) -> Result<usize, S
 
     let toggles = monitor_toggle_state_from_config(cfg);
     let channel_targets = channel_target_state_from_config(cfg);
-    cache_active_monitor_state_from_owner(&toggles, Some(&channel_targets));
+    cache_active_monitor_state_from_owner(
+        &cfg.cluster.node_id,
+        Some(crate::config::config_data_revision(cfg)),
+        &toggles,
+        Some(&channel_targets),
+    );
+    super::handoff::persist(cfg).await?;
 
     let request = ClusterActiveMonitorStateRequest {
         sender_node_id: cfg.cluster.node_id.clone(),
         monitor_toggles: toggles,
+        monitor_revision: Some(crate::config::config_data_revision(cfg)),
         channel_targets: Some(channel_targets),
     };
     let timeout = cluster_control_timeout(cfg);
@@ -502,6 +543,29 @@ pub(crate) enum HandoffProgress {
 
 pub(crate) type HandoffObserver = Arc<dyn Fn(HandoffProgress) + Send + Sync>;
 
+struct HandoffControl<'a> {
+    automatic: bool,
+    observer: Option<&'a HandoffObserver>,
+    request: Option<&'a ClusterHandoffRequest>,
+}
+
+struct PendingHandoffSelection {
+    target: String,
+    epoch: u64,
+}
+
+impl Drop for PendingHandoffSelection {
+    fn drop(&mut self) {
+        let mut state = cluster_state_write();
+        if state.execution_epoch == self.epoch
+            && state.forced_owner.as_deref() == Some(self.target.as_str())
+            && state.local_execution_held
+        {
+            state.forced_owner = None;
+        }
+    }
+}
+
 fn observe_handoff(observer: Option<&HandoffObserver>, progress: HandoffProgress) {
     if let Some(observer) = observer {
         observer(progress);
@@ -570,8 +634,11 @@ pub(crate) async fn finalize_cluster_node_switch_observed(
             &source,
             &target,
             preserve_source_drain,
-            automatic,
-            observer.as_ref(),
+            HandoffControl {
+                automatic,
+                observer: observer.as_ref(),
+                request: None,
+            },
         )
         .await
     })
@@ -594,10 +661,38 @@ pub(crate) async fn finalize_cluster_node_switch_inner(
         source_node_id,
         target_node_id,
         preserve_source_drain,
-        automatic,
-        None,
+        HandoffControl {
+            automatic,
+            observer: None,
+            request: None,
+        },
     )
     .await
+}
+
+pub(crate) async fn coordinate_cluster_handoff(
+    payload: ClusterHandoffRequest,
+) -> Result<ClusterStatus, String> {
+    tokio::spawn(async move {
+        let cfg = load_config().await.map_err(|error| error.to_string())?;
+        let before = super::status::get_cluster_status_for_config(&cfg).await;
+        finalize_cluster_node_switch_inner_observed(
+            &cfg,
+            &before,
+            &payload.source_node_id,
+            &cfg.cluster.node_id,
+            payload.preserve_source_drain,
+            HandoffControl {
+                automatic: payload.automatic,
+                observer: None,
+                request: Some(&payload),
+            },
+        )
+        .await?;
+        super::status::get_cluster_status().await
+    })
+    .await
+    .map_err(|error| format!("集群交接任务失败：{error}"))?
 }
 
 async fn finalize_cluster_node_switch_inner_observed(
@@ -606,17 +701,66 @@ async fn finalize_cluster_node_switch_inner_observed(
     source_node_id: &str,
     target_node_id: &str,
     preserve_source_drain: bool,
-    automatic: bool,
-    observer: Option<&HandoffObserver>,
+    control: HandoffControl<'_>,
 ) -> Result<(), String> {
+    let HandoffControl {
+        automatic,
+        observer,
+        request,
+    } = control;
+    if target_node_id != cfg.cluster.node_id {
+        return delegate_handoff(
+            cfg,
+            source_node_id,
+            target_node_id,
+            preserve_source_drain,
+            automatic,
+        )
+        .await;
+    }
     let _switch_guard = cluster_switch_lock().lock().await;
-    let (mut pending_sources, mut transition_epoch) = {
-        let state = cluster_state_read();
-        (state.pending_handoffs.clone(), state.execution_epoch)
+    let (mut pending_sources, mut transition_epoch, running_target) = {
+        let mut state = cluster_state_write();
+        let running_target = state.active_owner.as_deref() == Some(target_node_id)
+            && !state.local_execution_held
+            && super::handoff::execution_committed(&state, cfg)
+            && state.node_mode_receipt.as_ref().is_some_and(|receipt| {
+                receipt.active
+                    && receipt.completed
+                    && receipt.completed_epoch == state.execution_epoch
+            });
+        if let Some(request) = request {
+            if request.execution != super::handoff::execution_stamp(&state, &cfg.cluster.node_id) {
+                return Err("拒绝过期交接协调请求：执行代际已变化".into());
+            }
+            for source in &request.pending_sources {
+                if source != target_node_id && !state.pending_handoffs.contains(source) {
+                    state.pending_handoffs.push(source.clone());
+                }
+            }
+        }
+        if automatic && (state.forced_owner.is_some() || state.pending_handoffs.is_empty()) {
+            return Err("取消过期自动交接：已有手动选择或交接已完成".into());
+        }
+        if running_target && state.pending_handoffs.is_empty() {
+            return Ok(());
+        }
+        (
+            state.pending_handoffs.clone(),
+            state.execution_epoch,
+            running_target,
+        )
     };
-    let pending_source = (target_node_id == cfg.cluster.node_id)
-        .then(|| pending_sources.first().cloned())
-        .flatten();
+    let pending_source = if running_target {
+        Some(target_node_id.to_owned())
+    } else {
+        (automatic || source_node_id == target_node_id)
+            .then(|| {
+                super::handoff::monitor_source(&cluster_state_read(), target_node_id)
+                    .map(str::to_owned)
+            })
+            .flatten()
+    };
     let source_node_id = pending_source.as_deref().unwrap_or(source_node_id);
     super::handoff::persist(cfg).await?;
     observe_handoff(
@@ -645,25 +789,6 @@ async fn finalize_cluster_node_switch_inner_observed(
     }
     ensure_handoff_target_is_eligible(cfg, target_node_id)?;
     let mut obligations = pending_sources.clone();
-    if target_node_id != cfg.cluster.node_id {
-        let target = cfg
-            .cluster
-            .peers
-            .iter()
-            .find(|peer| peer.node_id == target_node_id)
-            .ok_or("未找到目标节点")?;
-        // Check before source demotion: an old target must not leave the
-        // active stream stopped while rejecting the new config protocol.
-        require_storage_sync_capability(cfg, target, cluster_control_timeout(cfg)).await?;
-        let target = export_cluster_config_classified(cfg, target_node_id)
-            .await
-            .map_err(|error| error.to_string())?;
-        for source in target.pending_handoffs {
-            if !obligations.contains(&source) {
-                obligations.push(source);
-            }
-        }
-    }
     if source_node_id != target_node_id
         && !obligations.iter().any(|source| source == source_node_id)
     {
@@ -690,10 +815,15 @@ async fn finalize_cluster_node_switch_inner_observed(
     {
         Ok(payload) => {
             let execution = Ok((payload.execution.clone(), payload.mode_receipt.clone()));
+            let toggle_state_authoritative = payload
+                .mode_receipt
+                .as_ref()
+                .map(|receipt| receipt.active && receipt.completed)
+                .unwrap_or_else(|| payload.pending_handoffs.is_empty());
             (
                 SourceConfigSnapshot {
                     payload,
-                    toggle_state_authoritative: true,
+                    toggle_state_authoritative,
                 },
                 execution,
             )
@@ -723,22 +853,16 @@ async fn finalize_cluster_node_switch_inner_observed(
             )
         }
     };
-    let mut source_toggles = resolve_source_monitor_toggles(
+    let source_plan = resolve_source_monitor_plan(
         cfg,
         before,
         source_node_id,
         &source_config.payload.monitored_config,
         source_config.toggle_state_authoritative,
     );
-    let mut source_channel_targets = resolve_source_channel_targets(
-        cfg,
-        before,
-        source_node_id,
-        &source_config.payload.monitored_config,
-    );
     let mut monitored_config = source_config.payload.monitored_config;
     let mut preserve_source_drain = preserve_source_drain;
-    {
+    let (source_toggles, source_channel_targets) = {
         let mut state = cluster_state_write();
         if let Some(prepared) = state
             .prepared_handoff
@@ -755,33 +879,55 @@ async fn finalize_cluster_node_switch_inner_observed(
                 prepared.confirmed_sources = obligations.clone();
             }
             preserve_source_drain = prepared.source_preserve_drain;
-            source_toggles = prepared.toggles.clone();
-            source_channel_targets = prepared.targets.clone();
             monitored_config = serde_json::from_value(prepared.monitored_config.clone())
                 .map_err(|error| format!("交接配置恢复失败：{error}"))?;
+            (prepared.toggles.clone(), prepared.targets.clone())
         } else {
+            let (toggles, targets) =
+                source_plan.ok_or("无法确认交接监控配置，保留交接等待源节点或已确认的监控状态")?;
             state.prepared_handoff = Some(super::handoff::Prepared {
                 source: source_node_id.to_owned(),
                 target: target_node_id.to_owned(),
                 monitored_config: serde_json::to_value(&monitored_config)
                     .map_err(|error| error.to_string())?,
-                toggles: source_toggles.clone(),
-                targets: source_channel_targets.clone(),
+                toggles: toggles.clone(),
+                targets: targets.clone(),
                 source_mode: None,
                 source_preserve_drain: preserve_source_drain,
                 target_mode: None,
                 confirmed_sources: obligations.clone(),
             });
+            (toggles, targets)
         }
-    }
+    };
     super::handoff::persist(cfg).await?;
 
-    {
-        let state = cluster_state_read();
+    let _selection = {
+        let mut state = cluster_state_write();
         if state.execution_epoch != transition_epoch || state.active_owner != current_owner {
             return Err("取消过期集群切换：准备期间所选节点已变化".into());
         }
-    }
+        if !automatic {
+            state.local_execution_held = true;
+            state.forced_owner = Some(target_node_id.to_owned());
+            state.set_active_owner(Some(target_node_id.to_owned()));
+            for source in &obligations {
+                if !state.pending_handoffs.contains(source) {
+                    state.pending_handoffs.push(source.clone());
+                }
+            }
+            transition_epoch = state.execution_epoch;
+            current_owner = state.active_owner.clone();
+            pending_sources = state.pending_handoffs.clone();
+            Some(PendingHandoffSelection {
+                target: target_node_id.to_owned(),
+                epoch: transition_epoch,
+            })
+        } else {
+            None
+        }
+    };
+    super::handoff::persist(cfg).await?;
     stop_handoff_source(
         cfg,
         source_node_id,
@@ -793,14 +939,6 @@ async fn finalize_cluster_node_switch_inner_observed(
         observer,
     )
     .await?;
-    if source_node_id == cfg.cluster.node_id && source_node_id != target_node_id {
-        accept_local_demotion(
-            target_node_id,
-            &mut transition_epoch,
-            &mut current_owner,
-            &mut pending_sources,
-        )?;
-    }
     for dependency in obligations
         .iter()
         .filter(|source| source.as_str() != source_node_id && source.as_str() != target_node_id)
@@ -826,14 +964,6 @@ async fn finalize_cluster_node_switch_inner_observed(
             observer,
         )
         .await?;
-        if dependency == &cfg.cluster.node_id {
-            accept_local_demotion(
-                target_node_id,
-                &mut transition_epoch,
-                &mut current_owner,
-                &mut pending_sources,
-            )?;
-        }
     }
 
     observe_handoff(observer, HandoffProgress::Stage(HandoffStage::EnableTarget));
@@ -847,17 +977,12 @@ async fn finalize_cluster_node_switch_inner_observed(
         }
     }
     ensure_handoff_target_is_eligible(cfg, target_node_id)?;
-    let (target_execution, target_receipt) = if target_node_id == cfg.cluster.node_id {
+    let (target_execution, target_receipt) = {
         let state = cluster_state_read();
         (
             super::handoff::execution_stamp(&state, target_node_id),
             state.node_mode_receipt.clone(),
         )
-    } else {
-        let exported = export_cluster_config_classified(cfg, target_node_id)
-            .await
-            .map_err(|error| error.to_string())?;
-        (exported.execution, exported.mode_receipt)
     };
     {
         let state = cluster_state_read();
@@ -915,6 +1040,96 @@ async fn finalize_cluster_node_switch_inner_observed(
     cluster_state_write().prepared_handoff = None;
     super::handoff::persist(cfg).await?;
     Ok(())
+}
+
+async fn delegate_handoff(
+    cfg: &Config,
+    source: &str,
+    target: &str,
+    preserve_source_drain: bool,
+    automatic: bool,
+) -> Result<(), String> {
+    ensure_handoff_target_is_eligible(cfg, target)?;
+    let target_peer = cfg
+        .cluster
+        .peers
+        .iter()
+        .find(|peer| peer.node_id == target)
+        .ok_or("未找到目标节点")?;
+    let (mut epoch, mut owner, mut pending) = {
+        let state = cluster_state_read();
+        (
+            state.execution_epoch,
+            state.active_owner.clone(),
+            state.pending_handoffs.clone(),
+        )
+    };
+    require_storage_sync_capability(cfg, target_peer, cluster_control_timeout(cfg)).await?;
+    let exported = export_cluster_config_classified(cfg, target)
+        .await
+        .map_err(|error| error.to_string())?;
+    let request = {
+        let state = cluster_state_read();
+        if state.execution_epoch != epoch {
+            return Err("取消过期集群切换：委托前执行代际已变化".into());
+        }
+        ClusterHandoffRequest {
+            execution: exported.execution,
+            source_node_id: source.to_owned(),
+            pending_sources: state.pending_handoffs.clone(),
+            preserve_source_drain,
+            automatic,
+        }
+    };
+    let response: PeerApiResponse<ClusterStatus> = super::peer_call::call(
+        cfg,
+        target,
+        super::peer_call::routes::HANDOFF,
+        Some(&request),
+        cluster_control_timeout(cfg),
+    )
+    .await
+    .map_err(|error| error.to_string())?;
+    if !response.success {
+        return Err(response
+            .message
+            .unwrap_or_else(|| "目标节点拒绝协调交接".into()));
+    }
+    let status = response.data.ok_or("目标节点未返回交接状态")?;
+    if status.active_owner.as_deref() != Some(target)
+        || !status.nodes.iter().any(|node| {
+            node.node_id == target
+                && node.execution.as_ref().is_some_and(|execution| {
+                    execution.stamp.node_id == target
+                        && !execution.held
+                        && execution.receipt.as_ref().is_some_and(|receipt| {
+                            receipt.active
+                                && receipt.completed
+                                && receipt.completed_epoch == execution.stamp.epoch
+                        })
+                })
+        })
+    {
+        return Err("目标节点未确认完成本次启用".into());
+    }
+    merge_cluster_status_from_direct_peer(status, target, cfg)?;
+    if current_active_owner().as_deref() != Some(target) {
+        if cluster_state_read().execution_epoch != epoch {
+            accept_local_demotion(target, &mut epoch, &mut owner, &mut pending)?;
+        }
+        {
+            let mut state = cluster_state_write();
+            if state.execution_epoch != epoch
+                || state.active_owner != owner
+                || state.pending_handoffs != pending
+            {
+                return Err("取消过期集群切换：委托期间所选节点或交接义务已变化".into());
+            }
+            state.forced_owner = Some(target.to_owned());
+        }
+        super::status::compute_cluster_status(cfg);
+    }
+    super::handoff::persist(cfg).await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1096,41 +1311,60 @@ pub(crate) fn ensure_handoff_target_is_eligible(
     }
 }
 
-pub(crate) fn resolve_source_monitor_toggles(
+pub(crate) fn resolve_source_monitor_plan(
     cfg: &Config,
     before: &ClusterStatus,
     source_node_id: &str,
     monitored_config: &MonitoredConfig,
     monitored_config_toggles_known: bool,
-) -> MonitorToggleState {
-    resolve_source_monitor_toggles_with_cache(
+) -> Option<(MonitorToggleState, ChannelTargetState)> {
+    resolve_source_monitor_plan_with_cache(
         cfg,
         before,
         source_node_id,
         monitored_config,
         monitored_config_toggles_known,
-        last_known_active_toggles(),
+        {
+            let state = cluster_state_read();
+            (state.last_known_active_node.as_deref() == Some(source_node_id))
+                .then(|| {
+                    state
+                        .last_known_active_toggles
+                        .clone()
+                        .zip(state.last_known_active_channel_targets.clone())
+                })
+                .flatten()
+        },
     )
 }
 
-pub(crate) fn resolve_source_monitor_toggles_with_cache(
+pub(crate) fn resolve_source_monitor_plan_with_cache(
     cfg: &Config,
     before: &ClusterStatus,
     source_node_id: &str,
     monitored_config: &MonitoredConfig,
     monitored_config_toggles_known: bool,
-    cached_toggles: Option<MonitorToggleState>,
-) -> MonitorToggleState {
-    if source_node_id == cfg.cluster.node_id {
-        return monitor_toggle_state_from_config(cfg);
+    cached_plan: Option<(MonitorToggleState, ChannelTargetState)>,
+) -> Option<(MonitorToggleState, ChannelTargetState)> {
+    if source_node_id == cfg.cluster.node_id && monitored_config_toggles_known {
+        return Some((
+            monitor_toggle_state_from_config(cfg),
+            channel_target_state_from_config(cfg),
+        ));
     }
 
-    let from_config = monitor_toggle_state_from_monitored_config(monitored_config);
     if monitored_config_toggles_known {
         // A successful source export is the freshest view available. Heartbeat
         // snapshots and the local cache can lag behind a just-saved toggle
         // change when an operator immediately switches the active node.
-        return from_config;
+        return Some((
+            monitor_toggle_state_from_monitored_config(monitored_config),
+            channel_target_state_from_monitored_config(monitored_config),
+        ));
+    }
+
+    if cached_plan.is_some() {
+        return cached_plan;
     }
 
     if let Some(node) = before
@@ -1138,47 +1372,12 @@ pub(crate) fn resolve_source_monitor_toggles_with_cache(
         .iter()
         .find(|node| node.node_id == source_node_id)
     {
-        if node_monitor_toggles_are_known(node) {
-            return node.monitor_toggles.clone();
+        if super::handoff::confirmed_monitor_owner(node) && node_monitor_toggles_are_known(node) {
+            return Some((node.monitor_toggles.clone(), node.channel_targets.clone()));
         }
     }
 
-    if let Some(cached) = cached_toggles {
-        return cached;
-    }
-
-    monitor_toggle_state_from_config(cfg)
-}
-
-pub(crate) fn resolve_source_channel_targets(
-    cfg: &Config,
-    before: &ClusterStatus,
-    source_node_id: &str,
-    monitored_config: &MonitoredConfig,
-) -> ChannelTargetState {
-    if source_node_id == cfg.cluster.node_id {
-        let local_targets = channel_target_state_from_config(cfg);
-        if channel_targets_configured(&local_targets) {
-            return local_targets;
-        }
-    }
-
-    let from_config = channel_target_state_from_monitored_config(monitored_config);
-    if channel_targets_configured(&from_config) {
-        return from_config;
-    }
-
-    if let Some(node) = before
-        .nodes
-        .iter()
-        .find(|node| node.node_id == source_node_id)
-    {
-        if channel_targets_configured(&node.channel_targets) {
-            return node.channel_targets.clone();
-        }
-    }
-
-    last_known_active_channel_targets().unwrap_or(from_config)
+    None
 }
 
 async fn export_cluster_config_classified(
@@ -1480,18 +1679,6 @@ async fn apply_node_mode_classified(
             format!("节点 {} 拒绝模式更新", node_id)
         })))
     }
-}
-
-pub(crate) fn last_known_active_toggles() -> Option<MonitorToggleState> {
-    cluster_state_read().last_known_active_toggles.clone()
-}
-
-pub(crate) fn last_known_active_channel_targets() -> Option<ChannelTargetState> {
-    cluster_state_read()
-        .last_known_active_channel_targets
-        .as_ref()
-        .filter(|targets| channel_targets_configured(targets))
-        .cloned()
 }
 
 /// Adopt the active owner's auto-failover setting when a peer heartbeat shows we

@@ -40,7 +40,7 @@ fn association(hash: &str, character: &str) -> Association {
 
 #[test]
 fn character_aliases_keep_pet_model_and_selected_persona_separate() {
-    let tmp = TestStore::new("character-context");
+    let tmp = TestStore::with_characters("character-context");
     assert!(
         !self_context(&tmp.1).contains("当前选定角色形象："),
         "fresh identity has no implicit depicted character"
@@ -117,7 +117,7 @@ fn save_profile(store: &Store, profile: profiles::Profile, revision: u64, id: &s
 
 #[test]
 fn unknown_character_ids_remain_structurally_editable_for_disabled_repairs() {
-    let tmp = TestStore::new("character-unavailable-repair");
+    let tmp = TestStore::with_characters("character-unavailable-repair");
     let association = Association::Persona {
         persona_id: store::BUILTIN_CARD_ID.into(),
         character_id: "custom:removed.role".into(),
@@ -138,7 +138,7 @@ fn unknown_character_ids_remain_structurally_editable_for_disabled_repairs() {
 
 #[test]
 fn initialized_runtime_uses_current_profile_and_never_restores_a_deleted_identity() {
-    let tmp = TestStore::new("character-runtime-sql-authority");
+    let tmp = TestStore::with_characters("character-runtime-sql-authority");
     initialize(&tmp.1);
     let selected = profiles::lookup(&tmp.1, "deepseek.whale").unwrap().unwrap();
     let mut profile = selected.profile;
@@ -181,10 +181,10 @@ fn initialized_runtime_uses_current_profile_and_never_restores_a_deleted_identit
 
 #[test]
 fn name_matching_preserves_ambiguous_candidates_and_stable_id_precedence() {
-    let tmp = TestStore::new("character-shared-alias");
+    let tmp = TestStore::with_characters("character-shared-alias");
     initialize(&tmp.1);
     for (id, name) in [("custom:first", "第一人物"), ("custom:second", "第二人物")] {
-        let mut profile = profiles::seeds()[0].clone();
+        let mut profile = fixtures::profiles()[0].clone();
         profile.id = id.into();
         profile.name = name.into();
         profile.aliases = vec!["shared".into()];
@@ -215,7 +215,7 @@ fn name_matching_preserves_ambiguous_candidates_and_stable_id_precedence() {
 
 #[test]
 fn one_turn_decodes_eight_distinct_profiles_once_and_guards_only_recheck_metadata() {
-    let tmp = TestStore::new("character-bounded-turn");
+    let tmp = TestStore::with_characters("character-bounded-turn");
     initialize(&tmp.1);
     let asset = stickers::add(&tmp.1, "四人合成素材", &png()).unwrap();
     save_managed_guarded(
@@ -266,7 +266,7 @@ fn one_turn_decodes_eight_distinct_profiles_once_and_guards_only_recheck_metadat
     assert!(reads.selected_payload_bytes <= 64 * 1024);
     assert!(reads.cold_profile_rows <= 256);
     assert!(reads.cold_payload_bytes <= 2 * 1024 * 1024);
-    let other = TestStore::new("character-names-cache-other");
+    let other = TestStore::with_characters("character-names-cache-other");
     initialize(&other.1);
     profiles::names_snapshot(&other.1).unwrap();
     let (_, guards) = profiles::measure_reads(|| {
@@ -285,7 +285,7 @@ fn one_turn_decodes_eight_distinct_profiles_once_and_guards_only_recheck_metadat
 
 #[test]
 fn oversized_character_descriptions_are_omitted_whole_with_final_negations_preserved() {
-    let tmp = TestStore::new("character-whole-description-budget");
+    let tmp = TestStore::with_characters("character-whole-description-budget");
     initialize(&tmp.1);
     let long_description = format!(
         "假设性肯定哨兵{}；这些前提不能单独证明角色身份。",
@@ -330,7 +330,7 @@ fn oversized_character_descriptions_are_omitted_whole_with_final_negations_prese
 
 #[test]
 fn identity_wrappers_and_topic_material_share_the_actual_rendered_budget() {
-    let tmp = TestStore::new("character-actual-context-budget");
+    let tmp = TestStore::with_characters("character-actual-context-budget");
     initialize(&tmp.1);
     for (id, name, description) in [
         ("custom:identity", "Identity", "a".repeat(2200)),
@@ -378,10 +378,10 @@ fn identity_wrappers_and_topic_material_share_the_actual_rendered_budget() {
 
 #[test]
 fn long_reviewed_asset_context_keeps_safety_rules_and_omits_whole_exact_detail() {
-    let tmp = TestStore::new("character-asset-context-budget");
+    let tmp = TestStore::with_characters("character-asset-context-budget");
     initialize(&tmp.1);
     for index in 0..4 {
-        let mut profile = profiles::seeds()[0].clone();
+        let mut profile = fixtures::profiles()[0].clone();
         profile.id = format!("custom:asset{index}");
         profile.name = format!("人物{index}{}", "名".repeat(125));
         profile.aliases.clear();
@@ -433,7 +433,7 @@ fn long_reviewed_asset_context_keeps_safety_rules_and_omits_whole_exact_detail()
 
 #[test]
 fn reviewed_exact_mapping_correction_and_disable_change_evidence_version() {
-    let tmp = TestStore::new("character-exact");
+    let tmp = TestStore::with_characters("character-exact");
     let asset = stickers::add(&tmp.1, "角色测试", &png()).unwrap();
     let first = save(
         &tmp.1,
@@ -486,7 +486,7 @@ fn reviewed_exact_mapping_correction_and_disable_change_evidence_version() {
     );
     assert!(save(
         &tmp.1,
-        association(&"a".repeat(64), "deepseek.whale"),
+        association(&"0".repeat(64), "deepseek.whale"),
         Audience::Global,
         0,
         "nonexistent",
@@ -497,7 +497,7 @@ fn reviewed_exact_mapping_correction_and_disable_change_evidence_version() {
 
 #[test]
 fn image_context_cache_tracks_selected_candidates_and_attached_reference_pixels() {
-    let tmp = TestStore::new("character-context-cache");
+    let tmp = TestStore::with_characters("character-context-cache");
     let generic = plan(&tmp.1, memory::Scope::Direct, "这是谁", "test-image");
     let named = plan(
         &tmp.1,
@@ -535,7 +535,7 @@ fn image_context_cache_tracks_selected_candidates_and_attached_reference_pixels(
 
 #[test]
 fn unrelated_profile_persona_and_gallery_edits_preserve_selected_dependencies() {
-    let tmp = TestStore::new("character-exact-dependencies");
+    let tmp = TestStore::with_characters("character-exact-dependencies");
     let snapshot = Snapshot::capture(&tmp.1, memory::Scope::Direct, "GPT娘").unwrap();
     let before = snapshot.plan(&tmp.1, "unmatched-image").unwrap();
     let current = before.guard(Arc::clone(&tmp.1));
@@ -576,7 +576,7 @@ fn unrelated_profile_persona_and_gallery_edits_preserve_selected_dependencies() 
 
 #[test]
 fn selected_persona_text_changes_revoke_without_changing_depiction() {
-    let tmp = TestStore::new("character-persona-text-guard");
+    let tmp = TestStore::with_characters("character-persona-text-guard");
     set_depiction(&tmp.1, "gemini.cat", true);
     let snapshot = Snapshot::capture(&tmp.1, memory::Scope::Direct, "").unwrap();
     let (mut personas, revision) = store::load_personas(&tmp.1).unwrap();
@@ -594,11 +594,11 @@ fn selected_persona_text_changes_revoke_without_changing_depiction() {
 
 #[test]
 fn only_queried_missing_or_disabled_profiles_revoke_on_availability_change() {
-    let tmp = TestStore::new("character-missing-dependency");
+    let tmp = TestStore::with_characters("character-missing-dependency");
     set_depiction(&tmp.1, "test:missing", true);
     let missing = Snapshot::capture(&tmp.1, memory::Scope::Direct, "").unwrap();
     assert!(missing.self_context().contains("不可用"));
-    let mut profile = profiles::seeds()[0].clone();
+    let mut profile = fixtures::profiles()[0].clone();
     profile.id = "test:other".into();
     save_profile(&tmp.1, profile.clone(), 0, "create_unqueried_profile");
     assert!(missing.is_current(&tmp.1));
@@ -625,7 +625,7 @@ fn only_queried_missing_or_disabled_profiles_revoke_on_availability_change() {
 
 #[test]
 fn newly_matching_alias_changes_only_the_relevant_query_selection() {
-    let tmp = TestStore::new("character-query-selection");
+    let tmp = TestStore::with_characters("character-query-selection");
     let relevant = Snapshot::capture(&tmp.1, memory::Scope::Direct, "角色 requestedalias").unwrap();
     let unrelated =
         Snapshot::capture(&tmp.1, memory::Scope::Direct, "角色 differentalias").unwrap();
@@ -640,8 +640,8 @@ fn newly_matching_alias_changes_only_the_relevant_query_selection() {
 
 #[test]
 fn queried_hash_absence_and_disabled_mapping_are_retained_dependencies() {
-    let tmp = TestStore::new("character-public-correction");
-    let profile = profiles::seeds()
+    let tmp = TestStore::with_characters("character-public-correction");
+    let profile = fixtures::profiles()
         .into_iter()
         .find(|profile| {
             profile
@@ -691,7 +691,7 @@ fn queried_hash_absence_and_disabled_mapping_are_retained_dependencies() {
 
 #[test]
 fn new_reference_for_selected_character_retires_reference_selection() {
-    let tmp = TestStore::new("character-reference-selection");
+    let tmp = TestStore::with_characters("character-reference-selection");
     let snapshot = Snapshot::capture(&tmp.1, memory::Scope::Direct, "GPT娘").unwrap();
     snapshot.generation_references(&tmp.1).unwrap();
     let asset = stickers::add(&tmp.1, "新增选中角色参考", &png()).unwrap();
@@ -709,7 +709,7 @@ fn new_reference_for_selected_character_retires_reference_selection() {
 
 #[test]
 fn asset_edits_preserve_identity_and_selected_persona_changes_retire_the_snapshot() {
-    let tmp = TestStore::new("character-identity-guard");
+    let tmp = TestStore::with_characters("character-identity-guard");
     let identity = Snapshot::capture(&tmp.1, memory::Scope::Direct, "")
         .unwrap()
         .self_context();
@@ -737,7 +737,7 @@ fn asset_edits_preserve_identity_and_selected_persona_changes_retire_the_snapsho
 
 #[test]
 fn community_character_evidence_stays_local_and_reference_permission_survives_pack_deselection() {
-    let tmp = TestStore::new("character-community-access");
+    let tmp = TestStore::with_characters("character-community-access");
     let mut config = crate::notify::config::NotifyConfig {
         enabled: true,
         ..Default::default()
@@ -802,7 +802,7 @@ fn community_character_evidence_stays_local_and_reference_permission_survives_pa
 
 #[test]
 fn model_observations_need_actual_references_and_keep_unknown_multiple_regions() {
-    let tmp = TestStore::new("character-observations");
+    let tmp = TestStore::with_characters("character-observations");
     let plan = plan(
         &tmp.1,
         memory::Scope::Direct,
@@ -835,9 +835,9 @@ fn model_observations_need_actual_references_and_keep_unknown_multiple_regions()
     assert!(unknown.validate(&plan, &[]));
     assert!(unknown.render().contains("无法确认"));
     assert!(unknown.render().contains("未经审核"));
-    for character in catalog() {
-        assert!(!character.source.is_empty());
-        assert!(!character.version.is_empty());
+    for character in fixtures::profiles() {
+        assert!(!character.sources.is_empty());
+        assert!(!character.sources[0].version.is_empty());
     }
 }
 
@@ -875,7 +875,7 @@ async fn independent_image_and_live_http_report_whole_character_omissions_with_o
     use crate::notify::llm::{live, usage};
     crate::install_crypto_provider();
     for live_case in [false, true] {
-        let tmp = TestStore::new("character-vision-omission-wire");
+        let tmp = TestStore::with_characters("character-vision-omission-wire");
         initialize(&tmp.1);
         let record = profiles::lookup(&tmp.1, "gpt.dragon").unwrap().unwrap();
         let mut profile = record.profile;
@@ -1057,7 +1057,7 @@ async fn independent_image_and_live_http_report_whole_character_omissions_with_o
 #[tokio::test]
 async fn static_image_view_combines_objective_facts_and_character_result_in_one_request() {
     crate::install_crypto_provider();
-    let tmp = TestStore::new("character-single-model");
+    let tmp = TestStore::with_characters("character-single-model");
     let calls: Captured = Arc::new(Mutex::new(Vec::new()));
     let app = Router::new()
         .route("/image", get(image))
@@ -1132,7 +1132,7 @@ async fn static_image_view_combines_objective_facts_and_character_result_in_one_
 #[tokio::test]
 async fn exact_reviewed_asset_needs_no_identity_model_call_or_fact_rewrite() {
     crate::install_crypto_provider();
-    let tmp = TestStore::new("character-exact-zero-call");
+    let tmp = TestStore::with_characters("character-exact-zero-call");
     let asset = stickers::add(&tmp.1, "已审核角色", &png()).unwrap();
     save(
         &tmp.1,

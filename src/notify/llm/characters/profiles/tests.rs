@@ -104,10 +104,10 @@ fn transfer(source: &Store, destination: &Store) {
 }
 
 #[test]
-fn fresh_seed_initialization_is_lossless_and_never_reseeds_on_read() {
-    let fixture = TestStore::new("profile-initialization");
+fn imported_profiles_are_lossless_and_fresh_initialization_is_empty() {
+    let fixture = TestStore::with_characters("profile-initialization");
     assert!(initialized(&fixture.1).unwrap());
-    for profile in seeds() {
+    for profile in super::super::fixtures::profiles() {
         let record = lookup(&fixture.1, &profile.id).unwrap().unwrap();
         assert_eq!(record.profile, profile);
         assert_eq!(record.revision, 1);
@@ -127,18 +127,25 @@ fn fresh_seed_initialization_is_lossless_and_never_reseeds_on_read() {
         before
     );
     let mut conn = knowledge::open(&fixture.1).unwrap();
-    conn.execute_batch("DELETE FROM character_profiles;DELETE FROM character_state;CREATE TRIGGER reject_profile_seed BEFORE INSERT ON character_profiles WHEN NEW.character_id='glm.fox' BEGIN SELECT RAISE(ABORT,'synthetic seed failure'); END;").unwrap();
+    conn.execute_batch("DELETE FROM character_profiles;DELETE FROM character_state;CREATE TRIGGER reject_character_state BEFORE INSERT ON character_state BEGIN SELECT RAISE(ABORT,'synthetic initializer failure'); END;").unwrap();
     assert!(names_snapshot(&fixture.1).unwrap().items.is_empty());
     let tx = conn.transaction().unwrap();
     assert!(storage::initialize_fresh_in(&tx).is_err());
     tx.rollback().unwrap();
     assert!(storage::state_in(&conn).unwrap().is_none());
     assert!(inventory_in(&conn).unwrap().is_empty());
+    conn.execute_batch("DROP TRIGGER reject_character_state")
+        .unwrap();
+    let tx = conn.transaction().unwrap();
+    storage::initialize_fresh_in(&tx).unwrap();
+    tx.commit().unwrap();
+    assert!(storage::state_in(&conn).unwrap().is_some());
+    assert!(inventory_in(&conn).unwrap().is_empty());
 }
 
 #[test]
 fn disabled_persona_depiction_survives_unrelated_profile_edit() {
-    let fixture = TestStore::new("profile-disabled-depiction");
+    let fixture = TestStore::with_characters("profile-disabled-depiction");
     let (mut personas, revision) = crate::notify::store::load_personas(&fixture.1).unwrap();
     personas.cards[0].depiction = Some(crate::notify::store::PersonaDepiction {
         character_id: "gemini.cat".into(),
@@ -165,8 +172,8 @@ fn disabled_persona_depiction_survives_unrelated_profile_edit() {
 
 #[test]
 fn retired_character_identity_stays_denied_without_profile_payload() {
-    let fixture = TestStore::new("profile-retired-identity");
-    let profile = seeds().remove(0);
+    let fixture = TestStore::with_characters("profile-retired-identity");
+    let profile = super::super::fixtures::profiles().remove(0);
     delete(&fixture.1, &profile.id, 1, "delete_original");
     let conn = knowledge::open(&fixture.1).unwrap();
     conn.execute(
@@ -193,8 +200,8 @@ fn retired_character_identity_stays_denied_without_profile_payload() {
 
 #[test]
 fn revoked_authority_rolls_back_character_mutation_and_receipt() {
-    let fixture = TestStore::new("profile-revoked-write");
-    let mut profile = seeds().remove(0);
+    let fixture = TestStore::with_characters("profile-revoked-write");
+    let mut profile = super::super::fixtures::profiles().remove(0);
     profile.description = "不得提交".into();
     let key = operation(&fixture.1, "revoked_save");
     let calls = std::cell::Cell::new(0usize);
@@ -227,7 +234,7 @@ fn revoked_authority_rolls_back_character_mutation_and_receipt() {
 
 #[test]
 fn publication_pending_refuses_new_profile_work_but_preserves_exact_receipts() {
-    let fixture = TestStore::new("profile-pending-receipt");
+    let fixture = TestStore::with_characters("profile-pending-receipt");
     let mut profile = lookup(&fixture.1, "gemini.cat").unwrap().unwrap().profile;
     profile.description.push_str("完整提交的新资料。");
     let request = SaveRequest {
@@ -306,7 +313,7 @@ fn assert_publication_refusal(problem: Error) {
 
 #[test]
 fn profile_publication_preflight_observes_another_caller_after_lock_wait() {
-    let fixture = TestStore::new("profile-pending-lock-race");
+    let fixture = TestStore::with_characters("profile-pending-lock-race");
     let row = lookup(&fixture.1, "gemini.cat").unwrap().unwrap();
     let request = SaveRequest {
         profile: row.profile,
@@ -346,8 +353,8 @@ fn profile_publication_preflight_observes_another_caller_after_lock_wait() {
 
 #[test]
 fn blocked_name_read_does_not_block_another_store() {
-    let blocked = TestStore::new("profile-blocked-names");
-    let independent = TestStore::new("profile-independent-names");
+    let blocked = TestStore::with_characters("profile-blocked-names");
+    let independent = TestStore::with_characters("profile-independent-names");
     let mut profile = lookup(&independent.1, "gemini.cat")
         .unwrap()
         .unwrap()
@@ -400,7 +407,7 @@ fn blocked_name_read_does_not_block_another_store() {
 
 #[test]
 fn late_name_snapshot_publication_cannot_mask_current_edits_or_deletion() {
-    let fixture = TestStore::new("profile-late-names");
+    let fixture = TestStore::with_characters("profile-late-names");
     let original = names_snapshot(&fixture.1).unwrap();
     let original_name = original
         .items
@@ -477,9 +484,9 @@ fn late_name_snapshot_publication_cannot_mask_current_edits_or_deletion() {
 
 #[test]
 fn empty_catalogue_stays_empty_after_restart_replication_and_reads() {
-    let mut fixture = TestStore::new("profile-empty-restart");
+    let mut fixture = TestStore::with_characters("profile-empty-restart");
     let replica = TestStore::new("profile-empty-replica");
-    for (index, profile) in seeds().into_iter().enumerate() {
+    for (index, profile) in super::super::fixtures::profiles().into_iter().enumerate() {
         delete(&fixture.1, &profile.id, 1, &format!("delete_seed_{index}"));
     }
     assert!(names_snapshot(&fixture.1).unwrap().items.is_empty());
@@ -501,7 +508,7 @@ fn empty_catalogue_stays_empty_after_restart_replication_and_reads() {
 
 #[test]
 fn delete_keeps_references_repairable_and_never_reseeds_after_copy() {
-    let source = TestStore::new("profile-delete-source");
+    let source = TestStore::with_characters("profile-delete-source");
     let replica = TestStore::new("profile-delete-replica");
     let (mut personas, revision) = crate::notify::store::load_personas(&source.1).unwrap();
     personas.cards[0].depiction = Some(crate::notify::store::PersonaDepiction {
@@ -574,7 +581,7 @@ fn delete_keeps_references_repairable_and_never_reseeds_after_copy() {
 
 #[test]
 fn profile_changes_revoke_context_while_history_accounting_does_not() {
-    let fixture = TestStore::new("profile-context-stamp");
+    let fixture = TestStore::with_characters("profile-context-stamp");
     let original = lookup(&fixture.1, "gemini.cat").unwrap().unwrap();
     let before = stamp(&fixture.1).unwrap();
     let unchanged = stamp(&fixture.1).unwrap();
@@ -600,7 +607,7 @@ fn profile_changes_revoke_context_while_history_accounting_does_not() {
 
 #[test]
 fn typed_profile_validation_rejects_identity_unknown_source_and_unbounded_names() {
-    let mut profile = seeds().remove(0);
+    let mut profile = super::super::fixtures::profiles().remove(0);
     profile.validate().unwrap();
     profile.variants.push(Variant {
         id: "alternate".into(),
@@ -621,7 +628,7 @@ fn typed_profile_validation_rejects_identity_unknown_source_and_unbounded_names(
 
 #[test]
 fn catalogue_pagination_and_stale_cursors_do_not_hide_aliases() {
-    let fixture = TestStore::new("profile-pages");
+    let fixture = TestStore::with_characters("profile-pages");
     let first = catalogue(
         &fixture.1,
         &CatalogueQuery {
@@ -663,8 +670,8 @@ fn catalogue_pagination_and_stale_cursors_do_not_hide_aliases() {
 
 #[test]
 fn marker_is_required_even_when_every_profile_is_retracted() {
-    let fixture = TestStore::new("profile-marker-required");
-    for (index, profile) in seeds().into_iter().enumerate() {
+    let fixture = TestStore::with_characters("profile-marker-required");
+    for (index, profile) in super::super::fixtures::profiles().into_iter().enumerate() {
         delete(&fixture.1, &profile.id, 1, &format!("retire_{index}"));
     }
     let conn = knowledge::open(&fixture.1).unwrap();
@@ -677,7 +684,7 @@ fn marker_is_required_even_when_every_profile_is_retracted() {
 
 #[test]
 fn disable_uses_current_impact_and_generic_edit_cannot_bypass_profile_editor() {
-    let fixture = TestStore::new("profile-impact");
+    let fixture = TestStore::with_characters("profile-impact");
     let profile = lookup(&fixture.1, "deepseek.whale").unwrap().unwrap();
     let impact = delete_preview(
         &fixture.1,
@@ -734,9 +741,9 @@ fn disable_uses_current_impact_and_generic_edit_cannot_bypass_profile_editor() {
 #[test]
 #[ignore = "bounded 256-profile persistence and decode pressure check"]
 fn bounded_large_catalogue_full_alias_search_guard_and_capacity() {
-    let fixture = TestStore::new("profile-large-catalogue");
+    let fixture = TestStore::with_characters("profile-large-catalogue");
     for index in 9..256 {
-        let mut profile = seeds().remove(0);
+        let mut profile = super::super::fixtures::profiles().remove(0);
         profile.id = format!("test:{index:03}");
         profile.name = format!("角色 {index:03}");
         profile.aliases = vec![format!("Alias{index:03}"), format!("别名{index:03}")];
@@ -809,7 +816,7 @@ fn bounded_large_catalogue_full_alias_search_guard_and_capacity() {
     let conn = knowledge::open(&fixture.1).unwrap();
     let plan=conn.prepare("EXPLAIN QUERY PLAN SELECT id,digest FROM character_profiles WHERE character_id='test:173'").unwrap().query_map([],|row|row.get::<_,String>(3)).unwrap().collect::<Result<Vec<_>,_>>().unwrap().join("\n");
     assert!(plan.contains("INDEX"), "{plan}");
-    let mut overflow = seeds().remove(0);
+    let mut overflow = super::super::fixtures::profiles().remove(0);
     overflow.id = "test:overflow".into();
     assert!(save_guarded(
         &fixture.1,
@@ -829,7 +836,7 @@ fn bounded_large_catalogue_full_alias_search_guard_and_capacity() {
 #[test]
 #[ignore = "bounded encoded-name aggregate capacity and transaction rollback check"]
 fn encoded_name_capacity_refuses_and_rolls_back_profile_save() {
-    let fixture = TestStore::new("profile-encoded-name-capacity");
+    let fixture = TestStore::with_characters("profile-encoded-name-capacity");
     for index in 0..MAX_PROFILES {
         let profile = Profile {
             id: format!("capacity_{index:03}_{}", "a".repeat(115)),

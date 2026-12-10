@@ -71,7 +71,7 @@ impl DesignSnapshot {
         characters: &[String],
         request: &str,
     ) -> Result<Self, Error> {
-        let conn = knowledge::open(store)?;
+        let conn = knowledge::read(store)?;
         let mut requested = Vec::new();
         for character in characters {
             let mut statement = conn.prepare("SELECT json_extract(body,'$.value.id'),json_extract(body,'$.value.name') FROM character_designs WHERE json_extract(body,'$.value.character_id')=?1 AND json_extract(body,'$.value.deleted')=0 ORDER BY id LIMIT 1025")?;
@@ -108,7 +108,7 @@ impl DesignSnapshot {
         characters: &[String],
         requested: &[(String, String)],
     ) -> Result<Self, Error> {
-        let conn = knowledge::open(store)?;
+        let conn = knowledge::read(store)?;
         let tx = conn.unchecked_transaction()?;
         let mut captured = Vec::new();
         let mut empty_defaults = Vec::new();
@@ -216,7 +216,7 @@ impl DesignSnapshot {
         if !self.current(store) {
             return Err(Error::Revoked);
         }
-        let conn = knowledge::open(store)?;
+        let conn = knowledge::read(store)?;
         let tx = conn.unchecked_transaction()?;
         let mut references = Vec::new();
         for captured in &self.captured {
@@ -267,7 +267,7 @@ impl DesignSnapshot {
     }
 
     pub(crate) fn current(&self, store: &Store) -> bool {
-        let Ok(conn) = knowledge::open(store) else {
+        let Ok(conn) = knowledge::read(store) else {
             return false;
         };
         let Ok(tx) = conn.unchecked_transaction() else {

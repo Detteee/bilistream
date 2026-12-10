@@ -92,6 +92,8 @@ pub(crate) struct ClusterState {
     /// Demotion fences execution before any await, even if persistence fails.
     pub(crate) local_execution_held: bool,
     pub(crate) peer_observations: HashMap<String, HashMap<String, u64>>,
+    pub(crate) last_known_active_node: Option<String>,
+    pub(crate) last_known_active_revision: Option<u64>,
     pub(crate) last_known_active_toggles: Option<MonitorToggleState>,
     pub(crate) last_known_active_channel_targets: Option<ChannelTargetState>,
     /// A source taken over without its confirmation (it was unreachable):

@@ -34,7 +34,7 @@ CREATE TABLE ai_usage_state (
 INSERT INTO ai_usage_state(id) VALUES(1);
 "#;
 
-pub(super) fn floor_nine(path: &Path) {
+pub(super) fn retained_current(path: &Path) {
     std::fs::write(path, V6_FIXTURE).unwrap();
     let connection = Connection::open(path).unwrap();
     connection
@@ -45,9 +45,11 @@ pub(super) fn floor_nine(path: &Path) {
         .execute_batch(
             "ALTER TABLE events ADD COLUMN payload TEXT;
              CREATE INDEX events_kind_time ON events(kind,at);
-             PRAGMA user_version=9;",
+             CREATE INDEX sessions_live_key ON sessions(live_key) WHERE live_key IS NOT NULL;
+             PRAGMA user_version=10;",
         )
         .unwrap();
+    connection.execute_batch(tiers::SCHEMA).unwrap();
 }
 
 fn scalar(connection: &Connection, sql: &str) -> i64 {
@@ -79,38 +81,38 @@ fn sample(writer: &mut Writer, timestamp: i64, mean: f32) {
 }
 
 #[test]
-fn deployed_floor_migration_is_additive_and_matches_fresh_structure() {
-    let path = tmp("tiers-floor-nine").join("history.sqlite");
-    floor_nine(&path);
+fn deployed_history_reopens_without_changing_recorded_rows_or_structure() {
+    let path = tmp("tiers-retained-current").join("history.sqlite");
+    retained_current(&path);
     let old = Connection::open(&path).unwrap();
     let before = contents(&old);
-    assert_eq!(scalar(&old, "PRAGMA user_version"), 9);
+    assert_eq!(scalar(&old, "PRAGMA user_version"), 10);
     assert!(before.len() > 30);
     drop(old);
-    assert!(schema::open_ro(&path).is_err());
-    let upgraded = schema::open_rw(&path).unwrap();
-    assert_eq!(contents(&upgraded), before);
+    assert_eq!(contents(&schema::open_ro(&path).unwrap()), before);
+    let reopened = schema::open_rw(&path).unwrap();
+    assert_eq!(contents(&reopened), before);
     assert_eq!(
-        scalar(&upgraded, "PRAGMA user_version"),
+        scalar(&reopened, "PRAGMA user_version"),
         schema::SCHEMA_VERSION
     );
     let fresh = schema::open_rw(&tmp("tiers-fresh").join("history.sqlite")).unwrap();
-    assert_eq!(schema_shape(&upgraded), schema_shape(&fresh));
-    assert!(tiers::ranges(&upgraded).unwrap()[1..]
+    assert_eq!(schema_shape(&reopened), schema_shape(&fresh));
+    assert!(tiers::ranges(&reopened).unwrap()[1..]
         .iter()
         .all(|range| range.from == range.to));
-    drop(upgraded);
+    drop(reopened);
     assert_eq!(contents(&schema::open_ro(&path).unwrap()), before);
 }
 
 #[test]
-fn failed_additive_migration_rolls_back_created_tables_and_version() {
-    let path = tmp("tiers-failed-migration").join("history.sqlite");
-    floor_nine(&path);
+fn old_schema_with_partial_tiers_is_refused_without_modification() {
+    let path = tmp("tiers-partial-old").join("history.sqlite");
+    retained_current(&path);
     let before = {
         let connection = Connection::open(&path).unwrap();
         connection
-            .execute_batch("CREATE TABLE samples_15m(collision TEXT)")
+            .execute_batch("DROP TABLE samples_5m; PRAGMA user_version=9;")
             .unwrap();
         (schema_shape(&connection), contents(&connection))
     };
@@ -130,26 +132,30 @@ fn failed_additive_migration_rolls_back_created_tables_and_version() {
 }
 
 #[test]
-fn checkpointed_eight_with_committed_nine_wal_requires_safe_checkpoint_recovery() {
-    let setup = "CREATE INDEX bili_lives_room_started ON bili_lives(room,started_at);
-                 PRAGMA user_version=8;";
-    let tail = format!(
-        "{} ALTER TABLE events ADD COLUMN payload TEXT;
+fn checkpointed_nine_with_committed_ten_wal_requires_safe_checkpoint_recovery() {
+    let setup = format!(
+        "CREATE INDEX bili_lives_room_started ON bili_lives(room,started_at);
+         {} ALTER TABLE events ADD COLUMN payload TEXT;
          CREATE INDEX events_kind_time ON events(kind,at);
-         INSERT INTO meta(key,value) VALUES ('floor_wal_fact','9');
          PRAGMA user_version=9;",
         FLOOR_NINE_USAGE,
+    );
+    let tail = format!(
+        "{} CREATE INDEX sessions_live_key ON sessions(live_key) WHERE live_key IS NOT NULL;
+         INSERT INTO meta(key,value) VALUES ('floor_wal_fact','10');
+         PRAGMA user_version=10;",
+        tiers::SCHEMA,
     );
     for keep_shm in [false, true] {
         let path = crash_left_wal(
             &format!("tiers-floor-wal-{keep_shm}"),
             true,
-            setup,
+            &setup,
             &tail,
             keep_shm,
         );
         let header = std::fs::read(&path).unwrap();
-        assert_eq!(u32::from_be_bytes(header[60..64].try_into().unwrap()), 8);
+        assert_eq!(u32::from_be_bytes(header[60..64].try_into().unwrap()), 9);
         assert_refused_with_wal(&path, "WAL checkpoint", keep_shm);
         let before_read = dir_bytes(&path);
         assert!(schema::open_ro(&path)
@@ -159,7 +165,7 @@ fn checkpointed_eight_with_committed_nine_wal_requires_safe_checkpoint_recovery(
         assert_eq!(dir_bytes(&path), before_read);
         {
             let recovery = Connection::open(&path).unwrap();
-            assert_eq!(scalar(&recovery, "PRAGMA user_version"), 9);
+            assert_eq!(scalar(&recovery, "PRAGMA user_version"), 10);
             recovery
                 .execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")
                 .unwrap();
@@ -174,7 +180,7 @@ fn checkpointed_eight_with_committed_nine_wal_requires_safe_checkpoint_recovery(
                 &connection,
                 "SELECT cast(value AS INTEGER) FROM meta WHERE key='floor_wal_fact'"
             ),
-            9,
+            10,
         );
         assert!(scalar(&connection, "SELECT count(*) FROM sessions") > 0);
         for tier in TIERS {
@@ -203,7 +209,7 @@ async fn disabled_recorder_process() {
     let before = if mode == "missing" {
         None
     } else {
-        floor_nine(&path);
+        retained_current(&path);
         let connection = Connection::open(&path).unwrap();
         if mode == "future" {
             connection
@@ -248,8 +254,8 @@ async fn disabled_recorder_process() {
 }
 
 #[test]
-fn disabled_recording_migrates_existing_history_without_creating_a_recorder() {
-    for mode in ["missing", "floor", "future"] {
+fn disabled_recording_reopens_existing_history_without_creating_a_recorder() {
+    for mode in ["missing", "current", "future"] {
         let directory = tmp(&format!("disabled-tier-{mode}"));
         let mut command = std::process::Command::new(std::env::current_exe().unwrap());
         command

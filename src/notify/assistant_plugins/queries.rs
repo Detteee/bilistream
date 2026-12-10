@@ -40,7 +40,7 @@ pub(crate) enum Query {
 }
 
 pub(crate) fn read(store: &Store, query: &Query) -> Result<Value, Error> {
-    let database = knowledge::open(store)?;
+    let database = knowledge::read(store)?;
     let conn = database.unchecked_transaction()?;
     let registry = registry_in(&conn)?.ok_or(Error::Invalid("plugin_registry_missing"))?;
     let epoch = operations::epoch_in(&conn)?;

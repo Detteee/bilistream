@@ -11,8 +11,8 @@ use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-mod node;
 mod network;
+mod node;
 
 const ENTRY: &str = "cluster::handoff::process_tests::node::isolated_node";
 const ROOT: &str = "BILISTREAM_HANDOFF_LAB";
@@ -206,8 +206,11 @@ impl Lab {
             cfg.bililive.enable_danmaku_command = false;
             cfg.youtube.enable_monitor = member.node_id == "jp";
             cfg.enable_youtube_monitor = cfg.youtube.enable_monitor;
-            cfg.twitch.enable_monitor = false;
-            cfg.enable_twitch_monitor = false;
+            cfg.twitch.enable_monitor = cfg.youtube.enable_monitor;
+            cfg.enable_twitch_monitor = cfg.youtube.enable_monitor;
+            cfg.niconico.enable_monitor = cfg.youtube.enable_monitor;
+            cfg.priority_channel.enabled = cfg.youtube.enable_monitor;
+            cfg.priority_channel.auto_restart = cfg.youtube.enable_monitor;
             cfg.youtube.channel_id = "synthetic-handoff".into();
             cfg.youtube.video_id = Some("synthetic-episode".into());
             let local = LocalState {
@@ -229,6 +232,14 @@ impl Lab {
                 })
                 .unwrap();
         }
+        for (source_store, member) in stores.iter().zip(&members) {
+            let policy = crate::cluster::membership::FencingPolicy::issue(source_store).unwrap();
+            for target_store in &stores {
+                crate::cluster::membership::Membership::new(Arc::clone(target_store))
+                    .remember_fencing_policy(member.identity(), policy.clone())
+                    .unwrap();
+            }
+        }
         drop(stores);
         let processes = ["jp", "ca", "ny"]
             .into_iter()
@@ -244,7 +255,17 @@ impl Lab {
     }
 
     async fn wait(&self, description: &str, condition: impl Fn(&Self) -> bool) {
-        let deadline = Instant::now() + Duration::from_secs(45);
+        self.wait_for(description, Duration::from_secs(45), condition)
+            .await;
+    }
+
+    async fn wait_for(
+        &self,
+        description: &str,
+        timeout: Duration,
+        condition: impl Fn(&Self) -> bool,
+    ) {
+        let deadline = Instant::now() + timeout;
         loop {
             assert!(
                 self.media.lock().unwrap().max_active <= 1,
@@ -310,6 +331,187 @@ async fn partition_handoff_and_target_restart_keep_one_publisher() {
 #[ignore = "three isolated signed nodes and local ffmpeg/libx264 fault injection"]
 async fn asymmetric_partition_recovers_in_the_same_process() {
     exercise_partition(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "three isolated signed nodes and local ffmpeg/libx264 fault injection"]
+async fn consecutive_failovers_preserve_monitor_plan() {
+    crate::install_crypto_provider();
+    let lab = Lab::new("consecutive-failovers").await;
+    lab.wait("JP initial publisher", |lab| lab.bytes("jp") > 20_000)
+        .await;
+    let expected = lab.processes["jp"].view();
+    lab.processes["jp"].command(json!({"kind":"fault"})).await;
+    lab.wait("CA inherits JP monitor plan", |lab| {
+        lab.bytes("ca") > 20_000
+    })
+    .await;
+    lab.wait("NY observes active CA and stopped JP", |lab| {
+        let ny = lab.processes["ny"].view();
+        ny["owner"] == "ca"
+            && ny["cached_source"] == "ca"
+            && lab.processes["jp"].view()["monitor"] == false
+            && lab.processes["ca"].view()["monitor"] == true
+    })
+    .await;
+    write_json(
+        &lab.root.join("before-second-failure.json"),
+        &lab.processes["ny"].view(),
+    );
+    lab.processes["ca"].command(json!({"kind":"fault"})).await;
+    lab.wait("NY inherits CA monitor plan", |lab| {
+        lab.bytes("ny") > 20_000
+    })
+    .await;
+    assert_eq!(lab.processes["ny"].view()["monitor"], true);
+    assert_eq!(lab.processes["ny"].view()["toggles"], expected["toggles"]);
+    assert_eq!(lab.processes["ny"].view()["targets"], expected["targets"]);
+    assert_eq!(lab.processes["jp"].view()["running"], false);
+    assert_eq!(lab.processes["ca"].view()["running"], false);
+    lab.processes["jp"].command(json!({"kind":"enable"})).await;
+    lab.wait("JP recovery reaches coordinator", |lab| {
+        lab.processes["ca"].view()["peers"]["jp"]["healthy"] == true
+    })
+    .await;
+    let previous = lab.bytes("jp");
+    lab.processes["ca"]
+        .command(json!({"kind":"switch","target":"jp"}))
+        .await;
+    lab.wait("manual return to JP preserves monitor plan", |lab| {
+        lab.bytes("jp") > previous + 20_000
+    })
+    .await;
+    assert_eq!(lab.processes["jp"].view()["toggles"], expected["toggles"]);
+    lab.processes["jp"]
+        .command(json!({"kind":"monitors_off"}))
+        .await;
+    lab.processes["ca"].command(json!({"kind":"enable"})).await;
+    lab.wait("CA recovered for intentional idle handoff", |lab| {
+        lab.processes["ny"].view()["peers"]["ca"]["healthy"] == true
+            && lab.processes["jp"].view()["peers"]["ca"]["healthy"] == true
+    })
+    .await;
+    let ca_bytes = lab.bytes("ca");
+    lab.processes["ny"]
+        .command(json!({"kind":"switch","target":"ca"}))
+        .await;
+    lab.wait("CA activates with intentional all-off plan", |lab| {
+        let ca = lab.processes["ca"].view();
+        ca["owner"] == "ca"
+            && ca["held"] == false
+            && ca["pending"] == json!([])
+            && ca["operation"]["active"] == true
+            && ca["operation"]["completed"] == true
+    })
+    .await;
+    assert_eq!(
+        lab.processes["ca"].view()["toggles"],
+        json!(all_monitor_toggles_off())
+    );
+    assert_eq!(lab.bytes("ca"), ca_bytes);
+    write_json(
+        &lab.root.join("result.json"),
+        &json!({"success":true,"max_publishers":lab.media.lock().unwrap().max_active}),
+    );
+    for process in lab.processes.values() {
+        process.command(json!({"kind":"stop"})).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "three isolated signed nodes, real fencing deadline and local ffmpeg"]
+async fn unreachable_source_and_target_restart_preserve_monitor_plan() {
+    crate::install_crypto_provider();
+    let mut lab = Lab::new("unreachable-source-plan").await;
+    lab.wait("JP initial publisher and replicated plan", |lab| {
+        lab.bytes("jp") > 20_000
+            && lab.processes["ca"].view()["cached_source"] == "jp"
+            && lab.processes["ca"].view()["checkpoint"] == true
+    })
+    .await;
+    let expected = lab.processes["jp"].view();
+    for peer in ["ca", "ny"] {
+        lab.block("jp", peer, true);
+        lab.block(peer, "jp", true);
+    }
+    lab.wait(
+        "CA prepares the last confirmed JP plan while JP is unreachable",
+        |lab| {
+            let ca = lab.processes["ca"].view();
+            ca["owner"] == "ca"
+                && ca["prepared"]["source"] == "jp"
+                && ca["prepared"]["toggles"] == expected["toggles"]
+                && ca["checkpoint"] == true
+                && lab.processes["jp"].view()["running"] == false
+        },
+    )
+    .await;
+    let original_boot = lab.processes["ca"].view()["boot"].clone();
+    lab.processes.get_mut("ca").unwrap().terminate();
+    lab.processes
+        .insert("ca".into(), Process::start(&lab.root, "ca"));
+    lab.wait(
+        "restarted CA retains the plan without fresh JP contact",
+        |lab| {
+            let ca = lab.processes["ca"].view();
+            ca["boot"] != original_boot
+                && ca["prepared"]["toggles"] == expected["toggles"]
+                && ca["cached_source"] == "jp"
+        },
+    )
+    .await;
+    lab.wait_for(
+        "CA resumes after the real source fence deadline",
+        Duration::from_secs(225),
+        |lab| lab.bytes("ca") > 20_000,
+    )
+    .await;
+    assert_eq!(lab.processes["ca"].view()["toggles"], expected["toggles"]);
+    assert_eq!(lab.processes["ca"].view()["targets"], expected["targets"]);
+    assert_eq!(lab.processes["jp"].view()["running"], false);
+    assert_eq!(lab.processes["ca"].view()["owed"], json!(["jp"]));
+    for peer in ["ca", "ny"] {
+        lab.block("jp", peer, false);
+        lab.block(peer, "jp", false);
+    }
+    lab.wait(
+        "reconnected JP confirms demotion without erasing CA plan",
+        |lab| {
+            let ca = lab.processes["ca"].view();
+            ca["owed"] == json!([])
+                && ca["running"] == true
+                && lab.processes["jp"].view()["monitor"] == false
+        },
+    )
+    .await;
+    assert_eq!(lab.processes["ca"].view()["toggles"], expected["toggles"]);
+    lab.wait(
+        "reconnected nodes converge on the completed CA owner",
+        |lab| {
+            lab.processes
+                .values()
+                .all(|process| process.view()["owner"] == "ca")
+        },
+    )
+    .await;
+    for _ in 0..4 {
+        let before = lab.bytes("ca");
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert!(lab.bytes("ca") > before);
+        assert_eq!(lab.processes["ca"].view()["toggles"], expected["toggles"]);
+        assert!(lab
+            .processes
+            .values()
+            .all(|process| process.view()["owner"] == "ca"));
+        assert_eq!(lab.media.lock().unwrap().max_active, 1);
+    }
+    write_json(
+        &lab.root.join("result.json"),
+        &json!({"success":true,"max_publishers":lab.media.lock().unwrap().max_active}),
+    );
+    for process in lab.processes.values() {
+        process.command(json!({"kind":"stop"})).await;
+    }
 }
 
 async fn exercise_partition(restart: bool) {
@@ -427,15 +629,47 @@ async fn exercise_partition(restart: bool) {
             lab.processes["ny"].view()["peers"]["jp"]["healthy"] == true
         })
         .await;
-        lab.processes["ny"]
-            .command(json!({"kind":"switch","target":"jp"}))
+        lab.faults.lock().unwrap().drop_handoff_replies = 1;
+        let uncertain = lab.processes["ny"]
+            .command(json!({"kind":"switch_uncertain","target":"jp"}))
             .await;
+        assert_eq!(uncertain["data"]["success"], false);
         let previous = lab.bytes("jp");
         lab.wait("remote coordinator switches back to JP", |lab| {
             lab.bytes("jp") > previous + 20_000
         })
         .await;
         assert_eq!(lab.processes["ca"].view()["running"], false);
+        let delegated = {
+            let faults = lab.faults.lock().unwrap();
+            assert!(faults
+                .mode_events
+                .iter()
+                .all(|event| event["active"] == false));
+            assert_eq!(faults.handoff_requests.len(), 1);
+            assert_eq!(faults.handoff_requests[0]["sender"], "ny");
+            assert_eq!(faults.handoff_requests[0]["target"], "jp");
+            faults.handoff_requests[0]["payload"].clone()
+        };
+        let epoch = lab.processes["jp"].view()["epoch"].clone();
+        let replay = lab.processes["ny"]
+            .command(json!({"kind":"replay_handoff","target":"jp","payload":delegated}))
+            .await;
+        assert_eq!(replay["data"]["success"], false);
+        assert_eq!(lab.processes["jp"].view()["epoch"], epoch);
+        assert_eq!(lab.processes["jp"].view()["monitor"], true);
+        assert_eq!(lab.processes["jp"].view()["running"], true);
+        lab.processes["ny"]
+            .command(json!({"kind":"switch","target":"jp"}))
+            .await;
+        assert_eq!(lab.faults.lock().unwrap().dropped_handoff_replies, 1);
+        let previous = lab.bytes("jp");
+        lab.wait("fresh retry keeps the target monitor plan", |lab| {
+            lab.bytes("jp") > previous + 20_000
+        })
+        .await;
+        assert_eq!(lab.processes["jp"].view()["monitor"], true);
+        assert_eq!(lab.processes["jp"].view()["running"], true);
     }
     {
         let faults = lab.faults.lock().unwrap();

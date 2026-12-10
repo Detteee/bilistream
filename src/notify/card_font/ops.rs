@@ -2,10 +2,10 @@
 
 use super::download::{download_any, sha256_hex, Accept, EMOJI_SOURCE, MAX_BYTES};
 use super::model::{
-    asset_path, assets_dir, backup_path, dir, emoji_view, entry_file, legacy_font_path,
-    library_view, load_library, meta_path, new_entry_id, normalize_label, now, status_from,
-    template_source, templates, validate_download_urls, CardFontStatus, FontEntry, FontLibrary,
-    FontSource, InstalledAsset, LibraryView, MAX_ENTRIES, MAX_INSTALLED_BYTES,
+    asset_path, assets_dir, dir, emoji_path, emoji_view, entry_file, library_view, load_library,
+    meta_path, new_entry_id, normalize_label, now, template_source, templates,
+    validate_download_urls, FontEntry, FontLibrary, FontSource, InstalledAsset, LibraryView,
+    MAX_ENTRIES, MAX_INSTALLED_BYTES,
 };
 use super::{InstallError, INSTALLING};
 use crate::storage::Store;
@@ -105,11 +105,6 @@ async fn write_meta(store: &Store, library: &FontLibrary) -> Result<(), InstallE
     crate::notify::bot_profile::resources_changing(store).map_err(store_error)?;
     let directory = dir(store);
     let path = meta_path(store);
-    let backup = backup_path(store);
-    // First successful v2 write keeps a v1 backup when present.
-    if path.is_file() && !backup.is_file() {
-        let _ = std::fs::copy(&path, &backup);
-    }
     let encoded = serde_json::to_vec_pretty(library).map_err(|error| {
         InstallError::new(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -150,9 +145,8 @@ async fn write_asset(store: &Store, sha: &str, bytes: &[u8]) -> Result<String, I
     Ok(relative)
 }
 
-async fn write_legacy_named(store: &Store, id: &str, bytes: &[u8]) -> Result<String, InstallError> {
-    // Keep emoji / migrated catalog paths stable as `<id>.ttf`.
-    let relative = format!("{id}.ttf");
+async fn write_emoji(store: &Store, bytes: &[u8]) -> Result<String, InstallError> {
+    let relative = format!("{}.ttf", EMOJI_SOURCE.id);
     let path = asset_path(store, &relative);
     let directory = dir(store);
     let payload = bytes.to_vec();
@@ -179,7 +173,7 @@ fn activate(store: &Store, library: &FontLibrary) {
         .emoji
         .as_ref()
         .filter(|id| **id == EMOJI_SOURCE.id)
-        .map(|_| legacy_font_path(store, EMOJI_SOURCE.id))
+        .map(|_| emoji_path(store))
         .filter(|path| path.is_file());
     super::super::qq::card::set_font_pool(pool, emoji);
 }
@@ -221,30 +215,14 @@ fn view_now(store: &Store, library: &FontLibrary) -> LibraryView {
     )
 }
 
-fn status_now(store: &Store, library: &FontLibrary) -> CardFontStatus {
-    status_from(
-        store,
-        library,
-        &installing_set(),
-        super::super::qq::card::available(),
-        super::super::qq::card::emoji_available(),
-    )
-}
-
-/// Panel + worker: current library projection.
-pub fn status(store: &Store) -> Result<CardFontStatus, InstallError> {
-    let library = load_or_err(store)?;
-    Ok(status_now(store, &library))
-}
-
 /// Infallible status for settings projection: corrupt manifest surfaces as empty
-/// managed=false with no silent overwrite. Callers that need the error use [`status`].
-pub fn status_lossy(store: &Store) -> CardFontStatus {
+/// managed=false with no silent overwrite. Callers that need the error use [`library`].
+pub fn status_lossy(store: &Store) -> LibraryView {
     match load_library(store) {
-        Ok(library) => status_now(store, &library),
+        Ok(library) => view_now(store, &library),
         Err(message) => {
             tracing::error!("查询图字体设置不可用：{message}");
-            CardFontStatus {
+            LibraryView {
                 version: 2,
                 revision: 0,
                 available: super::super::qq::card::available(),
@@ -255,7 +233,6 @@ pub fn status_lossy(store: &Store) -> CardFontStatus {
                 entries: Vec::new(),
                 templates: templates(),
                 installing: Vec::new(),
-                fonts: Vec::new(),
                 emoji: emoji_view(store, &FontLibrary::default()),
             }
         }
@@ -638,7 +615,7 @@ pub async fn select_fonts(
 }
 
 async fn ensure_emoji(http: &reqwest::Client, store: &Store) -> Result<(), InstallError> {
-    let path = legacy_font_path(store, EMOJI_SOURCE.id);
+    let path = emoji_path(store);
     if path.is_file() {
         return Ok(());
     }
@@ -648,7 +625,7 @@ async fn ensure_emoji(http: &reqwest::Client, store: &Store) -> Result<(), Insta
         .map(|url| (*url).to_string())
         .collect();
     let bytes = download_any(http, &urls, Some(EMOJI_SOURCE.sha256), Accept::Emoji).await?;
-    let _ = write_legacy_named(store, EMOJI_SOURCE.id, &bytes).await?;
+    let _ = write_emoji(store, &bytes).await?;
     Ok(())
 }
 
@@ -838,7 +815,6 @@ mod tests {
         let store = TestStore::new("font-fresh");
         let view = status_lossy(&store.1);
         assert!(view.entries.is_empty());
-        assert!(view.fonts.is_empty());
         assert_eq!(view.templates.len(), 5);
         assert_eq!(view.emoji.id, "openmoji");
     }

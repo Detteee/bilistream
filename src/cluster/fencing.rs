@@ -367,8 +367,24 @@ pub(crate) fn set_drain_state_inner(
     draining: bool,
     clear_faults_when_enabled: bool,
 ) {
-    let target = node_id.unwrap_or_else(|| cfg.cluster.node_id.clone());
     let mut state = cluster_state_write();
+    set_drain_state_in(
+        &mut state,
+        cfg,
+        node_id,
+        draining,
+        clear_faults_when_enabled,
+    );
+}
+
+pub(super) fn set_drain_state_in(
+    state: &mut ClusterState,
+    cfg: &Config,
+    node_id: Option<String>,
+    draining: bool,
+    clear_faults_when_enabled: bool,
+) {
+    let target = node_id.unwrap_or_else(|| cfg.cluster.node_id.clone());
     let mut local_fault_latched = state.local_fault_latched;
     if target == cfg.cluster.node_id {
         if draining && !state.local_draining {
@@ -376,7 +392,7 @@ pub(crate) fn set_drain_state_inner(
         }
         state.local_draining = draining;
         if clear_faults_when_enabled && !draining {
-            clear_local_fault_latch(&mut state);
+            clear_local_fault_latch(state);
             state.local_failed_restarts = 0;
             state.local_failed_restart_times.clear();
             state.local_external_api_failures = 0;
@@ -391,7 +407,6 @@ pub(crate) fn set_drain_state_inner(
             node.network_unstable = local_fault_latched;
         }
     }
-    drop(state);
 }
 
 pub(crate) async fn collect_local_snapshot(
@@ -541,6 +556,7 @@ pub(crate) async fn collect_local_snapshot(
         config_version,
         failed_restarts,
         monitor_toggles: monitor_toggle_state_from_config(cfg),
+        monitor_revision: Some(crate::config::config_data_revision(cfg)),
         channel_targets: channel_target_state_from_config(cfg),
         yt_index_version: super::yt_index::advertised_version(),
         yt_index: super::yt_index::node_state(),

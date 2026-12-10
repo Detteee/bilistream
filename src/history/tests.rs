@@ -1,7 +1,3 @@
-//! 统计 history backend tests (design §12). Fixtures are the real,
-//! key-stripped captures copied byte-for-byte into `src/history/fixtures/`
-//! (capture mode writes them to `.trellis/fixtures/`, see `capture.rs`).
-
 use super::enrich::{parse_room_live_key, parse_stop_live_data, StopLiveDataError};
 use super::event::{BiliTotals, EndReason, Event, EventKind};
 use super::live_book::{BiliLiveBook, BiliLiveMark, SummaryMark, SummaryPhase};
@@ -278,8 +274,11 @@ fn a_corrupt_file_keeps_its_wal_beside_the_aside() {
         &format!(
             "CREATE INDEX bili_lives_room_started ON bili_lives(room, started_at);
              {} ALTER TABLE events ADD COLUMN payload TEXT;
-             CREATE INDEX events_kind_time ON events(kind,at); PRAGMA user_version=9;",
+             CREATE INDEX events_kind_time ON events(kind,at);
+             {} CREATE INDEX sessions_live_key ON sessions(live_key) WHERE live_key IS NOT NULL;
+             PRAGMA user_version=10;",
             retention_tiers::FLOOR_NINE_USAGE,
+            super::tiers::SCHEMA,
         ),
         "INSERT INTO meta(key,value) VALUES ('synthetic_wal_row','1');",
         false,
@@ -304,7 +303,7 @@ fn a_corrupt_file_keeps_its_wal_beside_the_aside() {
 }
 
 #[test]
-fn read_path_indexes_exist_after_migration() {
+fn read_path_indexes_exist_on_current_schema() {
     let dir = tmp("indexes");
     let conn = schema::open_rw(&dir.join("history.sqlite")).unwrap();
     let indexes: String = conn
@@ -378,9 +377,9 @@ fn v6_fixture(name: &str) -> std::path::PathBuf {
     path
 }
 
-fn v9_fixture(name: &str) -> std::path::PathBuf {
+fn current_fixture(name: &str) -> std::path::PathBuf {
     let path = tmp(name).join("history.sqlite");
-    retention_tiers::floor_nine(&path);
+    retention_tiers::retained_current(&path);
     path
 }
 
@@ -508,9 +507,9 @@ fn the_v6_fixture_is_what_28a20792_wrote() {
 }
 
 #[test]
-fn a_fresh_database_has_exactly_the_schema_of_a_bumped_floor_nine() {
+fn a_fresh_database_has_exactly_the_schema_of_the_current_deployment() {
     let fresh = schema::open_rw(&tmp("fresh-shape").join("history.sqlite")).unwrap();
-    let bumped = schema::open_rw(&v9_fixture("bumped-shape")).unwrap();
+    let bumped = schema::open_rw(&current_fixture("retained-shape")).unwrap();
     let (fresh, bumped) = (schema_shape(&fresh), schema_shape(&bumped));
     assert!(fresh.iter().any(|row| row.contains("sample_frames")));
     assert!(fresh.contains(&format!(
@@ -522,8 +521,8 @@ fn a_fresh_database_has_exactly_the_schema_of_a_bumped_floor_nine() {
 }
 
 #[test]
-fn the_v9_bump_adds_tiers_and_keeps_every_recorded_row() {
-    let path = v9_fixture("bump-rows");
+fn reopening_current_schema_keeps_every_recorded_row() {
+    let path = current_fixture("retained-rows");
     let before = contents(&rusqlite::Connection::open(&path).unwrap());
     assert!(before.len() > 30, "{} rows", before.len());
     let conn = schema::open_rw(&path).unwrap();
@@ -580,8 +579,8 @@ fn the_prune_asks_about_newer_lives_through_an_index() {
 }
 
 #[test]
-fn a_bumped_floor_nine_database_is_written_and_read_through_the_normal_apis() {
-    let path = v9_fixture("bumped-use");
+fn a_retained_current_database_is_written_and_read_through_the_normal_apis() {
+    let path = current_fixture("retained-use");
     let conn = schema::open_rw(&path).unwrap();
     let mut w = Writer::new(conn, "fixture-a", 4);
     w.apply(&ev(T0 + 900, EventKind::ProcessStarted { version: "test" }))
@@ -645,8 +644,8 @@ fn assert_refused(path: &std::path::Path, needle: &str) {
 }
 
 #[test]
-fn versions_one_to_eight_are_refused_and_left_untouched() {
-    for version in 1..=8 {
+fn versions_before_current_are_refused_and_left_untouched() {
+    for version in 1..schema::SCHEMA_VERSION {
         let path = v6_fixture(&format!("refuse-v{version}"));
         {
             let conn = rusqlite::Connection::open(&path).unwrap();
@@ -802,18 +801,21 @@ fn a_refused_file_with_a_crash_left_wal_is_left_byte_identical() {
 }
 
 #[test]
-fn a_v9_file_with_a_crash_left_wal_upgrades_with_the_wal_applied() {
+fn a_current_file_recovers_every_recorded_row_from_crash_left_wal() {
     for shm in [false, true] {
         let tail = "INSERT INTO meta(key,value) VALUES ('synthetic_wal_row','1');";
         let setup = format!(
             "CREATE INDEX bili_lives_room_started ON bili_lives(room, started_at);
              {} ALTER TABLE events ADD COLUMN payload TEXT;
-             CREATE INDEX events_kind_time ON events(kind,at); PRAGMA user_version=9;",
+             CREATE INDEX events_kind_time ON events(kind,at);
+             {} CREATE INDEX sessions_live_key ON sessions(live_key) WHERE live_key IS NOT NULL;
+             PRAGMA user_version=10;",
             retention_tiers::FLOOR_NINE_USAGE,
+            super::tiers::SCHEMA,
         );
         let path = crash_left_wal(&format!("upgrade-wal-{shm}"), true, &setup, tail, shm);
         let expected = {
-            let staging = v9_fixture(&format!("upgrade-wal-{shm}-expected"));
+            let staging = current_fixture(&format!("current-wal-{shm}-expected"));
             let conn = rusqlite::Connection::open(&staging).unwrap();
             conn.execute_batch(tail).unwrap();
             contents(&conn)
@@ -2145,32 +2147,17 @@ fn summary_kpis_and_revenue_free_output() {
 // -------------------------------------------------------------- capture
 
 #[test]
-fn capture_writes_only_to_the_git_ignored_fixtures_dir() {
-    let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-    let dir = super::capture::fixtures_dir(repo);
-    assert!(dir.ends_with(".trellis/fixtures"));
-    let probe = dir.join("stoplivedata-probe.json");
-    let status = std::process::Command::new("git")
-        .arg("-C")
-        .arg(repo)
-        .args(["check-ignore", "-q", "--no-index"])
-        .arg(&probe)
-        .status();
-    if let Ok(status) = status {
-        assert!(status.success(), "{probe:?} must be git-ignored");
-    }
-    let root = tmp("capture");
-    let reply: Value = serde_json::from_str(LIVE_SESSION).unwrap();
-    let file = super::capture::write_to(
-        &root,
-        "stoplivedata",
-        &super::enrich::redact_stop_live_data(&reply),
-    )
+fn retained_capture_setting_does_not_enable_a_product_recording_path() {
+    let value: crate::config::HistoryConfig = serde_json::from_value(serde_json::json!({
+        "enabled":true,"capture":true,"sample_secs":12
+    }))
     .unwrap();
-    assert!(file.starts_with(super::capture::fixtures_dir(&root)));
-    let text = std::fs::read_to_string(file).unwrap();
-    assert!(text.contains("DanmuNum") && !text.contains("Hamster"));
-    assert!(!super::capture::is_enabled_for_test(), "off by default");
+    assert!(value.enabled);
+    assert_eq!(value.sample_secs, 12);
+    assert!(serde_json::to_value(value)
+        .unwrap()
+        .get("capture")
+        .is_none());
 }
 
 // ------------------------------------------------------- 401 per route

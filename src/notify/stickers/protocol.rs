@@ -76,29 +76,34 @@ impl PackManifest {
     }
 }
 pub(super) fn validate_id(id: &str, category: bool) -> Result<(), Error> {
-    let min = if category { 1 } else { 2 };
-    if !(min..=64).contains(&id.len())
+    if category {
+        if id.is_empty()
+            || id.len() > 64
+            || !id.chars().next().is_some_and(char::is_alphanumeric)
+            || id.ends_with('.')
+            || !id
+                .chars()
+                .all(|character| character.is_alphanumeric() || "._-".contains(character))
+        {
+            return Err(super::invalid(
+                "分类名使用汉字、字母、数字、点、下划线或短横线，最多 64 字节",
+            ));
+        }
+        return Ok(());
+    }
+    if !(2..=64).contains(&id.len())
         || id.ends_with('.')
-        || !id.bytes().next().is_some_and(|ch| {
-            if category {
-                ch.is_ascii_alphanumeric()
-            } else {
-                ch.is_ascii_lowercase() || ch.is_ascii_digit()
-            }
-        })
-        || !id.bytes().all(|ch| {
-            (if category {
-                ch.is_ascii_alphanumeric()
-            } else {
-                ch.is_ascii_lowercase() || ch.is_ascii_digit()
-            }) || b"._-".contains(&ch)
-        })
+        || !id
+            .bytes()
+            .next()
+            .is_some_and(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit())
+        || !id
+            .bytes()
+            .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || b"._-".contains(&ch))
     {
-        return Err(super::invalid(if category {
-            "分类名使用 1–64 位字母、数字、点、下划线或短横线，以字母或数字开头"
-        } else {
-            "包标识使用 2–64 位小写字母、数字、点、下划线或短横线，以字母或数字开头"
-        }));
+        return Err(super::invalid(
+            "包标识使用 2–64 位小写字母、数字、点、下划线或短横线，以字母或数字开头",
+        ));
     }
     Ok(())
 }

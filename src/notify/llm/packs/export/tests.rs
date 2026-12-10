@@ -92,7 +92,7 @@ fn installed_publication_rejects_missing_or_modified_sidecar_and_body() {
     let bytes = build(&temp.1, &request(&id, 1, "integrity")).unwrap();
     super::super::install_zip(&temp.1, &bytes, false).unwrap();
     let directory = super::super::packs_root(&temp.1).join("integrity");
-    let manifest = super::super::load_manifest(&directory, "integrity").unwrap();
+    let manifest = super::super::load_manifest(&directory).unwrap();
     validate_directory(&directory, &manifest).unwrap();
     let source = directory.join(PROVENANCE);
     let original = std::fs::read(&source).unwrap();

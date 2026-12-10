@@ -12,7 +12,7 @@ fn database() -> Connection {
 
 fn install(tx: &Transaction<'_>, at: u64) -> profiles::StoredProfile {
     write_state_in(tx, &State { initialized_at: at }).unwrap();
-    let records = profiles::seeds()
+    let records = crate::notify::llm::characters::fixtures::profiles()
         .into_iter()
         .map(|profile| profiles::StoredProfile {
             entry_id: profiles::entry_id(&profile.id),
@@ -64,7 +64,7 @@ fn restore_profile(tx: &Transaction<'_>, record: &profiles::StoredProfile) -> Re
 fn only_explicit_pristine_adoption_replaces_installation_defaults() {
     let mut conn = database();
     let tx = conn.transaction().unwrap();
-    install(&tx, 10);
+    write_state_in(&tx, &State { initialized_at: 10 }).unwrap();
     let before = baseline_in(&tx, true).unwrap();
     assert!(before.pristine);
     let (meta, body, digest) = staged(&tx, "character_state", &State { initialized_at: 20 });
@@ -76,13 +76,7 @@ fn only_explicit_pristine_adoption_replaces_installation_defaults() {
     retain_staged_in(&tx).unwrap();
     validate_transition_in(&tx, &before).unwrap();
     assert_eq!(state_in(&tx).unwrap().unwrap().initialized_at, 20);
-    assert!(before.records.keys().all(|id| tx
-        .query_row(
-            "SELECT NOT EXISTS(SELECT 1 FROM character_inventory WHERE id=?1)",
-            [id],
-            |row| row.get::<_, bool>(0)
-        )
-        .unwrap()));
+    assert!(profiles::inventory_in(&tx).unwrap().is_empty());
 }
 
 #[test]
@@ -197,9 +191,9 @@ fn replica_removal_requires_a_retained_denial_for_the_same_revision() {
 fn bootstrap_refuses_a_missing_writer_initializer_without_deleting_local_data() {
     let mut conn = database();
     let tx = conn.transaction().unwrap();
-    let profile = install(&tx, 10);
+    write_state_in(&tx, &State { initialized_at: 10 }).unwrap();
     let before = baseline_in(&tx, true).unwrap();
     assert!(adopt_pristine_in(&tx, &before).is_err());
-    assert_eq!(profile_in(&tx, &profile.profile.id).unwrap(), Some(profile));
+    assert!(profiles::inventory_in(&tx).unwrap().is_empty());
     assert_eq!(state_in(&tx).unwrap().unwrap().initialized_at, 10);
 }

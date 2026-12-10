@@ -255,7 +255,7 @@ pub(crate) fn build(store: &Store, request: &Request) -> Result<Vec<u8>, Error> 
     {
         return Err(bad("请确认公开正文、版本、许可和所选文件"));
     }
-    let mut conn = knowledge::open(store).map_err(|error| bad(&error.to_string()))?;
+    let mut conn = knowledge::read(store).map_err(|error| bad(&error.to_string()))?;
     let tx = conn
         .transaction()
         .map_err(|error| bad(&error.to_string()))?;
@@ -351,7 +351,6 @@ pub(crate) fn build(store: &Store, request: &Request) -> Result<Vec<u8>, Error> 
     });
     let manifest = PackManifest {
         id: request.id.clone(),
-        name: String::new(),
         title: request.title.clone(),
         version: request.version.clone(),
         description: "明确选择并确认的公开资料；派生段保留原始出版来源，外部副本不承诺实时撤回。"
@@ -392,7 +391,7 @@ pub(crate) fn build(store: &Store, request: &Request) -> Result<Vec<u8>, Error> 
         .finish()
         .map_err(|error| bad(&error.to_string()))?
         .into_inner();
-    let current = knowledge::open(store).map_err(|error| bad(&error.to_string()))?;
+    let current = knowledge::read(store).map_err(|error| bad(&error.to_string()))?;
     for reference in &request.documents {
         if knowledge::read_document_in(&current, &reference.id)
             .map_err(|error| bad(&error.to_string()))?

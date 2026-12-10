@@ -3,6 +3,9 @@ use std::error::Error;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+mod package;
+mod release;
+
 const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 const GITHUB_REPO: &str = "Detteee/bilistream";
 const GITHUB_API_BASE: &str = "https://api.github.com/repos";
@@ -48,7 +51,10 @@ pub async fn check_for_updates() -> Result<UpdateInfo, Box<dyn Error + Send + Sy
         return Err(format!("GitHub API 请求失败：{}", response.status()).into());
     }
 
-    let release: ReleaseInfo = response.json().await?;
+    let release: ReleaseInfo = serde_json::from_slice(
+        &crate::plugins::http::response_bytes_limited(response, release::MAX_METADATA_BYTES)
+            .await?,
+    )?;
     let latest_version = release.tag_name.trim_start_matches('v');
     let has_update = compare_versions(latest_version, CURRENT_VERSION) > 0;
 
@@ -86,25 +92,8 @@ fn get_platform_asset(assets: &[ReleaseAsset]) -> Option<&ReleaseAsset> {
         return None;
     };
 
-    // Find the asset that matches the platform
-    for asset in assets {
-        if asset.name.ends_with(platform_suffix) || asset.name.contains(platform_suffix) {
-            return Some(asset);
-        }
-    }
-
-    // Fallback: try to find by platform keywords
-    let platform_keyword = if cfg!(target_os = "windows") {
-        "windows"
-    } else if cfg!(target_os = "linux") {
-        "linux"
-    } else {
-        "macos"
-    };
-
-    assets
-        .iter()
-        .find(|asset| asset.name.to_lowercase().contains(platform_keyword))
+    let name = format!("bilistream{platform_suffix}");
+    assets.iter().find(|asset| asset.name == name)
 }
 
 #[derive(Clone, Serialize)]
@@ -170,9 +159,12 @@ fn should_update_file(relative_path: &str, _install_dir: &Path) -> bool {
             | "bilistream-tauri.exe"
             | "README.md"
             | "README.zh_CN.md"
+            | "LICENSE"
+            | "WebView2Loader.dll"
     ) || name.starts_with("webui/dist/")
         || name.starts_with("webui/public-dist/")
         || name.starts_with("docs/")
+        || name.starts_with("assets/icons/")
 }
 
 /// The verified candidate remains open across the package's atomic rename.
@@ -187,45 +179,45 @@ pub(crate) async fn download_and_install_update(
     download_url: &str,
     _progress_callback: Option<Box<dyn Fn(u64, u64) + Send>>,
 ) -> Result<InstalledUpdate, Box<dyn Error + Send + Sync>> {
-    tracing::info!("开始下载更新：{}", download_url);
+    let source = release::Source::parse(download_url)?;
+    tracing::info!("开始下载更新：{}", source.asset);
 
     let client = reqwest::Client::builder()
         .user_agent("bilistream")
         .timeout(std::time::Duration::from_secs(300))
         .build()?;
 
-    // Create temp directory
+    let verified = source.resolve(&client).await?;
     let exe_dir = std::env::current_exe()?
         .parent()
         .ok_or("无法获取可执行文件目录")?
         .to_path_buf();
     let temp_dir = exe_dir.join(".update_temp");
-    tokio::fs::create_dir_all(&temp_dir).await?;
-
-    // Determine file extension
-    let file_ext = if download_url.ends_with(".zip") {
-        "zip"
-    } else if download_url.ends_with(".tar.gz") {
-        "tgz"
-    } else {
-        "bin"
-    };
+    let temporary = temp_dir.clone();
+    tokio::task::spawn_blocking(move || crate::storage::paths::private_dir(&temporary)).await??;
 
     let download = crate::plugins::http::download_file_limited(
         client.get(download_url),
         &temp_dir,
-        file_ext,
-        256 * 1024 * 1024,
+        if source.asset.ends_with(".zip") {
+            "zip"
+        } else {
+            "tgz"
+        },
+        package::MAX_COMPRESSED_BYTES,
         std::time::Duration::from_secs(300),
     )
     .await?;
+    if download.bytes() != verified.bytes {
+        return Err("更新包实际大小与发布记录不一致".into());
+    }
     tracing::info!("下载完成：{} bytes", download.bytes());
 
     tracing::info!("下载完成，开始更新…");
 
     set_update_status("installing", "正在安装更新");
     let installed = tokio::task::spawn_blocking(move || {
-        install_update(&download.path().to_path_buf(), &exe_dir)
+        install_update(download.path(), &exe_dir, &verified.digest)
     })
     .await??;
 
@@ -240,37 +232,23 @@ pub(crate) async fn download_and_install_update(
 
 /// Stage a complete package before replacing any installed file.
 fn install_update(
-    archive_path: &PathBuf,
+    archive_path: &Path,
     install_dir: &Path,
+    expected_digest: &[u8; 32],
 ) -> Result<InstalledUpdate, Box<dyn Error + Send + Sync>> {
-    let extract = install_dir.join(".update_extract");
-    if extract.exists() {
-        fs::remove_dir_all(&extract)?;
-    }
-    fs::create_dir(&extract)?;
-    #[cfg(target_os = "windows")]
-    {
-        let mut archive = zip::ZipArchive::new(fs::File::open(archive_path)?)?;
-        archive.extract(&extract)?;
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        let output = std::process::Command::new("tar")
-            .args(["-xzf"])
-            .arg(archive_path)
-            .arg("-C")
-            .arg(&extract)
-            .args(["--no-same-owner", "--no-same-permissions"])
-            .output()?;
-        if !output.status.success() {
-            return Err("解压更新包失败".into());
-        }
-    }
-    let root = extract.join(if cfg!(windows) {
+    let directory = if cfg!(windows) {
         "bilistream_windows"
     } else {
         "bilistream_linux"
-    });
+    };
+    let stage = package::prepare(
+        archive_path,
+        install_dir,
+        directory,
+        expected_digest,
+        package::Limits::DEFAULT,
+    )?;
+    let root = stage.path().join(directory);
     let binary = if cfg!(feature = "tauri-build") {
         if cfg!(windows) {
             "bilistream-tauri.exe"
@@ -288,7 +266,6 @@ fn install_update(
     })?;
     #[cfg(not(all(target_os = "linux", not(feature = "tauri-build"))))]
     install_staged_update(&root, install_dir, binary)?;
-    fs::remove_dir_all(&extract)?;
     Ok(InstalledUpdate {
         #[cfg(all(target_os = "linux", not(feature = "tauri-build")))]
         candidate,
@@ -357,6 +334,9 @@ fn install_staged_update_with<T>(
             "README.md",
             "README.zh_CN.md",
             "docs",
+            "assets/icons",
+            "LICENSE",
+            "WebView2Loader.dll",
             "bilistream",
             "bilistream.exe",
             "bilistream-tauri",
@@ -455,9 +435,9 @@ mod tests {
     }
     use std::path::Path;
 
-    struct Fixture(PathBuf);
+    pub(super) struct Fixture(pub(super) PathBuf);
     impl Fixture {
-        fn new() -> Self {
+        pub(super) fn new() -> Self {
             let mut bytes = [0u8; 12];
             getrandom::fill(&mut bytes).unwrap();
             let root = std::env::temp_dir().join(format!(
@@ -470,7 +450,7 @@ mod tests {
             fs::create_dir_all(&root).unwrap();
             Self(root)
         }
-        fn package(&self) -> PathBuf {
+        pub(super) fn package(&self) -> PathBuf {
             let root = self.0.join("stage");
             for name in [
                 "bilistream",

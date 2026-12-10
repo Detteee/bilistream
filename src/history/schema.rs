@@ -6,24 +6,7 @@ use std::path::{Path, PathBuf};
 
 pub(crate) const SCHEMA_VERSION: i64 = 10;
 
-const UPGRADABLE_VERSION: i64 = 9;
-
-/// The v8 schema: the `sqlite_master` SQL of a v6 database built by
-/// 28a20792's V1..V6 chain, verbatim and in creation order. Statements
-/// rewritten by `ALTER TABLE` keep the text SQLite stored for them (the added
-/// columns appended in place, the renamed `"bili_lives"` quoted). The guard
-/// test compares a fresh file with `fixtures/history-v6-28a20792.sqlite`.
-///
-/// `samples_raw` is a writable view over `sample_frames`: one frame per
-/// timestamp/session instead of one row per metric. Equal extrema are stored
-/// as NULL and reconstructed exactly from sum/count. Sample `session_id` 0
-/// means unknown, never a real `sessions.id`; `legacy_unattributed_before`
-/// marks where such rows (kept from pre-v2 data) end and is still read.
-///
-/// `bili_lives_room_started` is v8: the prune asks, per row, whether a newer
-/// live started in the same room, and without it that question is a full scan
-/// of `bili_lives` per candidate row.
-const V8_BASELINE: &str = r#"
+const BASE_SCHEMA: &str = r#"
 CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID;
 CREATE TABLE boots (
   boot_id INTEGER PRIMARY KEY, node TEXT NOT NULL, started_at INTEGER NOT NULL,
@@ -54,8 +37,9 @@ CREATE TABLE node_segments (
 CREATE TABLE events (
   id INTEGER PRIMARY KEY, eid TEXT NOT NULL UNIQUE, at INTEGER NOT NULL, node TEXT NOT NULL,
   kind TEXT NOT NULL, subject TEXT, severity TEXT NOT NULL CHECK (severity IN ('info','warn','error')),
-  title TEXT NOT NULL, detail TEXT NOT NULL, session_id INTEGER);
+  title TEXT NOT NULL, detail TEXT NOT NULL, session_id INTEGER, payload TEXT);
 CREATE INDEX events_time ON events (at);
+CREATE INDEX events_kind_time ON events(kind,at);
 CREATE TABLE notify_sends (
   id INTEGER PRIMARY KEY, eid TEXT NOT NULL UNIQUE, at INTEGER NOT NULL, node TEXT NOT NULL,
   event_key TEXT NOT NULL, phase TEXT NOT NULL, ok INTEGER NOT NULL, code INTEGER,
@@ -64,6 +48,7 @@ CREATE INDEX notify_sends_time ON notify_sends (at);
 CREATE INDEX node_segments_subject_time ON node_segments(subject,started_at);
 CREATE INDEX node_segments_open ON node_segments(observer,subject) WHERE ended_at IS NULL;
 CREATE INDEX sessions_end ON sessions(ended_at) WHERE ended_at IS NOT NULL;
+CREATE INDEX sessions_live_key ON sessions(live_key) WHERE live_key IS NOT NULL;
 CREATE INDEX runs_end ON runs(ended_at) WHERE ended_at IS NOT NULL;
 CREATE INDEX events_session_time ON events(session_id,at);
 CREATE TABLE samples_1m (
@@ -303,10 +288,10 @@ fn refusal(version: i64, has_schema: bool) -> Option<rusqlite::Error> {
         0 if has_schema => Some(refuse(
             "统计数据库没有版本号，无法识别；请删除该统计数据库后重新创建".into(),
         )),
-        0 | UPGRADABLE_VERSION | SCHEMA_VERSION => None,
+        0 | SCHEMA_VERSION => None,
         v if v > SCHEMA_VERSION => Some(refuse("统计数据库版本较新".into())),
         v => Some(refuse(format!(
-            "统计数据库主文件版本过旧 (v{v})，本版本从 v9 升级；请先用支持 v9 的部署版本完成升级和 WAL checkpoint，保留数据库及旁路文件后重试"
+            "统计数据库主文件版本过旧 (v{v})，本版本仅支持 v10；请用匹配的旧版本恢复并升级至 v10，完成 WAL checkpoint 后重试，保留原数据库及旁路文件"
         ))),
     }
 }
@@ -343,22 +328,11 @@ fn open_rw_once(path: &Path) -> rusqlite::Result<Connection> {
     if mode != 2 {
         tracing::warn!("统计数据库未使用增量清理模式 (auto_vacuum={mode})");
     }
-    if version < SCHEMA_VERSION {
+    if version == 0 {
         let tx = conn.unchecked_transaction()?;
-        if version == 0 {
-            tx.execute_batch(V8_BASELINE)?;
-        }
-        if version == 0 {
-            tx.execute_batch(super::ai_usage::SCHEMA)?;
-            tx.execute_batch(
-                "ALTER TABLE events ADD COLUMN payload TEXT;
-                 CREATE INDEX events_kind_time ON events(kind,at);",
-            )?;
-        }
+        tx.execute_batch(BASE_SCHEMA)?;
+        tx.execute_batch(super::ai_usage::SCHEMA)?;
         tx.execute_batch(super::tiers::SCHEMA)?;
-        tx.execute_batch(
-            "CREATE INDEX sessions_live_key ON sessions(live_key) WHERE live_key IS NOT NULL;",
-        )?;
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         tx.commit()?;
     }

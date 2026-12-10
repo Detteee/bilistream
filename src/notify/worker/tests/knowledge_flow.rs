@@ -45,7 +45,14 @@ async fn installed_pack_import_selection_and_scope_reach_worker_wire_and_qq() {
             1,
             false,
         ),
-        ("selected", true, KnowledgeReply::PriorityExcerpt, GROUP, 1, true),
+        (
+            "selected",
+            true,
+            KnowledgeReply::PriorityExcerpt,
+            GROUP,
+            1,
+            true,
+        ),
         ("off", true, KnowledgeReply::Off, GROUP, 1, false),
         (
             "other_group",

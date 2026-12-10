@@ -57,15 +57,15 @@ pub(crate) fn add(
         .iter_mut()
         .find(|pack| pack.manifest.id == LOCAL_PACK)
         .ok_or(Error::NotFound)?;
-    if !pack.manifest.categories.contains_key(LEGACY_CATEGORY) {
+    if !pack.manifest.categories.contains_key(DEFAULT_CATEGORY) {
         let category = local_default()
             .manifest
             .categories
-            .remove(LEGACY_CATEGORY)
+            .remove(DEFAULT_CATEGORY)
             .ok_or(Error::Corrupt)?;
         pack.manifest
             .categories
-            .insert(LEGACY_CATEGORY.into(), category);
+            .insert(DEFAULT_CATEGORY.into(), category);
     }
     let item = Item {
         name,
@@ -76,7 +76,7 @@ pub(crate) fn add(
         tags: Vec::new(),
         id: operation.into(),
         pack_id: LOCAL_PACK.into(),
-        category: LEGACY_CATEGORY.into(),
+        category: DEFAULT_CATEGORY.into(),
         understanding: None,
         generated: None,
         reference_only: true,

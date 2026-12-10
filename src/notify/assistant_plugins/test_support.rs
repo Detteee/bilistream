@@ -13,7 +13,7 @@ pub(super) fn key(store: &Store, id: &str) -> operations::OperationKey {
 }
 
 pub(super) fn initialized(label: &str) -> TestStore {
-    TestStore::new(label)
+    TestStore::with_characters(label)
 }
 
 pub(super) fn execute(

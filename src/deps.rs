@@ -405,20 +405,13 @@ fn extract_ffmpeg_limited(
     if !missing.iter().any(|missing| *missing) {
         return Ok(0);
     }
-    let mut input = std::fs::File::open(archive_path)?;
-    let (count, directory) = dependency_archive_directory(&mut input)?;
-    let mut archive = zip::ZipArchive::with_config(
-        zip::read::Config {
-            archive_offset: zip::read::ArchiveOffset::Known(0),
-        },
-        input,
+    let metadata = std::cell::Cell::new(false);
+    let mut archive = crate::archive::open_zip(
+        std::fs::File::open(archive_path)?,
+        &metadata,
+        MAX_FFMPEG_BYTES,
+        8192,
     )?;
-    if archive.len() != count || archive.central_directory_start() != directory {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "依赖包目录或成员数量无效",
-        ));
-    }
     let mut seen = [false; 2];
     let mut staged = Vec::with_capacity(2);
     for index in 0..archive.len() {
@@ -495,69 +488,6 @@ fn extract_ffmpeg_limited(
         }
     }
     Ok(installed)
-}
-
-#[cfg(any(windows, test))]
-fn dependency_archive_directory(file: &mut std::fs::File) -> std::io::Result<(usize, u64)> {
-    use std::io::{self, Read, Seek, SeekFrom};
-    let invalid = || io::Error::new(io::ErrorKind::InvalidData, "依赖包ZIP目录无效");
-    let length = file.metadata()?.len();
-    if !(22..=MAX_FFMPEG_BYTES).contains(&length) {
-        return Err(invalid());
-    }
-    let tail_len = length.min(22 + u64::from(u16::MAX));
-    file.seek(SeekFrom::End(-(tail_len as i64)))?;
-    let mut tail = vec![0; tail_len as usize];
-    file.read_exact(&mut tail)?;
-    let terminal = (0..=tail.len() - 22)
-        .rev()
-        .find(|at| {
-            tail[*at..].starts_with(b"PK\x05\x06")
-                && *at + 22 + usize::from(u16::from_le_bytes([tail[*at + 20], tail[*at + 21]]))
-                    == tail.len()
-        })
-        .ok_or_else(invalid)?;
-    let footer = &tail[terminal..];
-    let number16 = |at| u16::from_le_bytes([footer[at], footer[at + 1]]);
-    let number32 = |at| u32::from_le_bytes(footer[at..at + 4].try_into().unwrap());
-    let count = usize::from(number16(10));
-    let directory = u64::from(number32(16));
-    let directory_bytes = u64::from(number32(12));
-    if count == 0
-        || count > 8192
-        || number16(4) != 0
-        || number16(6) != 0
-        || number16(8) != number16(10)
-        || directory_bytes > 8 * 1024 * 1024
-        || directory + directory_bytes != length - tail_len + terminal as u64
-    {
-        return Err(invalid());
-    }
-    let end = directory + directory_bytes;
-    let mut position = directory;
-    for _ in 0..count {
-        if end.saturating_sub(position) < 46 {
-            return Err(invalid());
-        }
-        file.seek(SeekFrom::Start(position))?;
-        let mut header = [0; 46];
-        file.read_exact(&mut header)?;
-        if !header.starts_with(b"PK\x01\x02") {
-            return Err(invalid());
-        }
-        position += 46;
-        for offset in [28, 30, 32] {
-            position += u64::from(u16::from_le_bytes([header[offset], header[offset + 1]]));
-        }
-        if position > end {
-            return Err(invalid());
-        }
-    }
-    if position != end {
-        return Err(invalid());
-    }
-    file.seek(SeekFrom::Start(0))?;
-    Ok((count, directory))
 }
 
 #[cfg(windows)]
@@ -800,9 +730,13 @@ mod tests {
                 bytes[end + offset..end + offset + 2].copy_from_slice(&invalid_count.to_le_bytes());
             }
             std::fs::write(&archive, &bytes).unwrap();
-            assert!(
-                dependency_archive_directory(&mut std::fs::File::open(&archive).unwrap()).is_err()
-            );
+            assert!(crate::archive::open_zip(
+                std::fs::File::open(&archive).unwrap(),
+                &std::cell::Cell::new(false),
+                MAX_FFMPEG_BYTES,
+                8192
+            )
+            .is_err());
         }
         assert_eq!(std::fs::read_dir(&fixture.0).unwrap().count(), 1);
     }

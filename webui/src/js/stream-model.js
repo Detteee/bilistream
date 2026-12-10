@@ -1,11 +1,5 @@
 // stream-model.js — the one card-shaped model both 直播与预告 pages render.
 //
-// Admin and public list rows both use link, topic, and is_placeholder.
-// external_link, stream_type === 'placeholder', and topic_id below are a
-// compatibility fallback for a stale admin response, not the live admin
-// contract. Normalizing here puts that mapping in a single place, so the
-// shared card renderer and the on-air matcher never branch on which payload
-// produced a row.
 
 import { timestampMs } from './format.js';
 
@@ -13,13 +7,13 @@ import { timestampMs } from './format.js';
 /// (command, switchability) are carried through as `null`/optionals for admin
 /// rows, so the shared renderer can ignore them.
 export function toCardModel(row) {
-  const link = row.link || row.external_link || '';
-  const isPlaceholder = row.is_placeholder === true || row.stream_type === 'placeholder';
+  const link = row.link || '';
+  const isPlaceholder = row.is_placeholder === true;
   const status = String(row.status ?? '');
   return {
     id: row.id ?? '',
     title: row.title ?? '',
-    topic: row.topic ?? row.topic_id ?? '',
+    topic: row.topic ?? '',
     status,
     isLive: status.toLowerCase() === 'live',
     isPremiere: row.is_premiere === true,

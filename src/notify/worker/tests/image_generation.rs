@@ -161,6 +161,7 @@ async fn ordinary_member_generates_once_and_only_exact_bot_admin_quote_adopts() 
     let planner = Relay::start([(200, answer(&plan.to_string()))]).await;
     let images = Images::start().await;
     let (_temp, store) = store();
+    crate::notify::llm::characters::fixtures::install(&store);
     configure(&store, &mock, OPENID);
     configure_assistant(&store, &planner, true);
     tick_the_assistant(&store);
@@ -275,6 +276,7 @@ fn planner_and_image_requests_share_operation_and_captured_memory_binding() {
             let planner = Relay::start([(200, answer(&plan.to_string()))]).await;
             let images = Images::start().await;
             let (_temp, store) = store();
+            crate::notify::llm::characters::fixtures::install(&store);
             configure(&store, &mock, OPENID);
             configure_assistant(&store, &planner, true);
             tick_the_assistant(&store);
@@ -340,6 +342,7 @@ async fn planner_clarification_and_stale_event_never_dispatch_image() {
     }).to_string()))]).await;
     let images = Images::start().await;
     let (_temp, store) = store();
+    crate::notify::llm::characters::fixtures::install(&store);
     configure(&store, &mock, OPENID);
     configure_assistant(&store, &planner, true);
     tick_the_assistant(&store);
@@ -406,6 +409,7 @@ async fn full_artifact_storage_reports_failure_without_paid_dispatch() {
     let planner = Relay::start([]).await;
     let images = Images::start().await;
     let (_temp, store) = store();
+    crate::notify::llm::characters::fixtures::install(&store);
     configure(&store, &mock, OPENID);
     configure_assistant(&store, &planner, true);
     tick_the_assistant(&store);

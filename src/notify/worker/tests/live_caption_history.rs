@@ -194,18 +194,23 @@ async fn each_group_remembers_only_the_card_and_caption_it_actually_received() {
     const SECOND: &str = "caption-group-2";
     const THIRD: &str = "caption-group-3";
     let mock = MockQq::start().await;
-    mock.script([
-        (200, json!({"id": "card-1"})),
-        (200, json!({"id": "card-2"})),
-        (400, json!({"code": 40034101})),
-        (400, json!({"code": 40034101})),
-        (200, json!({"id": "caption-2"})),
-    ]);
-    let relay = Relay::with_delay(
-        [(200, answer("五个人一起上，这回是认真做企划了"))],
-        Duration::from_millis(30),
-    )
-    .await;
+    mock.script_for(
+        GROUP,
+        [
+            (200, json!({"id": "card-1"})),
+            (400, json!({"code": 40034101})),
+        ],
+    );
+    mock.script_for(
+        SECOND,
+        [
+            (200, json!({"id": "card-2"})),
+            (200, json!({"id": "caption-2"})),
+        ],
+    );
+    mock.script_for(THIRD, [(400, json!({"code": 40034101}))]);
+    let relay = Relay::start([(200, answer("五个人一起上，这回是认真做企划了"))]).await;
+    let caption = relay.hold_next();
     let (_temp, store) = store();
     configure(&store, &mock, OPENID);
     configure_assistant(&store, &relay, true);
@@ -219,19 +224,32 @@ async fn each_group_remembers_only_the_card_and_caption_it_actually_received() {
         .unwrap();
     let (mut worker, now) = worker_with(&store).await;
     worker.channel_live(now, &live());
+    wait_notices(&worker, GROUP, 1).await;
+    wait_notices(&worker, SECOND, 1).await;
+    wait_messages(&mock, 3).await;
+    assert_eq!(mock.messages().len(), 3);
+    assert!(transcript(&worker, THIRD).is_empty());
+    caption.release.notify_one();
+    super::super::group_notices::finish(&mut worker).await;
     let second = wait_notices(&worker, SECOND, 2).await;
     let messages = mock.messages();
     assert_eq!(messages.len(), 5);
-    assert_eq!(
-        messages
+    for (target, expected) in [(GROUP, 2), (SECOND, 2), (THIRD, 1)] {
+        let sent: Vec<_> = messages
             .iter()
-            .map(|(group, _)| group.as_str())
-            .collect::<Vec<_>>(),
-        [GROUP, SECOND, THIRD, GROUP, SECOND]
-    );
+            .filter(|(group, _)| group == target)
+            .collect();
+        assert_eq!(sent.len(), expected);
+        assert!(sent[0].1["content"]
+            .as_str()
+            .unwrap()
+            .starts_with("🟢 主频道 开播了\n"));
+        if target == SECOND {
+            assert_eq!(second[1].text, sent[1].1["content"]);
+        }
+    }
     assert_eq!(transcript(&worker, GROUP).len(), 1);
     assert!(transcript(&worker, THIRD).is_empty());
-    assert_eq!(second[1].text, messages[4].1["content"]);
     assert_eq!(relay.calls(), 1, "fan-out shares one rendered caption");
 }
 

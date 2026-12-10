@@ -1,5 +1,5 @@
-use super::*;
 use super::search::run_search_probe;
+use super::*;
 use crate::notify::test_support::TestStore;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicUsize, Ordering};

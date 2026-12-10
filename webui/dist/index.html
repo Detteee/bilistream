@@ -3537,8 +3537,11 @@
                   <div id="notify-sticker-library" class="notify-sticker-panel notify-sticker-workspace">
                     <aside class="notify-sticker-directory" aria-label="表情包目录"><div class="notify-resource-directory-heading"><h4>表情包</h4><button type="button" class="btn-secondary compact-btn" id="notify-sticker-pack-new">新建包</button></div><div id="notify-sticker-pack-list"></div><p class="settings-help-text">浏览与聊天选包分别维护。</p></aside>
                     <div class="notify-sticker-content">
-                    <h4 id="notify-sticker-pack-title" class="notify-sticker-pack-title">所选表情包</h4>
-                    <div class="notify-sticker-toolbar">
+                    <div class="notify-gallery-heading">
+                    <div><span class="notify-gallery-eyebrow">图片收藏</span><h4 id="notify-sticker-pack-title" class="notify-sticker-pack-title">我的图库</h4></div>
+                    <button type="button" class="btn-primary" id="notify-sticker-upload-open">添加图片</button>
+                    </div>
+                    <div class="notify-sticker-toolbar notify-gallery-management">
                       <label class="notify-sticker-select-fallback">浏览表情包<select id="notify-sticker-browse-pack" aria-label="浏览表情包"></select></label>
                       <details class="notify-resource-management disclosure-panel disclosure-panel--editor"><summary>管理这个包</summary><div class="notify-sticker-actions">
                       <button type="button" class="btn-ghost compact-btn" id="notify-sticker-pack-edit">编辑包</button>
@@ -3547,7 +3550,6 @@
                       </div></details>
                     </div>
                     <p class="settings-help-text" id="notify-sticker-info"></p>
-                    <p class="settings-help-text">切换表情包只影响浏览与整理。聊天选包请到「使用规则」保存。</p>
                     <p class="settings-help-text" id="notify-sticker-export-note" hidden></p>
                     <div class="notify-sticker-editor" id="notify-sticker-pack-editor" hidden>
                       <label>包标识<input id="notify-sticker-pack-id" type="text" maxlength="64" placeholder="my-reactions" autocomplete="off"></label>
@@ -3566,7 +3568,7 @@
                       </div></details>
                     </div>
                     <div class="notify-sticker-editor" id="notify-sticker-category-editor" hidden>
-                      <label>分类名<input id="notify-sticker-category-name" type="text" maxlength="64" placeholder="happy" autocomplete="off"></label>
+                      <label>分类名称<input id="notify-sticker-category-name" type="text" maxlength="64" placeholder="例如：开心、常用、问候" autocomplete="off"></label>
                       <label>用途说明<textarea id="notify-sticker-category-description" rows="3" maxlength="2000" placeholder="表达开心、庆祝或积极回应"></textarea></label>
                       <div class="notify-sticker-actions"><button id="notify-sticker-category-save" type="button" class="btn-primary compact-btn">保存分类</button><button id="notify-sticker-category-cancel" type="button" class="btn-ghost compact-btn">取消</button></div>
                     </div>
@@ -3588,27 +3590,26 @@
                       <p id="notify-sticker-meaning-result" class="settings-help-text" role="status"></p>
                     </div>
                     <div class="notify-sticker-pagination"><button id="notify-sticker-page-prev" type="button" class="btn-ghost compact-btn">上一页</button><span id="notify-sticker-page-label"></span><button id="notify-sticker-page-next" type="button" class="btn-ghost compact-btn">下一页</button></div>
-                    <div class="notify-sticker-bulk">
-                      <span id="notify-sticker-selected-count">未选择图片</span>
-                      <select id="notify-sticker-target-pack" aria-label="移动到表情包"></select>
-                      <select id="notify-sticker-target-category" aria-label="移动到分类"></select>
-                      <button id="notify-sticker-move" type="button" class="btn-ghost compact-btn">移动所选</button>
-                      <button id="notify-sticker-delete" type="button" class="btn-ghost compact-btn btn-danger">删除所选</button>
+                    <div class="notify-sticker-bulk" id="notify-sticker-bulk" hidden>
+                      <div class="notify-gallery-selection"><strong id="notify-sticker-selected-count" role="status"></strong><button id="notify-sticker-clear-selection" type="button" class="btn-ghost compact-btn">取消选择</button></div>
+                      <div class="notify-gallery-move"><label>目标表情包<select id="notify-sticker-target-pack" aria-label="移动到表情包"></select></label><label>目标分类<select id="notify-sticker-target-category" aria-label="移动到分类"></select></label><button id="notify-sticker-move" type="button" class="btn-secondary compact-btn">移动图片</button></div>
+                      <button id="notify-sticker-delete" type="button" class="btn-ghost compact-btn btn-danger">删除图片</button>
                     </div>
-                    <details class="notify-sticker-upload disclosure-panel disclosure-panel--editor"><summary>上传图片</summary>
-                      <p class="settings-help-text">先选择一个分类。可多选图片，单张最多 8 MiB；名字留空时使用文件名。每张最多 4 个标签，每个最多 8 字。</p>
-                      <div class="notify-sticker-toolbar">
-                        <input id="notify-sticker-upload-name" type="text" maxlength="64" placeholder="图片名字（可留空）" aria-label="图片名字">
-                        <input id="notify-sticker-upload-tags" type="text" placeholder="标签，用逗号分隔" aria-label="图片标签">
-                        <input id="notify-sticker-upload-file" type="file" multiple accept="image/png,image/jpeg,image/gif,image/webp" aria-label="选择表情图片">
-                        <button id="notify-sticker-upload" type="button" class="btn-ghost compact-btn">上传到所选分类</button>
+                    <details id="notify-sticker-upload-panel" class="notify-sticker-upload disclosure-panel disclosure-panel--editor"><summary>上传图片</summary>
+                      <p class="settings-help-text" id="notify-sticker-upload-destination"></p>
+                      <label class="notify-gallery-file-pick" for="notify-sticker-upload-file"><strong>选择图片</strong><span>支持 PNG、JPEG、GIF、WebP，可一次选择多张 · 单张最多 8 MiB</span><input id="notify-sticker-upload-file" type="file" multiple accept="image/png,image/jpeg,image/gif,image/webp" aria-label="选择表情图片"></label>
+                      <p id="notify-sticker-upload-selection" class="settings-help-text" role="status">尚未选择文件</p>
+                      <div class="notify-gallery-upload-fields">
+                        <label>图片名称（可选）<input id="notify-sticker-upload-name" type="text" maxlength="64" placeholder="留空使用文件名" aria-label="图片名字"></label>
+                        <label>标签（可选）<input id="notify-sticker-upload-tags" type="text" placeholder="例如：开心，招呼" aria-label="图片标签"><small>最多 4 个标签，每个最多 8 字</small></label>
                       </div>
+                      <button id="notify-sticker-upload" type="button" class="btn-primary">上传图片</button>
                     </details>
-                    <small class="settings-help-text">图库最多 2000 张、512 MiB；每个包最多 128 个分类。导出 ZIP 最多 128 MiB，较大的包请先拆分。</small>
+                    <p class="settings-help-text notify-gallery-capacity">图库容量 2000 张 · 512 MiB<span>每包最多 128 个分类 · 导出 ZIP 最多 128 MiB</span></p>
                     </div>
                   </div>
                   <div id="notify-sticker-market" class="notify-sticker-panel" hidden>
-                    <div class="notify-plugin-source-entry"><div><strong>蓝色大肥鱼梗图</strong><p class="settings-help-text">浏览完整角色作品库，挑选梗图导入现有表情包。</p></div><button type="button" class="btn-secondary" data-plugin-open="" data-plugin-purpose="meme" data-plugin-character="deepseek.whale">浏览梗图</button></div>
+                    <div class="notify-plugin-source-entry"><div><strong>来源作品与梗图</strong><p class="settings-help-text">浏览已安装来源的作品库，挑选梗图导入现有表情包。</p></div><button type="button" class="btn-secondary" data-plugin-open="" data-plugin-purpose="meme">浏览梗图</button></div>
                     <p class="settings-help-text">社区及 GitHub 安装最多下载 512 MiB，解压后最多 512 MiB，单张图片最多 8 MiB。保留原图，大包可能需要几分钟；安装后可在「使用规则」选择聊天使用的包。</p>
                     <div class="notify-sticker-toolbar"><input id="notify-sticker-community-search" type="search" placeholder="查找社区表情包" aria-label="查找社区表情包"><button id="notify-sticker-community-refresh" type="button" class="btn-ghost compact-btn">刷新资源广场</button></div>
                     <p class="settings-help-text" id="notify-sticker-community-health" role="status"></p>

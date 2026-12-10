@@ -273,7 +273,6 @@ struct HistoryPatch {
     sample_secs: Option<u64>,
     bili_sample_secs: Option<u64>,
     bili_stop_summary: Option<bool>,
-    capture: Option<bool>,
     retention: Option<HistoryRetentionPatch>,
 }
 
@@ -305,9 +304,6 @@ impl HistoryPatch {
         }
         if let Some(value) = self.bili_stop_summary {
             next.bili_stop_summary = value
-        }
-        if let Some(value) = self.capture {
-            next.capture = value
         }
         if let Some(p) = self.retention {
             if let Some(value) = p.raw_days {

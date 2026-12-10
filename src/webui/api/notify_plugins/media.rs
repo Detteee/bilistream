@@ -9,7 +9,10 @@ pub(super) use recovery::{cancel, recover};
 #[cfg(test)]
 mod tests;
 
-pub(super) fn operation_view(store: &Store, receipt: crate::notify::assistant_operations::OperationReceipt) -> Value {
+pub(super) fn operation_view(
+    store: &Store,
+    receipt: crate::notify::assistant_operations::OperationReceipt,
+) -> Value {
     let item = stickers::plugin::status(
         store,
         &crate::notify::assistant_operations::OperationKey {
@@ -53,7 +56,7 @@ pub(super) fn operation_status(
     match crate::notify::assistant_operations::operation_receipt(store, operation) {
         Ok(receipt) => Ok(operation_view(store, receipt)),
         Err(Error::NotFound) => {
-            let epoch = crate::notify::assistant_operations::epoch_in(&knowledge::open(store)?)?;
+            let epoch = crate::notify::assistant_operations::epoch_in(&knowledge::read(store)?)?;
             if epoch != operation.epoch {
                 return Err(Error::ReceiptExpired);
             }
@@ -85,27 +88,25 @@ pub(super) fn operation_status(
 }
 
 fn artwork(store: &Store, id: &str) -> Result<plugins::AdoptedArtwork, Error> {
-    let conn = knowledge::open(store)?;
+    let conn = knowledge::read(store)?;
     match plugins::record_in(&conn, &plugins::artwork_key(id))? {
         Some(plugins::PluginRecord::Artwork(value)) if !value.deleted => Ok(*value),
         _ => Err(Error::NotFound),
     }
 }
 
-fn installed(
-    store: &Store,
-    id: &str,
-    enabled: bool,
-) -> Result<plugins::InstalledPlugin, Error> {
+fn installed(store: &Store, id: &str, enabled: bool) -> Result<plugins::InstalledPlugin, Error> {
     plugins::registry(store)?
         .and_then(|registry| registry.plugins.get(id).cloned())
         .filter(|plugin| plugin.installed && (!enabled || plugin.enabled))
         .ok_or(Error::Revoked)
 }
 
-async fn download(url: &str, maximum: usize) -> Result<Vec<u8>, Response> {
-    let client = crate::plugins::http::public_media_client()
-        .map_err(|_| domain_error(Error::Invalid("plugin_media_network")))?;
+#[derive(Debug)]
+struct DownloadFailure;
+
+async fn download(url: &str, maximum: usize) -> Result<Vec<u8>, DownloadFailure> {
+    let client = crate::plugins::http::public_media_client().map_err(|_| DownloadFailure)?;
     download_with(&client, url, maximum).await
 }
 
@@ -113,14 +114,14 @@ async fn download_with(
     client: &reqwest::Client,
     url: &str,
     maximum: usize,
-) -> Result<Vec<u8>, Response> {
-    let response = client.get(url).send().await.map_err(|_| download_error())?;
+) -> Result<Vec<u8>, DownloadFailure> {
+    let response = client.get(url).send().await.map_err(|_| DownloadFailure)?;
     if !response.status().is_success() {
-        return Err(download_error());
+        return Err(DownloadFailure);
     }
     crate::plugins::http::response_bytes_limited(response, maximum)
         .await
-        .map_err(|_| download_error())
+        .map_err(|_| DownloadFailure)
 }
 
 fn download_error() -> Response {
@@ -154,7 +155,7 @@ fn media_current(
         selected.plugin_id.is_none()
     };
     owner_current
-        && knowledge::open(store).is_ok_and(|conn| {
+        && knowledge::read(store).is_ok_and(|conn| {
             match plugins::record_in(&conn, &plugins::artwork_key(&selected.id)) {
                 Ok(None) => selected.revision == 0,
                 Ok(Some(plugins::PluginRecord::Artwork(current))) => {

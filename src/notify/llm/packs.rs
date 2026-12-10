@@ -44,14 +44,9 @@ pub struct PackFile {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PackManifest {
-    #[serde(default)]
     pub id: String,
-    /// VSPO-era field; normalised to [`PackManifest::id`] when `id` is empty.
-    #[serde(default)]
-    pub name: String,
     #[serde(default)]
     pub title: String,
-    #[serde(default)]
     pub version: String,
     #[serde(default)]
     pub description: String,
@@ -74,20 +69,12 @@ pub struct PackManifest {
 }
 
 impl PackManifest {
-    /// Fill defaults so today's VSPO manifest (name-only, no version) loads.
-    pub fn normalize(mut self, dir_name: &str) -> Self {
-        if self.id.trim().is_empty() {
-            self.id = if !self.name.trim().is_empty() {
-                self.name.trim().to_string()
-            } else {
-                dir_name.to_string()
-            };
+    pub fn normalize(mut self) -> Result<Self, Error> {
+        if self.id.trim().is_empty() || self.version.trim().is_empty() {
+            return Err(Error::BadManifest("id 和 version 不能为空".into()));
         }
         if self.title.trim().is_empty() {
             self.title = self.id.clone();
-        }
-        if self.version.trim().is_empty() {
-            self.version = "0".to_string();
         }
         if self.suggested_scope.trim().is_empty() {
             self.suggested_scope = "all_assistant_groups".to_string();
@@ -100,7 +87,7 @@ impl PackManifest {
                 file.title = file.path.clone();
             }
         }
-        self
+        Ok(self)
     }
 
     pub fn attribution_line(&self) -> String {
@@ -228,7 +215,7 @@ pub fn list_packs(store: &Store) -> (Vec<PackSummary>, usize) {
             continue;
         }
         let dir_name = entry.file_name().to_string_lossy().to_string();
-        match load_manifest(&path, &dir_name) {
+        match load_manifest(&path) {
             Ok(manifest) => packs.push(summary_from_manifest(&path, manifest)),
             Err(error) => {
                 errors += 1;
@@ -241,11 +228,11 @@ pub fn list_packs(store: &Store) -> (Vec<PackSummary>, usize) {
     (packs, errors)
 }
 
-fn load_manifest(dir: &Path, dir_name: &str) -> Result<PackManifest, Error> {
+fn load_manifest(dir: &Path) -> Result<PackManifest, Error> {
     let raw = archive::read_manifest_file(&dir.join(MANIFEST))?;
     let parsed: PackManifest =
         serde_json::from_slice(&raw).map_err(|e| Error::BadManifest(e.to_string()))?;
-    Ok(parsed.normalize(dir_name))
+    parsed.normalize()
 }
 
 fn summary_from_manifest(dir: &Path, manifest: PackManifest) -> PackSummary {
@@ -359,8 +346,7 @@ pub(crate) fn import_paths_guarded(
                 if !path.is_dir() {
                     continue;
                 }
-                let name = entry.file_name().to_string_lossy().to_string();
-                if let Ok(manifest) = load_manifest(&path, &name) {
+                if let Ok(manifest) = load_manifest(&path) {
                     if manifest.id == pack_id {
                         found = Some((path, manifest));
                         break;
@@ -373,11 +359,7 @@ pub(crate) fn import_paths_guarded(
         };
         return import_from_dir(store, &dir, &manifest, paths, scope, current);
     }
-    let dir_name = dir
-        .file_name()
-        .map(|s| s.to_string_lossy().to_string())
-        .unwrap_or_else(|| pack_id.to_string());
-    let manifest = load_manifest(&dir, &dir_name)?;
+    let manifest = load_manifest(&dir)?;
     import_from_dir(store, &dir, &manifest, paths, scope, current)
 }
 
@@ -746,7 +728,8 @@ mod tests {
         let pack = root.join("knowledge-packs/vspo");
         fs::create_dir_all(pack.join("members")).unwrap();
         let manifest = r#"{
-  "name": "vspo-custom-knowledge",
+  "id": "vspo-custom-knowledge",
+  "version": "1",
   "created": "2026-10-30",
   "suggested_scope": "all_assistant_groups",
   "max_upload_bytes": 524288,
@@ -858,20 +841,43 @@ mod tests {
     }
 
     #[test]
-    fn vspo_like_manifest_normalizes_missing_fields() {
+    fn manifest_keeps_identity_and_defaults_optional_display_fields() {
         let raw = br#"{
-          "name": "vspo-custom-knowledge",
+          "id": "example-knowledge",
+          "version": "1",
           "suggested_scope": "all_assistant_groups",
           "attribution": "wiki",
           "files": [{"path": "a.md", "title": "a", "uploadable": true}]
         }"#;
-        let m = serde_json::from_slice::<PackManifest>(raw)
+        let manifest = serde_json::from_slice::<PackManifest>(raw)
             .unwrap()
-            .normalize("vspo");
-        assert_eq!(m.id, "vspo-custom-knowledge");
-        assert_eq!(m.version, "0");
-        assert_eq!(m.title, "vspo-custom-knowledge");
-        assert_eq!(m.attribution_line(), "wiki");
+            .normalize()
+            .unwrap();
+        assert_eq!(manifest.id, "example-knowledge");
+        assert_eq!(manifest.version, "1");
+        assert_eq!(manifest.title, "example-knowledge");
+        assert_eq!(manifest.attribution_line(), "wiki");
+    }
+
+    #[test]
+    fn manifest_identity_is_required_without_rewriting_installed_files() {
+        let temp = TempStore::new();
+        let directory = packs_root(&temp.1).join("example");
+        fs::create_dir_all(&directory).unwrap();
+        let path = directory.join(MANIFEST);
+        for value in [
+            json!({"name":"example"}),
+            json!({"id":"example"}),
+            json!({"id":"", "version":"1"}),
+            json!({"id":"example", "version":" "}),
+        ] {
+            let bytes = serde_json::to_vec(&value).unwrap();
+            fs::write(&path, &bytes).unwrap();
+            let (packs, errors) = list_packs(&temp.1);
+            assert!(packs.is_empty());
+            assert_eq!(errors, 1);
+            assert_eq!(fs::read(&path).unwrap(), bytes);
+        }
     }
 
     #[test]

@@ -41,7 +41,9 @@ fn current_members_from(
     else {
         return Ok(vec![local]);
     };
-    use crate::cluster::membership::{Lifecycle, LocalState, Manifest, LOCAL_RECORD, MANIFEST_RECORD};
+    use crate::cluster::membership::{
+        Lifecycle, LocalState, Manifest, LOCAL_RECORD, MANIFEST_RECORD,
+    };
     let local_state: LocalState =
         serde_json::from_value(read(LOCAL_RECORD)?.ok_or_else(invalid)?.value)
             .map_err(|_| invalid())?;
@@ -104,7 +106,7 @@ fn current_members_from(
 
 pub(crate) fn plugin_readiness(store: &Store) -> io::Result<Readiness> {
     let state = crate::notify::assistant_operations::state_in(
-        &knowledge::open(store).map_err(|error| io::Error::other(error.to_string()))?,
+        &knowledge::read(store).map_err(|error| io::Error::other(error.to_string()))?,
     )
     .map_err(|error| io::Error::other(error.to_string()))?;
     let readiness = current_members(store);

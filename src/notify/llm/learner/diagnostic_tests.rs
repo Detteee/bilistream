@@ -75,20 +75,16 @@ fn stored_record(store: &Store, id: &str) -> (String, String, String) {
 #[test]
 fn writeback_requires_both_source_window_and_doc_authority() {
     let documents = [
-        "Kamiaka（かみあか）在二创检索中对应 Kamito 与夢野あかり（梦野阿卡林，Yumeno Akari，濃いめのあかりん，Akarin，林神／邪恶林神）。",
-        "Kamibeni（かみべに）指 Kamito 与八雲べに（八云贝妮，Yakumo Beni）。",
+        "StarPair（ほしぐみ）在二创检索中对应 南星 与星野れい（星野玲，Hoshino Rei，ほしのれい，Rei，星灯／夜星灯）。",
+        "MoonPair（つきぐみ）指 南星 与青葉みな（青叶美奈，Aoba Mina）。",
     ];
     for (index, (quote, invalid_window, rejection)) in [
-        ("林神是夢野あかり", false, None),
-        ("林神是八雲べに", false, Some(Rejection::DocAuthority)),
-        ("林神是八云贝妮", false, Some(Rejection::DocAuthority)),
-        ("林神是Yakumo Beni", false, Some(Rejection::DocAuthority)),
-        ("林神是Kamibeni", false, Some(Rejection::DocAuthority)),
-        (
-            "林神是夢野あかり",
-            true,
-            Some(Rejection::SourceWindowInvalid),
-        ),
+        ("星灯是星野れい", false, None),
+        ("星灯是青葉みな", false, Some(Rejection::DocAuthority)),
+        ("星灯是青叶美奈", false, Some(Rejection::DocAuthority)),
+        ("星灯是Aoba Mina", false, Some(Rejection::DocAuthority)),
+        ("星灯是MoonPair", false, Some(Rejection::DocAuthority)),
+        ("星灯是星野れい", true, Some(Rejection::SourceWindowInvalid)),
     ]
     .into_iter()
     .enumerate()
@@ -462,6 +458,10 @@ fn current_data_diagnostics_replicate_and_recover() {
 
 #[tokio::test]
 async fn lookup_diagnostics_distinguish_null_invalid_and_valid_definitions_with_cached_evidence() {
+    search::with_isolated_cache(lookup_diagnostics_with_cached_evidence()).await;
+}
+
+async fn lookup_diagnostics_with_cached_evidence() {
     crate::install_crypto_provider();
     for (definition, expected) in [
         (Value::Null, LookupOutcome::NoDefinition),

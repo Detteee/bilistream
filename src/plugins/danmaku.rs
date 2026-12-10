@@ -8,7 +8,9 @@ use super::twitch::get_twitch_status;
 use super::youtube::{get_youtube_area_topic, get_youtube_status};
 use crate::config::{load_config, Config};
 use crate::logging::{safe_diagnostic, safe_text};
-use crate::plugins::banned_keywords::{banned_keyword_hit, danmaku_banned_keywords, danmaku_haystack};
+use crate::plugins::banned_keywords::{
+    banned_keyword_hit, danmaku_banned_keywords, danmaku_haystack,
+};
 use crate::plugins::bilibili;
 use crate::plugins::source_status::SourceStatus;
 use lazy_static::lazy_static;

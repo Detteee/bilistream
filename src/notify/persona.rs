@@ -174,7 +174,7 @@ pub(crate) fn initialize_tx(tx: &mut Transaction<'_>, at: u64) -> io::Result<u64
         default_id: BUILTIN_CARD_ID.into(),
         cards: vec![PersonaCard {
             id: BUILTIN_CARD_ID.into(),
-            name: "大肥鱼".into(),
+            name: "助手".into(),
             content: super::llm::prompt::DEFAULT_PERSONA.into(),
             aliases: super::config::DEFAULT_ALIASES
                 .iter()

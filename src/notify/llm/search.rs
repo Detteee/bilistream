@@ -16,9 +16,9 @@ use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
 
 mod page;
-mod transport;
 #[cfg(test)]
 mod protocol_tests;
+mod transport;
 
 /// A search that takes longer than this is not worth the reply it delays.
 pub(crate) const SEARCH_TIMEOUT: Duration = Duration::from_secs(8);
@@ -43,13 +43,33 @@ type Cached = Vec<(String, Instant, Vec<Hit>)>;
 
 static CACHE: OnceLock<Mutex<Cached>> = OnceLock::new();
 
+#[cfg(test)]
+tokio::task_local! {
+    static TEST_CACHE: Mutex<Cached>;
+}
+
+#[cfg(test)]
+pub(crate) async fn with_isolated_cache<Output>(
+    work: impl std::future::Future<Output = Output>,
+) -> Output {
+    TEST_CACHE.scope(Mutex::new(Vec::new()), work).await
+}
+
 fn cache() -> &'static Mutex<Cached> {
     CACHE.get_or_init(|| Mutex::new(Vec::new()))
 }
 
 /// A cached answer, fresh enough to reuse.
 fn cached(key: &str, now: Instant) -> Option<Vec<Hit>> {
-    let mut entries = cache().lock().ok()?;
+    #[cfg(test)]
+    if let Ok(result) = TEST_CACHE.try_with(|cache| cached_in(cache, key, now)) {
+        return result;
+    }
+    cached_in(cache(), key, now)
+}
+
+fn cached_in(cache: &Mutex<Cached>, key: &str, now: Instant) -> Option<Vec<Hit>> {
+    let mut entries = cache.lock().ok()?;
     entries.retain(|(_, at, _)| now.duration_since(*at) < CACHE_TTL);
     entries
         .iter()
@@ -58,7 +78,18 @@ fn cached(key: &str, now: Instant) -> Option<Vec<Hit>> {
 }
 
 fn remember(key: &str, hits: &[Hit], now: Instant) {
-    let Ok(mut entries) = cache().lock() else {
+    #[cfg(test)]
+    if TEST_CACHE
+        .try_with(|cache| remember_in(cache, key, hits, now))
+        .is_ok()
+    {
+        return;
+    }
+    remember_in(cache(), key, hits, now);
+}
+
+fn remember_in(cache: &Mutex<Cached>, key: &str, hits: &[Hit], now: Instant) {
+    let Ok(mut entries) = cache.lock() else {
         return;
     };
     entries.retain(|(stored, _, _)| stored != key);

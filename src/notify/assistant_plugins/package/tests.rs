@@ -114,7 +114,7 @@ fn published_character_package_types_cannot_point_to_unrelated_profiles() {
 
 #[test]
 #[ignore = "build independent ZIP and set BILISTREAM_CHARACTER_PACKAGE to its path"]
-fn reviewed_external_artifact_parses_with_twenty_four_profiles_and_preserved_aliases() {
+fn external_package_preserves_profiles_and_source_mapping() {
     let path = std::env::var("BILISTREAM_CHARACTER_PACKAGE").unwrap();
     let mut bytes = Vec::new();
     std::fs::File::open(path)
@@ -123,21 +123,19 @@ fn reviewed_external_artifact_parses_with_twenty_four_profiles_and_preserved_ali
         .read_to_end(&mut bytes)
         .unwrap();
     let package = parse(&bytes).unwrap();
-    assert_eq!(package.manifest.id, "bluedafeiyu.characters");
-    assert_eq!(package.profiles.len(), 24);
-    assert!(!package
-        .profiles
-        .iter()
-        .any(|profile| ["other", "owner-picks", "git"].contains(&profile.id.as_str())));
-    let gemini = package
-        .profiles
-        .iter()
-        .find(|profile| profile.id == "gemini.cat")
-        .unwrap();
-    assert!(gemini.context_aliases.contains(&"哈基米".into()));
-    assert!(!gemini.aliases.contains(&"猫".into()));
-    assert!(package.profiles.iter().all(|profile| profile
-        .variants
-        .iter()
-        .all(|variant| variant.reference.is_none())));
+    assert_eq!(
+        package.profiles.len(),
+        package.source.character_mappings.len()
+    );
+    for profile in &package.profiles {
+        assert!(package
+            .source
+            .character_mappings
+            .iter()
+            .any(|mapping| mapping.character_id == profile.id));
+        assert_eq!(
+            serde_json::from_slice::<Profile>(&serde_json::to_vec(profile).unwrap()).unwrap(),
+            *profile
+        );
+    }
 }

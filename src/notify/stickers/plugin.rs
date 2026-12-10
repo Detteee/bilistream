@@ -3,9 +3,9 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 
 use super::*;
+use crate::notify::assistant_operations as operations;
 use crate::notify::assistant_plugins::{self as plugins, PluginRecord};
 use crate::notify::llm::knowledge;
-use crate::notify::assistant_operations as operations;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -174,7 +174,7 @@ fn receipt_matches(receipt: &operations::OperationReceipt, owner: &Membership) -
 }
 
 fn artwork(store: &Store, owner: &Membership) -> Option<plugins::AdoptedArtwork> {
-    let conn = knowledge::open(store).ok()?;
+    let conn = knowledge::read(store).ok()?;
     let PluginRecord::Artwork(artwork) =
         plugins::record_in(&conn, &plugins::artwork_key(&owner.identity.artwork_id)).ok()??
     else {
@@ -238,7 +238,10 @@ pub(crate) fn cancel_staged(
     let _mutation = MUTATION.lock().unwrap_or_else(|error| error.into_inner());
     let _publication = knowledge::replication::publication(store)?;
     if !current()
-        || !knowledge::open(store).is_ok_and(|conn| crate::notify::assistant_operations::epoch_in(&conn).is_ok_and(|epoch| epoch == operation.epoch))
+        || !knowledge::read(store).is_ok_and(|conn| {
+            crate::notify::assistant_operations::epoch_in(&conn)
+                .is_ok_and(|epoch| epoch == operation.epoch)
+        })
         || !matches!(
             operations::operation_receipt(store, operation),
             Err(crate::notify::assistant_error::Error::NotFound)

@@ -37,12 +37,17 @@ use std::time::Duration;
 use tokio::sync::{mpsc, Notify};
 
 pub(crate) use super::conversation::{budget, participation, pipeline};
+mod admission;
 mod caption;
 mod commands_io;
 mod consolidation;
 mod control;
 mod deliver;
 mod events;
+mod followup;
+mod inbound;
+mod reply;
+
 mod group_notices;
 mod image_generation;
 

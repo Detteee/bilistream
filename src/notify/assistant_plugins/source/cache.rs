@@ -112,9 +112,7 @@ fn load(
     store: &Store,
     descriptor: &SourceDescriptor,
 ) -> Result<(Arc<Catalogue>, SourceHealth), Error> {
-    descriptor
-        .validate()
-        .map_err(|_| Error::Invalid("插件来源声明无效"))?;
+    let source = ValidatedSource::new(descriptor)?;
     let path = path(store, descriptor);
     let metadata = match fs::symlink_metadata(&path) {
         Ok(metadata) if metadata.is_file() => metadata,
@@ -143,7 +141,7 @@ fn load(
     }
     let catalogue: Catalogue =
         serde_json::from_slice(&bytes).map_err(|_| Error::Invalid("作品缓存损坏，请刷新来源"))?;
-    validate_cached(&catalogue, descriptor)?;
+    validate_cached(&catalogue, &source)?;
     let source_health = health(&catalogue);
     let catalogue = Arc::new(catalogue);
     publish(
@@ -156,7 +154,8 @@ fn load(
     Ok((catalogue, source_health))
 }
 
-fn validate_cached(catalogue: &Catalogue, descriptor: &SourceDescriptor) -> Result<(), Error> {
+fn validate_cached(catalogue: &Catalogue, source: &ValidatedSource<'_>) -> Result<(), Error> {
+    let descriptor = source.descriptor;
     if catalogue.descriptor_digest != descriptor.digest()
         || catalogue.works.len() > MAX_WORKS
         || !valid_digest(&catalogue.stamp)
@@ -191,7 +190,7 @@ fn validate_cached(catalogue: &Catalogue, descriptor: &SourceDescriptor) -> Resu
     let mut seen = BTreeSet::new();
     let mut slugs = BTreeSet::new();
     for work in &catalogue.works {
-        work.validate(descriptor)?;
+        work.validate(source)?;
         if !seen.insert(&work.id)
             || !slugs.insert(&work.slug)
             || work.types.iter().any(|kind| !types.contains(kind.as_str()))

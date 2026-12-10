@@ -58,6 +58,14 @@ test('角色、作品和外观按任务切换，草稿与所选作品不随显�
   assert.equal(env.element('design-name').value,'保留外观');assert.equal(env.writes().length,0);
 }));
 
+test('梗图入口不指定个人角色且不修改已保存资料',async()=>withManager(async env=>{
+  await env.manager.openDetail('bluedafeiyu-characters');
+  await env.element('browse-memes').dispatch('click');await settle();
+  assert.equal(env.element('artwork-character').value,'');
+  assert.equal(env.element('artwork-type').value,'meme');
+  assert.equal(env.writes().length,0);
+}));
+
 test('卡片直接启停沿原CAS提交，未知结果禁用所有同类写入口',async()=>withManager(async env=>{
   const card=env.element('list').children.find(card=>card.dataset.pluginId==='bluedafeiyu-characters');
   const toggle=descendants(card).find(node=>node.tagName==='BUTTON'&&node.textContent==='停用插件');

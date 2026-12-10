@@ -417,7 +417,7 @@ async fn cached_facts_and_reviewed_group_meanings_remain_separate() {
             understand::Approval {
                 expected_revision: stickers::library(&store).unwrap().revision,
                 pack_id: "local".into(),
-                category: "legacy".into(),
+                category: "general".into(),
                 name: "困猫".into(),
                 tags: vec!["熬夜".into()],
                 usage: usage.into(),

@@ -6,11 +6,13 @@
 //! Group identity on the wire is always `local_id`.
 
 mod comparison;
+#[cfg(test)]
+pub(crate) mod database_tests;
 mod documents;
 pub(crate) mod lineage;
+pub(crate) mod presentation;
 pub(crate) mod publication;
 pub(crate) mod reference_usage;
-pub(crate) mod presentation;
 pub(crate) mod replication;
 pub(crate) mod retrieval;
 mod sources;
@@ -185,25 +187,45 @@ fn db_path(store: &Store) -> PathBuf {
     store.data_dir().join(DB_NAME)
 }
 
-pub(crate) fn open_uncontended(store: &Store) -> Result<Connection, Error> {
+pub(crate) fn read(store: &Store) -> Result<Connection, Error> {
     let conn = Connection::open_with_flags(
         db_path(store),
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )
     .map_err(Error::Db)?;
+    #[cfg(test)]
+    database_tests::observe_open(&conn);
     conn.busy_timeout(std::time::Duration::ZERO)
         .map_err(Error::Db)?;
     Ok(conn)
 }
 
 pub(crate) fn open(store: &Store) -> Result<Connection, Error> {
-    let path = db_path(store);
-    let mut conn = Connection::open(&path).map_err(Error::Db)?;
+    connect(store, false)
+}
+
+fn connect(store: &Store, create: bool) -> Result<Connection, Error> {
+    let mut flags =
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    if create {
+        flags |= rusqlite::OpenFlags::SQLITE_OPEN_CREATE;
+    }
+    let conn = Connection::open_with_flags(db_path(store), flags).map_err(Error::Db)?;
+    #[cfg(test)]
+    database_tests::observe_open(&conn);
     conn.busy_timeout(std::time::Duration::from_secs(2))
         .map_err(Error::Db)?;
+    conn.execute_batch("PRAGMA foreign_keys = ON;")
+        .map_err(Error::Db)?;
+    Ok(conn)
+}
+
+pub(crate) fn initialize(store: &Store, fresh: bool) -> Result<Connection, Error> {
+    let mut conn = connect(store, fresh)?;
+    conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;")
+        .map_err(Error::Db)?;
     conn.execute_batch(
-        "PRAGMA foreign_keys = ON;
-         CREATE TABLE IF NOT EXISTS docs (
+        "CREATE TABLE IF NOT EXISTS docs (
            id TEXT PRIMARY KEY,
            title TEXT NOT NULL,
            filename TEXT NOT NULL,
@@ -249,6 +271,7 @@ pub(crate) fn open(store: &Store) -> Result<Connection, Error> {
     super::learned::initialize(&conn)
         .map_err(|error| Error::Sync(std::io::Error::other(error.to_string())))?;
     documents::initialize(&conn)?;
+    reference_usage::initialize(&conn)?;
     replication::initialize(&mut conn)?;
     Ok(conn)
 }
@@ -391,7 +414,7 @@ pub(crate) fn upload_guarded(
 }
 
 pub fn list(store: &Store) -> Result<Vec<DocMeta>, Error> {
-    let conn = open(store)?;
+    let conn = read(store)?;
     let mut stmt = conn
         .prepare(
             "SELECT id, title, filename, created_at, bytes, chunk_count, scope_json,

@@ -89,6 +89,7 @@ pub(crate) fn parse_live_key(value: &Value) -> Option<String> {
 }
 
 /// Allowlist-redacted copy for capture mode: `code` + the six fields only.
+#[cfg(any(test, feature = "diagnostic-capture"))]
 pub(crate) fn redact_stop_live_data(reply: &Value) -> Value {
     let mut data = serde_json::Map::new();
     if let Some(src) = reply.get("data").and_then(Value::as_object) {
@@ -112,6 +113,7 @@ pub(crate) fn redact_stop_live_data(reply: &Value) -> Value {
 
 /// GetInfo capture keeps only `code`, `live_status` and whether a key was
 /// present — never the key, uid, room or any URL.
+#[cfg(any(test, feature = "diagnostic-capture"))]
 pub(crate) fn redact_room_info(reply: &Value) -> Value {
     serde_json::json!({
         "code": reply.get("code").and_then(Value::as_i64),
@@ -182,6 +184,7 @@ where
         }
         match reply {
             Ok(reply) => {
+                #[cfg(feature = "diagnostic-capture")]
                 super::capture::stop_live_data(&reply);
                 match parse_stop_live_data(&reply) {
                     Ok(totals) => return FetchResult::Finished(Some(totals)),

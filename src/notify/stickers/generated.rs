@@ -544,7 +544,7 @@ pub(crate) fn adopt(
     let asset = row.asset.as_ref().ok_or(Error::Corrupt)?;
     read_asset(store, asset).ok_or(Error::Corrupt)?;
     if !old.packs.iter().any(|pack| {
-        pack.manifest.id == LOCAL_PACK && pack.manifest.categories.contains_key(LEGACY_CATEGORY)
+        pack.manifest.id == LOCAL_PACK && pack.manifest.categories.contains_key(DEFAULT_CATEGORY)
     }) {
         return Err(invalid("请先在图库建立本地收藏，现有使用规则不会自动改变"));
     }
@@ -559,7 +559,7 @@ pub(crate) fn adopt(
         at: now(),
         tags: Vec::new(),
         pack_id: LOCAL_PACK.into(),
-        category: LEGACY_CATEGORY.into(),
+        category: DEFAULT_CATEGORY.into(),
         understanding: None,
         reference_only: false,
         disabled: false,

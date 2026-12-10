@@ -1,7 +1,5 @@
 mod extract;
 mod target;
-pub use target::YoutubeTarget;
-pub(crate) use extract::{playback_command, playback_status};
 pub use super::holodex::{
     get_holodex_streams, holodex_jwt_is_expired, holodex_unix_now, refresh_holodex_jwt,
     sync_holodex_jwt_if_needed,
@@ -11,6 +9,7 @@ use super::subprocess::executable_command;
 use crate::config::load_config;
 use crate::plugins::source_status::SourceStatus;
 use chrono::{DateTime, Local};
+pub(crate) use extract::{playback_command, playback_status};
 use regex::Regex;
 use std::collections::{HashMap, HashSet};
 use std::error::Error;
@@ -18,6 +17,7 @@ use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
+pub use target::YoutubeTarget;
 use tokio::sync::Notify;
 
 // Helper function to get yt-dlp command path

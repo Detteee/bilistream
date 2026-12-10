@@ -115,11 +115,11 @@ fn tag_rules_trim_dedupe_reject_and_bound() {
 }
 
 #[test]
-fn a_legacy_manifest_row_without_tags_still_loads() {
-    let item: Item =
-        serde_json::from_str(r#"{"name":"旧图","file":"abc.png","bytes":1,"sha256":"abc","at":1}"#)
-            .expect("旧清单");
-    assert!(item.tags.is_empty());
+fn incomplete_memberships_are_refused() {
+    assert!(serde_json::from_str::<Item>(
+        r#"{"name":"图片","file":"abc.png","bytes":1,"sha256":"abc","at":1}"#
+    )
+    .is_err());
 }
 
 #[test]

@@ -99,14 +99,15 @@ fn near_misses_are_skipped() {
 
 #[test]
 fn a_name_counts_through_spaces() {
+    let names = vec!["测试助手".to_owned(), "小助手".to_owned()];
     let heard = Heard {
         at: false,
         answered: false,
         replied_to_bot: false,
     };
-    assert_eq!(group("大 肥 鱼 在吗", heard, &names()), Group::NameHit);
-    assert_eq!(group("小助手帮我看看", heard, &names()), Group::NameHit);
-    assert_eq!(group("请问肥鱼呢", heard, &names()), Group::NameHit);
+    assert_eq!(group("测 试 助 手 在吗", heard, &names), Group::NameHit);
+    assert_eq!(group("小助手帮我看看", heard, &names), Group::NameHit);
+    assert_eq!(group("请问测试助手呢", heard, &names), Group::NameHit);
 }
 
 #[test]

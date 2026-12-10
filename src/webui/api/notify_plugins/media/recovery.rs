@@ -76,7 +76,7 @@ pub(in super::super) async fn recover(
     }
     let bytes = match download(&selected.original_url, stickers::MAX_FILE_BYTES as usize).await {
         Ok(bytes) => bytes,
-        Err(response) => return response,
+        Err(_) => return super::download_error(),
     };
     crate::notify::media::run_admitted(move || {
         let _permit = permit;

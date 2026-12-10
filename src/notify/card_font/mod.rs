@@ -9,13 +9,13 @@ mod model;
 mod ops;
 
 pub use model::{
-    CardFontStatus, EntryView, FontEntry, FontLibrary, FontSource, InstallState, InstalledAsset,
-    LibraryView, TemplateView,
+    EntryView, FontEntry, FontLibrary, FontSource, InstallState, InstalledAsset, LibraryView,
+    TemplateView,
 };
 pub use ops::{
     adopt, create_entry, delete_entry, install_entry, library, patch_entry, preview_png,
-    select_fonts, status, status_lossy, upload_file, CreateFontBody, InstallFontBody,
-    PatchFontBody, SelectFontsBody,
+    select_fonts, status_lossy, upload_file, CreateFontBody, InstallFontBody, PatchFontBody,
+    SelectFontsBody,
 };
 
 use axum::http::StatusCode;
@@ -81,12 +81,10 @@ mod tests {
         let store = TestStore::new("card-font-status-v2");
         let view = status_lossy(&store.1);
         assert!(view.entries.is_empty());
-        assert!(view.fonts.is_empty());
         assert_eq!(view.templates.len(), 5);
         assert!(view.active.is_empty());
         assert_eq!(view.installed_bytes, 0);
         assert_eq!(view.emoji.id, "openmoji");
         assert!(!view.emoji.active);
-        assert!(!view.fonts.iter().any(|font| font.id == "openmoji"));
     }
 }

@@ -207,7 +207,7 @@ pub(crate) async fn characters(
                 Ok(view) => view,
                 Err(problem) => return error(problem),
             };
-            match knowledge::open(&store).map_err(Error::from).and_then(|conn| crate::notify::assistant_operations::epoch_in(&conn)) {
+            match knowledge::read(&store).map_err(Error::from).and_then(|conn| crate::notify::assistant_operations::epoch_in(&conn)) {
                 Ok(epoch) => {
                     view["operation_epoch"] = json!(epoch)
                 }

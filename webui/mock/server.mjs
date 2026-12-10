@@ -14,9 +14,7 @@ const distOverride = process.env.BILISTREAM_MOCK_DIST;
 const root = resolve(distOverride || fileURLToPath(new URL('../dist/', import.meta.url)));
 const ok = data => ({ success: true, data });
 
-// Both wire vocabularies represent identical synthetic streams. Keep expected
-// action bodies in the browser checks independent of this fixture builder.
-function streamActionFixtures(legacy) {
+function streamActionFixtures() {
   const rows = [
     { id: 'action-twitch', link: 'https://www.twitch.tv/example_channel_101?view=live#now', topic: 'Example topic 101', is_placeholder: true },
     { id: 'action-area', link: 'https://twitch.tv/example_channel_102/videos', topic: 'Example topic 102', is_placeholder: true, suggested_area_id: null },
@@ -37,11 +35,7 @@ function streamActionFixtures(legacy) {
     ...row,
   }));
   return {
-    rows: rows.map(row => {
-      if (!legacy) return row;
-      const { link, topic, is_placeholder, ...rest } = row;
-      return { ...rest, external_link: link, topic_id: topic, stream_type: is_placeholder ? 'placeholder' : 'stream' };
-    }),
+    rows,
     // Match by Twitch identity, independently of display name/YouTube ID.
     channels: [
       { name: '示例已配置频道 105', platforms: { youtube: 'UC0000000000000000000105' } },
@@ -170,7 +164,7 @@ export function createMockServer({ publicPage = false } = {}) {
         const mode = new URL(req.url, 'http://localhost').searchParams.get('mode');
         if (mode === 'reset') streamActions = null;
         else if (mode === 'viewers' && streamActions) streamActions.rows.forEach(row => row.live_viewers++);
-        else if (mode === 'current' || mode === 'legacy') streamActions = streamActionFixtures(mode === 'legacy');
+        else if (mode === 'current') streamActions = streamActionFixtures();
         else return send({ success: false, message: 'Unknown stream-action fixture' }, 400);
         return send(ok(null));
       }

@@ -294,7 +294,7 @@ fn inputs(
 
 pub(crate) fn prepare(store: &Store, request: &PrepareRequest) -> Result<Prepared, DomainError> {
     let identities = super::super::identities::Snapshot::read(store).map_err(invalid)?;
-    let mut conn = super::open(store)?;
+    let mut conn = super::read(store)?;
     let tx = conn.transaction()?;
     operations::state_in(&tx)?.ok_or(DomainError::LifecycleInactive)?;
     let entries = inputs(store, &tx, &request.entries, false)?;
@@ -875,7 +875,7 @@ fn preview_digest(request: &PreviewRequest, plan: &Plan) -> String {
 }
 
 pub(crate) fn preview(store: &Store, request: &PreviewRequest) -> Result<Preview, DomainError> {
-    let mut conn = super::open(store)?;
+    let mut conn = super::read(store)?;
     let tx = conn.transaction()?;
     let plan = build_plan(store, &tx, request, false)?;
     Ok(Preview {

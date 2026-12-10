@@ -98,7 +98,7 @@ pub(in super::super) async fn save(
             return Err(Error::OperationReused);
         }
         match operations::operation_begin_in(
-            &knowledge::open(&store)?,
+            &knowledge::read(&store)?,
             &captured_operation,
             "plugin_write",
             &captured_input,
@@ -131,7 +131,7 @@ pub(in super::super) async fn save(
     };
     let bytes = match download(&selected.original_url, maximum).await {
         Ok(bytes) => bytes,
-        Err(response) => return response,
+        Err(_) => return super::download_error(),
     };
     crate::notify::media::run_admitted(move || {
         let _permit = permit;

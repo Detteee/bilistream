@@ -601,6 +601,7 @@ pub(super) fn parse(
     };
     let window = source_window(prepared, audience).map(std::sync::Arc::new);
     let authority_docs = authority_doc_texts(prepared);
+    let authority = doc_authority::Authority::new(&authority_docs);
     for value in values {
         let proposal = (|| {
             let window = window.as_ref().map_err(|reason| *reason)?;
@@ -716,7 +717,7 @@ pub(super) fn parse(
                 expires_at,
             };
             learned::validate_proposal(&proposal, at).map_err(|_| Rejection::InvalidProposal)?;
-            doc_authority::reject_if_conflict(&proposal, &authority_docs)?;
+            authority.check(&proposal)?;
             Ok(proposal)
         })();
         match proposal {

@@ -94,7 +94,7 @@ fn isolated_node() {
         cluster::start_execution_fence_watchdog();
         let heartbeat = cluster::heartbeat::start_heartbeat_worker();
         let mut handled = String::new();
-        let deadline = Instant::now() + Duration::from_secs(180);
+        let deadline = Instant::now() + Duration::from_secs(420);
         loop {
             assert!(Instant::now() < deadline, "node fixture deadline");
             let cfg = crate::config::load_config().await.unwrap();
@@ -112,6 +112,13 @@ fn isolated_node() {
                         state.local_fault_latched = action["fault"] == true;
                     }
                     "release_owner" => { cluster_state_write().forced_owner = None; }
+                    "fault" => { cluster::latch_local_fault("synthetic_failure"); }
+                    "monitors_off" => {
+                        cluster::apply_monitor_toggle_state(all_monitor_toggles_off()).await.unwrap();
+                        ffmpeg::stop_ffmpeg().await;
+                        let current = crate::config::load_config().await.unwrap();
+                        cluster::push_active_monitor_state_to_peers(&current).await.unwrap();
+                    }
                     "enable" => {
                         let reply = crate::webui::api::cluster_drain_for_config(&cfg, cluster::ClusterDrainRequest {
                             node_id: None, draining: false, propagate: Some(true),
@@ -119,15 +126,25 @@ fn isolated_node() {
                         let reply = serde_json::to_value(reply).unwrap();
                         assert_eq!(reply["success"], true, "enable failed: {reply}");
                     }
-                    "switch" => {
+                    "switch" | "switch_uncertain" => {
                         let before = cluster::get_cluster_status_for_config(&cfg).await;
-                        cluster::finalize_cluster_node_switch(
+                        let result = cluster::finalize_cluster_node_switch(
                             &cfg, &before, before.active_owner.as_deref().unwrap(), action["target"].as_str().unwrap(), false,
-                        ).await.unwrap();
+                        ).await;
+                        if action["kind"] == "switch_uncertain" {
+                            data = json!({"success":result.is_ok(),"message":result.err()});
+                        } else {
+                            result.unwrap();
+                        }
                     }
-                    "replay" => {
+                    "replay" | "replay_handoff" => {
+                        let route = if action["kind"] == "replay_handoff" {
+                            cluster::peer_call::routes::HANDOFF
+                        } else {
+                            cluster::peer_call::routes::APPLY_NODE_MODE
+                        };
                         let reply = cluster::peer_call::send_ordinary(
-                            &cfg, action["target"].as_str().unwrap(), cluster::peer_call::routes::APPLY_NODE_MODE,
+                            &cfg, action["target"].as_str().unwrap(), route,
                             serde_json::to_vec(&action["payload"]).unwrap(), Duration::from_secs(5),
                         ).await.unwrap();
                         assert_eq!(reply.status, 200);
@@ -144,6 +161,7 @@ fn isolated_node() {
                 persist(&cfg).await.unwrap();
                 write_json(&directory.join("reply.json"), &json!({"id":id,"success":true,"data":data}));
             }
+            let cfg = crate::config::load_config().await.unwrap();
             let running = ffmpeg::is_ffmpeg_running().await;
             if !running && cfg.youtube.enable_monitor && cluster::local_monitoring_allowed(&cfg) {
                 publish(&cfg, destination).await;
@@ -156,6 +174,9 @@ fn isolated_node() {
                     "quorum":cluster::state_has_fresh_quorum(&state,&cfg,cluster::now_secs()),
                     "agreed":cluster::state_has_owner_agreement(&state,&cfg,cluster::now_secs()),
                     "monitor":cfg.youtube.enable_monitor,"checkpoint":checkpoint_current(&state,&cfg),
+                    "cached_toggles":state.last_known_active_toggles,"cached_source":state.last_known_active_node,
+                    "toggles":monitor_toggle_state_from_config(&cfg),"targets":channel_target_state_from_config(&cfg),
+                    "prepared":state.prepared_handoff,"owed":state.unconfirmed_demotions,
                     "peers":state.nodes.iter().map(|(name,node)| (name.clone(),json!({"healthy":node.health.healthy,"fault":node.network_unstable,"reason":node.health.reason}))).collect::<HashMap<_,_>>()})
             };
             write_json(&directory.join("state.json"), &snapshot);

@@ -426,6 +426,13 @@ fn multiple_items_share_one_window_and_selected_dependencies_survive_grouping() 
     assert_eq!(selected.lines.len(), 1);
     assert_eq!(selected.learned_uses.len(), 2);
     assert_eq!(selected.reference_units[0].references.len(), 2);
+    let tracker = knowledge::lineage::UseTracker::default();
+    tracker.adopt_learned(&selected.learned_uses);
+    let measured = knowledge::database_tests::measure("source_window_guards", 1, || {
+        assert!(tracker.current(&fixture.1));
+    });
+    assert_eq!(measured["counts"]["connections"], 1);
+    assert_eq!(measured["counts"]["schema_statements"], 0);
     let current = item_in(&conn, &second.id).unwrap().unwrap();
     command(
         &fixture.1,
@@ -435,6 +442,7 @@ fn multiple_items_share_one_window_and_selected_dependencies_survive_grouping() 
         "remove-second",
     )
     .unwrap();
+    assert!(!tracker.current(&fixture.1));
     assert_eq!(
         conn.query_row("SELECT COUNT(*) FROM learned_source_windows", [], |row| row
             .get::<_, u64>(0))
@@ -480,6 +488,7 @@ fn source_window_upgrade_preserves_profile_and_historical_items() {
         let connection = knowledge::open(&fixture.1).unwrap();
         connection.execute_batch("DROP VIEW learned_inventory; DROP TABLE learned_source_windows; CREATE VIEW learned_inventory AS SELECT id,bytes,meta_json,digest,body FROM learned_items UNION ALL SELECT id,bytes,meta_json,digest,body FROM learned_denials;").unwrap();
     }
+    crate::notify::assistant_state::validate_existing(&fixture.1).unwrap();
     let conn = knowledge::open(&fixture.1).unwrap();
     storage::validate_inventory_in(&conn).unwrap();
     assert_eq!(item_in(&conn, &item.id).unwrap().unwrap(), item);

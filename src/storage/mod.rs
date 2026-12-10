@@ -80,6 +80,7 @@ pub struct Store {
     cache: Cache,
     sender: Mutex<Option<mpsc::SyncSender<Job>>>,
     worker: Mutex<Option<JoinHandle<()>>>,
+    knowledge_connection: Mutex<Option<Connection>>,
     _instance: InstanceLock,
     restart_paused: AtomicBool,
 }
@@ -404,6 +405,7 @@ impl Store {
             worker: Mutex::new(Some(worker)),
             _instance: instance,
             restart_paused: AtomicBool::new(false),
+            knowledge_connection: Mutex::new(None),
         });
         if !existing {
             // Materialize the initial identity once, before the new database
@@ -418,6 +420,15 @@ impl Store {
 
     pub fn data_dir(&self) -> &Path {
         &self.data_dir
+    }
+
+    pub(crate) fn retain_knowledge_connection(&self, connection: Connection) {
+        let previous = self
+            .knowledge_connection
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .replace(connection);
+        drop(previous);
     }
     pub fn runtime_dir(&self) -> &Path {
         &self.runtime_dir

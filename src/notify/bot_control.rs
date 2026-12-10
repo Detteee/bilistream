@@ -457,75 +457,14 @@ pub(crate) fn merge_social(held: &mut Social, incoming: &Social, now: u64) {
 
 fn parse(doc: Option<&Document>) -> io::Result<Option<Snapshot>> {
     doc.map(|doc| {
-        if doc.value.get("version").and_then(serde_json::Value::as_u64) == Some(1) {
-            upgrade_legacy(&doc.value)
-        } else {
-            serde_json::from_value(doc.value.clone()).map_err(|_| invalid())
+        let snapshot: Snapshot =
+            serde_json::from_value(doc.value.clone()).map_err(|_| invalid())?;
+        if snapshot.version != 2 {
+            return Err(invalid());
         }
+        Ok(snapshot)
     })
     .transpose()
-}
-
-/// Local persisted v1 counted successful group sends, not task starts. Preserve
-/// every unchanged domain and its observation time; only group task history is
-/// unknown for the remainder of that original hour. The wire accepts v2 only.
-fn upgrade_legacy(value: &serde_json::Value) -> io::Result<Snapshot> {
-    const LEGACY_MAX_ROLLING: usize = 600;
-    if serde_json::to_vec(value).map_err(|_| invalid())?.len() > MAX_WIRE_BYTES {
-        return Err(invalid());
-    }
-    let at = value
-        .get("at")
-        .and_then(serde_json::Value::as_u64)
-        .ok_or_else(invalid)?;
-    let legacy_times = |value: &serde_json::Value| -> io::Result<()> {
-        let times: Vec<u64> = serde_json::from_value(value.clone()).map_err(|_| invalid())?;
-        if times.len() > LEGACY_MAX_ROLLING || !rolling_valid(&times, at) {
-            return Err(invalid());
-        }
-        Ok(())
-    };
-    legacy_times(value.get("direct").ok_or_else(invalid)?)?;
-    let mut upgraded = value.clone();
-    let groups = upgraded
-        .get_mut("groups")
-        .and_then(serde_json::Value::as_object_mut)
-        .ok_or_else(invalid)?;
-    for group in groups.values_mut() {
-        let group = group.as_object_mut().ok_or_else(invalid)?;
-        for key in ["queries", "judge"] {
-            legacy_times(group.get(key).ok_or_else(invalid)?)?;
-        }
-        for key in ["mentions", "automatic"] {
-            legacy_times(&group.remove(key).ok_or_else(invalid)?)?;
-        }
-        // Reject an already mixed schema instead of hiding an injected field.
-        if group
-            .insert("tasks".into(), serde_json::json!([]))
-            .is_some()
-        {
-            return Err(invalid());
-        }
-        let social = group
-            .get_mut("social")
-            .and_then(serde_json::Value::as_object_mut)
-            .ok_or_else(invalid)?;
-        legacy_times(&social.remove("spoken").ok_or_else(invalid)?)?;
-        if social
-            .insert("heard".into(), serde_json::json!([]))
-            .is_some()
-        {
-            return Err(invalid());
-        }
-    }
-    upgraded["version"] = serde_json::json!(2);
-    let mut snapshot: Snapshot = serde_json::from_value(upgraded).map_err(|_| invalid())?;
-    // Validate the original restrictions before adding conservative unknowns;
-    // malformed fields may not be normalized into a usable checkpoint.
-    snapshot.validate_at(crate::storage::now())?;
-    snapshot.unknown.passive = snapshot.unknown.passive.max(at.saturating_add(HOUR));
-    snapshot.unknown.talk = snapshot.unknown.talk.max(at.saturating_add(HOUR));
-    Ok(snapshot)
 }
 
 /// A settings edit retires sends, not already spent limits. Reassociate only
@@ -778,23 +717,9 @@ mod tests {
         copy
     }
 
-    fn legacy_value(snapshot: &Snapshot) -> serde_json::Value {
-        let mut value = serde_json::to_value(snapshot).unwrap();
-        value["version"] = json!(1);
-        for group in value["groups"].as_object_mut().unwrap().values_mut() {
-            let object = group.as_object_mut().unwrap();
-            object.remove("tasks");
-            object.insert("mentions".into(), json!([snapshot.at - 5]));
-            object.insert("automatic".into(), json!([snapshot.at - 3]));
-            let social = object.get_mut("social").unwrap().as_object_mut().unwrap();
-            social.remove("heard");
-            social.insert("spoken".into(), json!([snapshot.at - 3]));
-        }
-        value
-    }
-
     #[test]
-    fn legacy_upgrade_preserves_known_private_and_platform_controls_at_original_times() {
+    fn current_reader_preserves_controls_and_original_deadlines() {
+        let fixture = fixture();
         let mut original = copy("a", 1000, 8);
         original.direct = vec![990];
         original.direct_asked = vec![Asked {
@@ -808,24 +733,23 @@ mod tests {
         original.groups.get_mut(&1).unwrap().social.fatigue_at = 999;
         original.outbound.cooldown_until = 1300;
         original.outbound.active.insert(1, 9);
-        let value = legacy_value(&original);
-        let projected = upgrade_legacy(&value).unwrap();
-        assert_eq!((projected.at, projected.sequence), (1000, 8));
-        assert_eq!(projected.source, original.source);
-        assert_eq!(projected.identity, original.identity);
-        assert_eq!(projected.direct, original.direct);
-        assert_eq!(projected.direct_asked, original.direct_asked);
-        assert_eq!(projected.groups[&1].queries, vec![980]);
-        assert_eq!(projected.groups[&1].judge, vec![985]);
-        assert_eq!(projected.groups[&1].social, original.groups[&1].social);
-        assert_eq!(projected.outbound, original.outbound);
-        assert!(projected.groups[&1].tasks.is_empty());
+        original.groups.get_mut(&1).unwrap().tasks = vec![997];
+        original.unknown.passive = 4600;
+        original.unknown.talk = 4600;
+        assert!(put(&fixture.1, &original, 1000).unwrap());
+        let document = fixture.1.read(RECORD).unwrap().unwrap();
+        let projected = export(&fixture.1).unwrap().unwrap();
+        assert_eq!(projected, original);
         let waits = projected.takeover(&identity(), "a", 1010, 30).unwrap();
         assert!(waits.allows(Path::Direct, 1010));
         assert!(waits.allows(Path::Active, 1010));
         assert_eq!(waits.until(Path::Passive), 4600);
         assert_eq!(waits.until(Path::Talk), 4600);
-        assert_eq!(upgrade_legacy(&value).unwrap(), projected);
+        assert_eq!(export(&fixture.1).unwrap().unwrap(), projected);
+        assert_eq!(
+            fixture.1.read(RECORD).unwrap().unwrap().revision,
+            document.revision
+        );
         assert!(waits.allows(Path::Talk, 4600));
         let stale = projected.takeover(&identity(), "a", 1100, 30).unwrap();
         assert!(
@@ -835,36 +759,20 @@ mod tests {
     }
 
     #[test]
-    fn legacy_upgrade_refuses_invalid_or_mixed_shapes_before_discarding_old_counts() {
-        let original = legacy_value(&copy("a", 1000, 1));
-        for pointer in [
-            "/direct",
-            "/groups/1/mentions",
-            "/groups/1/automatic",
-            "/groups/1/judge",
-            "/groups/1/social/spoken",
-        ] {
-            let mut malformed = original.clone();
-            *malformed.pointer_mut(pointer).unwrap() = json!([1001]);
-            assert!(upgrade_legacy(&malformed).is_err(), "{pointer}");
-            *malformed.pointer_mut(pointer).unwrap() = json!(vec![999; 601]);
-            assert!(
-                upgrade_legacy(&malformed).is_err(),
-                "legacy bound: {pointer}"
-            );
+    fn incompatible_control_records_are_refused_without_resetting_them() {
+        let fixture = fixture();
+        let original = serde_json::to_value(copy("a", 1000, 1)).unwrap();
+        for version in [1, 3] {
+            let mut value = original.clone();
+            value["version"] = json!(version);
+            fixture.1.write(RECORD, value.clone()).unwrap();
+            let before = fixture.1.read(RECORD).unwrap().unwrap();
+            assert!(export(&fixture.1).is_err());
+            assert!(put(&fixture.1, &copy("a", 1001, 2), 1001).is_err());
+            let after = fixture.1.read(RECORD).unwrap().unwrap();
+            assert_eq!(after.revision, before.revision);
+            assert_eq!(after.value, value);
         }
-        let mut malformed = original.clone();
-        malformed["groups"]["1"]["tasks"] = json!([]);
-        assert!(upgrade_legacy(&malformed).is_err());
-        let mut malformed = original.clone();
-        malformed["groups"]["1"]["social"]["heard"] = json!([]);
-        assert!(upgrade_legacy(&malformed).is_err());
-        let mut malformed = original.clone();
-        malformed["unknown"]["direct"] = json!(10_000);
-        assert!(upgrade_legacy(&malformed).is_err());
-        let mut malformed = original;
-        malformed["groups"]["1"]["social"]["fatigue"] = json!(1.5);
-        assert!(upgrade_legacy(&malformed).is_err());
     }
 
     #[test]

@@ -144,6 +144,13 @@ impl SourceWindow {
     }
 
     pub(crate) fn current(&self, store: &Store, publication: bool) -> bool {
+        let Ok(conn) = knowledge::read(store) else {
+            return false;
+        };
+        self.current_in(store, &conn, publication)
+    }
+
+    pub(crate) fn current_in(&self, store: &Store, conn: &Connection, publication: bool) -> bool {
         let binding = if publication {
             crate::notify::scope::source_binding_current_for_publication(
                 store,
@@ -163,7 +170,7 @@ impl SourceWindow {
             && crate::notify::scope::audience_current(store, &self.audience)
             && super::super::memory::community::generation(store, &self.domain)
                 .is_ok_and(|generation| generation == self.generation)
-            && super::super::learner::storage::epoch(store).is_ok_and(|epoch| epoch == self.epoch)
+            && super::super::learner::storage::epoch_in(conn).is_ok_and(|epoch| epoch == self.epoch)
     }
 
     pub(crate) fn validate_item(
@@ -289,13 +296,13 @@ impl SelectionCache {
         Ok(Some(text.clone()))
     }
 
-    pub(crate) fn current(&self, store: &Store, item: &Item) -> bool {
+    pub(crate) fn current(&self, store: &Store, conn: &Connection, item: &Item) -> bool {
         match reference(&item.content) {
             Some(reference) => self
                 .windows
                 .get(&reference.window_id)
-                .is_some_and(|(window, _)| window.current(store, false)),
-            None => super::sources_current(store, item),
+                .is_some_and(|(window, _)| window.current_in(store, conn, false)),
+            None => super::sources_current_in(store, conn, item, false),
         }
     }
 }

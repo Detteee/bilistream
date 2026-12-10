@@ -2,14 +2,13 @@ use super::*;
 use crate::notify::llm::learned;
 use serde_json::json;
 
-/// Quoted from live OperatorDoc `streamer-relationships.md` rev4
-/// (SHA256 3056b301c6e0d56fe0992718c5fcfc12a559838c98bda265c55cdd045f35f1f8).
-const KAMI_BENI: &str = "Kamibeni（かみべに）指 Kamito 与八雲べに（八云贝妮，Yakumo Beni）。";
-const KAMI_UOUO: &str = "Kamiuouo（かみうぉうぉ）也叫「ギャンブル兄妹」，指 Kamito 与獅子堂あかり（Shishido Akari，uouo／うぉうぉ，善良林神）。";
-const KAMI_AKA: &str = "Kamiaka（かみあか）在二创检索中对应 Kamito 与夢野あかり（梦野阿卡林，Yumeno Akari，濃いめのあかりん，Akarin，林神／邪恶林神）。Kamiuouo 中的 Akari 则指獅子堂あかり。";
+const MOON_PAIR: &str = "MoonPair（つきぐみ）指 南星 与青葉みな（青叶美奈，Aoba Mina）。";
+const SUN_PAIR: &str =
+    "SunPair（ひぐみ）也叫「空想搭档」，指 南星 与朝霧そら（Asagiri Sora，soso／そら，明星灯）。";
+const STAR_PAIR: &str = "StarPair（ほしぐみ）在二创检索中对应 南星 与星野れい（星野玲，Hoshino Rei，ほしのれい，Rei，星灯／夜星灯）。SunPair 中的 Akari 则指朝霧そら。";
 
 fn document_texts() -> Vec<&'static str> {
-    vec![KAMI_BENI, KAMI_UOUO, KAMI_AKA]
+    vec![MOON_PAIR, SUN_PAIR, STAR_PAIR]
 }
 
 fn fact_json(subject: &str, statement: &str, quote: &str, id: &str) -> serde_json::Value {
@@ -39,13 +38,13 @@ fn parse(
 }
 
 #[test]
-fn granted_doc_rejects_binding_lin_shen_to_yakumo_beni_and_writes_no_pending() {
-    let quote = "林神就是八雲べに";
+fn granted_doc_rejects_an_opposing_identity_and_writes_no_pending() {
+    let quote = "星灯就是青葉みな";
     let parsed = parse(
         &document_texts(),
         &[],
         &[(quote, "m0")],
-        vec![fact_json("林神", "是八雲べに", quote, "m0")],
+        vec![fact_json("星灯", "是青葉みな", quote, "m0")],
     );
     assert!(parsed.proposals.is_empty());
     assert_eq!(
@@ -58,15 +57,15 @@ fn granted_doc_rejects_binding_lin_shen_to_yakumo_beni_and_writes_no_pending() {
 
 #[test]
 fn invalid_neighbor_does_not_discard_a_correct_doc_binding() {
-    let bad = "林神就是八雲べに";
-    let good = "善良林神是獅子堂あかり";
+    let bad = "星灯就是青葉みな";
+    let good = "明星灯是朝霧そら";
     let parsed = parse(
         &document_texts(),
         &[],
         &[(bad, "m0"), (good, "m1")],
         vec![
-            fact_json("林神", "是八雲べに", bad, "m0"),
-            fact_json("善良林神", "是獅子堂あかり", good, "m1"),
+            fact_json("星灯", "是青葉みな", bad, "m0"),
+            fact_json("明星灯", "是朝霧そら", good, "m1"),
         ],
     );
     assert_eq!(parsed.proposals.len(), 1);
@@ -74,8 +73,8 @@ fn invalid_neighbor_does_not_discard_a_correct_doc_binding() {
         learned::Content::Fact {
             subject, statement, ..
         } => {
-            assert_eq!(subject, "善良林神");
-            assert_eq!(statement, "是獅子堂あかり");
+            assert_eq!(subject, "明星灯");
+            assert_eq!(statement, "是朝霧そら");
         }
         other => panic!("unexpected {other:?}"),
     }
@@ -87,32 +86,32 @@ fn invalid_neighbor_does_not_discard_a_correct_doc_binding() {
 }
 
 #[test]
-fn documented_bindings_for_lin_shen_and_shanliang_are_not_dropped() {
-    let a = "林神／邪恶林神是夢野あかり";
-    let b = "善良林神是獅子堂あかり";
+fn documented_bindings_with_overlapping_aliases_are_not_dropped() {
+    let a = "星灯／夜星灯是星野れい";
+    let b = "明星灯是朝霧そら";
     let parsed = parse(
         &document_texts(),
         &[],
         &[(a, "m0"), (b, "m1")],
         vec![
-            fact_json("林神", "是夢野あかり，也叫邪恶林神", a, "m0"),
-            fact_json("善良林神", "是獅子堂あかり", b, "m1"),
+            fact_json("星灯", "是星野れい，也叫夜星灯", a, "m0"),
+            fact_json("明星灯", "是朝霧そら", b, "m1"),
         ],
     );
     assert_eq!(parsed.proposals.len(), 2);
     assert!(parsed.diagnostics.rejected.is_empty());
-    // Fixtures quote the OperatorDoc; Kamibeni is not treated as 八雲べに's identity.
-    assert!(document_texts().iter().any(|text| text.contains(KAMI_BENI)));
+    // Fixtures quote the OperatorDoc; MoonPair is not treated as 青葉みな's identity.
+    assert!(document_texts().iter().any(|text| text.contains(MOON_PAIR)));
 }
 
 #[test]
 fn gate_is_inactive_without_granted_document_text() {
-    let quote = "林神就是八雲べに";
+    let quote = "星灯就是青葉みな";
     let parsed = parse(
         &[],
         &[],
         &[(quote, "m0")],
-        vec![fact_json("林神", "是八雲べに", quote, "m0")],
+        vec![fact_json("星灯", "是青葉みな", quote, "m0")],
     );
     assert_eq!(parsed.proposals.len(), 1);
     assert!(parsed.diagnostics.rejected.is_empty());
@@ -120,12 +119,12 @@ fn gate_is_inactive_without_granted_document_text() {
 
 #[test]
 fn pending_comparison_row_cannot_override_granted_document() {
-    let quote = "林神就是八雲べに";
+    let quote = "星灯就是青葉みな";
     let parsed = parse(
         &document_texts(),
-        &["林神是八雲べに"],
+        &["星灯是青葉みな"],
         &[(quote, "m0")],
-        vec![fact_json("林神", "是八雲べに", quote, "m0")],
+        vec![fact_json("星灯", "是青葉みな", quote, "m0")],
     );
     assert!(parsed.proposals.is_empty());
     assert_eq!(
@@ -136,14 +135,8 @@ fn pending_comparison_row_cannot_override_granted_document() {
 
 #[test]
 fn granted_person_aliases_and_pairing_names_cannot_receive_an_opposing_appellation() {
-    for name in [
-        "八云贝妮",
-        "Yakumo Beni",
-        "yakumo beni",
-        "Kamibeni",
-        "かみべに",
-    ] {
-        for appellation in ["林神", "邪恶林神", "善良林神"] {
+    for name in ["青叶美奈", "Aoba Mina", "aoba mina", "MoonPair", "つきぐみ"] {
+        for appellation in ["星灯", "夜星灯", "明星灯"] {
             let quote = format!("{appellation}就是{name}");
             let parsed = parse(
                 &document_texts(),
@@ -155,13 +148,13 @@ fn granted_person_aliases_and_pairing_names_cannot_receive_an_opposing_appellati
             assert_eq!(parsed.diagnostics.rejected[&Rejection::DocAuthority], 1);
         }
     }
-    let quote = "林神就是Yakumo Beni";
+    let quote = "星灯就是Aoba Mina";
     let parsed = parse(
         &document_texts(),
         &[],
         &[(quote, "m0")],
         vec![
-            json!({"kind":"term","content":{"term":"林神","aliases":[],"meaning":"Yakumo Beni","context":"群内称呼"},"sources":[{"id":"m0","quote":quote}],"replaces":null,"expires_at":null}),
+            json!({"kind":"term","content":{"term":"星灯","aliases":[],"meaning":"Aoba Mina","context":"群内称呼"},"sources":[{"id":"m0","quote":quote}],"replaces":null,"expires_at":null}),
         ],
     );
     assert!(parsed.proposals.is_empty());
@@ -171,14 +164,14 @@ fn granted_person_aliases_and_pairing_names_cannot_receive_an_opposing_appellati
 #[test]
 fn documented_correct_aliases_and_pairing_definitions_remain_separate() {
     for (subject, statement) in [
-        ("林神", "是Yumeno Akari，也叫邪恶林神"),
-        ("林神", "是Akarin"),
-        ("善良林神", "是Shishido Akari"),
-        ("善良林神", "是うぉうぉ"),
-        ("八云贝妮", "英文名是Yakumo Beni"),
-        ("Kamibeni", "指Kamito与八云贝妮的组合"),
-        ("林神", "是夢野あかり，检索词MyYakumo BeniFan"),
-        ("林神", "是夢野あかり，检索词Kamibenissimo"),
+        ("星灯", "是Hoshino Rei，也叫夜星灯"),
+        ("星灯", "是Rei"),
+        ("明星灯", "是Asagiri Sora"),
+        ("明星灯", "是そら"),
+        ("青叶美奈", "英文名是Aoba Mina"),
+        ("MoonPair", "指南星与青叶美奈的组合"),
+        ("星灯", "是星野れい，检索词MyAoba MinaFan"),
+        ("星灯", "是星野れい，检索词MoonPairssimo"),
     ] {
         let quote = format!("{subject}{statement}");
         let parsed = parse(
@@ -194,24 +187,55 @@ fn documented_correct_aliases_and_pairing_definitions_remain_separate() {
 
 #[test]
 fn opposition_names_come_only_from_the_granted_document_text() {
-    let changed = KAMI_BENI
-        .replace("八云贝妮", "示例译名")
-        .replace("Kamibeni", "ExampleDuo");
+    let changed = MOON_PAIR
+        .replace("青叶美奈", "示例译名")
+        .replace("MoonPair", "ExampleDuo");
     for (documents, pending, name, rejected) in [
-        (vec![KAMI_AKA, changed.as_str()], vec![], "示例译名", true),
-        (vec![KAMI_AKA, changed.as_str()], vec![], "ExampleDuo", true),
-        (vec![KAMI_AKA, changed.as_str()], vec![], "八云贝妮", false),
-        (vec![KAMI_AKA, changed.as_str()], vec![], "Kamibeni", false),
-        (vec![KAMI_AKA], vec![KAMI_BENI], "Yakumo Beni", false),
-        (vec![], vec![], "Yakumo Beni", false),
+        (vec![STAR_PAIR, changed.as_str()], vec![], "示例译名", true),
+        (
+            vec![STAR_PAIR, changed.as_str()],
+            vec![],
+            "ExampleDuo",
+            true,
+        ),
+        (vec![STAR_PAIR, changed.as_str()], vec![], "青叶美奈", false),
+        (vec![STAR_PAIR, changed.as_str()], vec![], "MoonPair", false),
+        (vec![STAR_PAIR], vec![MOON_PAIR], "Aoba Mina", false),
+        (vec![], vec![], "Aoba Mina", false),
     ] {
-        let quote = format!("林神就是{name}");
+        let quote = format!("星灯就是{name}");
         let parsed = parse(
             &documents,
             &pending,
             &[(&quote, "m0")],
-            vec![fact_json("林神", &format!("是{name}"), &quote, "m0")],
+            vec![fact_json("星灯", &format!("是{name}"), &quote, "m0")],
         );
         assert_eq!(parsed.proposals.is_empty(), rejected, "{quote}");
+    }
+}
+
+#[test]
+fn renamed_documents_and_negated_relations_keep_the_same_gate() {
+    for (first, second, alias, other_alias) in [
+        ("甲角色", "乙角色", "短名称", "长短名称"),
+        ("Alice", "Bella", "Ace", "Bee"),
+        ("あおい", "しろ", "あおちゃん", "しろちゃん"),
+    ] {
+        let document = format!("{first}（{alias}）\n{second}（{other_alias}）");
+        for (statement, rejected) in [
+            (format!("是{second}"), true),
+            (format!("不是{second}"), false),
+            (format!("不是{first}"), true),
+            (format!("是{second}的朋友"), false),
+        ] {
+            let quote = format!("{alias}{statement}");
+            let result = parse(
+                &[&document],
+                &[],
+                &[(&quote, "m0")],
+                vec![fact_json(alias, &statement, &quote, "m0")],
+            );
+            assert_eq!(result.proposals.is_empty(), rejected, "{quote}");
+        }
     }
 }

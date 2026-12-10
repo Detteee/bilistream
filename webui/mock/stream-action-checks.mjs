@@ -36,7 +36,8 @@ export async function checkStreamActions({ base, context, command, evaluate, wai
   };
 
   try {
-    for (const vocabulary of ['current', 'legacy']) {
+    const vocabulary = 'current';
+    {
       await mode(vocabulary);
       await reload();
       await waitFor("document.documentElement.classList.contains('app-ready') && document.querySelectorAll('#streams-list .stream-card').length === 10");

@@ -1,3 +1,4 @@
+use super::adapters::bluedafeiyu::{RAW_ORIGIN, SITE_ORIGIN};
 use super::*;
 use serde_json::{json, Value};
 
@@ -60,6 +61,136 @@ fn query() -> ArtworkQuery {
         types: vec!["meme".into()],
         ..Default::default()
     }
+}
+
+#[test]
+fn adapter_refactor_preserves_current_descriptor_work_and_catalogue_digests() {
+    let catalogue = parsed(&fixture(1));
+    assert_eq!(
+        descriptor().digest(),
+        "6807636d16c2b31676db70fb876ddfa017377d6d0271cb2ba974dbc5fbf93226"
+    );
+    assert_eq!(
+        catalogue.works[0].work_digest,
+        "516a260c43eecbd3771c67fbefab5310b41bc93d071c91063e2228f06409ccbe"
+    );
+    assert_eq!(
+        catalogue.stamp,
+        "b34477768da8996eac312a741909b03964e1379bffa86cfe21c9dbadbf812990"
+    );
+    let roundtrip: Catalogue =
+        serde_json::from_slice(&serde_json::to_vec(&catalogue).unwrap()).unwrap();
+    assert_eq!(
+        serde_json::to_vec(&roundtrip).unwrap(),
+        serde_json::to_vec(&catalogue).unwrap()
+    );
+    let mut extended = fixture(1);
+    extended["characters"][0]["color"] = json!("ignored taxonomy decoration");
+    extended["types"][0]["icon"] = json!("ignored taxonomy decoration");
+    assert_eq!(
+        serde_json::to_vec(&parsed(&extended)).unwrap(),
+        serde_json::to_vec(&catalogue).unwrap()
+    );
+}
+
+#[test]
+fn source_kind_and_origin_declarations_cannot_expand_the_adapter_policy() {
+    let mut source = descriptor();
+    source.kind = "unreviewed_archive_v1".into();
+    assert!(source.validate().is_err());
+    assert!(source.media_url("/previews/0.webp").is_err());
+    assert!(parse_catalogue(&source, &serde_json::to_vec(&fixture(1)).unwrap(), 0).is_err());
+    source = descriptor();
+    source.allowed_media_origins = vec![RAW_ORIGIN.into()];
+    assert!(source.media_url("/previews/0.webp").is_err());
+    for raw in [
+        "https://127.0.0.1/image.png",
+        "https://fixture@raw.githubusercontent.com/lmy414/ai-girl-stickers/image.png",
+        "https://raw.githubusercontent.com/lmy414/ai-girl-stickers-evil/image.png",
+        "https://raw.githubusercontent.com/lmy414/ai-girl-stickers/../private/image.png",
+        "https://raw.githubusercontent.com/lmy414/ai-girl-stickers/image.png#fragment",
+    ] {
+        assert!(source.media_url(raw).is_err(), "{raw}");
+        assert!(retained_media_url(raw).is_err(), "{raw}");
+    }
+}
+
+#[test]
+fn normalized_catalogue_queries_do_not_depend_on_a_specific_site_layout() {
+    struct FixtureAdapter;
+    impl adapters::SourceAdapter for FixtureAdapter {
+        fn kind(&self) -> &'static str {
+            "fixture_v1"
+        }
+        fn validate_descriptor(&self, source: &SourceDescriptor) -> Result<(), Error> {
+            (source.base_url == "https://example.org/")
+                .then_some(())
+                .ok_or(Error::Invalid("fixture"))
+        }
+        fn permits_media(&self, url: &reqwest::Url) -> bool {
+            url.origin().ascii_serialization() == "https://example.org"
+                && url.path().starts_with("/images/")
+        }
+        fn work_path(&self, slug: &str) -> String {
+            format!("art/{slug}")
+        }
+        fn decode(&self, bytes: &[u8]) -> Result<adapters::DecodedCatalogue, Error> {
+            let works = serde_json::from_slice(bytes).map_err(|_| Error::Invalid("fixture"))?;
+            Ok(adapters::DecodedCatalogue {
+                works,
+                types: vec![Facet {
+                    id: "meme".into(),
+                    name: "Image".into(),
+                }],
+                characters: vec![
+                    Facet {
+                        id: "gpt".into(),
+                        name: "First".into(),
+                    },
+                    Facet {
+                        id: "deepseek".into(),
+                        name: "Second".into(),
+                    },
+                ],
+            })
+        }
+    }
+    let mut descriptor = descriptor();
+    descriptor.kind = "fixture_v1".into();
+    descriptor.base_url = "https://example.org/".into();
+    descriptor.catalogue_url = "https://example.org/collection".into();
+    descriptor.allowed_media_origins = vec!["https://example.org".into()];
+    let source = ValidatedSource {
+        descriptor: &descriptor,
+        adapter: &FixtureAdapter,
+        base: parse_url(&descriptor.base_url).unwrap(),
+        media_origins: vec![parse_url("https://example.org").unwrap()],
+    };
+    source.adapter.validate_descriptor(&descriptor).unwrap();
+    let mut work = parsed(&fixture(1)).works.remove(0);
+    work.preview_url = "/images/preview.webp".into();
+    work.large_url = "/images/large.webp".into();
+    work.original_url = "/images/original.gif".into();
+    let bytes = serde_json::to_vec(&vec![work.clone()]).unwrap();
+    let decoded = source.adapter.decode(&bytes).unwrap();
+    let catalogue = normalize_catalogue(&source, decoded, 5).unwrap();
+    assert_eq!(
+        catalogue.works[0].work_url,
+        "https://example.org/art/work-0"
+    );
+    assert_eq!(
+        catalogue.works[0].original_url,
+        "https://example.org/images/original.gif"
+    );
+    let page = page(&catalogue, &query(), "writer", SourceHealth::default()).unwrap();
+    assert_eq!(page.total, 1);
+    work.original_url = "https://example.com/unrelated.gif".into();
+    let decoded = source
+        .adapter
+        .decode(&serde_json::to_vec(&vec![work]).unwrap())
+        .unwrap();
+    assert!(normalize_catalogue(&source, decoded, 6).is_err());
+    assert!(descriptor.validate().is_err());
 }
 
 #[test]
@@ -204,7 +335,7 @@ fn source_descriptor_cannot_turn_declared_source_into_an_arbitrary_proxy() {
 }
 
 #[test]
-fn legacy_blue_fish_originals_keep_exact_reviewed_repository_path_boundary() {
+fn retained_blue_fish_originals_keep_exact_reviewed_repository_path_boundary() {
     let descriptor = descriptor();
     let original =
         "https://raw.githubusercontent.com/EDMOK/blue-fish-archive/main/media/orphan-browser.png";

@@ -283,35 +283,49 @@ pub(crate) async fn shared_preview(
     auth: Mutation,
     body: PreviewBody,
 ) -> Response {
-    if body.text.trim().is_empty() || body.text.chars().count() > 2000
-        || body.local_id == Some(0) || body.caption && body.local_id.is_some()
+    if body.text.trim().is_empty()
+        || body.text.chars().count() > 2000
+        || body.local_id == Some(0)
+        || body.caption && body.local_id.is_some()
     {
-        return reply(StatusCode::BAD_REQUEST, None, "输入 1–2000 字的问题，并选择有效的使用范围");
+        return reply(
+            StatusCode::BAD_REQUEST,
+            None,
+            "输入 1–2000 字的问题，并选择有效的使用范围",
+        );
     }
-    permit.reply(move || {
-        if !auth.current() {
-            return forbidden_origin();
-        }
-        let store = auth.store();
-        let result = (|| {
-            let (cfg, _) = crate::notify::store::load_config(&store).map_err(Error::Sync)?;
-            let binding = body.local_id.map(|id| {
-                crate::notify::llm::memory_binding::snapshot(
-                    &store, crate::notify::llm::memory::Scope::Group(id), (0, 0, 0, 0),
-                ).map_err(Error::Sync)
-            }).transpose()?;
-            let plan = knowledge::SourcePlan::of(&cfg.llm)
-                .with_community(binding.as_ref().map(|binding| &binding.domain));
-            plan.reference_preview(&store, &body.text, body.local_id, body.caption)
-        })();
-        if !auth.current() {
-            return forbidden_origin();
-        }
-        match result {
-            Ok(preview) => reply(StatusCode::OK, Some(json!(preview)), ""),
-            Err(error) => error_reply(error),
-        }
-    }).await
+    permit
+        .reply(move || {
+            if !auth.current() {
+                return forbidden_origin();
+            }
+            let store = auth.store();
+            let result = (|| {
+                let (cfg, _) = crate::notify::store::load_config(&store).map_err(Error::Sync)?;
+                let binding = body
+                    .local_id
+                    .map(|id| {
+                        crate::notify::llm::memory_binding::snapshot(
+                            &store,
+                            crate::notify::llm::memory::Scope::Group(id),
+                            (0, 0, 0, 0),
+                        )
+                        .map_err(Error::Sync)
+                    })
+                    .transpose()?;
+                let plan = knowledge::SourcePlan::of(&cfg.llm)
+                    .with_community(binding.as_ref().map(|binding| &binding.domain));
+                plan.reference_preview(&store, &body.text, body.local_id, body.caption)
+            })();
+            if !auth.current() {
+                return forbidden_origin();
+            }
+            match result {
+                Ok(preview) => reply(StatusCode::OK, Some(json!(preview)), ""),
+                Err(error) => error_reply(error),
+            }
+        })
+        .await
 }
 
 #[cfg(test)]

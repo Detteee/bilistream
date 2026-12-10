@@ -35,8 +35,22 @@ pub(crate) fn clear_invalid_forced_owner(
         .as_ref()
         .and_then(|owner| state.nodes.get(owner))
         .is_some_and(|node| node_is_eligible(node, state, cfg, now, configured));
+    let selection_completed = state.forced_owner == state.active_owner
+        && (state.forced_owner.as_deref() != Some(cfg.cluster.node_id.as_str())
+            || (!state.local_execution_held && state.pending_handoffs.is_empty()))
+        && state
+            .forced_owner
+            .as_ref()
+            .and_then(|owner| state.nodes.get(owner))
+            .is_some_and(|node| {
+                super::handoff::confirmed_monitor_owner(node)
+                    && (node.node_id != cfg.cluster.node_id
+                        || node.execution.as_ref().is_some_and(|execution| {
+                            execution.stamp.epoch == state.execution_epoch
+                        }))
+            });
 
-    if state.forced_owner.is_some() && !forced_owner_is_eligible {
+    if state.forced_owner.is_some() && (!forced_owner_is_eligible || selection_completed) {
         state.forced_owner = None;
     }
 }
@@ -74,6 +88,10 @@ pub(crate) fn choose_owner_with_configured(
             .filter(|owner| configured.contains(owner.as_str()))
             .cloned()
             .or_else(|| last_resort_local_owner(state, cfg));
+    }
+
+    if let Some(owner) = confirmed_owner_by_quorum(state, cfg, now, configured) {
+        return Some(owner);
     }
 
     let fresh_owner_view = |peer: &str| {
@@ -145,6 +163,46 @@ pub(crate) fn choose_owner_with_configured(
         })
         .map(|node| node.node_id.clone())
         .or_else(|| last_resort_local_owner(state, cfg))
+}
+
+fn confirmed_owner_by_quorum(
+    state: &ClusterState,
+    cfg: &Config,
+    now: u64,
+    configured: &HashSet<&str>,
+) -> Option<String> {
+    let mut votes = std::collections::HashMap::<&str, usize>::new();
+    if let Some(owner) = state.active_owner.as_deref() {
+        votes.insert(owner, 1);
+    }
+    for (peer, view) in &state.peer_owner_views {
+        if peer == &cfg.cluster.node_id
+            || !configured.contains(peer.as_str())
+            || !view.confirmed_by_heartbeat
+            || view.members.len() != configured.len()
+            || !configured
+                .iter()
+                .all(|member| view.members.contains(*member))
+            || now
+                .checked_sub(view.received_at)
+                .is_none_or(|age| age > cfg.cluster.failover_timeout_secs.max(1))
+        {
+            continue;
+        }
+        if let Some(owner) = view.owner.as_deref() {
+            *votes.entry(owner).or_default() += 1;
+        }
+    }
+    votes.into_iter().find_map(|(owner, count)| {
+        (count > configured.len() / 2
+            && configured.contains(owner)
+            && state.nodes.get(owner).is_some_and(|node| {
+                node.is_serviceable()
+                    && !is_stale(node, cfg, now)
+                    && super::handoff::confirmed_monitor_owner(node)
+            }))
+        .then(|| owner.to_owned())
+    })
 }
 
 /// When every peer is disabled/unavailable, keep an active local node running,

@@ -4,16 +4,17 @@ set -o pipefail
 
 echo "Starting bilistream deployment on Debian 12..."
 
-# System update and upgrade
 echo -e "\n\033[1;32m[1/5] Updating system packages\033[0m"
-apt update -y && apt upgrade -y
+apt-get update
 
 # Install required packages
 echo -e "\n\033[1;32m[2/5] Installing dependencies\033[0m"
-apt install -y ffmpeg python3-pip screen curl unzip
-## Install Python packages
-pip install streamlink --break-system-packages
-pip install 'yt-dlp[default]' --break-system-packages
+apt-get install -y --no-install-recommends ffmpeg python3-venv screen curl unzip ca-certificates
+TOOLS_DIR="${BILISTREAM_TOOLS_DIR:-/usr/local/lib/bilistream-tools}"
+python3 -m venv "$TOOLS_DIR"
+"$TOOLS_DIR/bin/python" -m pip install --upgrade streamlink 'yt-dlp[default]'
+ln -sfn "$TOOLS_DIR/bin/streamlink" /usr/local/bin/streamlink
+ln -sfn "$TOOLS_DIR/bin/yt-dlp" /usr/local/bin/yt-dlp
 
 # yt-dlp uses Deno to solve YouTube JavaScript challenges.
 echo -e "\n\033[1;32m[3/5] Installing Deno\033[0m"

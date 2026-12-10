@@ -1,4 +1,6 @@
 pub(crate) mod assets;
+#[cfg(test)]
+pub(crate) mod fixtures;
 pub(crate) mod generation_refs;
 mod image;
 #[cfg(test)]
@@ -9,7 +11,7 @@ pub(crate) mod storage;
 #[cfg(test)]
 mod tests;
 
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -26,37 +28,9 @@ use crate::storage::Store;
 use runtime::{context, plan, self_context};
 pub(crate) use runtime::{Plan, Snapshot};
 
-const CATALOG: &str = include_str!("characters/catalog.json");
 const MAX_CANDIDATES: usize = 3;
 const MAX_REFERENCES: usize = 4;
 const PROMPT_VERSION: &str = "character-evidence-1";
-
-#[derive(Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct Character {
-    pub id: String,
-    pub name: String,
-    pub aliases: Vec<String>,
-    pub context_aliases: Vec<String>,
-    pub description: String,
-    pub source: String,
-    pub version: String,
-    reference: Option<PublicReference>,
-}
-
-#[derive(Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct PublicReference {
-    url: String,
-    sha256: String,
-}
-
-static CHARACTERS: LazyLock<Vec<Character>> =
-    LazyLock::new(|| serde_json::from_str(CATALOG).expect("bundled character catalog is valid"));
-
-pub(crate) fn catalog() -> &'static [Character] {
-    &CHARACTERS
-}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -215,7 +189,7 @@ pub(crate) fn save_guarded(
     current: &dyn Fn() -> bool,
 ) -> Result<AssociationRecord, Error> {
     let operation = operations::OperationKey {
-        epoch: operations::epoch_in(&super::knowledge::open(store)?)?,
+        epoch: operations::epoch_in(&super::knowledge::read(store)?)?,
         id: operation_id.into(),
     };
     save_managed_guarded(
@@ -228,7 +202,7 @@ pub(crate) fn save_guarded(
         current,
     )?;
     storage::association_in(
-        &super::knowledge::open(store)?,
+        &super::knowledge::read(store)?,
         &association_id(&association, &audience)?,
     )?
     .ok_or(Error::NotFound)
@@ -415,7 +389,7 @@ pub(crate) fn view(store: &Store) -> Result<serde_json::Value, Error> {
 }
 
 fn associations(store: &Store) -> Result<Vec<(AssociationRecord, Association)>, Error> {
-    Ok(storage::associations_in(&super::knowledge::open(store)?)?
+    Ok(storage::associations_in(&super::knowledge::read(store)?)?
         .into_iter()
         .filter(|record| record.status != Status::Retracted)
         .map(|record| {

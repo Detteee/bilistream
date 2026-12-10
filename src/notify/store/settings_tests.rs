@@ -167,24 +167,48 @@ fn selected_persona_aliases_refresh_without_a_config_write() {
     assert_eq!(after.config.1, before.config.1);
     assert_eq!(after.config.0.llm.aliases, ["新称呼"]);
     assert!(!Arc::ptr_eq(&before, &after));
-    assert!(serde_json::to_value(&after.config.0).unwrap()["llm"].get("aliases").is_none());
+    assert!(serde_json::to_value(&after.config.0).unwrap()["llm"]
+        .get("aliases")
+        .is_none());
     assert_eq!(default_card(&temp.1).unwrap(), "保存的身份正文");
     let mut corrupt = temp.1.read(PERSONA_RECORD).unwrap().unwrap().value;
     corrupt["default_id"] = json!("missing");
     temp.1.write(PERSONA_RECORD, corrupt).unwrap();
-    assert!(reader.load().is_err(), "invalid current identity never reuses cached names");
+    assert!(
+        reader.load().is_err(),
+        "invalid current identity never reuses cached names"
+    );
 }
 
 #[test]
 fn authority_revisions_do_not_shift_when_assistant_records_are_added() {
     let temp = TestStore::new("settings-authority-records");
-    temp.1.write("config.json",json!({"test":"config"})).unwrap();
-    temp.1.write(crate::cluster::membership::MANIFEST_RECORD,json!({"test":"manifest"})).unwrap();
-    temp.1.write(crate::cluster::membership::LOCAL_RECORD,json!({"test":"local"})).unwrap();
+    temp.1
+        .write("config.json", json!({"test":"config"}))
+        .unwrap();
+    temp.1
+        .write(
+            crate::cluster::membership::MANIFEST_RECORD,
+            json!({"test":"manifest"}),
+        )
+        .unwrap();
+    temp.1
+        .write(
+            crate::cluster::membership::LOCAL_RECORD,
+            json!({"test":"local"}),
+        )
+        .unwrap();
     let snapshot = load_settings(&temp.1).unwrap();
-    assert_eq!(snapshot.authority_revisions(),[
-        temp.1.revision("config.json").unwrap(),
-        temp.1.revision(crate::cluster::membership::MANIFEST_RECORD).unwrap(),
-        temp.1.revision(crate::cluster::membership::LOCAL_RECORD).unwrap(),
-    ]);
+    assert_eq!(
+        snapshot.authority_revisions(),
+        [
+            temp.1.revision("config.json").unwrap(),
+            temp.1
+                .revision(crate::cluster::membership::MANIFEST_RECORD)
+                .unwrap(),
+            temp.1
+                .revision(crate::cluster::membership::LOCAL_RECORD)
+                .unwrap(),
+        ]
+    );
 }

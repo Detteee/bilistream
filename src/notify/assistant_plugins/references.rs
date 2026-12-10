@@ -7,7 +7,7 @@ use crate::notify::llm::{characters::assets::Handle, knowledge};
 use crate::storage::Store;
 
 pub(crate) fn reference_stamp(store: &Store, handle: &Handle) -> Result<String, Error> {
-    let database = knowledge::open(store)?;
+    let database = knowledge::read(store)?;
     let conn = database.unchecked_transaction()?;
     reference_stamp_in(&conn, handle)
 }
@@ -59,7 +59,7 @@ pub(crate) fn reference_stamp_in(conn: &Connection, handle: &Handle) -> Result<S
 }
 
 pub(crate) fn association_edit_allowed(store: &Store, entry_id: &str) -> bool {
-    knowledge::open(store).is_ok_and(|conn| conn.query_row(
+    knowledge::read(store).is_ok_and(|conn| conn.query_row(
         "SELECT NOT EXISTS(SELECT 1 FROM plugin_artworks WHERE json_extract(body,'$.value.reference_owned')=1 AND json_extract(body,'$.value.deleted')=0 AND json_extract(body,'$.value.reference.entry_id')=?1)",
         [entry_id], |row| row.get::<_, bool>(0),
     ).unwrap_or(false))

@@ -4,6 +4,7 @@
 
 pub(crate) mod ai_usage;
 pub(crate) mod bili;
+#[cfg(feature = "diagnostic-capture")]
 pub(crate) mod capture;
 mod continuation;
 pub(crate) mod enrich;
@@ -246,7 +247,6 @@ pub(crate) async fn start_with_continuation(
     } else {
         "local".to_string()
     };
-    capture::set_enabled(cfg.history.capture);
     BILI_SAMPLE_SECS.store(cfg.history.bili_sample_secs.clamp(5, 60), Ordering::Relaxed);
     let shared = Arc::new(Shared {
         path,
@@ -355,7 +355,6 @@ pub fn refresh_config(cfg: &crate::config::Config) {
     BILI_SAMPLE_SECS.store(cfg.history.bili_sample_secs.clamp(5, 60), Ordering::Relaxed);
     if let Some(shared) = shared() {
         *shared.cfg.lock().unwrap_or_else(|e| e.into_inner()) = cfg.history.clone();
-        capture::set_enabled(cfg.history.capture);
         shared
             .secrets
             .lock()

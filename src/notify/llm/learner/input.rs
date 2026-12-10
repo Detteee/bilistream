@@ -243,7 +243,7 @@ impl Buffer {
                     let extra = line.reply_to.as_ref().map_or(0, String::len);
                     if self.bytes + extra <= RAW_BYTES
                         && HELD_BYTES
-                            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |used| {
+                            .try_update(Ordering::AcqRel, Ordering::Acquire, |used| {
                                 (used + extra <= ALL_BYTES).then_some(used + extra)
                             })
                             .is_ok()
@@ -281,7 +281,7 @@ impl Buffer {
             self.remove_front(true);
         }
         if HELD_BYTES
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |used| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |used| {
                 (used + bytes <= ALL_BYTES).then_some(used + bytes)
             })
             .is_err()

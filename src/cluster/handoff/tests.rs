@@ -124,6 +124,8 @@ async fn idle_restart_restores_all_obligations_without_restoring_peer_votes() {
         pending_handoffs: vec!["jp".into(), "ny".into()],
         local_execution_held: true,
         unconfirmed_demotions: vec!["jp".into()],
+        last_known_active_node: Some("jp".into()),
+        last_known_active_revision: Some(42),
         last_known_active_toggles: Some(monitor_toggle_state_from_config(&cfg)),
         ..Default::default()
     };
@@ -141,6 +143,9 @@ async fn idle_restart_restores_all_obligations_without_restoring_peer_votes() {
         Some("jp")
     );
     assert_eq!(restarted.active_owner.as_deref(), Some("ca"));
+    assert_eq!(restarted.last_known_active_node.as_deref(), Some("jp"));
+    assert_eq!(restarted.last_known_active_revision, Some(42));
+    assert_eq!(monitor_source(&restarted, "ca"), Some("jp"));
     assert_eq!(
         restarted.last_known_active_toggles,
         state.last_known_active_toggles
@@ -164,6 +169,205 @@ fn unsaved_release_does_not_open_the_execution_gate() {
     state.local_execution_held = false;
     assert!(!checkpoint_current(&state, &cfg));
     assert!(crate::cluster::state_monitoring_block_reason(&state, &cfg, 100).is_some());
+}
+
+#[test]
+fn newly_selected_standby_cannot_replace_the_last_confirmed_monitor_plan() {
+    let mut cfg = config("ny", 0);
+    peers(&mut cfg, &["jp", "ca"]);
+    let toggles = MonitorToggleState {
+        enable_danmaku_command: true,
+        enable_youtube_monitor: true,
+        enable_twitch_monitor: true,
+        youtube_enable_monitor: true,
+        twitch_enable_monitor: true,
+        priority_channel_enabled: true,
+        priority_channel_auto_restart: true,
+        niconico_enable_monitor: true,
+    };
+    let targets = channel_target_state_from_config(&cfg);
+    let mut state = ClusterState {
+        active_owner: Some("ca".into()),
+        forced_owner: Some("ny".into()),
+        pending_handoffs: vec!["jp".into()],
+        last_known_active_node: Some("ca".into()),
+        last_known_active_toggles: Some(toggles.clone()),
+        last_known_active_channel_targets: Some(targets.clone()),
+        ..Default::default()
+    };
+    let now = crate::cluster::now_secs();
+    let mut local = crate::cluster::empty_node("ny", "ny", "", 0, true, now);
+    local.last_seen = Some(now);
+    local.health = ClusterHealth::healthy();
+    let execution = ExecutionStamp {
+        node_id: "ny".into(),
+        boot_id: "synthetic-boot".into(),
+        epoch: 3,
+        publisher_generation: 0,
+        owner: Some("ny".into()),
+    };
+    local.execution = Some(ExecutionSnapshot {
+        stamp: execution.clone(),
+        held: true,
+        receipt: Some(ModeReceipt {
+            precondition: precondition(execution).unwrap(),
+            active: false,
+            fingerprint: "synthetic-demotion".into(),
+            completed_epoch: 3,
+            completed: true,
+        }),
+    });
+    state.nodes.insert("ny".into(), local);
+    crate::cluster::build_status_from_state(&mut state, &cfg, String::new(), now);
+    assert_eq!(state.active_owner.as_deref(), Some("ny"));
+    assert_eq!(state.pending_handoffs, ["jp", "ca"]);
+    assert_eq!(monitor_source(&state, "ny"), Some("ca"));
+    assert_eq!(state.last_known_active_toggles, Some(toggles.clone()));
+    assert_eq!(state.last_known_active_channel_targets, Some(targets));
+    let candidate = state
+        .nodes
+        .get_mut("ny")
+        .unwrap()
+        .execution
+        .as_mut()
+        .unwrap();
+    candidate.receipt.as_mut().unwrap().active = true;
+    candidate.receipt.as_mut().unwrap().completed = false;
+    crate::cluster::cache_current_owner_monitor_state(&mut state);
+    assert_eq!(state.last_known_active_toggles, Some(toggles));
+    assert_eq!(monitor_source(&state, "ny"), Some("ca"));
+}
+
+#[test]
+fn retired_owner_cannot_overwrite_cached_monitor_plan() {
+    let _guard = crate::cluster::tests::ClusterStateGuard::new();
+    let cfg = config("ca", 50);
+    let toggles = monitor_toggle_state_from_config(&cfg);
+    *cluster_state_write() = ClusterState {
+        active_owner: Some("ca".into()),
+        last_known_active_node: Some("ca".into()),
+        last_known_active_toggles: Some(toggles.clone()),
+        ..Default::default()
+    };
+    assert!(!crate::cluster::cache_active_monitor_state_from_peer(
+        "jp",
+        None,
+        all_monitor_toggles_off(),
+        None,
+    ));
+    assert_eq!(
+        cluster_state_read().last_known_active_toggles,
+        Some(toggles)
+    );
+    assert_eq!(
+        cluster_state_read().last_known_active_node.as_deref(),
+        Some("ca")
+    );
+}
+
+#[test]
+fn reordered_monitor_updates_cannot_undo_an_operator_change() {
+    let _guard = ClusterStateGuard::new();
+    let cfg = config("source", 100);
+    cluster_state_write().active_owner = Some("source".into());
+    assert!(crate::cluster::cache_active_monitor_state_from_peer(
+        "source",
+        Some(40),
+        all_monitor_toggles_off(),
+        None,
+    ));
+    let toggles = MonitorToggleState {
+        enable_danmaku_command: true,
+        enable_youtube_monitor: true,
+        enable_twitch_monitor: true,
+        youtube_enable_monitor: true,
+        twitch_enable_monitor: true,
+        priority_channel_enabled: true,
+        priority_channel_auto_restart: true,
+        niconico_enable_monitor: true,
+    };
+    assert!(crate::cluster::cache_active_monitor_state_from_peer(
+        "source",
+        Some(41),
+        toggles.clone(),
+        Some(channel_target_state_from_config(&cfg)),
+    ));
+    for revision in [Some(40), None] {
+        assert!(!crate::cluster::cache_active_monitor_state_from_peer(
+            "source",
+            revision,
+            all_monitor_toggles_off(),
+            None,
+        ));
+        assert_eq!(
+            cluster_state_read().last_known_active_toggles,
+            Some(toggles.clone())
+        );
+    }
+    assert!(crate::cluster::cache_active_monitor_state_from_peer(
+        "source",
+        Some(42),
+        all_monitor_toggles_off(),
+        Some(ChannelTargetState::default()),
+    ));
+    let before = crate::cluster::disabled_cluster_status(&cfg, String::new());
+    let synced = crate::cluster::monitored_config_from_config(&cfg);
+    let target_cfg = config("target", 50);
+    assert_eq!(
+        crate::cluster::resolve_source_monitor_plan(&target_cfg, &before, "source", &synced, false),
+        Some((all_monitor_toggles_off(), ChannelTargetState::default()))
+    );
+}
+
+#[test]
+fn current_deployment_checkpoint_without_provenance_remains_readable() {
+    let cfg = config("target", 50);
+    let state = ClusterState {
+        active_owner: Some("source".into()),
+        pending_handoffs: vec!["source".into()],
+        last_known_active_toggles: Some(monitor_toggle_state_from_config(&cfg)),
+        ..Default::default()
+    };
+    let mut saved = serde_json::to_value(Recovery::capture(&state, "target")).unwrap();
+    saved.as_object_mut().unwrap().remove("monitor_source");
+    saved.as_object_mut().unwrap().remove("monitor_revision");
+    let restored: Recovery = serde_json::from_value(saved).unwrap();
+    assert_eq!(restored.toggles, state.last_known_active_toggles);
+    assert_eq!(restored.pending, ["source"]);
+    assert_eq!(restored.monitor_source, None);
+    assert_eq!(restored.monitor_revision, None);
+}
+
+#[test]
+fn cold_start_distinguishes_demotion_from_an_intentionally_idle_owner() {
+    let mut cfg = config("target", 50);
+    let enabled = monitor_toggle_state_from_config(&cfg);
+    let targets = channel_target_state_from_config(&cfg);
+    apply_monitor_toggle_state_to_config(&mut cfg, &all_monitor_toggles_off());
+    let mut state = ClusterState::default();
+    assert!(startup_monitor_plan(&state, &cfg).is_none());
+    state.active_owner = Some("target".into());
+    state.last_known_active_node = Some("target".into());
+    state.last_known_active_toggles = Some(enabled.clone());
+    state.last_known_active_channel_targets = Some(targets.clone());
+    state.node_mode_receipt = Some(ModeReceipt {
+        precondition: precondition(execution_stamp(&state, "target")).unwrap(),
+        active: false,
+        fingerprint: "synthetic-demotion".into(),
+        completed_epoch: 0,
+        completed: true,
+    });
+    assert_eq!(
+        startup_monitor_plan(&state, &cfg),
+        Some((enabled, targets.clone()))
+    );
+    state.node_mode_receipt.as_mut().unwrap().active = true;
+    assert_eq!(
+        startup_monitor_plan(&state, &cfg),
+        Some((all_monitor_toggles_off(), targets))
+    );
+    state.last_known_active_node = Some("other".into());
+    assert!(startup_monitor_plan(&state, &cfg).is_none());
 }
 
 #[test]
@@ -251,8 +455,28 @@ fn unconfirmed_startup_candidate_does_not_discard_the_enabled_recovery_configura
             .toggles
             .youtube_enable_monitor
     );
-    state.active_owner = Some("jp".into());
-    state.nodes.get_mut("ca").unwrap().ffmpeg_running = true;
+    let active = state.nodes.get_mut("ca").unwrap();
+    active.ffmpeg_running = true;
+    active.execution = Some(ExecutionSnapshot {
+        stamp: ExecutionStamp {
+            node_id: "ca".into(),
+            boot_id: "synthetic-boot".into(),
+            epoch: 1,
+            publisher_generation: 1,
+            owner: Some("ca".into()),
+        },
+        held: false,
+        receipt: None,
+    });
+    let prepared = state.prepared_handoff.as_mut().unwrap();
+    prepared.source_mode =
+        Some(precondition(execution_stamp(&ClusterState::default(), "ca")).unwrap());
+    crate::cluster::build_status_from_state(&mut state, &cfg, String::new(), now);
+    assert!(state.prepared_handoff.is_some());
+    let prepared = state.prepared_handoff.as_mut().unwrap();
+    prepared.source = "previous".into();
+    prepared.source_mode =
+        Some(precondition(execution_stamp(&ClusterState::default(), "previous")).unwrap());
     crate::cluster::build_status_from_state(&mut state, &cfg, String::new(), now);
     assert!(state.prepared_handoff.is_none());
 }

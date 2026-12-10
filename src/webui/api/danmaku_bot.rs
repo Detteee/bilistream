@@ -13,7 +13,6 @@ use serde_json::{json, Value};
 use std::{io, sync::Arc};
 
 fn error(error: io::Error) -> Response {
-
     let (status, code) = match error.kind() {
         io::ErrorKind::WouldBlock => (StatusCode::CONFLICT, "bili_state_changed"),
         io::ErrorKind::PermissionDenied => (StatusCode::FORBIDDEN, "bili_not_writer"),

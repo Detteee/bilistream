@@ -1,4 +1,5 @@
 use crate::notify::assistant_operations as operations;
+mod adapters;
 mod cache;
 #[cfg(test)]
 mod tests;
@@ -17,12 +18,6 @@ pub(crate) use cache::{browse, cached_detail, cached_work};
 pub(crate) const MAX_CATALOGUE_BYTES: usize = 16 * 1024 * 1024;
 pub(crate) const MAX_WORKS: usize = 20_000;
 pub(crate) const MAX_WORK_BYTES: usize = 16 * 1024;
-const SITE_ORIGIN: &str = "https://xn--pssy23gqgbz2d718b.com";
-const RAW_ORIGIN: &str = "https://raw.githubusercontent.com";
-const RAW_MEDIA_PATHS: [&str; 2] = [
-    "/lmy414/ai-girl-stickers/",
-    "/EDMOK/blue-fish-archive/main/media/",
-];
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -47,18 +42,9 @@ pub(crate) struct SourceDescriptor {
 impl SourceDescriptor {
     pub(crate) fn validate(&self) -> Result<(), Error> {
         let invalid = || Error::Invalid("plugin_source");
-        let base = parse_url(&self.base_url).map_err(|_| invalid())?;
-        let catalogue = parse_url(&self.catalogue_url).map_err(|_| invalid())?;
+        parse_url(&self.base_url).map_err(|_| invalid())?;
+        parse_url(&self.catalogue_url).map_err(|_| invalid())?;
         if !profiles::valid_id(&self.id)
-            || self.kind != "bluedafeiyu_archive_v1"
-            || base.origin().ascii_serialization() != SITE_ORIGIN
-            || base.path() != "/"
-            || base.query().is_some()
-            || base.fragment().is_some()
-            || catalogue.origin() != base.origin()
-            || catalogue.path() != "/archive-data.json"
-            || catalogue.query().is_some()
-            || catalogue.fragment().is_some()
             || self.allowed_media_origins.is_empty()
             || self.allowed_media_origins.len() > 2
             || self.character_mappings.is_empty()
@@ -70,8 +56,7 @@ impl SourceDescriptor {
         for raw in &self.allowed_media_origins {
             let origin = parse_url(raw).map_err(|_| invalid())?;
             let value = origin.origin().ascii_serialization();
-            if ![SITE_ORIGIN, RAW_ORIGIN].contains(&value.as_str())
-                || origin.path() != "/"
+            if origin.path() != "/"
                 || origin.query().is_some()
                 || origin.fragment().is_some()
                 || !origins.insert(value)
@@ -92,7 +77,7 @@ impl SourceDescriptor {
                 return Err(invalid());
             }
         }
-        Ok(())
+        adapters::resolve(&self.kind)?.validate_descriptor(self)
     }
 
     pub(crate) fn digest(&self) -> String {
@@ -100,26 +85,7 @@ impl SourceDescriptor {
     }
 
     pub(crate) fn media_url(&self, raw: &str) -> Result<String, Error> {
-        let base = parse_url(&self.base_url)?;
-        if raw.trim().is_empty() || raw.len() > 2048 || raw.chars().any(char::is_control) {
-            return Err(Error::Invalid("图片地址无效"));
-        }
-        let url = base.join(raw).map_err(|_| Error::Invalid("图片地址无效"))?;
-        parse_url(url.as_str())?;
-        if !self
-            .allowed_media_origins
-            .iter()
-            .filter_map(|origin| parse_url(origin).ok())
-            .any(|origin| origin.origin() == url.origin())
-            || (url.origin().ascii_serialization() == RAW_ORIGIN
-                && !RAW_MEDIA_PATHS
-                    .iter()
-                    .any(|prefix| url.path().starts_with(prefix)))
-            || url.fragment().is_some()
-        {
-            return Err(Error::Invalid("图片地址不属于插件声明的来源"));
-        }
-        Ok(url.to_string())
+        ValidatedSource::new(self)?.media_url(raw)
     }
 
     fn mapped_characters(&self, ids: &[String], slug: &str) -> Vec<String> {
@@ -132,6 +98,57 @@ impl SourceDescriptor {
             })
             .map(|mapping| mapping.character_id.clone())
             .collect()
+    }
+}
+
+struct ValidatedSource<'a> {
+    descriptor: &'a SourceDescriptor,
+    adapter: &'static dyn adapters::SourceAdapter,
+    base: reqwest::Url,
+    media_origins: Vec<reqwest::Url>,
+}
+
+impl<'a> ValidatedSource<'a> {
+    fn new(descriptor: &'a SourceDescriptor) -> Result<Self, Error> {
+        descriptor.validate()?;
+        Ok(Self {
+            descriptor,
+            adapter: adapters::resolve(&descriptor.kind)?,
+            base: parse_url(&descriptor.base_url)?,
+            media_origins: descriptor
+                .allowed_media_origins
+                .iter()
+                .map(|raw| parse_url(raw))
+                .collect::<Result<_, _>>()?,
+        })
+    }
+
+    fn work_url(&self, slug: &str) -> Result<String, Error> {
+        self.base
+            .join(&self.adapter.work_path(slug))
+            .map(|url| url.to_string())
+            .map_err(|_| Error::Invalid("作品详情地址无效"))
+    }
+
+    fn media_url(&self, raw: &str) -> Result<String, Error> {
+        if raw.trim().is_empty() || raw.len() > 2048 || raw.chars().any(char::is_control) {
+            return Err(Error::Invalid("图片地址无效"));
+        }
+        let url = self
+            .base
+            .join(raw)
+            .map_err(|_| Error::Invalid("图片地址无效"))?;
+        parse_url(url.as_str())?;
+        if !self
+            .media_origins
+            .iter()
+            .any(|origin| origin.origin() == url.origin())
+            || !self.adapter.permits_media(&url)
+            || url.fragment().is_some()
+        {
+            return Err(Error::Invalid("图片地址不属于插件声明的来源"));
+        }
+        Ok(url.to_string())
     }
 }
 
@@ -238,7 +255,7 @@ pub(crate) struct Work {
 }
 
 impl Work {
-    pub(crate) fn validate(&self, descriptor: &SourceDescriptor) -> Result<(), Error> {
+    fn validate(&self, source: &ValidatedSource<'_>) -> Result<(), Error> {
         if !token(&self.id, 128)
             || !token(&self.slug, 128)
             || !text(&self.title, 512, false)
@@ -257,7 +274,9 @@ impl Work {
             || self.tags.iter().any(|tag| !text(tag, 128, false))
             || self.tags.iter().collect::<BTreeSet<_>>().len() != self.tags.len()
             || self.character_ids
-                != descriptor.mapped_characters(&self.source_character_ids, &self.slug)
+                != source
+                    .descriptor
+                    .mapped_characters(&self.source_character_ids, &self.slug)
             || !text(&self.rights.kind, 128, true)
             || !text(&self.rights.creator, 512, true)
             || !text(&self.rights.credit_name, 512, true)
@@ -269,12 +288,9 @@ impl Work {
             return Err(Error::Invalid("作品记录字段无效或超长"));
         }
         for raw in [&self.preview_url, &self.large_url, &self.original_url] {
-            descriptor.media_url(raw)?;
+            source.media_url(raw)?;
         }
-        let expected = parse_url(&descriptor.base_url)?
-            .join(&format!("zh-hant/works/{}.html", self.slug))
-            .map_err(|_| Error::Invalid("作品详情地址无效"))?;
-        if self.work_url != expected.as_str()
+        if self.work_url != source.work_url(&self.slug)?
             || self
                 .source_url
                 .as_ref()
@@ -376,104 +392,28 @@ pub(super) struct Catalogue {
     pub characters: Vec<Facet>,
 }
 
-#[derive(Deserialize)]
-struct RawCatalogue {
-    #[serde(deserialize_with = "bounded_works")]
-    works: Vec<RawWork>,
-    characters: Vec<RawFacet>,
-    types: Vec<RawFacet>,
-}
-
-#[derive(Deserialize)]
-struct RawFacet {
-    id: String,
-    name: String,
-}
-
-#[derive(Deserialize)]
-struct RawWork {
-    id: String,
-    slug: String,
-    n: String,
-    #[serde(default)]
-    d: String,
-    cids: Vec<String>,
-    k: Vec<String>,
-    #[serde(default)]
-    tg: Vec<String>,
-    #[serde(default)]
-    sa: String,
-    #[serde(default)]
-    a: String,
-    #[serde(default)]
-    rights: Rights,
-    #[serde(default)]
-    lk: String,
-    #[serde(default)]
-    ls: String,
-    #[serde(default)]
-    ln: String,
-    i: String,
-    l: String,
-    o: String,
-    #[serde(default)]
-    su: String,
-    #[serde(default)]
-    f: String,
-    #[serde(default)]
-    bytes: u64,
-    #[serde(default)]
-    w: u32,
-    #[serde(default)]
-    h: u32,
-    #[serde(default)]
-    at: u64,
-}
-
-fn bounded_works<'de, Deserializer>(
-    deserializer: Deserializer,
-) -> Result<Vec<RawWork>, Deserializer::Error>
-where
-    Deserializer: serde::Deserializer<'de>,
-{
-    struct Visitor;
-    impl<'de> serde::de::Visitor<'de> for Visitor {
-        type Value = Vec<RawWork>;
-
-        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            formatter.write_str("a bounded artwork catalogue")
-        }
-
-        fn visit_seq<Sequence>(self, mut sequence: Sequence) -> Result<Self::Value, Sequence::Error>
-        where
-            Sequence: serde::de::SeqAccess<'de>,
-        {
-            let mut works = Vec::new();
-            while let Some(work) = sequence.next_element()? {
-                if works.len() == MAX_WORKS {
-                    return Err(serde::de::Error::custom("too many artworks"));
-                }
-                works.push(work);
-            }
-            Ok(works)
-        }
-    }
-    deserializer.deserialize_seq(Visitor)
-}
-
 pub(super) fn parse_catalogue(
     descriptor: &SourceDescriptor,
     bytes: &[u8],
     fetched_at: u64,
 ) -> Result<Catalogue, Error> {
-    descriptor
-        .validate()
-        .map_err(|_| Error::Invalid("插件来源声明无效"))?;
     if bytes.len() > MAX_CATALOGUE_BYTES {
         return Err(Error::Capacity("作品目录超过 16 MiB，已保留原缓存"));
     }
-    let raw: RawCatalogue = serde_json::from_slice(bytes)
-        .map_err(|_| Error::Invalid("作品目录不完整或格式无效，已保留原缓存"))?;
+    let source = ValidatedSource::new(descriptor)?;
+    let raw = source.adapter.decode(bytes)?;
+    normalize_catalogue(&source, raw, fetched_at)
+}
+
+fn normalize_catalogue(
+    source: &ValidatedSource<'_>,
+    raw: adapters::DecodedCatalogue,
+    fetched_at: u64,
+) -> Result<Catalogue, Error> {
+    let descriptor = source.descriptor;
+    if raw.works.len() > MAX_WORKS {
+        return Err(Error::Capacity("作品数量超过容量上限"));
+    }
     let characters = facets(raw.characters, 256)?;
     let types = facets(raw.types, 64)?;
     let character_ids = characters
@@ -487,59 +427,28 @@ pub(super) fn parse_catalogue(
     let mut ids = BTreeSet::new();
     let mut slugs = BTreeSet::new();
     let mut works = Vec::with_capacity(raw.works.len());
-    for item in raw.works {
-        if !ids.insert(item.id.clone())
-            || !slugs.insert(item.slug.clone())
-            || item
-                .cids
+    for mut work in raw.works {
+        if !ids.insert(work.id.clone())
+            || !slugs.insert(work.slug.clone())
+            || work
+                .source_character_ids
                 .iter()
                 .any(|id| !character_ids.contains(id.as_str()))
-            || item.k.iter().any(|kind| !type_ids.contains(kind.as_str()))
+            || work
+                .types
+                .iter()
+                .any(|kind| !type_ids.contains(kind.as_str()))
         {
             return Err(Error::Invalid("作品目录包含重复作品或未知分类"));
         }
-        let work_url = parse_url(&descriptor.base_url)?
-            .join(&format!("zh-hant/works/{}.html", item.slug))
-            .map_err(|_| Error::Invalid("作品详情地址无效"))?
-            .to_string();
-        let author = if item.rights.creator.trim().is_empty() {
-            item.sa
-        } else {
-            item.rights.creator.clone()
-        };
-        let mut work = Work {
-            character_ids: descriptor.mapped_characters(&item.cids, &item.slug),
-            preview_url: descriptor.media_url(&item.i)?,
-            large_url: descriptor.media_url(&item.l)?,
-            original_url: descriptor.media_url(&item.o)?,
-            source_url: if item.su.trim().is_empty() {
-                None
-            } else {
-                Some(citation_url(&item.su)?)
-            },
-            id: item.id,
-            slug: item.slug,
-            title: item.n,
-            description: item.d,
-            source_character_ids: item.cids,
-            types: item.k,
-            tags: item.tg,
-            author,
-            submission_credit: item.a,
-            rights: item.rights,
-            license_kind: item.lk,
-            license_label: item.ls,
-            license_note: item.ln,
-            work_url,
-            format: item.f,
-            bytes: item.bytes,
-            width: item.w,
-            height: item.h,
-            at: item.at,
-            work_digest: String::new(),
-        };
+        work.character_ids = descriptor.mapped_characters(&work.source_character_ids, &work.slug);
+        work.preview_url = source.media_url(&work.preview_url)?;
+        work.large_url = source.media_url(&work.large_url)?;
+        work.original_url = source.media_url(&work.original_url)?;
+        work.work_url = source.work_url(&work.slug)?;
+        work.source_url = work.source_url.as_deref().map(citation_url).transpose()?;
         work.work_digest = work.content_digest();
-        work.validate(descriptor)?;
+        work.validate(source)?;
         works.push(work);
     }
     let mut catalogue = Catalogue {
@@ -563,7 +472,7 @@ fn catalogue_digest(catalogue: &Catalogue) -> String {
     ))
 }
 
-fn facets(raw: Vec<RawFacet>, max: usize) -> Result<Vec<Facet>, Error> {
+fn facets(raw: Vec<Facet>, max: usize) -> Result<Vec<Facet>, Error> {
     if raw.is_empty() || raw.len() > max {
         return Err(Error::Invalid("作品目录分类数量无效"));
     }
@@ -576,10 +485,7 @@ fn facets(raw: Vec<RawFacet>, max: usize) -> Result<Vec<Facet>, Error> {
             {
                 return Err(Error::Invalid("作品目录分类无效"));
             }
-            Ok(Facet {
-                id: value.id,
-                name: value.name,
-            })
+            Ok(value)
         })
         .collect()
 }
@@ -785,15 +691,8 @@ fn parse_url(raw: &str) -> Result<reqwest::Url, Error> {
 
 pub(crate) fn retained_media_url(raw: &str) -> Result<String, Error> {
     let url = parse_url(raw)?;
-    let origin = url.origin().ascii_serialization();
-    if ![SITE_ORIGIN, RAW_ORIGIN].contains(&origin.as_str())
-        || origin == RAW_ORIGIN
-            && !RAW_MEDIA_PATHS
-                .iter()
-                .any(|prefix| url.path().starts_with(prefix))
-        || url.fragment().is_some()
-    {
-        return Err(Error::Invalid("图片地址不属于原插件来源"));
+    if !adapters::permits_retained_media(&url) || url.fragment().is_some() {
+        return Err(Error::Invalid("图片地址不属于受支持的来源适配器"));
     }
     Ok(url.to_string())
 }

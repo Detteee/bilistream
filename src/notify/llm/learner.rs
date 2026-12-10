@@ -7,7 +7,9 @@ pub(crate) mod storage;
 #[cfg(test)]
 mod tests;
 
-use super::{complete, identities, knowledge, learned, memory, memory_binding, search, Message, Route};
+use super::{
+    complete, identities, knowledge, learned, memory, memory_binding, search, Message, Route,
+};
 use crate::notify::assistant_operations::hash_json;
 use crate::notify::relay_context as context;
 use crate::notify::scope::{Audience, Origin};
@@ -93,7 +95,7 @@ impl Session {
                         if kind == storage::AttemptKind::Model {
                             let saved = session.clone();
                             let unspent = tokio::task::spawn_blocking(move || {
-                                storage::get_in(&knowledge::open(&saved.store).ok()?, &saved.run_id)
+                                storage::get_in(&knowledge::read(&saved.store).ok()?, &saved.run_id)
                                     .ok()?
                             })
                             .await
@@ -447,7 +449,7 @@ async fn lookup_term(
     let subject =
         extract::lookup_subject(lookup, &session.limits.public_topics, &session.identities)
             .ok_or(LookupOutcome::Unauthorized)?;
-    let conn = knowledge::open(&session.store).map_err(|_| LookupOutcome::Unavailable)?;
+    let conn = knowledge::read(&session.store).map_err(|_| LookupOutcome::Unavailable)?;
     let held = storage::get_in(&conn, &session.run_id)
         .map_err(|_| LookupOutcome::Unavailable)?
         .ok_or(LookupOutcome::Unavailable)?;

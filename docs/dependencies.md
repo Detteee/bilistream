@@ -33,6 +33,8 @@ Open a new terminal after installation so `PATH` changes take effect. If Deno is
 
 On other distributions, use their ffmpeg package and the upstream instructions for [yt-dlp](https://github.com/yt-dlp/yt-dlp#installation) and [streamlink](https://streamlink.github.io/install.html). The repository's Debian `install.sh` also installs Deno, along with the other dependencies.
 
+The Debian script installs Python tools in `/usr/local/lib/bilistream-tools` and exposes them through `/usr/local/bin`. It installs the required packages without upgrading the rest of the operating system or changing the system Python environment. Set `BILISTREAM_TOOLS_DIR` to choose another virtual environment directory.
+
 If the downloaded Bilistream binary is not executable, run `chmod +x bilistream` before `./bilistream`.
 
 ## macOS

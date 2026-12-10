@@ -177,7 +177,7 @@ pub(super) fn association_available(
 }
 
 pub(crate) fn authorized(store: &Store, handle: &Handle) -> Result<(), Error> {
-    let conn = crate::notify::llm::knowledge::open(store)?;
+    let conn = crate::notify::llm::knowledge::read(store)?;
     let tx = conn.unchecked_transaction()?;
     authorized_in(store, &tx, handle).map(|_| ())
 }
@@ -362,7 +362,7 @@ mod tests {
     #[tokio::test]
     async fn uploaded_reference_is_not_sendable_and_actual_pixels_require_current_association() {
         crate::install_crypto_provider();
-        let fixture = TestStore::new("reference-upload-separation");
+        let fixture = TestStore::with_characters("reference-upload-separation");
         bot_profile::activate_reference_assets(&fixture.1, Arc::new(|| true)).unwrap();
         let epoch = crate::notify::assistant_operations::epoch_in(
             &crate::notify::llm::knowledge::open(&fixture.1).unwrap(),
@@ -499,7 +499,7 @@ mod tests {
 
     #[test]
     fn reference_permission_hash_scope_and_old_reader_fences_are_explicit() {
-        let fixture = TestStore::new("reference-identity-guards");
+        let fixture = TestStore::with_characters("reference-identity-guards");
         let bytes = png([40, 70, 120, 255]);
         let ordinary = stickers::add(&fixture.1, "普通表情", &bytes).unwrap();
         let disabled = association(&ordinary.sha256, false);
@@ -560,11 +560,11 @@ mod tests {
         let path = fixture.1.data_dir().join("stickers.json");
         let mut manifest: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-        assert_eq!(manifest["version"], 5);
+        assert_eq!(manifest["version"], 6);
         manifest["version"] = serde_json::json!(4);
         crate::config::write_file_atomic(&path, &serde_json::to_vec(&manifest).unwrap()).unwrap();
         assert!(stickers::library(&fixture.1).is_err());
-        manifest["version"] = serde_json::json!(5);
+        manifest["version"] = serde_json::json!(6);
         crate::config::write_file_atomic(&path, &serde_json::to_vec(&manifest).unwrap()).unwrap();
         let snapshot = Snapshot::capture(&fixture.1, memory::Scope::Direct, "哈基米角色").unwrap();
         snapshot.plan(&fixture.1, "different-image").unwrap();
@@ -574,7 +574,7 @@ mod tests {
 
     #[test]
     fn only_adopted_reference_files_affect_an_in_flight_snapshot() {
-        let fixture = TestStore::new("reference-availability-scope");
+        let fixture = TestStore::with_characters("reference-availability-scope");
         let reference_bytes = png([20, 30, 40, 255]);
         let reference = stickers::references::add(
             &fixture.1,
@@ -612,7 +612,7 @@ mod tests {
 
     #[test]
     fn generated_group_assets_cannot_be_associated_in_another_scope() {
-        let fixture = TestStore::new("reference-generated-scope");
+        let fixture = TestStore::with_characters("reference-generated-scope");
         let mut config = crate::notify::config::NotifyConfig::default();
         config.qq.app_id = "reference-generated-app".into();
         crate::notify::store::save_config(&fixture.1, &config, None).unwrap();
@@ -685,7 +685,7 @@ mod tests {
 
     #[test]
     fn reference_pin_requires_remaining_membership_visible_to_original_audience() {
-        let fixture = TestStore::new("reference-pin-membership-scope");
+        let fixture = TestStore::with_characters("reference-pin-membership-scope");
         let mut config = crate::notify::config::NotifyConfig {
             enabled: true,
             ..Default::default()

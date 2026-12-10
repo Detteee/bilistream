@@ -246,7 +246,7 @@ async fn execute(
         .retry(reqwest::retry::never())
         .build()
         .unwrap();
-    let temp = TestStore::new("character-profile-live");
+    let temp = TestStore::with_characters("character-profile-live");
     let epoch = operations::epoch_in(&knowledge::open(&temp.1).unwrap()).unwrap();
     let reference = fixtures
         .assets
@@ -418,8 +418,8 @@ async fn execute(
 #[tokio::test]
 async fn public_role_evaluation_executes_isolated_native_vision_with_a_shared_hard_budget() {
     crate::install_crypto_provider();
-    let temp = TestStore::new("role-scripted-preflight");
-    let gpt = profiles::seeds()
+    let temp = TestStore::with_characters("role-scripted-preflight");
+    let gpt = fixtures::profiles()
         .into_iter()
         .find(|profile| profile.id == "gpt.dragon")
         .unwrap();
@@ -676,7 +676,7 @@ async fn public_role_evaluation_executes_isolated_native_vision_with_a_shared_ha
 #[tokio::test]
 async fn character_evidence_boundary_preflight_uses_two_fixed_images_and_two_requests() {
     crate::install_crypto_provider();
-    let temp = TestStore::new("role-evidence-boundary-preflight");
+    let temp = TestStore::with_characters("role-evidence-boundary-preflight");
     let image_fixtures = [("reference", [20, 40, 230]), ("occluded", [230, 40, 20])];
     let mut fixture_assets = Vec::new();
     let mut asset_bytes = BTreeMap::new();
