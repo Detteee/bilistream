@@ -197,7 +197,7 @@ impl Runtime {
 
     pub fn driver_running(&self, id: &str) -> bool {
         let key = format!("{}|{id}", self.membership.store().data_dir().display());
-        running().lock().is_ok_and(|set| set.contains(&key))
+        is_driver_running(&key)
     }
 
     #[cfg(test)]
@@ -1194,6 +1194,10 @@ fn running_guard() -> std::sync::MutexGuard<'static, HashSet<String>> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+fn is_driver_running(key: &str) -> bool {
+    running_guard().contains(key)
+}
+
 fn process_fence_waits() -> Arc<Mutex<HashMap<String, tokio::time::Instant>>> {
     static WAITS: std::sync::OnceLock<Arc<Mutex<HashMap<String, tokio::time::Instant>>>> =
         std::sync::OnceLock::new();
@@ -1307,14 +1311,16 @@ mod tests {
     /// A panicked driver used to poison the coordinator's running set, which
     /// then silently refused every later operation for the life of the process.
     #[test]
-    fn a_poisoned_running_set_still_admits_the_next_driver() {
+    fn a_poisoned_running_set_still_reports_and_admits_drivers() {
         let unwound = std::panic::catch_unwind(|| {
             let _held = running().lock().unwrap();
             panic!("持有运行集时异常");
         });
         assert!(unwound.is_err());
         assert!(running().is_poisoned());
-        assert!(running_guard().insert("恢复后仍可登记".into()));
-        assert!(running_guard().remove("恢复后仍可登记"));
+        let key = "恢复后仍可登记";
+        assert!(running_guard().insert(key.into()));
+        assert!(is_driver_running(key));
+        assert!(running_guard().remove(key));
     }
 }

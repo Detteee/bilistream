@@ -33,6 +33,10 @@ jobs:
       - run: npm ci --prefix webui --ignore-scripts
       - run: npm --prefix webui run check
       - run: npm --prefix webui test
+      - name: Install CJK font for card rendering tests
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends fonts-noto-cjk
       - run: cargo fmt --all --check
       # `dev` pushes are not covered by a PR gate, and the accumulated clippy
       # debt proved nothing else watched them. `-D warnings` is on since the

@@ -1283,6 +1283,21 @@ mod tests {
             .collect()
     }
 
+    fn test_faces() -> Option<Faces> {
+        static PRIMARY: OnceLock<Option<Arc<FontArc>>> = OnceLock::new();
+        let primary = PRIMARY
+            .get_or_init(|| {
+                discover_font_paths()
+                    .into_iter()
+                    .find_map(|path| load_font(&path).map(Arc::new))
+            })
+            .clone()?;
+        Some(Faces {
+            primary,
+            emoji: None,
+        })
+    }
+
     #[test]
     fn canvas_budget_preserves_normal_rows_and_rejects_overflow_before_rendering() {
         assert_eq!(canvas_dimensions(20, 0), Some((1440, 850)));
@@ -1390,18 +1405,21 @@ mod tests {
             PAD_TOP + PAD_BOTTOM + HEADER_HEIGHT + ROW_HEIGHT * 5
         );
         assert!(ten_height < nine_height);
-        if !available() {
+        let Some(faces) = test_faces() else {
             return;
-        }
+        };
         let mut packed = rows(10, true);
         packed[0].on_air = true;
         packed[0].thumbnail = Some(encode_solid_png([0, 255, 0, 255]));
         packed[1].thumbnail = Some(encode_solid_png([0, 0, 255, 255]));
-        let png = render(&CardData {
-            live: packed,
-            upcoming: vec![],
-        })
-        .expect("a CJK font is available");
+        let png = render_with_faces(
+            &CardData {
+                live: packed,
+                upcoming: vec![],
+            },
+            faces,
+        )
+        .expect("the validated CJK face renders the packed card");
         let image = image::load_from_memory(&png)
             .expect("rendered PNG decodes")
             .to_rgba8();
@@ -1458,14 +1476,14 @@ mod tests {
 
     #[test]
     fn render_emits_a_720_pixel_png() {
-        if !available() {
+        let Some(faces) = test_faces() else {
             return;
-        }
+        };
         let data = CardData {
             live: vec![entry("测试直播标题", "测试频道", Some(1234))],
             upcoming: vec![entry("即将开始", "预告频道", None)],
         };
-        let png = render(&data).expect("a CJK font is available");
+        let png = render_with_faces(&data, faces).expect("the validated CJK face renders");
         assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
         let image = image::load_from_memory(&png).expect("rendered PNG decodes");
         assert_eq!(image.width(), CARD_WIDTH);
@@ -1563,16 +1581,17 @@ mod tests {
 
     #[test]
     fn a_row_with_a_cover_still_renders() {
-        if !available() {
+        let Some(faces) = test_faces() else {
             return;
-        }
+        };
         let mut row = entry("测试直播标题", "测试频道", Some(1234));
         row.thumbnail = Some(encode_solid_png([200, 50, 50, 255]));
         let data = CardData {
             live: vec![row],
             upcoming: vec![],
         };
-        let png = render(&data).expect("a CJK font is available");
+        let png = render_with_faces(&data, faces)
+            .expect("the validated CJK face renders a row with a cover");
         let image = image::load_from_memory(&png).expect("rendered PNG decodes");
         assert_eq!(image.width(), CARD_WIDTH);
     }
@@ -1679,19 +1698,22 @@ mod tests {
 
     #[test]
     fn on_air_row_paints_the_live_highlight() {
-        if !available() {
+        let Some(faces) = test_faces() else {
             return;
-        }
+        };
         let mut on_air = entry("测试直播标题", "测试频道", Some(1234));
         on_air.on_air = true;
         on_air.elapsed = Some("6:08:24".into());
         on_air.thumbnail = Some(encode_solid_png([0, 255, 0, 255]));
         let idle = entry("另一场", "其他频道", Some(10));
-        let png = render(&CardData {
-            live: vec![on_air, idle],
-            upcoming: vec![],
-        })
-        .expect("a CJK font is available");
+        let png = render_with_faces(
+            &CardData {
+                live: vec![on_air, idle],
+                upcoming: vec![],
+            },
+            faces,
+        )
+        .expect("the validated CJK face renders the live highlight");
         let image = image::load_from_memory(&png)
             .expect("rendered PNG decodes")
             .to_rgba8();
