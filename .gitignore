@@ -10,6 +10,7 @@ youtube_quota.json
 *.markdown
 !/README.md
 !/README.zh_CN.md
+!/release-notes/v0.8.1.md
 !/docs/index.md
 !/docs/first-run.md
 !/docs/dependencies.md

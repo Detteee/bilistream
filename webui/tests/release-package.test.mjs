@@ -8,6 +8,16 @@ import { fileURLToPath } from 'node:url';
 
 const repository = fileURLToPath(new URL('../../', import.meta.url));
 
+test('versioned release notes are used when creating and retrying a release', async () => {
+  const workflow = await readFile(join(repository, '.github/workflows/release.yml'), 'utf8');
+  const notes = await readFile(join(repository, 'release-notes/v0.8.1.md'), 'utf8');
+  assert.match(notes, /## Highlights/);
+  assert.match(notes, /## 更新摘要/);
+  assert.match(workflow, /notes_file="release-notes\/\$\{TAG\}\.md"/);
+  assert.match(workflow, /gh release edit "\$TAG" --title "Bilistream \$\{TAG\}" --notes-file "\$notes_file"/);
+  assert.match(workflow, /gh release create "\$TAG" --title "Bilistream \$\{TAG\}" \\\n\s+--notes-file "\$notes_file"/);
+});
+
 test('release archives contain runnable product assets and guides without development or installation data', { skip: process.platform !== 'linux' }, async context => {
   const directory = await mkdtemp(join(tmpdir(), 'bilistream-package-'));
   context.after(() => rm(directory, { recursive: true, force: true }));

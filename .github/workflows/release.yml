@@ -179,16 +179,13 @@ jobs:
         run: |
           set -euo pipefail
           root="release/v${TAG#v}"
+          notes_file="release-notes/${TAG}.md"
+          test -s "$notes_file"
           assets=("$root"/bilistream_linux.tar.gz "$root"/bilistream_windows.zip "$root"/SHA256SUMS)
           if gh release view "$TAG" > /dev/null 2>&1; then
+            gh release edit "$TAG" --title "Bilistream ${TAG}" --notes-file "$notes_file"
             gh release upload "$TAG" "${assets[@]}" --clobber
             exit 0
           fi
-          # Notes come from the commits in this tag, not from a file in the tree.
-          start=()
-          previous=$(git describe --tags --abbrev=0 "${TAG}^" 2> /dev/null || true)
-          if [ -n "$previous" ]; then
-            start=(--notes-start-tag "$previous")
-          fi
           gh release create "$TAG" --title "Bilistream ${TAG}" \
-            --generate-notes "${start[@]}" "${assets[@]}"
+            --notes-file "$notes_file" "${assets[@]}"
