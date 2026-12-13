@@ -86,6 +86,32 @@ impl Youtube {
         self.status(Probe::Always).await
     }
 
+    /// Prefer the live video already shown for this channel in 直播与预告.
+    /// If that row has gone stale, retry the channel's current live target.
+    pub(crate) async fn get_priority_status_ytdlp(
+        &self,
+        listed_video_id: Option<&str>,
+    ) -> Result<SourceStatus, Box<dyn Error>> {
+        let Some(video_id) = listed_video_id.filter(|id| !id.is_empty()) else {
+            return self.get_status_ytdlp().await;
+        };
+        if self.target.video_id().is_some() {
+            return self.get_status_ytdlp().await;
+        }
+
+        let target = self.target.for_video(Some(video_id))?;
+        with_probe_turns(|turns| turns.note(self.target.channel_id(), Instant::now()));
+        if let Some(status) = get_status_with_yt_dlp(&target, &self.config)
+            .await
+            .ok()
+            .filter(|status| status.is_live)
+        {
+            Ok(status)
+        } else {
+            get_status_with_yt_dlp(&self.target, &self.config).await
+        }
+    }
+
     /// Observe the monitor's metadata, deferring only a live index answer's
     /// playable confirmation. Rescue/safety probes keep their URL result so a
     /// later selection never repeats an extractor that already ran.
@@ -890,9 +916,15 @@ fn youtube_area_topic_for_video(
 
 pub async fn get_youtube_status(channel_id: &str) -> Result<SourceStatus, Box<dyn Error>> {
     let cfg = Arc::new(load_config().await?);
-    Youtube::new(YoutubeTarget::new(channel_id, None)?, cfg)
-        .status(Probe::Now)
-        .await
+    // A dashboard-selected episode is authoritative for this channel; do not
+    // resolve its metadata through the channel-level /live endpoint again.
+    let target =
+        if cfg.youtube.channel_id.trim() == channel_id.trim() && cfg.youtube.video_id.is_some() {
+            YoutubeTarget::configured(&cfg)?
+        } else {
+            YoutubeTarget::new(channel_id, None)?
+        };
+    Youtube::new(target, cfg).status(Probe::Now).await
 }
 
 async fn observe_youtube_status(
@@ -1141,7 +1173,10 @@ mod tests {
         crate::storage::write_document("config.json", &cfg).unwrap();
         let cfg = load_config().await.unwrap();
         let ordinary = get_youtube_status("UCexample").await.unwrap();
-        assert_eq!(ordinary.video_id.as_deref(), Some("SM4HBbF7kBY"));
+        assert_eq!(
+            ordinary.video_id.as_deref(),
+            cfg.youtube.video_id.as_deref()
+        );
         let client = Youtube::new(
             YoutubeTarget::configured(&cfg).unwrap(),
             Arc::new(cfg.clone()),
@@ -1189,11 +1224,7 @@ mod tests {
                 .unwrap()
                 .clone()
         };
-        assert_eq!(
-            requested_url(&recorded[0]),
-            "https://www.youtube.com/channel/UCexample/live"
-        );
-        for request in &recorded[1..] {
+        for request in &recorded {
             assert_eq!(
                 requested_url(request),
                 format!(
@@ -1254,6 +1285,129 @@ mod tests {
             .await
             .is_err());
         assert_eq!(requests().len(), before);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn priority_probe_uses_listed_video_then_falls_back_when_stale() {
+        const CHILD: &str = "BILISTREAM_PRIORITY_VIDEO_COMMAND_TEST";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "plugins::youtube::tests::priority_probe_uses_listed_video_then_falls_back_when_stale",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        use std::os::unix::fs::PermissionsExt;
+        let directory =
+            std::env::temp_dir().join(format!("bilistream-priority-video-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let executable = directory.join("yt-dlp");
+        std::fs::write(
+            &executable,
+            include_str!("../../tests/fixtures/youtube-target/yt-dlp.py"),
+        )
+        .unwrap();
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let calls = directory.join("calls.jsonl");
+        std::env::set_var(
+            "PATH",
+            format!(
+                "{}:{}",
+                directory.display(),
+                std::env::var("PATH").unwrap_or_default()
+            ),
+        );
+        std::env::set_var("BILISTREAM_TEST_YOUTUBE_CALLS", &calls);
+        std::env::set_var("BILISTREAM_TEST_YOUTUBE_MODE", "correct");
+
+        let mut cfg = crate::test_support::config("priority-video", 0);
+        cfg.cluster.enabled = false;
+        cfg.youtube.channel_id = "UCexample".into();
+        cfg.youtube.video_id = None;
+        crate::storage::write_document("config.json", &cfg).unwrap();
+        let cfg = Arc::new(load_config().await.unwrap());
+        let client = Youtube::new(YoutubeTarget::new("UCexample", None).unwrap(), cfg);
+        let listed = client
+            .get_priority_status_ytdlp(Some("ListedVid01"))
+            .await
+            .unwrap();
+        assert!(listed.is_live);
+        assert_eq!(listed.video_id.as_deref(), Some("ListedVid01"));
+
+        let read_requests = || -> Vec<Vec<String>> {
+            std::fs::read_to_string(&calls)
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect()
+        };
+        let requested_url = |request: &[String]| {
+            request
+                .iter()
+                .find(|argument| argument.starts_with("https://www.youtube.com/"))
+                .unwrap()
+                .clone()
+        };
+        assert_eq!(read_requests().len(), 1);
+        assert_eq!(
+            requested_url(&read_requests()[0]),
+            "https://www.youtube.com/watch?v=ListedVid01"
+        );
+
+        std::env::set_var("BILISTREAM_TEST_YOUTUBE_MODE", "selected_error");
+        let fallback = client
+            .get_priority_status_ytdlp(Some("ListedVid01"))
+            .await
+            .unwrap();
+        assert!(fallback.is_live);
+        let requests = read_requests();
+        assert_eq!(requests.len(), 3);
+        assert_eq!(
+            requested_url(&requests[1]),
+            "https://www.youtube.com/watch?v=ListedVid01"
+        );
+        assert_eq!(
+            requested_url(&requests[2]),
+            "https://www.youtube.com/channel/UCexample/live"
+        );
+
+        std::env::set_var("BILISTREAM_TEST_YOUTUBE_MODE", "correct");
+        let pinned = Youtube::new(
+            YoutubeTarget::new("UCexample", Some("PinnedVid01")).unwrap(),
+            Arc::clone(&client.config),
+        )
+        .get_priority_status_ytdlp(Some("ListedVid01"))
+        .await
+        .unwrap();
+        assert_eq!(pinned.video_id.as_deref(), Some("PinnedVid01"));
+        let requests = read_requests();
+        assert_eq!(requests.len(), 4);
+        assert_eq!(
+            requested_url(&requests[3]),
+            "https://www.youtube.com/watch?v=PinnedVid01"
+        );
+        let unlisted = client.get_priority_status_ytdlp(None).await.unwrap();
+        assert!(unlisted.is_live);
+        let requests = read_requests();
+        assert_eq!(requests.len(), 5);
+        assert_eq!(
+            requested_url(&requests[4]),
+            "https://www.youtube.com/channel/UCexample/live"
+        );
         std::fs::remove_dir_all(directory).unwrap();
     }
 

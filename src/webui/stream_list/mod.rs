@@ -364,6 +364,32 @@ pub(crate) async fn current(
     build(kind, force).await
 }
 
+/// Returns the video ID from the already-built 直播与预告 snapshot, without
+/// extending its lease or triggering a fetch. The caller must confirm it with
+/// yt-dlp before treating it as playable.
+pub(crate) fn cached_live_youtube_video_id(channel_id: &str) -> Option<String> {
+    [ListKind::Channels, ListKind::Favorites]
+        .into_iter()
+        .find_map(|kind| {
+            let snapshot = list(kind).snapshot()?;
+            live_youtube_video_id(channel_id, &snapshot.items)
+        })
+}
+
+fn live_youtube_video_id(channel_id: &str, items: &[StreamItem]) -> Option<String> {
+    let streams: Vec<_> = items
+        .iter()
+        .filter(|stream| {
+            stream.channel.id == channel_id
+                && stream.status == "live"
+                && stream.stream_type != "placeholder"
+                && crate::plugins::youtube::YoutubeTarget::new(channel_id, Some(&stream.id)).is_ok()
+        })
+        .cloned()
+        .collect();
+    crate::plugins::youtube::select_holodex_channel_status(channel_id, &streams).video_id
+}
+
 /// An input changed: rebuild the leased lists shortly.
 pub(crate) fn wake() {
     WAKE.notify_one();
@@ -450,6 +476,104 @@ pub fn start_stream_list_worker() -> Option<StreamListWorker> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn stream_item(
+        id: &str,
+        channel_id: &str,
+        status: &str,
+        stream_type: &str,
+        start_actual: Option<&str>,
+    ) -> StreamItem {
+        serde_json::from_value(serde_json::json!({
+            "id": id,
+            "title": id,
+            "type": stream_type,
+            "status": status,
+            "start_actual": start_actual,
+            "channel": {"id": channel_id}
+        }))
+        .unwrap()
+    }
+
+    fn snapshot(items: Vec<StreamItem>) -> Arc<StreamListSnapshot> {
+        Arc::new(StreamListSnapshot {
+            items,
+            holodex_ok_at: None,
+            holodex_every: HOLODEX_EVERY,
+        })
+    }
+
+    #[test]
+    fn priority_switch_reuses_cached_live_video_from_list_snapshot() {
+        const CHILD: &str = "BILISTREAM_PRIORITY_VIDEO_CACHE_TEST";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "webui::stream_list::tests::priority_switch_reuses_cached_live_video_from_list_snapshot",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        CHANNELS.set_snapshot(Some(snapshot(vec![
+            stream_item("Placehold01", "UCexample", "live", "placeholder", None),
+            stream_item("bad", "UCexample", "live", "stream", None),
+            stream_item("OtherVid001", "UCother", "live", "stream", None),
+            stream_item(
+                "ChannelVid1",
+                "UCexample",
+                "live",
+                "stream",
+                Some("2026-12-12T10:00:00Z"),
+            ),
+            stream_item(
+                "ChannelVid2",
+                "UCexample",
+                "live",
+                "stream",
+                Some("2026-12-12T09:00:00Z"),
+            ),
+            stream_item("UpcomingVid", "UCexample", "upcoming", "stream", None),
+        ])));
+        FAVORITES.set_snapshot(Some(snapshot(vec![stream_item(
+            "FavVideo001",
+            "UCexample",
+            "live",
+            "stream",
+            None,
+        )])));
+
+        assert_eq!(
+            cached_live_youtube_video_id("UCexample").as_deref(),
+            Some("ChannelVid2")
+        );
+        assert_eq!(CHANNELS.lease(), None);
+        assert_eq!(FAVORITES.lease(), None);
+
+        CHANNELS.set_snapshot(Some(snapshot(vec![stream_item(
+            "UpcomingVid",
+            "UCexample",
+            "upcoming",
+            "stream",
+            None,
+        )])));
+        assert_eq!(
+            cached_live_youtube_video_id("UCexample").as_deref(),
+            Some("FavVideo001")
+        );
+        assert_eq!(CHANNELS.lease(), None);
+        assert_eq!(FAVORITES.lease(), None);
+    }
 
     #[test]
     fn holodex_is_a_one_minute_backstop() {

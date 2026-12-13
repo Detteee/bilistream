@@ -10,15 +10,16 @@ with open(os.environ['BILISTREAM_TEST_YOUTUBE_CALLS'], 'a') as stream:
 url = urllib.parse.urlparse(next(argument for argument in arguments if argument.startswith('https://www.youtube.com/')))
 video_id = urllib.parse.parse_qs(url.query).get('v', ['SM4HBbF7kBY'])[0]
 mode = os.environ.get('BILISTREAM_TEST_YOUTUBE_MODE', 'correct')
-if mode == 'error':
+if mode == 'error' or (mode == 'selected_error' and url.path == '/watch'):
     sys.stderr.write('ERROR: [youtube] HTTP Error 503\n')
     sys.exit(1)
 if mode == 'wrong_video':
     video_id = 'SM4HBbF7kBY'
+live_status = 'was_live' if mode == 'archive' or (mode == 'selected_archive' and url.path == '/watch') else 'is_live'
 print(json.dumps({
     'id': video_id,
     'title': 'source ' + video_id,
     'channel_id': 'UCother' if mode == 'wrong_channel' else 'UCexample',
-    'live_status': 'was_live' if mode == 'archive' else 'is_live',
+    'live_status': live_status,
 }))
 print('https://example.invalid/' + video_id + '.m3u8')

@@ -268,6 +268,18 @@ fn playable_liveness(
     })
 }
 
+async fn priority_youtube_status(cfg: &Config) -> Result<SourceStatus, Box<dyn std::error::Error>> {
+    let target = YoutubeTarget::priority(cfg)?;
+    let listed_video_id = if target.video_id().is_none() {
+        crate::webui::stream_list::cached_live_youtube_video_id(target.channel_id())
+    } else {
+        None
+    };
+    Youtube::new(target, Arc::new(cfg.clone()))
+        .get_priority_status_ytdlp(listed_video_id.as_deref())
+        .await
+}
+
 /// Resolve the priority channel to a stream ffmpeg can actually play right now.
 ///
 /// [`resolve_priority_channel_liveness`] answers from metadata alone, and that
@@ -288,13 +300,7 @@ fn playable_liveness(
 pub async fn resolve_playable_priority_channel(cfg: &Config) -> PriorityChannelLiveness {
     let keywords = super::banned_keywords::streaming_banned_keywords();
     if !cfg.priority_channel.youtube_channel_id.is_empty() {
-        match async {
-            Youtube::new(YoutubeTarget::priority(cfg)?, Arc::new(cfg.clone()))
-                .get_status_ytdlp()
-                .await
-        }
-        .await
-        {
+        match priority_youtube_status(cfg).await {
             Ok(SourceStatus {
                 is_live,
                 topic,
