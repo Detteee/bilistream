@@ -494,6 +494,13 @@ async fn unreachable_source_and_target_restart_preserve_monitor_plan() {
         },
     )
     .await;
+    let before_media_resumes = lab.bytes("ca");
+    lab.wait_for(
+        "CA media resumes after the source fence is confirmed",
+        Duration::from_secs(30),
+        |lab| lab.bytes("ca") > before_media_resumes,
+    )
+    .await;
     for _ in 0..4 {
         let before = lab.bytes("ca");
         tokio::time::sleep(Duration::from_secs(2)).await;
