@@ -352,7 +352,7 @@ pub(super) async fn collect_end_signals(
     cfg: &bilistream::config::Config,
     channel_name: &str,
     current_is_live: bool,
-    ffmpeg_exit_failed: bool,
+    ffmpeg_exit: FfmpegExitResult,
 ) -> (PushEndSignals, bool) {
     let bili_is_live = fetch_bili_live_status_logged(cfg.bililive.room)
         .await
@@ -366,7 +366,7 @@ pub(super) async fn collect_end_signals(
         warning_skip_now: should_skip_due_to_warning(channel_name),
     };
     let count_failure = ffmpeg_exit_should_count_as_failure(
-        ffmpeg_exit_failed,
+        ffmpeg_exit,
         current_is_live,
         signals.bili_is_live,
         signals.manual_restart_requested,
@@ -809,7 +809,8 @@ pub(super) async fn run_push_loop(
         // The supervisor owns child exit diagnostics. None can also
         // mean declined startup or an intentional/obsolete session.
         let ffmpeg_exit_at = bilistream::storage::now();
-        let ffmpeg_exit_failed = exit_status.is_none_or(|status| !status.success());
+        let run_exit = run_history.exit(exit_status);
+        let ffmpeg_exit = FfmpegExitResult::from_exit(run_exit);
 
         // Check if stream is still live before restarting
         tokio::time::sleep(Duration::from_secs(2)).await;
@@ -851,13 +852,13 @@ pub(super) async fn run_push_loop(
                 ..
             },
             count_ffmpeg_exit_failure,
-        ) = collect_end_signals(cfg, channel_name, current_is_live, ffmpeg_exit_failed).await;
+        ) = collect_end_signals(cfg, channel_name, current_is_live, ffmpeg_exit).await;
         if let (Some(guard), Some(run)) = (history_session.as_ref(), session) {
             guard.run_exited_with_diagnostic_at(
                 ffmpeg_exit_at,
                 run.id(),
-                exit_status.and_then(|status| status.code()),
-                !ffmpeg_exit_failed,
+                run_exit.status.and_then(|status| status.code()),
+                run_exit.status.map(|status| status.success()),
                 count_ffmpeg_exit_failure,
                 run_history.diagnostic().as_deref(),
             );

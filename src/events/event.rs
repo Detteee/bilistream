@@ -265,7 +265,7 @@ pub enum EventKind {
         seq: u64,
         run: u64,
         code: Option<i32>,
-        success: bool,
+        success: Option<bool>,
         counted_failure: bool,
         diagnostic: Option<String>,
     },

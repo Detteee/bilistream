@@ -1776,30 +1776,166 @@ fn restart_skip_requires_replacement_m3u8() {
 #[test]
 fn ffmpeg_exit_failure_counts_only_when_streams_remain_live() {
     assert!(ffmpeg_exit_should_count_as_failure(
-        true, true, true, false, false, false, false
+        FfmpegExitResult::Failure,
+        true,
+        true,
+        false,
+        false,
+        false,
+        false
     ));
 
     assert!(!ffmpeg_exit_should_count_as_failure(
-        true, false, true, false, false, false, false
+        FfmpegExitResult::Failure,
+        false,
+        true,
+        false,
+        false,
+        false,
+        false
     ));
     assert!(!ffmpeg_exit_should_count_as_failure(
-        true, true, false, false, false, false, false
+        FfmpegExitResult::Failure,
+        true,
+        false,
+        false,
+        false,
+        false,
+        false
     ));
+}
+
+#[test]
+fn unknown_ffmpeg_exit_is_not_failure_or_success() {
+    assert!(!ffmpeg_exit_should_count_as_failure(
+        FfmpegExitResult::Unknown,
+        true,
+        true,
+        false,
+        false,
+        false,
+        false
+    ));
+    assert!(!ffmpeg_exit_should_count_as_failure(
+        FfmpegExitResult::IdleDrain,
+        true,
+        true,
+        false,
+        false,
+        false,
+        false
+    ));
+}
+
+#[cfg(unix)]
+#[test]
+fn ffmpeg_exit_result_requires_an_observed_status() {
+    use ffmpeg::{FfmpegRunExit, FfmpegStopReason};
+    use std::os::unix::process::ExitStatusExt;
+
+    assert_eq!(
+        FfmpegExitResult::from_exit(FfmpegRunExit::default()),
+        FfmpegExitResult::Unknown
+    );
+    for (raw_status, expected) in [
+        (0, FfmpegExitResult::Success),
+        (7 << 8, FfmpegExitResult::Failure),
+        (15, FfmpegExitResult::Failure),
+    ] {
+        assert_eq!(
+            FfmpegExitResult::from_exit(FfmpegRunExit {
+                status: Some(std::process::ExitStatus::from_raw(raw_status)),
+                stop_reason: None,
+                terminated_by_supervisor: false,
+            }),
+            expected
+        );
+    }
+    for (stop_reason, expected) in [
+        (FfmpegStopReason::IdleDrain, FfmpegExitResult::IdleDrain),
+        (FfmpegStopReason::Stalled, FfmpegExitResult::Failure),
+        (FfmpegStopReason::StartupFailed, FfmpegExitResult::Failure),
+    ] {
+        assert_eq!(
+            FfmpegExitResult::from_exit(FfmpegRunExit {
+                status: None,
+                stop_reason: Some(stop_reason),
+                terminated_by_supervisor: false,
+            }),
+            expected
+        );
+    }
+    assert_eq!(
+        FfmpegExitResult::from_exit(FfmpegRunExit {
+            status: Some(std::process::ExitStatus::from_raw(7 << 8)),
+            stop_reason: Some(FfmpegStopReason::IdleDrain),
+            terminated_by_supervisor: false,
+        }),
+        FfmpegExitResult::Failure
+    );
+    assert_eq!(
+        FfmpegExitResult::from_exit(FfmpegRunExit {
+            status: Some(std::process::ExitStatus::from_raw(9)),
+            stop_reason: Some(FfmpegStopReason::IdleDrain),
+            terminated_by_supervisor: true,
+        }),
+        FfmpegExitResult::IdleDrain
+    );
+    assert_eq!(
+        FfmpegExitResult::from_exit(FfmpegRunExit {
+            status: Some(std::process::ExitStatus::from_raw(9)),
+            stop_reason: None,
+            terminated_by_supervisor: true,
+        }),
+        FfmpegExitResult::Unknown
+    );
+    assert_eq!(
+        FfmpegExitResult::from_exit(FfmpegRunExit {
+            status: Some(std::process::ExitStatus::from_raw(0)),
+            stop_reason: Some(FfmpegStopReason::Stalled),
+            terminated_by_supervisor: false,
+        }),
+        FfmpegExitResult::Failure
+    );
 }
 
 #[test]
 fn ffmpeg_exit_failure_ignores_intentional_stops() {
     assert!(!ffmpeg_exit_should_count_as_failure(
-        true, true, true, true, false, false, false
+        FfmpegExitResult::Failure,
+        true,
+        true,
+        true,
+        false,
+        false,
+        false
     ));
     assert!(!ffmpeg_exit_should_count_as_failure(
-        true, true, true, false, true, false, false
+        FfmpegExitResult::Failure,
+        true,
+        true,
+        false,
+        true,
+        false,
+        false
     ));
     assert!(!ffmpeg_exit_should_count_as_failure(
-        true, true, true, false, false, true, false
+        FfmpegExitResult::Failure,
+        true,
+        true,
+        false,
+        false,
+        true,
+        false
     ));
     assert!(!ffmpeg_exit_should_count_as_failure(
-        true, true, true, false, false, false, true
+        FfmpegExitResult::Failure,
+        true,
+        true,
+        false,
+        false,
+        false,
+        true
     ));
 }
 

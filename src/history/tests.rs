@@ -1576,7 +1576,7 @@ fn sessions_gaps_cursor_and_neighbours() {
             seq: 1,
             run: 10,
             code: Some(1),
-            success: false,
+            success: Some(false),
             counted_failure: true,
             diagnostic: Some("http error 403".into()),
         },
@@ -1621,6 +1621,34 @@ fn sessions_gaps_cursor_and_neighbours() {
 }
 
 #[test]
+fn unknown_ffmpeg_exit_stays_unknown_in_history() {
+    let (mut w, _) = writer("unknown-ffmpeg-exit");
+    session(&mut w, 1, T0, None);
+    w.apply(&ev(
+        T0 + 100,
+        EventKind::FfmpegExited {
+            seq: 1,
+            run: 10,
+            code: None,
+            success: None,
+            counted_failure: false,
+            diagnostic: None,
+        },
+    ))
+    .unwrap();
+
+    let row: (Option<i64>, i64) = w
+        .conn
+        .query_row(
+            "SELECT success,coalesce(counted_failure,0) FROM runs WHERE run=10",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(row, (None, 0));
+}
+
+#[test]
 fn events_filter_by_comma_severity_and_kind_prefix() {
     let (mut w, _) = writer("events");
     session(&mut w, 1, T0, None);
@@ -1630,7 +1658,7 @@ fn events_filter_by_comma_severity_and_kind_prefix() {
             seq: 1,
             run: 10,
             code: Some(1),
-            success: false,
+            success: Some(false),
             counted_failure: true,
             diagnostic: None,
         },
@@ -1734,7 +1762,7 @@ fn group_fixture(name: &str) -> Writer {
             seq: 1,
             run: 10,
             code: Some(1),
-            success: false,
+            success: Some(false),
             counted_failure: true,
             diagnostic: None,
         },
@@ -1748,7 +1776,7 @@ fn group_fixture(name: &str) -> Writer {
             seq: 1,
             run: 11,
             code: Some(0),
-            success: true,
+            success: Some(true),
             counted_failure: false,
             diagnostic: None,
         },
@@ -2111,7 +2139,7 @@ fn summary_kpis_and_revenue_free_output() {
             seq: 1,
             run: 10,
             code: Some(1),
-            success: false,
+            success: Some(false),
             counted_failure: true,
             diagnostic: Some("http error 403".into()),
         },
@@ -2769,7 +2797,7 @@ fn exited(w: &mut Writer, seq: u64, run: u64, at: i64, success: bool, counted_fa
             seq,
             run,
             code: Some(if success { 0 } else { 1 }),
-            success,
+            success: Some(success),
             counted_failure,
             diagnostic: counted_failure.then(|| "connection reset".into()),
         },
@@ -3547,7 +3575,7 @@ fn observations_for_a_cleared_session_are_dropped_not_reinserted() {
             seq: 1,
             run: 10,
             code: Some(0),
-            success: true,
+            success: Some(true),
             counted_failure: false,
             diagnostic: None,
         },

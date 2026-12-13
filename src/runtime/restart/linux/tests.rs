@@ -410,7 +410,13 @@ fn restart_process() {
                     .await
                 {
                     let guard = resumed.guard.unwrap();
-                    guard.run_exited_at(crate::storage::now(), session.id(), Some(0), true, false);
+                    guard.run_exited_at(
+                        crate::storage::now(),
+                        session.id(),
+                        Some(0),
+                        Some(true),
+                        false,
+                    );
                     guard.finish(crate::history::EndReason::ClusterHandoff);
                     assert!(crate::history::flush(Duration::from_secs(3)).await);
                     fs::write(
@@ -426,7 +432,13 @@ fn restart_process() {
                 report(&root, "progress.json", session).await;
                 ffmpeg::stop_ffmpeg().await;
                 let guard = resumed.guard.unwrap();
-                guard.run_exited_at(crate::storage::now(), session.id(), Some(0), true, false);
+                guard.run_exited_at(
+                    crate::storage::now(),
+                    session.id(),
+                    Some(0),
+                    Some(true),
+                    false,
+                );
                 guard.finish(crate::history::EndReason::UserStop);
                 assert!(crate::history::flush(Duration::from_secs(3)).await);
                 fs::write(
@@ -596,7 +608,13 @@ fn restart_process() {
                     ffmpeg::stop_ffmpeg().await;
                 };
                 tokio::join!(wait, check);
-                guard.run_exited_at(crate::storage::now(), session.id(), Some(0), true, false);
+                guard.run_exited_at(
+                    crate::storage::now(),
+                    session.id(),
+                    Some(0),
+                    Some(true),
+                    false,
+                );
                 guard.finish(crate::history::EndReason::UserStop);
                 assert!(crate::history::flush(Duration::from_secs(3)).await);
                 fs::write(

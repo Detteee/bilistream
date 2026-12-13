@@ -31,7 +31,7 @@ async fn recorder_process() {
     let guard = SessionGuard::start(&cfg, "YT", "isolated-source", "local fixture", None);
     guard.run_started(1);
     if mode == "reconnecting" {
-        guard.run_exited_at(bilistream::storage::now(), 1, Some(1), false, true);
+        guard.run_exited_at(bilistream::storage::now(), 1, Some(1), Some(false), true);
     }
     // No stats and no graceful flush. Only the writer's real timer can keep
     // the open session/run recent before the parent sends SIGKILL.

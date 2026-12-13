@@ -247,12 +247,27 @@ impl fmt::Display for FfmpegSession {
 #[derive(Clone, Default)]
 pub struct FfmpegRunHistory(Arc<StdMutex<RunHistory>>);
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FfmpegStopReason {
+    IdleDrain,
+    Stalled,
+    StartupFailed,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct FfmpegRunExit {
+    pub(crate) status: Option<std::process::ExitStatus>,
+    pub(crate) stop_reason: Option<FfmpegStopReason>,
+    pub(crate) terminated_by_supervisor: bool,
+}
+
 #[derive(Default)]
 struct RunHistory {
     identity: Option<(u64, u64)>,
     diagnostic: Option<String>,
     stuck: Option<(u64, &'static str)>,
     stuck_emitted: bool,
+    exit: FfmpegRunExit,
 }
 
 impl RunHistory {
@@ -297,6 +312,15 @@ impl FfmpegRunHistory {
             .clone()
     }
 
+    pub(crate) fn exit(&self, status: Option<std::process::ExitStatus>) -> FfmpegRunExit {
+        let facts = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        FfmpegRunExit {
+            status: facts.exit.status.or(status),
+            stop_reason: facts.exit.stop_reason,
+            terminated_by_supervisor: facts.exit.terminated_by_supervisor,
+        }
+    }
+
     fn record_diagnostic(&self, class: &str) {
         self.0.lock().unwrap_or_else(|e| e.into_inner()).diagnostic = Some(class.to_string());
     }
@@ -310,6 +334,27 @@ impl FfmpegRunHistory {
         if let Some((at, event)) = event {
             crate::history::emit_at(at, event);
         }
+    }
+
+    fn record_exit_status(&self, status: std::process::ExitStatus, terminated_by_supervisor: bool) {
+        let mut facts = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let replace = facts.exit.status.is_none_or(|previous| {
+            (!terminated_by_supervisor, !status.success())
+                > (!facts.exit.terminated_by_supervisor, !previous.success())
+        });
+        if replace {
+            facts.exit.status = Some(status);
+            facts.exit.terminated_by_supervisor = terminated_by_supervisor;
+        }
+    }
+
+    fn record_stop_reason(&self, reason: FfmpegStopReason) {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .exit
+            .stop_reason
+            .get_or_insert(reason);
     }
 }
 
@@ -438,6 +483,7 @@ struct ChildLogContext {
     role: ChildRole,
     pid: Option<u32>,
     started: Instant,
+    exit_logged: Arc<AtomicBool>,
 }
 
 impl ChildLogContext {
@@ -447,6 +493,7 @@ impl ChildLogContext {
             role,
             pid,
             started: Instant::now(),
+            exit_logged: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -465,6 +512,9 @@ impl ChildLogContext {
     }
 
     fn exited(&self, status: &std::process::ExitStatus) {
+        if self.exit_logged.swap(true, Ordering::AcqRel) {
+            return;
+        }
         let elapsed = human_duration(self.started.elapsed().as_secs() as i64);
         let description = exit_status(status);
         if status.success() {
@@ -573,6 +623,7 @@ impl ProcessSupervisor {
         &self,
         expected: Option<FfmpegSession>,
         manual: bool,
+        reason: Option<FfmpegStopReason>,
         cleanup: impl Future<Output = ()>,
     ) -> bool {
         self.interruptible(async {
@@ -584,6 +635,19 @@ impl ProcessSupervisor {
             if manual {
                 MANUAL_STOP.store(true, Ordering::SeqCst);
                 bump_stop_restart_generation();
+            }
+            if let (Some(reason), Some(process)) = (reason, supervisor.as_mut()) {
+                let _ = process.try_exit();
+                let stop_applies = reason == FfmpegStopReason::StartupFailed
+                    || process
+                        .children
+                        .iter()
+                        .any(|child| child.child.id().is_some());
+                if stop_applies {
+                    if let Some(history) = &process.log.identity.history {
+                        history.record_stop_reason(reason);
+                    }
+                }
             }
             stop_locked(&mut supervisor, manual.then_some("主动停止请求")).await;
             cleanup.await;
@@ -682,6 +746,43 @@ pub struct FfmpegProcess {
 }
 
 impl FfmpegProcess {
+    fn try_exit(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
+        let mut exit_status = None;
+        let mut wait_error = None;
+        for child in &mut self.children {
+            match child.child.try_wait() {
+                Ok(Some(status)) => {
+                    child.log.exited(&status);
+                    if exit_status
+                        .is_none_or(|previous: std::process::ExitStatus| previous.success())
+                    {
+                        exit_status = Some(status);
+                    }
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    tracing::error!(
+                        "{} 检查进程状态失败（pid {}）：{}",
+                        child.log,
+                        child.log.pid_label(),
+                        safe_diagnostic(&error.to_string())
+                    );
+                    wait_error = Some(error);
+                }
+            }
+        }
+        if let Some(status) = exit_status {
+            if let Some(history) = &self.log.identity.history {
+                history.record_exit_status(status, false);
+            }
+            Ok(Some(status))
+        } else if let Some(error) = wait_error {
+            Err(error)
+        } else {
+            Ok(None)
+        }
+    }
+
     fn roles_label(&self) -> String {
         self.ingest
             .iter()
@@ -726,16 +827,26 @@ impl FfmpegProcess {
             kill_child_tree(ingest).await;
         }
         for child in &mut self.children {
-            if let Err(e) = child.child.kill().await {
-                result = Err(std::io::Error::new(
-                    e.kind(),
-                    format!(
-                        "{} pid={}；{}",
-                        child.log.role,
-                        child.log.pid_label(),
-                        safe_diagnostic(&e.to_string())
-                    ),
-                ));
+            match child.child.kill_with_status().await {
+                Ok((status, killed)) => {
+                    if let Some(history) = &self.log.identity.history {
+                        history.record_exit_status(status, killed);
+                    }
+                    if !killed {
+                        child.log.exited(&status);
+                    }
+                }
+                Err(error) => {
+                    result = Err(std::io::Error::new(
+                        error.kind(),
+                        format!(
+                            "{} pid={}；{}",
+                            child.log.role,
+                            child.log.pid_label(),
+                            safe_diagnostic(&error.to_string())
+                        ),
+                    ));
+                }
             }
         }
         result
@@ -940,7 +1051,7 @@ fn append_source_input(
             if let Some(proxy_url) = proxy {
                 cmd.arg("-http_proxy").arg(proxy_url);
             }
-            append_remote_hls_input_options(cmd);
+            disable_remote_hls_keepalive(cmd);
             if use_re {
                 cmd.arg("-re");
             }
@@ -1292,11 +1403,15 @@ pub async fn fence_ffmpeg() {
 
 /// Internal stop function with manual flag
 async fn stop_ffmpeg_internal(manual: bool) {
-    stop_ffmpeg_matching(None, manual, async {}).await;
+    stop_ffmpeg_matching(None, manual, None, async {}).await;
 }
 
 async fn stop_ffmpeg_session(session: FfmpegSession) -> bool {
-    stop_ffmpeg_matching(Some(session), false, async {}).await
+    stop_ffmpeg_matching(Some(session), false, None, async {}).await
+}
+
+async fn stop_ffmpeg_session_for(session: FfmpegSession, reason: FfmpegStopReason) -> bool {
+    stop_ffmpeg_matching(Some(session), false, Some(reason), async {}).await
 }
 
 /// Keep replacement startup excluded until the session's external cleanup has
@@ -1305,19 +1420,20 @@ pub async fn stop_ffmpeg_session_with(
     session: FfmpegSession,
     cleanup: impl Future<Output = ()> + Send + 'static,
 ) -> bool {
-    stop_ffmpeg_matching(Some(session), false, cleanup).await
+    stop_ffmpeg_matching(Some(session), false, None, cleanup).await
 }
 
 async fn stop_ffmpeg_matching(
     expected: Option<FfmpegSession>,
     manual: bool,
+    reason: Option<FfmpegStopReason>,
     cleanup: impl Future<Output = ()> + Send + 'static,
 ) -> bool {
     // The cleanup survives cancellation of the requesting session task. An
     // execution fence may interrupt it to stop every publisher promptly.
     tokio::spawn(async move {
         FFMPEG_SUPERVISOR
-            .stop_matching(expected, manual, cleanup)
+            .stop_matching(expected, manual, reason, cleanup)
             .await
     })
     .await
@@ -2579,11 +2695,8 @@ fn handle_ffmpeg_stderr_line(
 /// Segment URLs often rotate across different hosts; reusing HTTP connections
 /// then triggers "keepalive request failed" / "Cannot reuse HTTP connection"
 /// warnings (see https://github.com/mpv-player/mpv/issues/8500).
-fn append_remote_hls_input_options(cmd: &mut Command) {
-    cmd.arg("-http_persistent")
-        .arg("0")
-        .arg("-thread_queue_size")
-        .arg("2048");
+fn disable_remote_hls_keepalive(cmd: &mut Command) {
+    cmd.arg("-http_persistent").arg("0");
 }
 
 fn is_harmless_hls_keepalive_warning(lower: &str) -> bool {
@@ -2936,7 +3049,7 @@ async fn spawn_cached_ffmpeg(
                         "{reader_context} 缓存预缓冲失败（等待 {} 仍无播放列表）；准备停止会话",
                         human_duration((latency_secs + CACHE_PLAYLIST_WAIT_SECS) as i64)
                     );
-                    stop_ffmpeg_session(session).await;
+                    stop_ffmpeg_session_for(session, FfmpegStopReason::StartupFailed).await;
                     return;
                 }
 
@@ -3012,7 +3125,7 @@ async fn spawn_cached_ffmpeg(
                             safe_diagnostic(&e.to_string())
                         );
                         drop(supervisor);
-                        stop_ffmpeg_session(session).await;
+                        stop_ffmpeg_session_for(session, FfmpegStopReason::StartupFailed).await;
                     }
                 }
             });
@@ -3121,28 +3234,17 @@ pub async fn wait_ffmpeg_session(session: FfmpegSession) -> Option<std::process:
             return None;
         };
 
-        // Check if process has exited without blocking
-        for child in &mut process.children {
-            match child.child.try_wait() {
-                Ok(Some(status)) => {
-                    child.log.exited(&status);
-
-                    drop(supervisor);
-                    stop_ffmpeg_session(session).await;
-                    return Some(status);
-                }
-                Ok(None) => {}
-                Err(e) => {
-                    tracing::error!(
-                        "{} 检查进程状态失败（pid {}）：{}",
-                        child.log,
-                        child.log.pid_label(),
-                        safe_diagnostic(&e.to_string())
-                    );
-                    drop(supervisor);
-                    stop_ffmpeg_session(session).await;
-                    return None;
-                }
+        match process.try_exit() {
+            Ok(Some(status)) => {
+                drop(supervisor);
+                stop_ffmpeg_session(session).await;
+                return Some(status);
+            }
+            Ok(None) => {}
+            Err(_) => {
+                drop(supervisor);
+                stop_ffmpeg_session(session).await;
+                return None;
             }
         }
 
@@ -3216,13 +3318,18 @@ async fn monitor_ffmpeg_timeout(session: FfmpegSession, timeout_secs: u64) {
         let stuck = check_ffmpeg_stuck(timeout_secs);
         drop(supervisor);
         if let Some(reason) = stuck {
+            let stop_reason = if matches!(reason, StuckReason::IdleDrain { .. }) {
+                FfmpegStopReason::IdleDrain
+            } else {
+                FfmpegStopReason::Stalled
+            };
             if let (Some(history), Some(code)) =
                 (&context.identity.history, reason.history_reason())
             {
                 history.record_stuck(crate::storage::now(), code);
             }
             log_stuck(&context, reason, push_uptime(unix_time_secs()));
-            stop_ffmpeg_session(session).await;
+            stop_ffmpeg_session_for(session, stop_reason).await;
             break;
         }
 

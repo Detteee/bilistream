@@ -1,5 +1,30 @@
 use super::*;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum FfmpegExitResult {
+    Unknown,
+    Success,
+    Failure,
+    IdleDrain,
+}
+
+impl FfmpegExitResult {
+    pub(super) fn from_exit(exit: ffmpeg::FfmpegRunExit) -> Self {
+        match (exit.status, exit.stop_reason) {
+            (
+                _,
+                Some(ffmpeg::FfmpegStopReason::Stalled | ffmpeg::FfmpegStopReason::StartupFailed),
+            ) => Self::Failure,
+            (Some(status), _) if !status.success() && !exit.terminated_by_supervisor => {
+                Self::Failure
+            }
+            (_, Some(ffmpeg::FfmpegStopReason::IdleDrain)) => Self::IdleDrain,
+            (Some(status), _) if status.success() => Self::Success,
+            (_, None) => Self::Unknown,
+        }
+    }
+}
+
 /// The stop/restart signals and cluster gate read at the moment the source
 /// m3u8 refetch misses.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -410,7 +435,7 @@ pub(super) fn end_danmaku_text(channel_name: &str, commands_enabled: bool) -> St
 }
 
 pub(super) fn ffmpeg_exit_should_count_as_failure(
-    ffmpeg_exit_failed: bool,
+    ffmpeg_exit: FfmpegExitResult,
     source_is_live: bool,
     bili_is_live: bool,
     manual_restart: bool,
@@ -418,7 +443,7 @@ pub(super) fn ffmpeg_exit_should_count_as_failure(
     config_updated: bool,
     warning_skip: bool,
 ) -> bool {
-    ffmpeg_exit_failed
+    ffmpeg_exit == FfmpegExitResult::Failure
         && source_is_live
         && bili_is_live
         && !manual_restart

@@ -725,7 +725,7 @@ impl SessionGuard {
         at: u64,
         run: u64,
         code: Option<i32>,
-        success: bool,
+        success: Option<bool>,
         counted_failure: bool,
     ) {
         self.run_exited_with_diagnostic_at(at, run, code, success, counted_failure, None);
@@ -736,7 +736,7 @@ impl SessionGuard {
         at: u64,
         run: u64,
         code: Option<i32>,
-        success: bool,
+        success: Option<bool>,
         counted_failure: bool,
         diagnostic: Option<&str>,
     ) {

@@ -451,6 +451,7 @@ pub(crate) async fn adopt(snapshot: &MediaSnapshot) -> io::Result<AdoptedMedia> 
                 role: child.role,
                 pid: Some(child.process.pid),
                 started,
+                exit_logged: Arc::new(AtomicBool::new(false)),
             };
             // SAFETY: the sealed descriptor uniquely names this verified inherited
             // read end; the loop consumes each number only once.

@@ -929,7 +929,7 @@ fn restart_intent_waits_for_final_exec_guard_without_emitting_a_fence() {
 fn admitted_new_session_consumes_prior_intents_without_rewinding_generation() {
     run_supervisor_test(async {
         let supervisor = ProcessSupervisor::default();
-        assert!(supervisor.stop_matching(None, true, async {}).await);
+        assert!(supervisor.stop_matching(None, true, None, async {}).await);
         set_manual_restart();
         let generation = stop_restart_generation();
         let registry = supervisor.lock().await;
@@ -971,7 +971,7 @@ fn launch_admission_keeps_newer_intents_and_refuses_occupied_or_fenced_registry(
         supervisor.fencing.send_replace(false);
         clear_manual_restart();
         drop(registry);
-        assert!(supervisor.stop_matching(None, true, async {}).await);
+        assert!(supervisor.stop_matching(None, true, None, async {}).await);
         let registry = supervisor.lock().await;
         assert!(!supervisor.admit_launch(&registry, current));
         assert!(was_manual_stop());
@@ -1267,6 +1267,244 @@ fn sleeper() -> Command {
     let mut command = Command::new("sleep");
     command.arg("1000").kill_on_drop(true);
     command
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn supervisor_stop_preserves_reason_and_exit_status() {
+    run_supervisor_test(async {
+        for (index, reason) in [
+            Some(FfmpegStopReason::IdleDrain),
+            Some(FfmpegStopReason::Stalled),
+            Some(FfmpegStopReason::StartupFailed),
+            None,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let session = FfmpegSession {
+                run: 89 + index as u64,
+                ordinal: 89 + index as u64,
+            };
+            let history = FfmpegRunHistory::default();
+            let identity =
+                FfmpegStreamIdentity::new("jp", "YT", "示例频道001", "example-channel-001")
+                    .with_history(history.clone());
+            let context = SessionLogContext::new(identity, session);
+            let supervisor = ProcessSupervisor::default();
+            let child = supervisor.spawn(&mut sleeper()).unwrap();
+            let pid = child.id().unwrap();
+            let mut process = empty_process(session);
+            process.log = context.clone();
+            process.children.push(FfmpegChild {
+                child: child.into(),
+                log: ChildLogContext::new(
+                    &context,
+                    ChildRole::Ffmpeg(FfmpegStatsRole::Push),
+                    Some(pid),
+                ),
+            });
+            *supervisor.lock().await = Some(process);
+
+            assert!(
+                supervisor
+                    .stop_matching(Some(session), false, reason, async {})
+                    .await
+            );
+
+            let exit = history.exit(None);
+            assert!(exit.status.is_some_and(|status| !status.success()));
+            assert_eq!(exit.stop_reason, reason);
+            assert!(exit.terminated_by_supervisor);
+            assert!(wait_exited(pid).await);
+        }
+    });
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn supervisor_drain_keeps_the_failure_of_an_already_exited_child() {
+    run_supervisor_test(async {
+        let supervisor = ProcessSupervisor::default();
+        let session = FfmpegSession {
+            run: 93,
+            ordinal: 93,
+        };
+        let history = FfmpegRunHistory::default();
+        let context = SessionLogContext::new(
+            FfmpegStreamIdentity::new("jp", "YT", "示例频道001", "example-channel-001")
+                .with_history(history.clone()),
+            session,
+        );
+        let mut command = Command::new("sh");
+        command.args(["-c", "exit 7"]).kill_on_drop(true);
+        let mut child = supervisor.spawn(&mut command).unwrap();
+        let pid = child.id();
+        assert_eq!(child.wait().await.unwrap().code(), Some(7));
+        let mut process = empty_process(session);
+        process.log = context.clone();
+        process.children.push(FfmpegChild {
+            child: child.into(),
+            log: ChildLogContext::new(&context, ChildRole::Ffmpeg(FfmpegStatsRole::Push), pid),
+        });
+        *supervisor.lock().await = Some(process);
+
+        assert!(
+            supervisor
+                .stop_matching(
+                    Some(session),
+                    false,
+                    Some(FfmpegStopReason::IdleDrain),
+                    async {}
+                )
+                .await
+        );
+        let exit = history.exit(None);
+        assert_eq!(exit.status.unwrap().code(), Some(7));
+        assert_eq!(exit.stop_reason, None);
+        assert!(!exit.terminated_by_supervisor);
+    });
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn stalled_stop_remains_failure_when_a_child_already_exited_successfully() {
+    run_supervisor_test(async {
+        let supervisor = ProcessSupervisor::default();
+        let session = FfmpegSession {
+            run: 95,
+            ordinal: 95,
+        };
+        let history = FfmpegRunHistory::default();
+        let context = SessionLogContext::new(
+            FfmpegStreamIdentity::new("jp", "YT", "示例频道001", "example-channel-001")
+                .with_history(history.clone()),
+            session,
+        );
+
+        let mut completed_command = Command::new("sh");
+        completed_command.args(["-c", "exit 0"]).kill_on_drop(true);
+        let mut completed_child = supervisor.spawn(&mut completed_command).unwrap();
+        let completed_pid = completed_child.id();
+        assert!(completed_child.wait().await.unwrap().success());
+
+        let running_child = supervisor.spawn(&mut sleeper()).unwrap();
+        let running_pid = running_child.id().unwrap();
+        let mut process = empty_process(session);
+        process.log = context.clone();
+        process.children.extend([
+            FfmpegChild {
+                child: completed_child.into(),
+                log: ChildLogContext::new(
+                    &context,
+                    ChildRole::Ffmpeg(FfmpegStatsRole::Cache),
+                    completed_pid,
+                ),
+            },
+            FfmpegChild {
+                child: running_child.into(),
+                log: ChildLogContext::new(
+                    &context,
+                    ChildRole::Ffmpeg(FfmpegStatsRole::Push),
+                    Some(running_pid),
+                ),
+            },
+        ]);
+        assert!(process.try_exit().unwrap().unwrap().success());
+        *supervisor.lock().await = Some(process);
+
+        assert!(
+            supervisor
+                .stop_matching(
+                    Some(session),
+                    false,
+                    Some(FfmpegStopReason::Stalled),
+                    async {},
+                )
+                .await
+        );
+
+        let exit = history.exit(None);
+        assert!(exit.status.unwrap().success());
+        assert_eq!(exit.stop_reason, Some(FfmpegStopReason::Stalled));
+        assert!(!exit.terminated_by_supervisor);
+    });
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn later_child_exit_before_cleanup_does_not_hide_natural_failure() {
+    use std::os::unix::process::ExitStatusExt;
+    run_supervisor_test(async {
+        let supervisor = ProcessSupervisor::default();
+        let session = FfmpegSession {
+            run: 94,
+            ordinal: 94,
+        };
+        let history = FfmpegRunHistory::default();
+        let context = SessionLogContext::new(
+            FfmpegStreamIdentity::new("jp", "YT", "示例频道001", "example-channel-001")
+                .with_history(history.clone()),
+            session,
+        );
+
+        let mut failed_command = Command::new("sh");
+        failed_command.args(["-c", "exit 7"]).kill_on_drop(true);
+        let mut failed_child = supervisor.spawn(&mut failed_command).unwrap();
+        let failed_pid = failed_child.id();
+        let failed_status = failed_child.wait().await.unwrap();
+        assert_eq!(failed_status.code(), Some(7));
+
+        let running_child = supervisor.spawn(&mut sleeper()).unwrap();
+        let running_pid = running_child.id().unwrap();
+        let mut process = empty_process(session);
+        process.log = context.clone();
+        process.children.extend([
+            FfmpegChild {
+                child: failed_child.into(),
+                log: ChildLogContext::new(
+                    &context,
+                    ChildRole::Ffmpeg(FfmpegStatsRole::Push),
+                    failed_pid,
+                ),
+            },
+            FfmpegChild {
+                child: running_child.into(),
+                log: ChildLogContext::new(
+                    &context,
+                    ChildRole::Ffmpeg(FfmpegStatsRole::Cache),
+                    Some(running_pid),
+                ),
+            },
+        ]);
+        assert_eq!(process.try_exit().unwrap().unwrap().code(), Some(7));
+        assert_eq!(history.exit(None).status.unwrap().code(), Some(7));
+
+        unsafe {
+            assert_eq!(libc::kill(running_pid as libc::pid_t, libc::SIGKILL), 0);
+        }
+        assert_eq!(
+            process.children[1].child.wait().await.unwrap().signal(),
+            Some(libc::SIGKILL)
+        );
+
+        *supervisor.lock().await = Some(process);
+        assert!(
+            supervisor
+                .stop_matching(
+                    Some(session),
+                    false,
+                    Some(FfmpegStopReason::IdleDrain),
+                    async {},
+                )
+                .await
+        );
+
+        let exit = history.exit(None);
+        assert_eq!(exit.status.unwrap().code(), Some(7));
+        assert_eq!(exit.stop_reason, None);
+        assert!(!exit.terminated_by_supervisor);
+    });
 }
 
 #[cfg(target_os = "linux")]
