@@ -187,6 +187,32 @@ fn unknown_observations_never_close_and_all_linked_offline_allows_next_episode()
 }
 
 #[test]
+fn confirmed_youtube_restart_releases_old_room_marks_once() {
+    let channels = channels("A");
+    let mut episodes = Episodes {
+        room_id: 777,
+        ..Default::default()
+    };
+    for key in channels[0].episode_keys() {
+        episodes.ledger.record_notified(&key, 1_000);
+    }
+    let mut next = seen("youtube", "Next");
+    next[0].start_actual = Some("1970-01-05T00:00:00Z".into());
+    let seen = [next[0].clone(), seen("twitch", "Still live").remove(0)];
+    episodes.observe(&channels, &seen, &HashMap::new(), 345_610);
+    assert_eq!(episodes.pending.len(), 1);
+    assert!(channels[0]
+        .episode_keys()
+        .iter()
+        .all(|key| !live::session_open(&episodes.ledger, key)));
+    complete_pending(&mut episodes, true);
+    let mut changed = seen;
+    changed[0].title = Some("Changed".into());
+    episodes.observe(&channels, &changed, &HashMap::new(), 345_620);
+    assert!(episodes.pending.is_empty());
+}
+
+#[test]
 fn unattempted_is_retryable_but_rejected_or_unknown_http_is_not_replayed() {
     let mut episodes = Episodes {
         room_id: 777,
@@ -361,6 +387,7 @@ async fn cached_observation_posts_one_notice_while_qq_caption_is_blocked() {
     use std::sync::{atomic::AtomicUsize, Mutex};
     use std::time::Duration;
     use tokio::sync::Notify;
+    use tracing::instrument::WithSubscriber;
 
     #[derive(Clone, Default)]
     struct Wire {
@@ -446,10 +473,15 @@ async fn cached_observation_posts_one_notice_while_qq_caption_is_blocked() {
         watched
             .refresh(cfg.clone(), tmp.1.clone(), &mut index, now)
             .unwrap();
+        watched
+            .episodes
+            .ledger
+            .record_notified("stream.live:youtube:UCa", now - 300);
         let mut observed = seen(
             "youtube",
             "YouTube Twitch https://example.invalid/link 新赛季开幕",
         );
+        observed[0].start_actual = Some(crate::notify::live_events::rfc3339(now));
         observed[0].is_premiere = true;
         index.publish_rows(now, observed);
         watched
@@ -464,13 +496,22 @@ async fn cached_observation_posts_one_notice_while_qq_caption_is_blocked() {
         cfg: cfg.as_ref().clone(),
         url: format!("{base}/send"),
     };
+    let (subscriber, logs) = crate::logging::test_capture::subscriber(tracing::Level::INFO);
     let done = tokio::time::timeout(
         Duration::from_secs(3),
         transport::TEST_REQUEST.scope(request, dispatch.send()),
     )
+    .with_subscriber(subscriber)
     .await
     .unwrap();
     assert!(done.attempted);
+    let output = logs.text();
+    assert!(
+        output.contains("[notify] [watch-notices] B站开播弹幕 A，接口已接受，回显待确认"),
+        "{output}"
+    );
+    assert!(!output.contains("新赛季开幕"));
+    assert!(!output.contains("notice-wire"));
     watched.complete(done);
     assert!(!caption.is_finished(), "Bili send cannot await QQ caption");
     assert_eq!(

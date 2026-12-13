@@ -221,10 +221,20 @@ impl Shared {
             .into_iter()
             .filter(|row| wanted.contains(&row.channel_id))
         {
-            snapshot
+            if let Some((checked_at, previous)) = snapshot
                 .rows
-                .retain(|(_, previous)| previous.channel_id != row.channel_id);
-            snapshot.rows.push((at, row));
+                .iter_mut()
+                .find(|(_, previous)| previous.channel_id == row.channel_id)
+            {
+                if at.saturating_sub(*checked_at) > STALE_AFTER
+                    || row.started_at() >= previous.started_at()
+                {
+                    *checked_at = at;
+                    *previous = row;
+                }
+            } else {
+                snapshot.rows.push((at, row));
+            }
         }
         snapshot
             .rows
@@ -452,8 +462,12 @@ async fn poll_once(shared: &Shared, from_index: bool) {
                 // offline answer: a Holodex poll still owns silence.
                 return;
             }
-            let rows = rows.into_iter().filter_map(observation).collect();
-            if shared.publish(now_secs(), &wanted, generation, rows, !from_index) {
+            let now = now_secs();
+            let rows = rows
+                .into_iter()
+                .filter_map(|item| observation(item, now))
+                .collect();
+            if shared.publish(now, &wanted, generation, rows, !from_index) {
                 crate::notify::watch_rows_changed();
             }
         }
@@ -461,15 +475,18 @@ async fn poll_once(shared: &Shared, from_index: bool) {
     }
 }
 
-fn observation(item: crate::plugins::stream_item::StreamItem) -> Option<LiveObservation> {
+fn observation(item: crate::plugins::stream_item::StreamItem, now: u64) -> Option<LiveObservation> {
     let channel_id = item.channel.id.trim().to_string();
-    if channel_id.is_empty() {
+    if channel_id.is_empty() || item.status != "live" || item.stream_type == "placeholder" {
         return None;
     }
     // Holodex marks a scheduled stream `live` when the clock hits the
     // planned start. YouTube `actualStartTime` is the real go-live; without
     // it this is not an opening, so the later actual start stays one notice.
     let start_actual = super::live::actual_start(&item.start_actual)?;
+    if super::format::unix_secs_from_rfc3339(&start_actual)? > now {
+        return None;
+    }
     Some(LiveObservation {
         platform: "youtube".to_string(),
         channel_id,
@@ -662,29 +679,33 @@ mod tests {
     }
 
     #[test]
-    fn a_holodex_live_without_actual_start_is_not_a_go_live() {
-        let mut premature = holodex_item("fixture0001", None);
-        premature.start_actual = None;
-        assert!(
-            observation(premature).is_none(),
-            "Holodex flipping a schedule to live is not the opening"
-        );
-        let started = observation(holodex_item("fixture0001", None)).expect("actual start");
-        assert_eq!(
-            started.start_actual.as_deref(),
-            Some("2026-10-26T13:05:00Z")
-        );
+    fn only_an_actual_youtube_opening_enters_the_watch_index() {
+        let now = 1_000;
+        let mut item = holodex_item("fixture0001", None);
+        for value in [None, Some(""), Some("broken"), Some("1970-01-01T00:16:41Z")] {
+            item.start_actual = value.map(str::to_owned);
+            assert!(observation(item.clone(), now).is_none());
+        }
+        item.start_actual = Some("1970-01-01T08:16:40+08:00".into());
+        let started = observation(item.clone(), now).expect("actual start");
+        assert_eq!(started.started_at(), Some(now));
+        item.status = "upcoming".into();
+        assert!(observation(item.clone(), now).is_none());
+        item.status = "live".into();
+        item.stream_type = "placeholder".into();
+        assert!(observation(item, now).is_none());
     }
 
     #[test]
     fn youtube_poller_rows_carry_the_cdn_cover() {
-        let from_id = observation(holodex_item("fixture0001", None)).expect("row");
+        let from_id = observation(holodex_item("fixture0001", None), u64::MAX).expect("row");
         assert_eq!(
             from_id.thumbnail.as_deref(),
             Some("https://i.ytimg.com/vi/fixture0001/sddefault.jpg")
         );
         let listed = "https://i.ytimg.com/vi/fixture0001/maxresdefault.jpg";
-        let from_list = observation(holodex_item("fixture0001", Some(listed))).expect("row");
+        let from_list =
+            observation(holodex_item("fixture0001", Some(listed)), u64::MAX).expect("row");
         assert_eq!(from_list.thumbnail.as_deref(), Some(listed));
     }
 
@@ -1137,5 +1158,41 @@ mod tests {
             fresh.silent(900, &fresh.observations(900)).is_empty(),
             "positive-only snapshot has no offline inventory for UCb"
         );
+    }
+
+    #[test]
+    fn overlapping_youtube_streams_choose_the_newest_start_independent_of_order() {
+        let _lock = isolate();
+        let channel = watched(&[("youtube", "UCa")]);
+        let mut older = row("UCa");
+        older.title = Some("Older video still live".into());
+        older.start_actual = Some("2026-12-13T10:00:00Z".into());
+        let mut newer = row("UCa");
+        newer.title = Some("Newer video live".into());
+        newer.start_actual = Some("2026-12-13T11:00:00Z".into());
+
+        for rows in [
+            vec![older.clone(), newer.clone()],
+            vec![newer.clone(), older.clone()],
+        ] {
+            let mut index = WatchIndex::default();
+            index.follow(true, &channel);
+            index.publish_rows(100, rows);
+            let observed = index.observations(100);
+            assert_eq!(observed.len(), 1);
+            assert_eq!(observed[0].title.as_deref(), Some("Newer video live"));
+            assert_eq!(
+                observed[0].start_actual.as_deref(),
+                Some("2026-12-13T11:00:00Z")
+            );
+
+            let (wanted, generation) = index.shared.query();
+            index
+                .shared
+                .publish(101, &wanted, generation, vec![older.clone()], false);
+            let observed = index.observations(101);
+            assert_eq!(observed.len(), 1);
+            assert_eq!(observed[0].title.as_deref(), Some("Newer video live"));
+        }
     }
 }

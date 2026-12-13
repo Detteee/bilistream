@@ -229,13 +229,27 @@ pub(super) struct Completion {
 
 impl Dispatch {
     pub(super) async fn send(self) -> Completion {
-        let (_, attempted) = transport::send_watch_notice(
+        let (report, attempted) = transport::send_watch_notice(
             &self.cfg,
             self.account.clone(),
             &self.pending.info,
             self.guard,
         )
         .await;
+        if attempted {
+            let node = crate::logging::node_tag(&self.cfg.cluster.node_id);
+            let name = crate::logging::safe_text(&self.pending.info.name, 40);
+            let outcome = if report.observed > 0 {
+                "已观察到房间回显"
+            } else if !report.accepted.is_empty() {
+                "接口已接受，回显待确认"
+            } else {
+                report
+                    .diagnostic
+                    .map_or("发送结果未确认", |error| error.cause.label())
+            };
+            tracing::info!(target: "bilistream::notify", "{node} B站开播弹幕 {name}，{outcome}");
+        }
         Completion {
             room_id: self.account.room_id,
             at: self.pending.at,

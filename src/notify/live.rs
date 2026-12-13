@@ -13,9 +13,8 @@
 //! One notice per channel episode, cluster-wide. All linked platforms share
 //! `stream.live:<kind>:<name>`, kept in step with a per-account mark for
 //! each linked account; an open mark on any of them covers the episode.
-//! Only an answer from every source that a channel is offline, held for
-//! `END_HOLD_SECS`, ends an episode. Silence is not an answer: a node that has
-//! just taken over sending has asked nobody yet and cannot end anything.
+//! Without a confirmed newer YouTube opening, closing an episode requires
+//! every source to answer offline for `END_HOLD_SECS`. Silence is not an answer.
 //!
 //! All detection lives in [`LiveWatch::channel_live`], the single call site
 //! the analytics plan will later swap for an `events::emit(ChannelLive)`.
@@ -28,6 +27,7 @@ use std::collections::{HashMap, HashSet};
 
 /// How long every source must answer "not live" before the session ends.
 pub const END_HOLD_SECS: u64 = 600;
+const SIMULCAST_WINDOW_SECS: u64 = 90;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LiveObservation {
@@ -48,6 +48,10 @@ pub struct LiveObservation {
 }
 
 impl LiveObservation {
+    pub(super) fn started_at(&self) -> Option<u64> {
+        super::format::unix_secs_from_rfc3339(self.start_actual.as_deref()?)
+    }
+
     pub fn ident(&self) -> String {
         watch_account_ident(&self.platform, &self.channel_id)
     }
@@ -184,9 +188,14 @@ pub fn group_live_key(channel: &ResolvedWatchChannel, local_id: u32) -> String {
 
 /// The ledger says this session was already announced and has not ended.
 pub(crate) fn session_open(ledger: &NotifyLedger, key: &str) -> bool {
+    open_notice_at(ledger, key).is_some()
+}
+
+fn open_notice_at(ledger: &NotifyLedger, key: &str) -> Option<u64> {
     ledger
         .mark(key)
-        .is_some_and(|mark| mark.resolved_at.is_none_or(|at| at < mark.notified_at))
+        .filter(|mark| mark.resolved_at.is_none_or(|at| at < mark.notified_at))
+        .map(|mark| mark.notified_at)
 }
 
 #[derive(Clone, Debug)]
@@ -197,6 +206,28 @@ pub struct ResolvedWatchChannel {
 }
 
 impl ResolvedWatchChannel {
+    fn replacement_start(
+        &self,
+        seen: &[LiveObservation],
+        notified_at: u64,
+        now: u64,
+    ) -> Option<u64> {
+        let (_, youtube_id) = self
+            .accounts
+            .iter()
+            .find(|(platform, _)| *platform == "youtube")?;
+        let observation = seen
+            .iter()
+            .find(|row| row.platform == "youtube" && row.channel_id.trim() == youtube_id.trim())?;
+        let start = observation.started_at()?;
+        let stagger = if self.accounts.len() > 1 {
+            SIMULCAST_WINDOW_SECS
+        } else {
+            0
+        };
+        (start <= now && start.saturating_sub(notified_at) > stagger).then_some(start)
+    }
+
     fn answered_offline(&self, silent: &HashMap<String, u64>, notified_at: u64) -> bool {
         !self.accounts.is_empty()
             && self.accounts.iter().all(|(platform, id)| {
@@ -349,29 +380,30 @@ impl LiveWatch {
                 if let Some(at) = channel.resolved_by_accounts(ledger) {
                     ledger.record_resolved(&channel_key, at);
                 }
-                let notified_at = keys
-                    .iter()
-                    .filter_map(|key| {
-                        ledger
-                            .mark(key)
-                            .filter(|_| session_open(ledger, key))
-                            .map(|mark| mark.notified_at)
-                    })
-                    .max();
-                if let Some(at) = notified_at {
-                    for key in &keys {
-                        ledger.record_notified(key, at);
-                    }
+            }
+            let notified_at = keys
+                .iter()
+                .filter_map(|key| open_notice_at(ledger, key))
+                .max();
+            if let Some(at) = notified_at.filter(|_| can_send) {
+                for key in &keys {
+                    ledger.record_notified(key, at);
                 }
             }
             if let Some(info) = channel.live_info(seen) {
                 self.absent_since.remove(&channel_key);
-                if !enabled
-                    || !can_send
-                    || channel.announced(ledger)
-                    || keys.iter().any(|key| already_queued(key))
-                {
+                if !enabled || !can_send || keys.iter().any(|key| already_queued(key)) {
                     continue;
+                }
+                if let Some(at) = notified_at {
+                    let Some(start) = channel.replacement_start(seen, at, now) else {
+                        continue;
+                    };
+                    for key in &keys {
+                        if session_open(ledger, key) {
+                            ledger.record_resolved(key, start - 1);
+                        }
+                    }
                 }
                 events.push(
                     AlertEvent::new(EventKind::StreamLive, Phase::Fire, channel.kind, now)
@@ -382,12 +414,7 @@ impl LiveWatch {
                         }),
                 );
             } else if can_send {
-                let Some(notified_at) = keys
-                    .iter()
-                    .filter(|key| session_open(ledger, key))
-                    .filter_map(|key| ledger.mark(key).map(|mark| mark.notified_at))
-                    .max()
-                else {
+                let Some(notified_at) = notified_at else {
                     self.absent_since.remove(&channel_key);
                     continue;
                 };
@@ -439,13 +466,15 @@ impl LiveWatch {
                 let key = group_live_key(channel, *local_id);
                 if let Some(info) = channel.live_info(seen) {
                     self.absent_since.remove(&absence);
-                    if !enabled
-                        || !can_send
-                        || ledger
-                            .mark(&key)
-                            .is_some_and(|_| session_open(ledger, &key))
-                    {
+                    if !enabled || !can_send {
                         continue;
+                    }
+                    if let Some(at) = open_notice_at(ledger, &key) {
+                        let Some(start) = channel.replacement_start(seen, at, now) else {
+                            continue;
+                        };
+                        ledger.record_resolved(&key, start - 1);
+                        resolved = true;
                     }
                     events.push((*local_id, key, info));
                     continue;
@@ -679,6 +708,87 @@ mod tests {
         assert!(feed(&mut lw, 1_100, &w, &seen, &no_answer(), &mut ledger).is_empty());
         seen[0].is_premiere = true;
         assert!(feed(&mut lw, 1_200, &w, &seen, &no_answer(), &mut ledger).is_empty());
+    }
+
+    #[test]
+    fn replacement_start_needs_a_confirmed_new_youtube_start() {
+        let mut youtube = LiveObservation {
+            platform: "youtube".into(),
+            channel_id: "UCwatched".into(),
+            channel_name: String::new(),
+            title: None,
+            thumbnail: None,
+            start_actual: Some("1970-01-01T00:25:00Z".into()),
+            is_premiere: false,
+        };
+        let watched = watch();
+        let replacement = |row: &LiveObservation, at, now| {
+            watched[0].replacement_start(std::slice::from_ref(row), at, now)
+        };
+        assert_eq!(replacement(&youtube, 1_000, 1_500), Some(1_500));
+        assert_eq!(replacement(&youtube, 1_500, 2_000), None);
+        assert_eq!(replacement(&youtube, 1_000, 1_499), None);
+        youtube.channel_id = "UCother".into();
+        assert_eq!(replacement(&youtube, 1_000, 2_000), None);
+        youtube.channel_id = "UCwatched".into();
+        youtube.start_actual = Some("unknown".into());
+        assert_eq!(replacement(&youtube, 1_000, 2_000), None);
+        youtube.start_actual = None;
+        let mut twitch = live("linked").remove(0);
+        twitch.start_actual = Some("1970-01-01T00:25:00Z".into());
+        assert_eq!(
+            watched[0].replacement_start(&[youtube, twitch], 1_000, 2_000),
+            None
+        );
+    }
+
+    #[test]
+    fn a_staggered_simulcast_is_one_episode_even_after_takeover() {
+        let watched = watch();
+        let groups = [(11, "first")];
+        let group = group_live_key(&watched[0], 11);
+        let mut ledger = NotifyLedger::default();
+        let mut detector = LiveWatch::default();
+        let twitch = live("first").remove(0);
+        let first = feed(
+            &mut detector,
+            1_000,
+            &watched,
+            std::slice::from_ref(&twitch),
+            &no_answer(),
+            &mut ledger,
+        );
+        for key in &first[0].extra.live.as_ref().unwrap().episode_keys {
+            ledger.record_notified(key, 1_000);
+        }
+        ledger.record_notified(&group, 1_000);
+        let mut youtube = live("second").remove(1);
+        youtube.channel_id = "UCwatched".into();
+        youtube.start_actual = Some(super::super::live_events::rfc3339(1_090));
+        let both = [youtube, twitch];
+        for (now, seen) in [(1_090, &both[..]), (4_000, &both[..1])] {
+            let mut detector = LiveWatch::default();
+            assert!(feed(
+                &mut detector,
+                now,
+                &watched,
+                seen,
+                &no_answer(),
+                &mut ledger
+            )
+            .is_empty());
+            let tick = detector.group_live(
+                now,
+                true,
+                &groups,
+                &watched,
+                seen,
+                &no_answer(),
+                &mut ledger,
+                true,
+            );
+            assert!(!tick.resolved && tick.events.is_empty());
+        }
     }
 
     #[test]
@@ -1529,6 +1639,51 @@ mod tests {
             obs.iter().all(|row| row.platform != "youtube"),
             "YouTube go-live waits for actualStartTime on the watch index"
         );
+    }
+
+    #[test]
+    fn confirmed_youtube_restart_before_grace_reaches_only_unserved_groups() {
+        let watched = watch();
+        let groups = [(11, "first"), (22, "second")];
+        let mut detector = LiveWatch::default();
+        let mut ledger = NotifyLedger::default();
+        let previous = group_live_key(&watched[0], 11);
+        let current = group_live_key(&watched[0], 22);
+        ledger.record_notified(&previous, 1_000);
+        ledger.record_notified(&current, 2_305);
+        let mut next = live("new").remove(1);
+        next.channel_id = "UCwatched".into();
+        next.start_actual = Some("1970-01-01T00:38:20Z".into());
+        let seen = [next, live("still live").remove(0)];
+        let tick = detector.group_live(
+            2_310,
+            true,
+            &groups,
+            &watched,
+            &seen,
+            &no_answer(),
+            &mut ledger,
+            true,
+        );
+        assert_eq!(tick.events.len(), 1);
+        assert_eq!(tick.events[0].0, 11);
+        assert!(tick.resolved);
+        assert!(!session_open(&ledger, &previous));
+        assert!(session_open(&ledger, &current));
+        ledger.record_notified(&previous, 2_311);
+        assert!(LiveWatch::default()
+            .group_live(
+                2_400,
+                true,
+                &groups,
+                &watched,
+                &seen,
+                &no_answer(),
+                &mut ledger,
+                true
+            )
+            .events
+            .is_empty());
     }
 
     #[test]

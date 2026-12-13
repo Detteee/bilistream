@@ -122,6 +122,72 @@ async fn group_notice_is_only_marked_after_qq_acknowledges() {
 }
 
 #[tokio::test]
+async fn delayed_group_ack_does_not_claim_a_newer_youtube_opening() {
+    let mock = MockQq::start().await;
+    let (_temp, mut worker) = setup(&mock, &[GROUP]).await;
+    let now = now_secs();
+    let first = now - 30;
+    let mut seen = observation();
+    worker.channel_live(first, &seen);
+    finish(&mut worker).await;
+    assert_eq!(mock.messages().len(), 1);
+    seen[0].start_actual = Some(crate::notify::live_events::rfc3339(now));
+    worker.channel_live(now, &seen);
+    finish(&mut worker).await;
+    assert_eq!(mock.messages().len(), 2);
+    assert!(live::session_open(&worker.ledger, KEY));
+    worker.channel_live(now + 30, &seen);
+    finish(&mut worker).await;
+    assert_eq!(mock.messages().len(), 2);
+}
+
+#[tokio::test]
+async fn confirmed_youtube_restart_reopens_group_notice_while_twitch_is_still_live() {
+    let mock = MockQq::start().await;
+    let (_temp, mut worker) = setup(&mock, &[GROUP]).await;
+    worker
+        .store
+        .write(
+            "channels.json",
+            json!({"channels": [{
+                "name": "主频道", "aliases": [],
+                "platforms": {"youtube": "UCgroup-notice", "twitch": "still-live"}
+            }]}),
+        )
+        .unwrap();
+
+    let now = now_secs();
+    let previous = now.saturating_sub(300);
+    worker.ledger.record_notified(KEY, previous);
+    let mut seen = observation().to_vec();
+    seen[0].start_actual = Some(
+        chrono::DateTime::from_timestamp(now.saturating_sub(30) as i64, 0)
+            .unwrap()
+            .to_rfc3339(),
+    );
+    seen.push(live::LiveObservation {
+        platform: "twitch".into(),
+        channel_id: "still-live".into(),
+        channel_name: "主频道".into(),
+        title: Some("Twitch session still live".into()),
+        thumbnail: None,
+        start_actual: None,
+        is_premiere: false,
+    });
+
+    worker.channel_live(now, &seen);
+    finish(&mut worker).await;
+
+    assert_eq!(mock.messages().len(), 1);
+    let mark = worker.ledger.mark(KEY).unwrap();
+    assert!(mark.notified_at > previous);
+    assert!(live::session_open(&worker.ledger, KEY));
+    worker.channel_live(now + 30, &seen);
+    finish(&mut worker).await;
+    assert_eq!(mock.messages().len(), 1);
+}
+
+#[tokio::test]
 async fn failed_group_retries_even_after_private_delivery_succeeds() {
     let mock = MockQq::start().await;
     mock.script(std::iter::repeat_n((503, json!({})), 3));

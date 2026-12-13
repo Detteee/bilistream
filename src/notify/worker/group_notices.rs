@@ -11,7 +11,7 @@ pub(super) struct Delivered {
     pub local_id: u32,
     pub openid: String,
     pub app_id: String,
-    pub at: u64,
+    pub observed_at: u64,
 }
 
 struct Flight {
@@ -97,15 +97,16 @@ impl Worker {
             || !self.roster.groups.iter().any(|group| {
                 group.local_id == delivered.local_id && group.openid == delivered.openid
             })
-            || self
-                .ledger
-                .mark(&delivered.key)
-                .is_some_and(|mark| mark.resolved_at.is_some_and(|at| at >= delivered.at))
+            || self.ledger.mark(&delivered.key).is_some_and(|mark| {
+                mark.resolved_at
+                    .is_some_and(|at| at >= delivered.observed_at)
+            })
         {
             return;
         }
-        self.ledger.record_notified(&delivered.key, delivered.at);
-        self.ledger.touch(&self.node_id, delivered.at);
+        self.ledger
+            .record_notified(&delivered.key, delivered.observed_at);
+        self.ledger.touch(&self.node_id, now_secs());
         self.dirty = true;
     }
 
@@ -213,7 +214,7 @@ impl Worker {
                 local_id,
                 openid: openid.clone(),
                 app_id: sender.app_id.clone(),
-                at: 0,
+                observed_at: now,
             };
             let grace = self.cfg.llm.caption_grace();
             let task = tokio::spawn(async move {
@@ -258,12 +259,7 @@ impl Worker {
                         return;
                     };
                     record(&text, "card");
-                    let _ = tx
-                        .send(Delivered {
-                            at: now_secs(),
-                            ..receipt
-                        })
-                        .await;
+                    let _ = tx.send(receipt).await;
                     if had_line {
                         return;
                     }

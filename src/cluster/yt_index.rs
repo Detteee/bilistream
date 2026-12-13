@@ -345,17 +345,6 @@ impl Worker {
             _ => match fetch_index(cfg, &owner).await {
                 Ok(index) => {
                     self.note_fetch_success(&owner, Instant::now());
-                    // The active node is usually a peer with no store of its
-                    // own, so its monitor learns of a go-live here.
-                    let monitored = crate::plugins::youtube::monitored_channels(cfg);
-                    let previous = self.copy.as_ref().map(|copy| copy.index.as_ref());
-                    if any_video_went_live(previous, &index) {
-                        crate::plugins::youtube::note_index_live();
-                    }
-                    for channel in went_live_channels(previous, &index, &monitored) {
-                        crate::plugins::youtube::wake_monitor(&channel);
-                    }
-                    crate::webui::stream_list::wake();
                     self.copy = Some(PeerCopy {
                         owner: owner.clone(),
                         index: Arc::new(index),
@@ -464,6 +453,26 @@ fn cycle_period(cfg: &Config) -> Duration {
     Duration::from_secs(cfg.cluster.heartbeat_interval_secs.clamp(1, 10))
 }
 
+fn publish_role(
+    slot: &RwLock<YtIndexRole>,
+    next: YtIndexRole,
+    on_peer_change: impl FnOnce(Option<&YtIndexPayload>, &YtIndexPayload),
+) {
+    let previous = std::mem::replace(
+        &mut *recover_write_lock(slot, "YouTube index role"),
+        next.clone(),
+    );
+    let YtIndexRole::Peer(index) = next else {
+        return;
+    };
+    let before = match &previous {
+        YtIndexRole::Peer(old) if Arc::ptr_eq(old, &index) => return,
+        YtIndexRole::Peer(old) => Some(old.as_ref()),
+        _ => None,
+    };
+    on_peer_change(before, &index);
+}
+
 /// Settles the role each cycle. On the owner it also refreshes the index; any
 /// other node drops the owner store.
 pub(crate) async fn run_yt_index() {
@@ -489,7 +498,16 @@ pub(crate) async fn run_yt_index() {
             worker.copy.as_ref().map(|copy| copy.owner.as_str()),
             !cfg.youtube_api_keys().is_empty(),
         );
-        *recover_write_lock(&ROLE, "YouTube index role") = role;
+        publish_role(&ROLE, role, |previous, index| {
+            if any_video_went_live(previous, index) {
+                crate::plugins::youtube::note_index_live();
+            }
+            let monitored = crate::plugins::youtube::monitored_channels(&cfg);
+            for channel in went_live_channels(previous, index, &monitored) {
+                crate::plugins::youtube::wake_monitor(&channel);
+            }
+            crate::webui::stream_list::wake();
+        });
         // `main`'s store worker is the one refresher (and publishes on the
         // public-status node); a peer keeps no store of its own.
         if peer {
@@ -817,6 +835,25 @@ mod tests {
                 .collect::<BTreeMap<_, _>>(),
             discovered,
         }))
+    }
+
+    #[test]
+    fn peer_wake_reads_the_new_index_and_skips_unchanged_heartbeats() {
+        let slot = RwLock::new(YtIndexRole::Standalone);
+        let live = index(vec![("new", Some(video("new", None)))], Vec::new());
+        let mut wakes = 0;
+        let mut on_change = |before: Option<&YtIndexPayload>, current: &YtIndexPayload| {
+            let published = slot.try_read().unwrap();
+            let YtIndexRole::Peer(visible) = &*published else {
+                panic!("peer wake before publication");
+            };
+            assert!(std::ptr::eq(visible.as_ref(), current));
+            assert!(any_video_went_live(before, current));
+            wakes += 1;
+        };
+        publish_role(&slot, live.clone(), &mut on_change);
+        publish_role(&slot, live, &mut on_change);
+        assert_eq!(wakes, 1);
     }
 
     #[test]
