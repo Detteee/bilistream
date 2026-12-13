@@ -486,6 +486,9 @@ mod tests {
             [
                 "--extractor-args",
                 "youtube:formats=duplicate;player-client=default,web_embedded",
+                "--quiet",
+                "--verbose",
+                "--no-colors",
                 "--no-playlist",
                 "-f",
                 "720p",

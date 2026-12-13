@@ -22,6 +22,9 @@ pub(crate) fn playback_command(
     }
     add_youtube_extractor_args(&mut command);
     command
+        .arg("--quiet")
+        .arg("--verbose")
+        .arg("--no-colors")
         .arg("--no-playlist")
         .arg("-f")
         .arg(&settings.quality)
@@ -49,8 +52,13 @@ pub(crate) fn playback_status(
     if !success {
         let stderr = String::from_utf8_lossy(stderr);
         if !yt_dlp_says_offline(&stderr) {
+            let target_kind = if target.video_id().is_some() {
+                "精确视频"
+            } else {
+                "频道直播页"
+            };
             return Err(format!(
-                "yt-dlp 取流失败：{}",
+                "yt-dlp 取流失败（目标：{target_kind}）：{}",
                 crate::logging::safe_diagnostic(&stderr)
             ));
         }
@@ -175,6 +183,9 @@ mod tests {
             .get_args()
             .map(|arg| arg.to_string_lossy())
             .collect();
+        assert!(args.iter().any(|argument| argument == "--verbose"));
+        assert!(args.iter().any(|argument| argument == "--quiet"));
+        assert!(args.iter().any(|argument| argument == "--no-colors"));
         assert_eq!(
             args.last().unwrap(),
             "https://www.youtube.com/watch?v=SM4HBbF7kBY"

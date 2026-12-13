@@ -369,27 +369,110 @@ fn kept_sentence<'a>(text: &str, sentences: &'a [(&str, &str)]) -> Option<&'a st
 
 pub(crate) fn safe_stderr(bytes: &[u8]) -> Vec<u8> {
     let text = String::from_utf8_lossy(bytes);
-    if !text.contains("ERROR") {
+    let Some(failure) = text
+        .lines()
+        .map(str::trim_start)
+        .rev()
+        .find(|line| line.starts_with("ERROR:"))
+    else {
         return Vec::new();
-    }
-    // Fixed sentences only. Raw stderr can carry cookie lines, authenticated
-    // URLs and upstream payloads, so nothing else is copied out.
-    if let Some(line) = kept_sentence(&text, ENDED_SENTENCE) {
+    };
+    if let Some(line) = kept_sentence(failure, ENDED_SENTENCE) {
         return line.as_bytes().to_vec();
     }
-    if let Ok(pattern) = regex::Regex::new(r"(?i)(\d+)\s+(minutes?|hours?|days?)") {
-        if let Some(m) = pattern.captures(&text) {
+    if let Some(line) = kept_sentence(failure, UNSCHEDULED_SENTENCE) {
+        static DELAY: OnceLock<regex::Regex> = OnceLock::new();
+        let pattern = DELAY.get_or_init(|| {
+            regex::Regex::new(r"(?i)\b([0-9]{1,6})\s+(minutes?|hours?|days?)\b")
+                .expect("valid scheduled live delay")
+        });
+        if let Some(delay) = pattern.captures(failure) {
             return format!(
                 "ERROR: [youtube] This live event will begin in {} {}",
-                &m[1], &m[2]
+                &delay[1], &delay[2]
             )
             .into_bytes();
         }
-    }
-    if let Some(line) = kept_sentence(&text, UNSCHEDULED_SENTENCE) {
         return line.as_bytes().to_vec();
     }
-    b"ERROR: [youtube] stream unavailable".to_vec()
+    let phase = extraction_phase(&text.to_ascii_lowercase());
+    let error_class = extraction_error_class(&failure.to_ascii_lowercase());
+    if phase == "unknown" && error_class == "unclassified" {
+        return b"ERROR: [youtube] stream unavailable".to_vec();
+    }
+    format!("ERROR: [youtube] 提取阶段：{phase}；错误类别：{error_class}").into_bytes()
+}
+
+fn extraction_phase(lower: &str) -> &'static str {
+    let mut phase = "unknown";
+    for line in lower.lines() {
+        if !line.starts_with("[youtube]")
+            && !line.starts_with("[youtube:tab]")
+            && !line.starts_with("[debug] [youtube]")
+        {
+            continue;
+        }
+        if line.contains("downloading webpage") {
+            phase = "watch_page";
+        } else if line.contains("downloading") && line.contains("player api json") {
+            phase = "player_api";
+        } else if line.contains("downloading m3u8 information") {
+            phase = "manifest";
+        } else if line.contains("solving js challenge") || line.contains("challenge solver") {
+            phase = "js_challenge";
+        } else if line.contains("downloading") && line.contains("player") {
+            phase = "player_asset";
+        }
+    }
+    phase
+}
+
+fn extraction_error_class(lower: &str) -> &'static str {
+    if lower.contains("sign in to confirm") || lower.contains("confirm you're not a bot") {
+        return "signin_or_bot_check";
+    }
+    if lower.contains("members-only") || lower.contains("private video") {
+        return "access_restricted";
+    }
+    if let Some(class) = http_error_class(lower) {
+        return class;
+    }
+    if lower.contains("video unavailable") || lower.contains("video has been removed") {
+        return "video_unavailable";
+    }
+    if lower.contains("no video formats found") || lower.contains("no formats found") {
+        return "no_playable_formats";
+    }
+    if lower.contains("challenge") && (lower.contains("fail") || lower.contains("unable")) {
+        return "js_challenge_failed";
+    }
+    if lower.contains("timed out")
+        || lower.contains("temporary failure in name resolution")
+        || lower.contains("failed to resolve")
+        || lower.contains("connection reset")
+        || lower.contains("connection refused")
+        || lower.contains("network is unreachable")
+    {
+        return "network_error";
+    }
+    "unclassified"
+}
+
+fn http_error_class(text: &str) -> Option<&'static str> {
+    static STATUS: OnceLock<regex::Regex> = OnceLock::new();
+    let pattern = STATUS.get_or_init(|| {
+        regex::Regex::new(r"\b(?:http (?:error|status)|status code)[\t :]*([45][0-9]{2})\b")
+            .expect("valid HTTP failure status")
+    });
+    let status = pattern.captures_iter(text).last()?[1].parse::<u16>().ok()?;
+    match status {
+        401 => Some("http_401"),
+        403 => Some("http_403"),
+        429 => Some("http_429"),
+        400..=499 => Some("http_4xx"),
+        500..=599 => Some("http_5xx"),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -418,10 +501,129 @@ mod tests {
             b"ERROR: [youtube] stream unavailable"
         );
         assert_eq!(
-            safe_stderr(b"ERROR: [youtube] scheduled in 12 minutes secret"),
+            safe_stderr(b"ERROR: [youtube] This live event will begin in 12 minutes secret"),
             b"ERROR: [youtube] This live event will begin in 12 minutes"
         );
     }
+
+    #[test]
+    fn stderr_reports_phase_and_http_class_without_echoing_sensitive_details() {
+        let raw = concat!(
+            "[youtube] Downloading webpage\n",
+            "[youtube] Downloading tv player API JSON\n",
+            "ERROR: [youtube] HTTP Error 403: Forbidden https://googlevideo.com/live?token=SYNTHETIC_TOKEN_VALUE\n",
+            "SYNTHETIC_CREDENTIAL_SENTINEL"
+        );
+        let safe = String::from_utf8(safe_stderr(raw.as_bytes())).unwrap();
+
+        assert_eq!(
+            safe,
+            "ERROR: [youtube] 提取阶段：player_api；错误类别：http_403"
+        );
+        assert!(!safe.contains("googlevideo.com"));
+        assert!(!safe.contains("token="));
+        assert!(!safe.contains("SYNTHETIC_TOKEN_VALUE"));
+        assert!(!safe.contains("SYNTHETIC_CREDENTIAL_SENTINEL"));
+    }
+
+    #[test]
+    fn stderr_reports_manifest_network_failures() {
+        let raw = concat!(
+            "[youtube] Downloading m3u8 information\n",
+            "ERROR: Unable to download manifest: The read operation timed out"
+        );
+
+        assert_eq!(
+            safe_stderr(raw.as_bytes()),
+            "ERROR: [youtube] 提取阶段：manifest；错误类别：network_error".as_bytes()
+        );
+    }
+
+    #[test]
+    fn stderr_ignores_debug_durations_and_prior_recoverable_errors() {
+        for prefix in [
+            "[debug] cache age: 12 hours\n",
+            "[debug] config: This live event has ended\n",
+            "ERROR: [youtube] This live event has ended\n",
+            "WARNING: [youtube] This live event will begin in 12 minutes\n",
+        ] {
+            let raw = format!("{prefix}ERROR: [youtube] HTTP Error 503: Service Unavailable");
+            assert_eq!(
+                String::from_utf8(safe_stderr(raw.as_bytes())).unwrap(),
+                "ERROR: [youtube] 提取阶段：unknown；错误类别：http_5xx"
+            );
+        }
+        assert!(safe_stderr(b"[debug] ERROR in config\nWARNING: HTTP Error 403").is_empty());
+    }
+
+    #[test]
+    fn http_class_requires_an_adjacent_complete_status_code() {
+        for raw in [
+            "http error: unavailable\n403",
+            "http error: synthetic-id-403",
+            "http error 4037",
+            "http error 40",
+            "http status 200",
+            "error code 403",
+        ] {
+            assert_eq!(http_error_class(raw), None, "{raw}");
+        }
+        assert_eq!(http_error_class("http status: 404"), Some("http_4xx"));
+        assert_eq!(
+            http_error_class("http error 403 then status code: 503"),
+            Some("http_5xx")
+        );
+    }
+
+    #[test]
+    fn stderr_uses_only_prefixed_stages_and_the_terminal_error_class() {
+        for (progress, expected_phase) in [
+            ("[youtube] Downloading webpage", "watch_page"),
+            ("[youtube:tab] Downloading webpage", "watch_page"),
+            ("[youtube] Downloading player synthetic", "player_asset"),
+            (
+                "[youtube] [jsc:deno] Solving JS challenges using deno",
+                "js_challenge",
+            ),
+            ("arbitrary text Downloading webpage", "unknown"),
+        ] {
+            let raw = format!(
+                "{progress}\nWARNING: challenge solving failed earlier\nERROR: HTTP Error 429"
+            );
+            assert_eq!(
+                String::from_utf8(safe_stderr(raw.as_bytes())).unwrap(),
+                format!("ERROR: [youtube] 提取阶段：{expected_phase}；错误类别：http_429")
+            );
+        }
+        assert_eq!(
+            extraction_error_class("challenge solving failed: http error 403"),
+            "http_403"
+        );
+        assert_eq!(
+            extraction_error_class("challenge solving failed"),
+            "js_challenge_failed"
+        );
+    }
+
+    #[test]
+    fn stderr_maps_http_and_access_errors_to_fixed_classes() {
+        for (message, expected) in [
+            ("ERROR: HTTP Error 401: Unauthorized", "http_401"),
+            ("ERROR: HTTP Error 429: Too Many Requests", "http_429"),
+            ("ERROR: HTTP Error 503: Service Unavailable", "http_5xx"),
+            (
+                "ERROR: Sign in to confirm you're not a bot",
+                "signin_or_bot_check",
+            ),
+            ("ERROR: This video is members-only", "access_restricted"),
+            ("ERROR: No video formats found", "no_playable_formats"),
+        ] {
+            let safe = String::from_utf8(safe_stderr(message.as_bytes())).unwrap();
+            assert!(safe.ends_with(expected), "{message}: {safe}");
+            assert!(!safe.contains(message));
+        }
+    }
+
     #[test]
     fn stderr_keeps_an_ended_sentence_ahead_of_a_duration() {
         assert_eq!(
@@ -511,6 +713,64 @@ print('synthetic-result')
     }
     fn clean(store: &Store) {
         assert_eq!(fs::read_dir(store.runtime_dir()).unwrap().count(), 0);
+    }
+
+    #[tokio::test]
+    async fn playback_command_captures_phases_without_exposing_raw_diagnostics() {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = Directory::new();
+        let store = directory.store();
+        let executable = directory.0.join("yt-dlp");
+        fs::write(
+            &executable,
+            r#"#!/usr/bin/env python3
+import sys
+assert {'--quiet', '--verbose', '--no-colors'} <= set(sys.argv)
+print('[youtube] Downloading webpage', file=sys.stderr)
+print('[youtube] Downloading tv player API JSON', file=sys.stderr)
+print('WARNING: skipped Cookie: PRIVATE_COOKIE_SENTINEL', file=sys.stderr)
+print('ERROR: [youtube] Unable to download API page: HTTP Error 403 https://media.invalid/live?token=PRIVATE_URL_SENTINEL', file=sys.stderr)
+sys.exit(1)
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+        let config = crate::test_support::config("diagnostic-test", 0);
+        for video_id in [None, Some("Synthetic01")] {
+            let target =
+                crate::plugins::youtube::YoutubeTarget::new("UCexample", video_id).unwrap();
+            let command = crate::plugins::youtube::playback_command(
+                executable.to_str().unwrap(),
+                &target,
+                &config.youtube,
+            );
+            let output = run_with_store(Arc::clone(&store), command, None, Duration::from_secs(5))
+                .await
+                .unwrap();
+            assert!(!output.status.success());
+            assert_eq!(
+                output.stderr,
+                "ERROR: [youtube] 提取阶段：player_api；错误类别：http_403".as_bytes()
+            );
+            let error = crate::plugins::youtube::playback_status(
+                &output.stdout,
+                &output.stderr,
+                false,
+                &target,
+            )
+            .unwrap_err();
+            let target_kind = if video_id.is_some() {
+                "精确视频"
+            } else {
+                "频道直播页"
+            };
+            assert_eq!(
+                error,
+                format!("yt-dlp 取流失败（目标：{target_kind}）：ERROR: [youtube] 提取阶段：player_api；错误类别：http_403")
+            );
+            assert_eq!(store.read(NAME).unwrap().unwrap().value, INITIAL);
+            clean(&store);
+        }
     }
 
     #[tokio::test]
