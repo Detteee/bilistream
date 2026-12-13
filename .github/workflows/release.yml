@@ -93,7 +93,7 @@ jobs:
       - name: Install build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64
+          sudo apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64 nasm
       - name: Build CLI
         run: cargo build --locked -p bilistream --release --target x86_64-pc-windows-gnu
       # Linking this binary prints "corrupt .drectve at end of def file" on the

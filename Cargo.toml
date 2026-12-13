@@ -23,9 +23,7 @@ chrono = "0.4.34"
 regex = "1.10.3"
 # charset/form/http2/multipart/system-proxy were unconditional in reqwest 0.11;
 # 0.13 moved them behind features that `default-features = false` would drop.
-# rustls-no-provider rather than rustls: the latter selects aws-lc-rs, which
-# needs cmake and nasm to build and whose symbol count broke the mingw link.
-# install_crypto_provider() picks the backend at startup instead.
+# Use AWS-LC for the shared rustls provider used by HTTP and WebSocket clients.
 reqwest = { version = "0.13", default-features = false, features = [
   "charset",
   "cookies",
@@ -36,8 +34,8 @@ reqwest = { version = "0.13", default-features = false, features = [
   "rustls-no-provider",
   "system-proxy",
 ] }
-rustls = { version = "0.23", default-features = false, features = [
-  "ring",
+rustls = { version = "0.23.49", default-features = false, features = [
+  "aws_lc_rs",
   "std",
   "tls12",
 ] }
@@ -60,8 +58,8 @@ unicode-width = "0.2"
 lazy_static = "1.4.0"
 percent-encoding = "2.3.1"
 # WebSocket and streaming dependencies for native danmaku client
-# rustls-tls-native-roots keeps the OS trust store that native-tls used, and
-# reuses the process-wide ring provider from install_crypto_provider().
+# rustls-tls-native-roots keeps the OS trust store that native-tls used and
+# shares the AWS-LC rustls provider installed at process startup.
 tokio-tungstenite = { version = "0.30", features = ["rustls-tls-native-roots"] }
 futures-util = "0.3"
 byteorder = "1.5"

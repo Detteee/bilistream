@@ -13,6 +13,18 @@ cargo build --locked --release --bin bilistream
 
 On Windows, run `target\release\bilistream.exe` instead. Open `http://localhost:3150` and follow the [first-run guide](first-run.md).
 
+## TLS build requirements
+
+HTTP and WebSocket clients use rustls with the AWS-LC provider. Source builds
+need a C/C++ compiler; the standard Linux build uses the bundled AWS-LC source
+without a system OpenSSL dependency. Windows x86/x64 assembly builds use NASM.
+Install CMake when building an AWS-LC target or configuration that requires it.
+
+The default TLS 1.3 configuration prefers hybrid X25519 + ML-KEM-768 key exchange.
+It also accepts classical key exchange and TLS 1.2 for upstream compatibility;
+post-quantum key exchange is negotiated when the server supports it. The provider
+does not configure TLS in separately installed yt-dlp, streamlink or FFmpeg.
+
 ## Web UI assets
 
 Compiled Web UI assets are included. After editing `webui/src` or `webui/public-src`, rebuild them with Node.js 22+ before compiling Rust:
