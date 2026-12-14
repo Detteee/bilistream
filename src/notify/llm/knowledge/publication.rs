@@ -398,6 +398,7 @@ fn suggestions(
         };
         let mut section_limited = false;
         let sections = super::comparison::sections(&document.body, &mut section_limited);
+        let body_sha256 = std::cell::OnceCell::new();
         limited |= section_limited;
         let mut occurrences = BTreeMap::<String, usize>::new();
         for section in sections {
@@ -430,7 +431,9 @@ fn suggestions(
             result.push(Suggestion {
                 document_id: id.clone(),
                 document_revision: document.meta.revision,
-                body_sha256: lineage::digest(document.body.as_bytes()),
+                body_sha256: body_sha256
+                    .get_or_init(|| lineage::digest(document.body.as_bytes()))
+                    .clone(),
                 title: document.meta.title.clone(),
                 heading: section.heading.into(),
                 occurrence: heading_occurrence,
@@ -566,7 +569,7 @@ fn build_plan(
             .checked_add(1)
             .ok_or_else(|| invalid("publication_revision_capacity"))
     })?;
-    let mut publication = previous.clone().unwrap_or(DocumentPublication {
+    let mut publication = previous.unwrap_or_else(|| DocumentPublication {
         document_id: id.clone(),
         document_revision: revision,
         body_sha256: String::new(),
@@ -747,7 +750,7 @@ fn build_plan(
     if edits.windows(2).any(|pair| pair[0].1 > pair[1].0) {
         return Err(invalid("publication_overlapping_edits"));
     }
-    let original = draft.body.clone();
+    let original = std::mem::take(&mut draft.body);
     let mut body = String::with_capacity(original.len() + bytes);
     let mut offset = 0;
     let mut current_subject = None;

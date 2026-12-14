@@ -161,17 +161,19 @@ impl Candidate {
 
 impl Selected {
     pub fn into_selection(self) -> Selection {
-        Selection {
-            reference_units: self.units.iter().map(Candidate::reference_unit).collect(),
-            lines: self.units.iter().map(|unit| unit.text.clone()).collect(),
-            learned_uses: self
-                .units
-                .iter()
-                .flat_map(|unit| unit.learned_uses.clone())
-                .collect(),
-            document_uses: self.units.into_iter().flat_map(|unit| unit.uses).collect(),
+        let mut selection = Selection {
+            reference_units: Vec::with_capacity(self.units.len()),
+            lines: Vec::with_capacity(self.units.len()),
             omissions: self.omissions,
+            ..Default::default()
+        };
+        for unit in self.units {
+            selection.reference_units.push(unit.reference_unit());
+            selection.lines.push(unit.text);
+            selection.learned_uses.extend(unit.learned_uses);
+            selection.document_uses.extend(unit.uses);
         }
+        selection
     }
 }
 
@@ -534,28 +536,28 @@ pub(super) fn documents(
         .map_err(|_| Error::BadScope)?;
     let mut conn = super::read(store)?;
     let tx = conn.transaction().map_err(Error::Db)?;
-    let pending:u64=tx.query_row("SELECT count(*) FROM docs WHERE id IN (SELECT value FROM json_each(?1)) AND NOT EXISTS (SELECT 1 FROM knowledge_meta WHERE name='retrieval:'||docs.id AND value=?2)",params![ids,INDEX_VERSION],|row|row.get(0)).map_err(Error::Db)?;
-    if pending > 0 {
+    let pending: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM docs WHERE id IN (SELECT value FROM json_each(?1))
+         AND NOT EXISTS (SELECT 1 FROM knowledge_meta WHERE name='retrieval:'||docs.id AND value=?2))",
+        params![ids, INDEX_VERSION], |row| row.get(0),
+    ).map_err(Error::Db)?;
+    if pending {
         return Err(Error::Publication("retrieval_index_pending"));
     }
     let mut publications = BTreeMap::<String, lineage::DocumentPublication>::new();
-    let mut admit = |row: &Row| -> Result<Option<Vec<lineage::DocumentUse>>, Error> {
-        let Some(doc) = docs.iter().find(|doc| doc.id == row.doc_id) else {
+    let by_id: BTreeMap<_, _> = docs.iter().map(|doc| (doc.id.as_str(), doc)).collect();
+    let mut admit = |row: &mut Row| -> Result<Option<Vec<lineage::DocumentUse>>, Error> {
+        let Some(&doc) = by_id.get(row.doc_id.as_str()) else {
             return Ok(None);
         };
         if purpose == Purpose::Comparison && row.block_id.is_some() {
             return Ok(None);
         }
-        let meta: UnitMeta = serde_json::from_str(&row.metadata)
-            .map_err(|_| Error::Publication("retrieval_index_invalid"))?;
-        let priority_intro = purpose == Purpose::Reply
-            && meta.intro
+        row.priority = purpose == Purpose::Reply
             && plan.usage(&doc.id, &doc.source_pack, doc.kind).reply
                 == KnowledgeReply::PriorityExcerpt;
-        if meta.disabled
-            || (match_score(&query, &terms, &row.normalized, &meta.names) == (0, 0)
-                && !priority_intro)
-        {
+        row.score = match_score(&query, &terms, &row.normalized, &row.metadata.names);
+        if row.metadata.disabled || (row.score == (0, 0) && !(row.priority && row.metadata.intro)) {
             return Ok(None);
         }
         if row.block_id.is_none() && doc.publication.is_none() {
@@ -620,16 +622,10 @@ pub(super) fn documents(
         })
         .map(|doc| &doc.id)
         .collect::<Vec<_>>();
-    let candidate_names = rows
-        .values()
-        .map(|row| serde_json::from_str::<UnitMeta>(&row.metadata))
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|_| Error::Publication("retrieval_index_invalid"))?
-        .into_iter()
-        .flat_map(|meta| meta.names)
-        .collect::<HashSet<_>>();
     let mut scoped_names = HashSet::new();
-    if !local_docs.is_empty() && !candidate_names.is_empty() {
+    if !local_docs.is_empty() && rows.values().any(|row| !row.metadata.names.is_empty()) {
+        let candidate_names: HashSet<_> =
+            rows.values().flat_map(|row| &row.metadata.names).collect();
         let mut statement = tx.prepare("SELECT DISTINCT n.value FROM chunks c,json_each(c.unit_json,'$.names') n WHERE c.doc_id IN (SELECT value FROM json_each(?1)) AND n.value IN (SELECT value FROM json_each(?2))").map_err(Error::Db)?;
         let names = statement
             .query_map(
@@ -646,26 +642,12 @@ pub(super) fn documents(
     }
     let mut out = Vec::new();
     for (id, row) in rows {
-        let Some(doc) = docs.iter().find(|doc| doc.id == row.doc_id) else {
-            continue;
-        };
-        if purpose == Purpose::Comparison && row.block_id.is_some() {
-            continue;
-        }
-        let meta: UnitMeta = serde_json::from_str(&row.metadata)
-            .map_err(|_| Error::Publication("retrieval_index_invalid"))?;
-        if meta.disabled
-            || (doc.kind == DocKind::Glossary
-                && matches!(doc.scope, super::Scope::All { .. })
-                && meta.names.iter().any(|name| scoped_names.contains(name)))
+        let doc = by_id[row.doc_id.as_str()];
+        let meta = row.metadata;
+        if doc.kind == DocKind::Glossary
+            && matches!(doc.scope, super::Scope::All { .. })
+            && meta.names.iter().any(|name| scoped_names.contains(name))
         {
-            continue;
-        }
-        let (exact, coverage) = match_score(&query, &terms, &row.normalized, &meta.names);
-        let priority = purpose == Purpose::Reply
-            && plan.usage(&doc.id, &doc.source_pack, doc.kind).reply
-                == KnowledgeReply::PriorityExcerpt;
-        if exact == 0 && coverage == 0 && !(priority && meta.intro) {
             continue;
         }
         let text = if doc.title.is_empty() {
@@ -684,8 +666,8 @@ pub(super) fn documents(
             text,
             attribution: doc.title.clone(),
             key: format!("{}:{id}", doc.id),
-            score: (exact, coverage),
-            priority,
+            score: row.score,
+            priority: row.priority,
             uses: row.uses,
             learned_uses: Vec::new(),
             comparison_items: Vec::new(),
@@ -702,7 +684,9 @@ struct Row {
     doc_id: String,
     text: String,
     block_id: Option<String>,
-    metadata: String,
+    metadata: UnitMeta,
+    score: (usize, usize),
+    priority: bool,
     normalized: String,
     uses: Vec<lineage::DocumentUse>,
 }
@@ -711,28 +695,27 @@ fn collect_rows<P: rusqlite::Params>(
     sql: &str,
     params: P,
     out: &mut BTreeMap<i64, Row>,
-    admit: &mut impl FnMut(&Row) -> Result<Option<Vec<lineage::DocumentUse>>, Error>,
+    admit: &mut impl FnMut(&mut Row) -> Result<Option<Vec<lineage::DocumentUse>>, Error>,
 ) -> Result<(), Error> {
     let mut statement = conn.prepare(sql).map_err(Error::Db)?;
     let mut accepted = 0;
-    for row in statement
-        .query_map(params, |row| {
-            Ok((
-                row.get(0)?,
-                Row {
-                    doc_id: row.get(1)?,
-                    text: row.get(2)?,
-                    block_id: row.get(3)?,
-                    metadata: row.get(4)?,
-                    normalized: row.get(5)?,
-                    uses: Vec::new(),
-                },
-            ))
-        })
-        .map_err(Error::Db)?
-    {
-        let (id, mut row) = row.map_err(Error::Db)?;
-        let Some(uses) = admit(&row)? else { continue };
+    let mut rows = statement.query(params).map_err(Error::Db)?;
+    while let Some(record) = rows.next().map_err(Error::Db)? {
+        let id = record.get(0).map_err(Error::Db)?;
+        let mut row = Row {
+            doc_id: record.get(1).map_err(Error::Db)?,
+            text: record.get(2).map_err(Error::Db)?,
+            block_id: record.get(3).map_err(Error::Db)?,
+            metadata: serde_json::from_str(&record.get::<_, String>(4).map_err(Error::Db)?)
+                .map_err(|_| Error::Publication("retrieval_index_invalid"))?,
+            normalized: record.get(5).map_err(Error::Db)?,
+            score: (0, 0),
+            priority: false,
+            uses: Vec::new(),
+        };
+        let Some(uses) = admit(&mut row)? else {
+            continue;
+        };
         row.uses = uses;
         out.insert(id, row);
         accepted += 1;

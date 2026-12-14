@@ -1397,7 +1397,7 @@ fn parse_json_value_hits(
             continue;
         }
         hits.push(Hit {
-            title: clip(title.clone(), TITLE_CHARS),
+            title: clip(title, TITLE_CHARS),
             snippet: clip(first_string(item, snippet_keys), SNIPPET_CHARS),
             host: host_of(&url),
             sources: Vec::new(),
@@ -1446,21 +1446,32 @@ fn between<'a>(body: &'a str, open: &str, close: &str) -> Vec<&'a str> {
     out
 }
 
-fn strip_tags(text: &str) -> String {
+pub(super) fn strip_tags(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut inside = false;
+    let mut space = false;
     for ch in text.chars() {
         match ch {
             '<' => inside = true,
             '>' => inside = false,
-            _ if !inside => out.push(ch),
-            _ => {}
+            _ if inside => {}
+            _ if ch.is_whitespace() => space = !out.is_empty(),
+            _ => {
+                if space {
+                    out.push(' ');
+                    space = false;
+                }
+                out.push(ch);
+            }
         }
     }
-    out.split_whitespace().collect::<Vec<_>>().join(" ")
+    out
 }
 
-fn unescape(text: &str) -> String {
+pub(super) fn unescape(text: &str) -> String {
+    if !text.contains('&') {
+        return text.to_owned();
+    }
     text.replace("&lt;", "<")
         .replace("&gt;", ">")
         .replace("&quot;", "\"")

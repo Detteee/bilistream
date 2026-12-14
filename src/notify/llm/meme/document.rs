@@ -348,7 +348,7 @@ pub(crate) fn parse_glossary(body: &str) -> Result<ParsedDocument, Vec<LineIssue
             continue;
         }
         let term_norm = super::normalize_term(&term);
-        let mut seen = std::collections::HashSet::from([term_norm.clone()]);
+        let mut seen = std::collections::HashSet::from([term_norm]);
         aliases.retain(|alias| seen.insert(super::normalize_term(alias)));
         entries.push(ParsedEntry {
             line: index + 1,
