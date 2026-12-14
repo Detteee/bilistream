@@ -502,9 +502,8 @@ pub(super) async fn skip_stream_if_banned_keyword(
     let Some(keyword) = exclude_banned_stream(stream, keywords) else {
         return;
     };
-    let default_title = "无标题".to_string();
     let stream_title = stream.stream_title();
-    let title_str = stream_title.as_ref().unwrap_or(&default_title);
+    let title_str = stream_title.as_deref().unwrap_or("无标题");
 
     let platform = stream.platform.code();
     let should_warn = {
@@ -543,8 +542,6 @@ pub(super) async fn skip_stream_if_banned_keyword(
             }
         }
     }
-
-    stream.is_live = false;
 }
 
 /// This pass's probe answers, still unfiltered.

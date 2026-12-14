@@ -125,16 +125,16 @@ pub(super) async fn monitor_priority_channel_background(
             continue;
         };
         if cfg.enable_anti_collision {
-            let aliases = get_aliases(&cfg.priority_channel.channel_name).unwrap_or_default();
-            match check_collision(&cfg.priority_channel.channel_name, &aliases)
+            let platform = match prefetched.platform {
+                PriorityChannelPlatform::Youtube => StreamPlatform::Youtube,
+                PriorityChannelPlatform::Twitch => StreamPlatform::Twitch,
+            };
+            if !collisions(&cfg, &[(platform, &cfg.priority_channel.channel_name)])
                 .await
-                .map_err(|error| error.to_string())
+                .is_ok_and(|hits| hits.is_empty())
             {
-                Ok(None) => {}
-                Ok(Some(_)) | Err(_) => {
-                    wait_priority(delay, &cfg.priority_channel.youtube_channel_id).await;
-                    continue;
-                }
+                wait_priority(delay, &cfg.priority_channel.youtube_channel_id).await;
+                continue;
             }
         }
         let transition_cfg = cfg.clone();

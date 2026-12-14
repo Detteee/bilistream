@@ -6,7 +6,7 @@ pub(crate) mod warning;
 use self::warning::{warning_tracker, BroadcastSource, WarningReleaseReason};
 use super::twitch::get_twitch_status;
 use super::youtube::{get_youtube_area_topic, get_youtube_status};
-use crate::config::{load_config, Config};
+use crate::config::{channel_snapshot, load_config, Channel, ChannelsData, Config};
 use crate::logging::{safe_diagnostic, safe_text};
 use crate::plugins::banned_keywords::{
     banned_keyword_hit, danmaku_banned_keywords, danmaku_haystack,
@@ -14,7 +14,6 @@ use crate::plugins::banned_keywords::{
 use crate::plugins::bilibili;
 use crate::plugins::source_status::SourceStatus;
 use lazy_static::lazy_static;
-use serde::{Deserialize, Serialize};
 use std::future::Future;
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -117,43 +116,23 @@ impl Drop for DanmakuRunningGuard {
     }
 }
 
-#[derive(Serialize, Deserialize, Clone)]
-struct Platforms {
-    youtube: Option<String>,
-    twitch: Option<String>,
+fn named_channel<'data>(data: &'data ChannelsData, name: &str) -> Option<&'data Channel> {
+    let name = name.to_lowercase();
+    data.channels.iter().find(|channel| {
+        channel.name.to_lowercase() == name
+            || channel
+                .aliases
+                .iter()
+                .any(|alias| alias.to_lowercase() == name)
+    })
 }
 
-#[derive(Serialize, Deserialize, Clone)]
-struct Channel {
-    name: String,
-    platforms: Platforms,
-    riot_puuid: Option<String>,
-    #[serde(default)]
-    aliases: Vec<String>,
-}
-
-#[derive(Serialize, Deserialize, Clone)]
-struct ChannelsConfig {
-    channels: Vec<Channel>,
-}
-
-// Cache channels config to avoid repeated file reads and parsing
-lazy_static! {
-    static ref CHANNELS_CACHE: Mutex<Option<(ChannelsConfig, u64)>> = Mutex::new(None);
-}
-
-fn load_channels() -> Result<ChannelsConfig, Box<dyn std::error::Error>> {
-    let store = crate::storage::global()?;
-    let mut cache = CHANNELS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    let revision = store.revision("channels.json")?.unwrap_or(0);
-    if let Some((config, saved)) = cache.as_ref() {
-        if *saved == revision {
-            return Ok(config.clone());
-        }
+fn platform_id<'data>(channel: &'data Channel, platform: &str) -> Option<&'data str> {
+    match platform {
+        "YT" => channel.platforms.youtube.as_deref(),
+        "TW" => channel.platforms.twitch.as_deref(),
+        _ => None,
     }
-    let config: ChannelsConfig = crate::storage::read_document("channels.json")?;
-    *cache = Some((config.clone(), revision));
-    Ok(config)
 }
 
 /// Every channel's group aliases, keyed by the name the panel shows.
@@ -162,14 +141,14 @@ fn load_channels() -> Result<ChannelsConfig, Box<dyn std::error::Error>> {
 /// official channel title, so the alias list has to reach the prompt. This goes
 /// through the same cache as the rest of the plugin: no extra file reads.
 pub fn channel_aliases() -> std::collections::HashMap<String, Vec<String>> {
-    let Ok(config) = load_channels() else {
+    let Ok(config) = channel_snapshot() else {
         return std::collections::HashMap::new();
     };
     config
         .channels
-        .into_iter()
+        .iter()
         .filter(|channel| !channel.aliases.is_empty())
-        .map(|channel| (channel.name, channel.aliases))
+        .map(|channel| (channel.name.clone(), channel.aliases.clone()))
         .collect()
 }
 
@@ -177,100 +156,42 @@ pub fn get_channel_id(
     platform: &str,
     channel_name: &str,
 ) -> Result<Option<String>, Box<dyn std::error::Error>> {
-    let config = load_channels()?;
-
-    for channel in &config.channels {
-        // Check both name and aliases without cloning whole channel (case-insensitive)
-        if channel.name.to_lowercase() == channel_name.to_lowercase()
-            || channel
-                .aliases
-                .iter()
-                .any(|a| a.to_lowercase() == channel_name.to_lowercase())
-        {
-            return Ok(match platform {
-                "YT" => channel.platforms.youtube.as_ref().map(|s| s.to_string()),
-                "TW" => channel.platforms.twitch.as_ref().map(|s| s.to_string()),
-                _ => None,
-            });
-        }
-    }
-    Ok(None)
+    let data = channel_snapshot()?;
+    Ok(named_channel(&data, channel_name)
+        .and_then(|channel| platform_id(channel, platform))
+        .map(str::to_owned))
 }
 
 pub fn get_channel_name(
     platform: &str,
     channel_id: &str,
 ) -> Result<Option<String>, Box<dyn std::error::Error>> {
-    let config = load_channels()?;
-
-    for channel in &config.channels {
-        match platform {
-            "YT" => {
-                if let Some(id) = &channel.platforms.youtube {
-                    if id == channel_id {
-                        return Ok(Some(channel.name.clone()));
-                    }
-                }
-            }
-            "TW" => {
-                if let Some(id) = &channel.platforms.twitch {
-                    if id == channel_id {
-                        return Ok(Some(channel.name.clone()));
-                    }
-                }
-            }
-            _ => return Ok(None),
-        }
-    }
-    Ok(None)
+    Ok(channel_snapshot()?
+        .channels
+        .iter()
+        .find(|channel| platform_id(channel, platform) == Some(channel_id))
+        .map(|channel| channel.name.clone()))
 }
 
 pub fn get_puuid(channel_name: &str) -> Result<String, Box<dyn std::error::Error>> {
-    let config = load_channels()?;
-
-    for channel in &config.channels {
-        // Check both name and aliases (case-insensitive)
-        if channel.name.to_lowercase() == channel_name.to_lowercase()
-            || channel
-                .aliases
-                .iter()
-                .any(|a| a.to_lowercase() == channel_name.to_lowercase())
-        {
-            return Ok(channel
-                .riot_puuid
-                .as_ref()
-                .map(|s| s.to_string())
-                .unwrap_or_default());
-        }
+    let data = channel_snapshot()?;
+    if let Some(channel) = named_channel(&data, channel_name) {
+        return Ok(channel.riot_puuid.clone().unwrap_or_default());
     }
     tracing::error!("未取到频道 {} 的 PUUID", safe_text(channel_name, 64));
     Ok(String::new())
 }
 
-// Optional: Helper function to get all channels for a platform
 pub fn get_all_channels(
     platform: &str,
 ) -> Result<Vec<(String, String)>, Box<dyn std::error::Error>> {
-    let config = load_channels()?;
-    let mut channels = Vec::new();
-
-    for channel in &config.channels {
-        match platform {
-            "YT" => {
-                if let Some(id) = &channel.platforms.youtube {
-                    channels.push((channel.name.clone(), id.clone()));
-                }
-            }
-            "TW" => {
-                if let Some(id) = &channel.platforms.twitch {
-                    channels.push((channel.name.clone(), id.clone()));
-                }
-            }
-            _ => (),
-        }
-    }
-
-    Ok(channels)
+    Ok(channel_snapshot()?
+        .channels
+        .iter()
+        .filter_map(|channel| {
+            platform_id(channel, platform).map(|id| (channel.name.clone(), id.to_owned()))
+        })
+        .collect())
 }
 
 /// Updates the configuration JSON file with new channel values.
@@ -1643,7 +1564,7 @@ fn get_area_id(area_name: &str) -> Result<u64, Box<dyn std::error::Error>> {
 }
 
 pub fn get_aliases(target_name: &str) -> Result<Vec<String>, Box<dyn std::error::Error>> {
-    let channels = load_channels()?;
+    let channels = channel_snapshot()?;
     Ok(channels
         .channels
         .iter()

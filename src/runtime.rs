@@ -43,7 +43,7 @@ use bilistream::plugins::{
     announce_room_lock, area_name_or_unknown, bili_change_live_title, bili_start_live,
     bili_stop_live, bili_update_area, bilibili, check_area_id_with_title, clear_config_updated,
     clear_manual_restart, clear_manual_stop, current_game_riot_ids, enable_danmaku_commands,
-    ffmpeg, get_aliases, get_bili_live_status, get_bili_room_lock, get_puuid, is_config_updated,
+    ffmpeg, get_bili_live_status, get_bili_room_lock, get_puuid, is_config_updated,
     is_danmaku_commands_enabled, is_danmaku_running, is_ffmpeg_running, niconico_channel_identity,
     niconico_configured, resolve_playable_priority_channel, run_danmaku, send_danmaku,
     set_manual_restart, should_skip_due_to_warning, stop_danmaku, stop_ffmpeg,
@@ -71,8 +71,6 @@ async fn graceful_shutdown() {
 static NO_LIVE: AtomicBool = AtomicBool::new(false);
 // Use compact representation to reduce memory footprint
 static LAST_MESSAGE: Mutex<Option<Box<str>>> = Mutex::new(None);
-static LAST_COLLISION: Mutex<Option<Box<str>>> = Mutex::new(None);
-const DUAL_COLLISION_PLATFORM: &str = "双平台";
 const MESSAGE_TIME_PATTERN: &str = r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}";
 const MESSAGE_TIME_FORMAT: &str = "%Y-%m-%d %H:%M:%S";
 const MESSAGE_TIME_PLACEHOLDER: &str = "TIME";
@@ -439,20 +437,15 @@ async fn require_a_configured_source(cfg: &bilistream::config::Config) -> bool {
     if !nothing_configured {
         return false;
     }
-    tracing::error!("YouTube、Twitch 和 Niconico 配置均为空");
-    tracing::error!("请在 WebUI 中配置或手动编辑 config.json 文件");
-    tracing::info!("提示：打开 Web UI，按设置向导完成配置");
+    tracing::info!("尚未配置转播源，请在 Web UI 的设置向导中选择频道");
     wait_config_update_or_timeout(Duration::from_secs(cfg.interval)).await;
     true
 }
 
 /// State that outlives one pass of [`run_bilistream`]'s outer loop.
-///
-/// These three used to be locals at the top of the loop body. Lifting them into a
-/// struct is what lets the loop's phases move out into functions without every
-/// one of them taking three `&mut` parameters.
 #[derive(Default)]
 struct PassState {
+    collisions: Vec<Collision>,
     /// Set while the cluster refuses to let this node monitor. The reason is kept
     /// so the operator sees the wait start once, not on every pass.
     cluster_wait: Option<(std::time::Instant, String)>,
@@ -666,15 +659,12 @@ async fn run_bilistream(ffmpeg_log_level: &str) -> Result<(), Box<dyn std::error
         let priority_selected =
             candidates.priority_youtube.is_playable() || candidates.priority_twitch.is_playable();
         if cfg.enable_anti_collision && !priority_selected {
-            match handle_collisions(
-                &mut candidates.youtube.is_live,
-                &mut candidates.twitch.is_live,
-            )
-            .await?
-            {
+            match handle_collisions(&cfg, &mut state.collisions, &mut candidates).await? {
                 CollisionResult::Continue => continue 'outer,
                 CollisionResult::Proceed => (),
             }
+        } else {
+            state.collisions.clear();
         }
         if !priority_selected
             && resolve_in_order(
@@ -851,7 +841,7 @@ async fn run_bilistream(ffmpeg_log_level: &str) -> Result<(), Box<dyn std::error
             bilistream::notify::live_source(LiveSource {
                 stream_key: format!("{platform}:{channel_id}"),
                 platform: live_platform_name(platform).to_string(),
-                channel: channel_name.clone(),
+                channel: channel_name,
                 title: title_str.to_string(),
             });
             // Something is relayed again, so a room that closes from here on no
