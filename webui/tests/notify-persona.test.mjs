@@ -7,93 +7,9 @@ const { createLlmPanel } = await import('../src/js/notify-llm-forms.js');
 const { IDS, llmElements } = await import('../src/js/notify-llm-view.js');
 const { normalizePersonas, personaSaveBody, personaTableAfterDelete, validatePersonaCards } = await import('../src/js/notify-persona-model.js');
 const { renderPersonaInto } = await import('../src/js/notify-llm-cards.js');
-class FakeElement {
-  constructor(tagName) {
-    this.tagName = String(tagName).toUpperCase();
-    this.children = [];
-    this.listeners = new Map();
-    this.dataset = {};
-    this.attributes = {};
-    this.className = '';
-    this.id = '';
-    this.value = '';
-    this.hidden = false;
-    this.disabled = false;
-    this.selected = false;
-    this.checked = false;
-    this.files = null;
-    this.type = '';
-    this.title = '';
-    this.placeholder = '';
-    this._text = '';
-  }
+import { panelDocument } from './helpers/controller-dom.mjs';
 
-  set textContent(value) { this._text = String(value ?? ''); this.children = []; }
-  get textContent() { return this._text + this.children.map(child => child.textContent).join(''); }
-
-  get firstChild() { return this.children[0] || null; }
-  get lastChild() { return this.children[this.children.length - 1] || null; }
-
-  append(...nodes) {
-    for (const node of nodes) {
-      if (typeof node === 'string') { this._text += node; continue; }
-      if (node) this.children.push(node);
-    }
-  }
-
-  appendChild(node) { this.children.push(node); return node; }
-
-  replaceChildren(...nodes) { this.children = []; this._text = ''; this.append(...nodes); }
-
-  remove() {
-    const parent = this.parentNode;
-    if (parent) parent.children = parent.children.filter(child => child !== this);
-  }
-
-  setAttribute(name, value) { this.attributes[name] = String(value); }
-  getAttribute(name) { return this.attributes[name]; }
-  removeAttribute(name) { delete this.attributes[name]; }
-
-  addEventListener(type, listener) { this.listeners.set(type, listener); }
-  removeEventListener(type) { this.listeners.delete(type); }
-  dispatch(type) { return this.listeners.get(type)?.(); }
-  click() { return this.dispatch('click'); }
-  focus() {}
-  select() {}
-  querySelector(selector) {
-    for (const child of this.children) {
-      if (child.tagName?.toLowerCase() === selector) return child;
-      const found = child.querySelector?.(selector);
-      if (found) return found;
-    }
-    return null;
-  }
-  closest(selector) {
-    if (selector.startsWith('.') && this.className.split(/\s+/).includes(selector.slice(1))) return this;
-    return this.parentNode?.closest?.(selector) || null;
-  }
-}
-
-function makeDocument() {
-  const nodes = new Map();
-  const doc = {
-    body: new FakeElement('body'),
-    createElement: tag => new FakeElement(tag),
-    createTextNode: text => Object.assign(new FakeElement('#text'), { _text: String(text) }),
-    getElementById: id => nodes.get(id) || null,
-    addEventListener() {},
-    removeEventListener() {},
-  };
-  for (const id of Object.values(IDS)) {
-    if (!id) continue;
-    const element = new FakeElement('div');
-    element.id = id;
-    element.parentNode = doc.body;
-    nodes.set(id, element);
-  }
-  doc.body.closest = () => null;
-  return doc;
-}
+const makeDocument = () => panelDocument(IDS);
 
 function findByClass(root, className) {
   const hits = [];

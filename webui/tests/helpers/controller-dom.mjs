@@ -34,6 +34,8 @@ export class ControllerElement {
   get parentElement() { return this.parentNode; }
   get firstElementChild() { return this.children[0] || null; }
   get lastElementChild() { return this.children.at(-1) || null; }
+  get firstChild() { return this.children[0] || null; }
+  get lastChild() { return this.children.at(-1) || null; }
   get isConnected() { return Boolean(this.parentNode || this.id); }
   append(...children) { children.forEach(child => this.appendChild(child)); }
   appendChild(child) {
@@ -74,6 +76,7 @@ export class ControllerElement {
   dispatch(type, values = {}) {
     return Promise.all((this.listeners.get(type) || []).map(handler => handler({ target: this, currentTarget: this, preventDefault() {}, ...values })));
   }
+  click() { return this.dispatch('click'); }
   focus() { this.ownerDocument.activeElement = this; }
   scrollIntoView() {}
   querySelector() { return null; }
@@ -111,6 +114,23 @@ export function controllerDocument() {
 
 export function jsonResponse(value, status = 200) {
   return new Response(JSON.stringify(value), { status, headers: { 'Content-Type': 'application/json' } });
+}
+
+export function panelDocument(ids) {
+  const doc = controllerDocument();
+  for (const id of Object.values(ids)) {
+    if (id) doc.body.append(doc.node(id));
+  }
+  function findById(root, id) {
+    for (const child of root.children) {
+      if (child.id === id) return child;
+      const found = findById(child, id);
+      if (found) return found;
+    }
+    return null;
+  }
+  doc.getElementById = id => doc.nodes.get(id) || findById(doc.body, id);
+  return doc;
 }
 
 export function deferred() {

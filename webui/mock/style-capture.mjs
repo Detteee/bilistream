@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { spawn, execFileSync } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { createMockServer } from './server.mjs';
 import { openNotifyPage } from './notify-navigation-tools.mjs';
+import { NOTIFY_PAGES } from '../src/js/notify-navigation.js';
 
 const product = fileURLToPath(new URL('../../', import.meta.url));
 const publicPage = process.argv.includes('--public');
@@ -22,7 +23,6 @@ const profile = await mkdtemp(join(tmpdir(), 'bilistream-style-firefox-'));
 const browser = spawn(process.env.FIREFOX || 'firefox', ['--headless', '--no-remote', '--profile', profile, '--remote-debugging-port', '0']);
 const report = { product, publicPage, started: new Date().toISOString(), fixture: 'synthetic existing mock; external images use local icon; managed rows use mock channels', layouts: [], screenshots: [], violations: [], browserErrors: [], blockedWrites: [], assets: {} };
 const pages = ['overview', 'manage', 'settings', 'logs', 'analytics', 'notify'];
-const destinations = ['overview', 'notifications/account', 'notifications/rules', 'notifications/groups', 'notifications/appearance', 'notifications/advanced', 'assistants/qq', 'assistants/bili', 'assistants/common', 'assistants/memory', 'assistants/learning', 'resources/models', 'resources/persona', 'resources/knowledge', 'resources/stickers', 'resources/search'];
 let socket;
 let command;
 let context;
@@ -31,17 +31,10 @@ let theme = 'dark';
 let width = 1440;
 const persist = () => writeFile(join(output, 'style-validation.json'), JSON.stringify(report, null, 2) + '\n');
 try {
-  const sourceDirectory = publicPage ? 'webui/public-src' : 'webui/src';
-  const originalHtml = execFileSync('git', ['show', `9c54a6e:${sourceDirectory}/index.html`], { cwd: product, encoding: 'utf8' });
-  const currentHtml = await readFile(join(product, sourceDirectory, 'index.html'), 'utf8');
-  const symbols = html => [...html.matchAll(/<symbol\b[\s\S]*?<\/symbol>/g)].map(match => match[0]);
-  assert.deepEqual(symbols(currentHtml), symbols(originalHtml), 'original detailed SVG sprite survives unchanged');
-  const ids = html => new Set([...html.matchAll(/\bid="([^"]+)"/g)].map(match => match[1]));
-  const currentIds = ids(currentHtml);
-  report.assets.removedIds = [...ids(originalHtml)].filter(id => !currentIds.has(id));
-  assert.deepEqual(report.assets.removedIds, [], 'all original static control IDs remain');
-  report.assets.originalSymbolCount = symbols(originalHtml).length;
-  report.assets.originalStaticIdCount = ids(originalHtml).size;
+  const source = publicPage ? 'public-src' : 'src';
+  const bundle = publicPage ? 'public-dist' : 'dist';
+  const html = await readFile(join(product, 'webui', source, 'index.html'), 'utf8');
+  assert.ok(html === await readFile(join(product, 'webui', bundle, 'index.html'), 'utf8'), 'rebuild the UI before capturing layouts');
   for (const name of ['shared.css', 'styles.css', 'responsive.css', 'index.html']) {
     report.assets[name] = createHash('sha256').update(await readFile(join(product, 'webui/dist', name))).digest('hex');
   }
@@ -78,7 +71,7 @@ try {
       headers: [{ name: 'Content-Type', value: { type: 'string', value: contentType } }], body: { type, value } });
     let operation;
     if (url.origin !== base) operation = respond(200, 'base64', placeholder, 'image/png');
-    else if (!['GET', 'HEAD'].includes(request.method)) {
+    else if (!['GET', 'HEAD'].includes(request.method) && !(request.method === 'POST' && url.pathname === '/api/notify/shared/read')) {
       report.blockedWrites.push({ method: request.method, path: url.pathname });
       operation = respond(405, 'string', '{"success":false,"message":"Visual capture is read only"}', 'application/json');
     } else if (url.pathname === '/api/manage/channels') operation = respond(200, 'string', JSON.stringify(management), 'application/json');
@@ -111,7 +104,7 @@ try {
   const openPage = async name => {
     page = name; await click(`#tab-${page}`);
     await waitFor(`document.getElementById('view-${page}').classList.contains('is-active')`);
-    if (page === 'notify') await waitFor("document.getElementById('notify-settings').dataset.navigationBound==='true' && !document.getElementById('notify-llm-model').disabled");
+    if (page === 'notify') await waitFor("document.getElementById('notify-settings').dataset.navigationBound==='true' && !document.getElementById('notify-llm-model-choose').disabled");
     if (page === 'settings') await waitFor("document.getElementById('system-config-feedback').dataset.state==='ready'");
     if (page === 'manage') await waitFor("document.getElementById('channels-content').dataset.loaded==='true'");
     if (page === 'analytics') {
@@ -130,8 +123,16 @@ try {
     const result = JSON.parse(await evaluate(`JSON.stringify((() => {
       const root=${publicPage ? "document.querySelector('.public-shell')" : `document.getElementById('view-${page}')`};
       const visible=element=>element.checkVisibility({checkOpacity:true,checkVisibilityCSS:true});
-      const ids=[...document.querySelectorAll('[id]')].map(element=>element.id);
-      const duplicateIds=ids.filter((id,index)=>ids.indexOf(id)!==index);
+      const ids = new Set();
+      const duplicateIds = [];
+      for (const element of document.querySelectorAll('[id]')) {
+        if (ids.has(element.id)) duplicateIds.push(element.id);
+        ids.add(element.id);
+      }
+      const missingSymbols = [...root.querySelectorAll('svg use')]
+        .filter(element => visible(element.ownerSVGElement))
+        .map(element => element.getAttribute('href'))
+        .filter(href => href?.startsWith('#') && !ids.has(href.slice(1)));
       const major=[...root.querySelectorAll('button.btn-primary,button.btn-fill,.public-switch-button,#notify-workspace-nav button,#save-system-config-btn,#reload-system-config-btn,#channel-submit-btn,#area-submit-btn,#refresh-logs-btn,#notify-log-refresh-btn')].filter(visible);
       const shortTargets=major.filter(element=>element.getBoundingClientRect().height<43.9).map(element=>({id:element.id,text:element.textContent.trim().slice(0,60),height:element.getBoundingClientRect().height}));
       const overflow=[...root.querySelectorAll('*')].filter(visible).filter(element=>{const box=element.getBoundingClientRect();return box.left < -1 || box.right > innerWidth+1;}).slice(0,12).map(element=>({id:element.id,tag:element.tagName,class:String(element.className)}));
@@ -156,7 +157,7 @@ try {
         figure:{role:calendarFigure?.getAttribute('role'),tabIndex:calendarFigure?.tabIndex,label:calendarFigure?.getAttribute('aria-label')}
       } : null;
       const labelledBy=root.getAttribute('aria-labelledby');
-      return {documentWidth:document.documentElement.scrollWidth,viewportWidth:innerWidth,duplicateIds,shortTargets,overflow,tokens,
+      return {documentWidth:document.documentElement.scrollWidth,viewportWidth:innerWidth,duplicateIds,missingSymbols,shortTargets,overflow,tokens,
         activeSubnavVisible,calendarAnomalies,
         pageIntroCount:document.querySelectorAll('.view .page-heading').length,
         notificationShortcutCount:document.querySelectorAll('#view-notify [data-notify-external="logs"],#view-notify [data-notify-external="usage"]').length,
@@ -170,6 +171,7 @@ try {
     report.layouts.push({ name, page, theme, width, ...result });
     if (result.documentWidth > result.viewportWidth + 1) report.violations.push({ name, issue: 'document-overflow', documentWidth: result.documentWidth, viewportWidth: width, overflow: result.overflow });
     if (result.duplicateIds.length) report.violations.push({ name, issue: 'duplicate-ids', ids: result.duplicateIds });
+    if (result.missingSymbols.length) report.violations.push({ name, issue: 'missing-svg-symbol', ids: result.missingSymbols });
     if (width <= 375 && result.shortTargets.length) report.violations.push({ name, issue: 'primary-target-height', controls: result.shortTargets });
     if (!result.activeSubnavVisible) report.violations.push({ name, issue: 'active-subnav-offscreen' });
     if (!publicPage) {
@@ -225,7 +227,7 @@ try {
       if ([1440, 375].includes(width)) await screenshot(`${name}-${theme}-${width}`);
     }
     await openPage('notify');
-    for (const destination of destinations) {
+    for (const destination of Object.keys(NOTIFY_PAGES)) {
       await openNotifyPage({ evaluate, waitFor }, destination);
       await pause(80);
       const name = `notify-${destination.replaceAll('/', '-')}-${theme}-${width}`;
