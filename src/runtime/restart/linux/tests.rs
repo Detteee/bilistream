@@ -188,7 +188,6 @@ fn busy_restart_process() {
                 pinned(&std::env::current_exe().unwrap()),
                 reserve_update_restart().unwrap(),
             )
-            .await
             .unwrap();
             let deadline = Instant::now() + REQUEST_BUDGET + Duration::from_secs(1);
             while BUSY.load(Ordering::Acquire) {
@@ -565,7 +564,7 @@ fn restart_process() {
             let _capture = if mode.contains("cache") {
                 Some(ffmpeg::frame::tests::pending_capture(1, &root).await)
             } else { None };
-            request_candidate_with(candidate, reserve_update_restart().unwrap()).await.unwrap();
+            request_candidate_with(candidate, reserve_update_restart().unwrap()).unwrap();
             // The accepted request retains admission after the monitor takes it.
             assert!(matches!(admission(), Err(error) if error.kind() == io::ErrorKind::WouldBlock));
             let state = rt::PassState::default();

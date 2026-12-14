@@ -227,7 +227,7 @@ pub(crate) async fn request() -> io::Result<()> {
             return Err(failed());
         }
     };
-    enqueue(candidate, admission).await
+    request_candidate_with(candidate, admission)
 }
 
 #[cfg(any(test, not(feature = "tauri-build")))]
@@ -236,15 +236,10 @@ pub(crate) fn reserve_update_restart() -> io::Result<RestartAdmission> {
 }
 
 #[cfg(any(test, not(feature = "tauri-build")))]
-pub(crate) async fn request_candidate_with(
+pub(crate) fn request_candidate_with(
     candidate: PinnedCandidate,
     admission: RestartAdmission,
 ) -> io::Result<()> {
-    enqueue(candidate, admission).await
-}
-
-#[cfg(any(test, not(feature = "tauri-build")))]
-async fn enqueue(candidate: PinnedCandidate, admission: RestartAdmission) -> io::Result<()> {
     if let Err(error) = candidate.installed() {
         set_status("failed", false, Some("程序重启请求失败"));
         return Err(error);

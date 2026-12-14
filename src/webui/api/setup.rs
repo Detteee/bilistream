@@ -714,7 +714,7 @@ pub async fn download_update(
 
     // Spawn update task in background
     tokio::spawn(async move {
-        match updater::download_and_install_update(&download_url, None).await {
+        match updater::download_and_install_update(&download_url).await {
             Ok(installed) => {
                 updater::set_update_status("restarting", "安装完成，正在重启程序");
                 #[cfg(all(target_os = "linux", not(feature = "tauri-build")))]
@@ -722,9 +722,7 @@ pub async fn download_update(
                     if let Err(error) = crate::runtime::restart::request_candidate_with(
                         installed.candidate,
                         restart_admission,
-                    )
-                    .await
-                    {
+                    ) {
                         updater::set_update_status(
                             "failed",
                             "安装完成，但保流重启未能开始；当前程序仍在运行",

@@ -145,27 +145,17 @@ pub(crate) fn program_restart_failed() {
     }
 }
 
-// Only program assets and reader-facing guides; never runtime data or keys.
-fn should_update_file(relative_path: &str, _install_dir: &Path) -> bool {
-    let name = relative_path.replace('\\', "/");
-    if name.split('/').any(|part| part == ".." || part.is_empty()) {
-        return false;
-    }
-    matches!(
-        name.as_str(),
-        "bilistream"
-            | "bilistream.exe"
-            | "bilistream-tauri"
-            | "bilistream-tauri.exe"
-            | "README.md"
-            | "README.zh_CN.md"
-            | "LICENSE"
-            | "WebView2Loader.dll"
-    ) || name.starts_with("webui/dist/")
-        || name.starts_with("webui/public-dist/")
-        || name.starts_with("docs/")
-        || name.starts_with("assets/icons/")
-}
+const UPDATE_TREES: &[&str] = &["webui/dist", "webui/public-dist", "docs", "assets/icons"];
+const UPDATE_FILES: &[&str] = &[
+    "README.md",
+    "README.zh_CN.md",
+    "LICENSE",
+    "WebView2Loader.dll",
+    "bilistream",
+    "bilistream.exe",
+    "bilistream-tauri",
+    "bilistream-tauri.exe",
+];
 
 /// The verified candidate remains open across the package's atomic rename.
 /// Program restart must execute this exact inode, not resolve a later file.
@@ -177,7 +167,6 @@ pub(crate) struct InstalledUpdate {
 /// Download and install an update
 pub(crate) async fn download_and_install_update(
     download_url: &str,
-    _progress_callback: Option<Box<dyn Fn(u64, u64) + Send>>,
 ) -> Result<InstalledUpdate, Box<dyn Error + Send + Sync>> {
     let source = release::Source::parse(download_url)?;
     tracing::info!("开始下载更新：{}", source.asset);
@@ -211,9 +200,7 @@ pub(crate) async fn download_and_install_update(
     if download.bytes() != verified.bytes {
         return Err("更新包实际大小与发布记录不一致".into());
     }
-    tracing::info!("下载完成：{} bytes", download.bytes());
-
-    tracing::info!("下载完成，开始更新…");
+    tracing::info!("下载完成（{} 字节），开始更新", download.bytes());
 
     set_update_status("installing", "正在安装更新");
     let installed = tokio::task::spawn_blocking(move || {
@@ -302,6 +289,17 @@ fn install_staged_update_with<T>(
     preflight: impl FnOnce(&Path) -> Result<T, Box<dyn Error + Send + Sync>>,
 ) -> Result<T, Box<dyn Error + Send + Sync>> {
     validate_update_tree(root)?;
+    for name in UPDATE_TREES {
+        let source = root.join(name);
+        if source.exists() && !source.is_dir() {
+            return Err(format!("更新包缺少目录 {name}").into());
+        }
+    }
+    for name in UPDATE_FILES {
+        if root.join(name).is_dir() {
+            return Err(format!("更新包文件类型错误 {name}").into());
+        }
+    }
     for required in [
         binary,
         "webui/dist/index.html",
@@ -328,25 +326,9 @@ fn install_staged_update_with<T>(
     let mut installed: Vec<(PathBuf, Option<PathBuf>)> = Vec::new();
     let result = (|| -> Result<(), Box<dyn Error + Send + Sync>> {
         // Replace whole UI trees; removed modules cannot linger after upgrades.
-        for name in [
-            "webui/dist",
-            "webui/public-dist",
-            "README.md",
-            "README.zh_CN.md",
-            "docs",
-            "assets/icons",
-            "LICENSE",
-            "WebView2Loader.dll",
-            "bilistream",
-            "bilistream.exe",
-            "bilistream-tauri",
-            "bilistream-tauri.exe",
-        ] {
+        for name in UPDATE_TREES.iter().chain(UPDATE_FILES) {
             let source = root.join(name);
             if !source.exists() {
-                continue;
-            }
-            if source.is_file() && !should_update_file(name, install_dir) {
                 continue;
             }
             let destination = install_dir.join(name);
@@ -433,19 +415,15 @@ mod tests {
         assert_eq!(update_status().phase, "failed");
         assert!(begin_update(), "asynchronous failure must permit retry");
     }
-    use std::path::Path;
 
     pub(super) struct Fixture(pub(super) PathBuf);
     impl Fixture {
         pub(super) fn new() -> Self {
-            let mut bytes = [0u8; 12];
+            let mut bytes = [0u8; 16];
             getrandom::fill(&mut bytes).unwrap();
             let root = std::env::temp_dir().join(format!(
                 "bilistream-update-test-{:x}",
-                u128::from_le_bytes([
-                    bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
-                    bytes[8], bytes[9], bytes[10], bytes[11], 0, 0, 0, 0
-                ])
+                u128::from_le_bytes(bytes)
             ));
             fs::create_dir_all(&root).unwrap();
             Self(root)
@@ -492,8 +470,13 @@ mod tests {
             fs::write(target.join(name), b"preserved").unwrap();
         }
         fs::write(package.join("config.json"), b"must not install").unwrap();
+        fs::write(package.join("README.md"), b"guide").unwrap();
         install_staged_update(&package, &target, "bilistream").unwrap();
         assert_eq!(fs::read(target.join("bilistream")).unwrap(), b"new");
+        assert_eq!(fs::read(target.join("README.md")).unwrap(), b"guide");
+        for page in ["webui/dist/js/main.js", "webui/public-dist/index.html"] {
+            assert_eq!(fs::read(target.join(page)).unwrap(), b"new");
+        }
         assert_eq!(
             fs::read(target.join("bilistream.old")).unwrap(),
             b"old binary"
@@ -591,19 +574,12 @@ mod tests {
     }
 
     #[test]
-    fn always_updates_webui_dist_tree() {
-        let dir = Path::new(".");
-        assert!(should_update_file("webui/dist/index.html", dir));
-        assert!(should_update_file("webui/dist/js/main.js", dir));
-        assert!(should_update_file("webui/dist/js/api.js", dir));
-        assert!(should_update_file("webui/dist/styles.css", dir));
-        assert!(should_update_file("webui/public-dist/index.html", dir));
-        assert!(should_update_file("webui/public-dist/js/main.js", dir));
-        assert!(should_update_file(r"webui\public-dist\public.css", dir));
-        assert!(should_update_file(r"webui\dist\js\cluster.js", dir));
-        assert!(should_update_file("README.md", dir));
-        assert!(!should_update_file("webui/dist/../../config.json", dir));
-        assert!(!should_update_file("data/bilistream.db", dir));
-        assert!(!should_update_file("config.json", dir));
+    fn malformed_optional_assets_are_refused_before_installation() {
+        let fixture = Fixture::new();
+        let package = fixture.package();
+        let target = fixture.0.join("installed");
+        fs::create_dir(package.join("README.md")).unwrap();
+        assert!(install_staged_update(&package, &target, "bilistream").is_err());
+        assert!(!target.exists());
     }
 }
