@@ -319,17 +319,17 @@ pub(super) async fn attach_push_monitors(
     if let Some(monitor) = lol_monitor {
         ffmpeg::spawn_session_task(
             session,
-            monitor.run(session, stream_log.session_label(Some(session))),
+            Box::pin(monitor.run(session, stream_log.session_label(Some(session)))),
         )
         .await;
     }
     ffmpeg::spawn_session_task(
         session,
-        monitor_priority_channel_background(
+        Box::pin(monitor_priority_channel_background(
             selected_stream.source_identity(),
             session,
             stream_log.session_label(Some(session)),
-        ),
+        )),
     )
     .await;
 }

@@ -53,7 +53,7 @@ impl LolMonitor {
         loop {
             tokio::time::sleep(interval).await;
             if let Some(word) = self.invalid_word().await {
-                let cfg = self.cfg.clone();
+                let cfg = self.cfg;
                 // The supervisor validates the session and excludes replacement
                 // startup until the remote stop has completed. Stale probes have
                 // no global flag to mutate and cannot stop a replacement.

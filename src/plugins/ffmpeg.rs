@@ -974,7 +974,7 @@ fn configure_ingest_process_group(cmd: &mut Command) {
 #[cfg(not(unix))]
 fn configure_ingest_process_group(_cmd: &mut Command) {}
 
-async fn spawn_piped_ingest(
+fn spawn_piped_ingest(
     ingest: &PipedIngest,
     log_level: &str,
     context: &SessionLogContext,
@@ -2778,9 +2778,7 @@ async fn spawn_direct_ffmpeg(supervisor: &mut Option<FfmpegProcess>, request: Sp
     tracing::debug!("{context} HLS 缓存关闭，准备直接推流");
     let mut tasks = SessionTasks::default();
     let ingest_spawned = match &source {
-        FfmpegSource::Piped(piped) => {
-            spawn_piped_ingest(piped, &log_level, &context, &mut tasks).await
-        }
+        FfmpegSource::Piped(piped) => spawn_piped_ingest(piped, &log_level, &context, &mut tasks),
         FfmpegSource::HlsUrl(_) => None,
     };
     if matches!(source, FfmpegSource::Piped(_)) && ingest_spawned.is_none() {
@@ -2918,9 +2916,7 @@ async fn spawn_cached_ffmpeg(
     );
     let mut tasks = SessionTasks::default();
     let ingest_spawned = match &source {
-        FfmpegSource::Piped(piped) => {
-            spawn_piped_ingest(piped, &log_level, &context, &mut tasks).await
-        }
+        FfmpegSource::Piped(piped) => spawn_piped_ingest(piped, &log_level, &context, &mut tasks),
         FfmpegSource::HlsUrl(_) => None,
     };
     if matches!(source, FfmpegSource::Piped(_)) && ingest_spawned.is_none() {
