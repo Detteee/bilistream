@@ -506,8 +506,7 @@ impl Membership {
             }
             if create {
                 let descriptor = local.descriptor.clone().ok_or_else(denied)?;
-                let manifest =
-                    Manifest::new(req.operation_id.clone(), 1, vec![descriptor.clone()], None)?;
+                let manifest = Manifest::new(req.operation_id, 1, vec![descriptor.clone()], None)?;
                 project_config(tx, Some(&manifest), &descriptor.member_id, false)?;
                 write_tx(tx, MANIFEST_RECORD, &manifest)?;
                 local.lifecycle = Lifecycle::Managed;

@@ -26,11 +26,11 @@ pub async fn apply_cluster_node_mode_locally(
         .map_err(|e| format!("节点模式更新任务失败：{e}"))?
 }
 
-pub(crate) fn validate_node_mode_response(
-    status: &ClusterStatus,
+pub(crate) fn validate_node_mode_response<'status>(
+    status: &'status ClusterStatus,
     node_id: &str,
     active: bool,
-) -> Result<(), String> {
+) -> Result<&'status ClusterNodeSnapshot, String> {
     if status.local_node_id != node_id {
         return Err(format!("节点 {node_id} 模式确认身份不符"));
     }
@@ -42,7 +42,7 @@ pub(crate) fn validate_node_mode_response(
     if !active && (node.ffmpeg_running || !monitor_toggles_all_off(&node.monitor_toggles)) {
         return Err(format!("节点 {node_id} 未确认停止推流和监控"));
     }
-    Ok(())
+    Ok(node)
 }
 
 pub(crate) fn validate_mode_ack(
@@ -50,12 +50,9 @@ pub(crate) fn validate_mode_ack(
     node_id: &str,
     payload: &ClusterApplyNodeModeRequest,
 ) -> Result<(), String> {
-    validate_node_mode_response(status, node_id, payload.active)?;
-    let execution = status
-        .nodes
-        .iter()
-        .find(|node| node.node_id == node_id)
-        .and_then(|node| node.execution.as_ref())
+    let execution = validate_node_mode_response(status, node_id, payload.active)?
+        .execution
+        .as_ref()
         .ok_or("节点未返回执行确认")?;
     let fingerprint = super::handoff::fingerprint(payload)?;
     if execution.stamp.node_id != node_id
@@ -152,34 +149,19 @@ async fn apply_cluster_node_mode_inner(
         clear_local_stream();
         stop_ffmpeg().await;
     }
-    let mut documents = Vec::new();
-    if let Some(monitored_config) = payload.monitored_config {
-        for (name, value) in [
-            ("channels.json", monitored_config.channels_json.clone()),
-            ("areas.json", monitored_config.areas_json.clone()),
-        ] {
-            if let Some(value) = value {
-                documents.push((name, value));
-            }
-        }
-        apply_monitored_config_to_config(&mut cfg, monitored_config);
-        config_changed = true;
-    }
+    config_changed |= payload.monitored_config.is_some();
+    let documents = payload
+        .monitored_config
+        .map(|config| apply_monitored_config_to_config(&mut cfg, config))
+        .unwrap_or_default();
 
     apply_node_mode_config_state(&mut cfg, channel_targets.as_ref(), monitor_toggles.as_ref());
 
     if config_changed {
-        let channels_changed = documents.iter().any(|(name, _)| *name == "channels.json");
         let saved = crate::config::save_config_with_channels_if_current(
             &mut cfg,
-            channels_changed,
-            move |tx| {
-                for (name, value) in documents {
-                    crate::storage::validate_document(name, &value)?;
-                    tx.write(name, value)?;
-                }
-                Ok(())
-            },
+            documents.channels.is_some(),
+            move |tx| documents.write(tx),
         )
         .await
         .map_err(|error| error.to_string());

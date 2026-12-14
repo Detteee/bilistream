@@ -674,11 +674,7 @@ impl Runtime {
         self.apply_finish(finish).await
     }
 
-    pub async fn handle_status(
-        &self,
-        sender: &str,
-        request: StatusRequest,
-    ) -> io::Result<StatusReply> {
+    pub fn handle_status(&self, sender: &str, request: StatusRequest) -> io::Result<StatusReply> {
         let local = self.membership.local()?;
         if let Some(pairing) = local.pairing.filter(|p| p.intent == request.intent) {
             if sender != request.intent.coordinator {
@@ -700,8 +696,8 @@ impl Runtime {
         Ok(StatusReply {
             status: Some(op.status()),
             pairing: None,
-            decision: op.decision.clone(),
-            finish: op.finish.clone(),
+            decision: op.decision,
+            finish: op.finish,
         })
     }
 
@@ -1293,7 +1289,7 @@ pub fn start_recovery_worker() -> RecoveryWorker {
                 Ok(runtime) => match runtime.membership.identity() {
                     Err(error) => tracing::warn!("成员操作恢复跳过：本地节点身份不可用；{error}"),
                     Ok(_) => {
-                        if let Err(error) = runtime.recover().await {
+                        if let Err(error) = Box::pin(runtime.recover()).await {
                             tracing::debug!("成员操作恢复检查失败：{error}");
                         }
                     }

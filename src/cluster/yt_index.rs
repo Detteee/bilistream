@@ -352,7 +352,7 @@ impl Worker {
                     });
                 }
                 Err(e) => {
-                    self.note_fetch_failure(&owner, &e.to_string(), Instant::now());
+                    self.note_fetch_failure(&owner, &e, Instant::now());
                 }
             },
         }

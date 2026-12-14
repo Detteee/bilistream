@@ -283,17 +283,9 @@ pub async fn apply_monitored_config(payload: MonitoredConfig) -> Result<(), Stri
         .await
         .map_err(|e| e.to_string())?;
 
-    let channels = payload.channels_json.clone();
-    let areas = payload.areas_json.clone();
-    apply_monitored_config_to_config(&mut cfg, payload);
-    crate::config::save_config_with_channels(&mut cfg, channels.is_some(), move |tx| {
-        for (name, value) in [("channels.json", channels), ("areas.json", areas)] {
-            if let Some(value) = value {
-                crate::storage::validate_document(name, &value)?;
-                tx.write(name, value)?;
-            }
-        }
-        Ok(())
+    let documents = apply_monitored_config_to_config(&mut cfg, payload);
+    crate::config::save_config_with_channels(&mut cfg, documents.channels.is_some(), move |tx| {
+        documents.write(tx)
     })
     .await
     .map_err(|e| e.to_string())?;
@@ -304,38 +296,57 @@ pub async fn apply_monitored_config(payload: MonitoredConfig) -> Result<(), Stri
     Ok(())
 }
 
-pub(crate) fn apply_monitored_config_to_config(cfg: &mut Config, payload: MonitoredConfig) {
-    let channels = payload.channels_json.clone();
+#[derive(Default)]
+pub(crate) struct MonitoredDocuments {
+    pub(super) channels: Option<serde_json::Value>,
+    areas: Option<serde_json::Value>,
+}
+
+impl MonitoredDocuments {
+    pub(super) fn write(self, tx: &mut crate::storage::Transaction<'_>) -> std::io::Result<()> {
+        for (name, value) in [("channels.json", self.channels), ("areas.json", self.areas)] {
+            if let Some(value) = value {
+                crate::storage::validate_document(name, &value)?;
+                tx.write(name, value)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn apply_monitored_config_to_config(
+    cfg: &mut Config,
+    payload: MonitoredConfig,
+) -> MonitoredDocuments {
+    let channels = payload.channels_json;
     // Monitor toggles are per-node runtime state, not shared configuration:
     // only the active node runs monitors, so a pushed config must never flip
     // them on a standby. Channel targets below are shared, so a standby can
     // take over the same channel on failover.
-    let local_enable_danmaku_command = cfg.bililive.enable_danmaku_command;
-    let local_enable_youtube_monitor = cfg.enable_youtube_monitor;
-    let local_enable_twitch_monitor = cfg.enable_twitch_monitor;
-    let local_youtube_enable_monitor = cfg.youtube.enable_monitor;
-    let local_twitch_enable_monitor = cfg.twitch.enable_monitor;
-    let local_priority_channel_enabled = cfg.priority_channel.enabled;
-    let local_priority_channel_auto_restart = cfg.priority_channel.auto_restart;
     cfg.interval = payload.interval;
     cfg.auto_stop_after_source_end = payload.auto_stop_after_source_end;
     cfg.auto_stop_threshold_hours = payload.auto_stop_threshold_hours;
     cfg.auto_cover = payload.auto_cover;
     cfg.enable_anti_collision = payload.enable_anti_collision;
     cfg.anti_collision_list = payload.anti_collision_list;
-    let youtube_cookies_file = cfg.youtube.cookies_file.clone();
-    let youtube_cookies_browser = cfg.youtube.cookies_from_browser.clone();
-    let youtube_proxy = cfg.youtube.proxy.clone();
-    let deno_path = cfg.youtube.deno_path.clone();
-    let twitch_proxy = cfg.twitch.proxy.clone();
-    cfg.youtube = payload.youtube;
-    cfg.twitch = payload.twitch;
-    cfg.youtube.cookies_file = youtube_cookies_file;
-    cfg.youtube.cookies_from_browser = youtube_cookies_browser;
-    cfg.youtube.proxy = youtube_proxy;
-    cfg.youtube.deno_path = deno_path;
-    cfg.twitch.proxy = twitch_proxy;
-    cfg.priority_channel = payload.priority_channel;
+    cfg.youtube = crate::config::Youtube {
+        enable_monitor: cfg.youtube.enable_monitor,
+        cookies_file: cfg.youtube.cookies_file.take(),
+        cookies_from_browser: cfg.youtube.cookies_from_browser.take(),
+        proxy: cfg.youtube.proxy.take(),
+        deno_path: cfg.youtube.deno_path.take(),
+        ..payload.youtube
+    };
+    cfg.twitch = crate::config::Twitch {
+        enable_monitor: cfg.twitch.enable_monitor,
+        proxy: cfg.twitch.proxy.take(),
+        ..payload.twitch
+    };
+    cfg.priority_channel = crate::config::PriorityChannel {
+        enabled: cfg.priority_channel.enabled,
+        auto_restart: cfg.priority_channel.auto_restart,
+        ..payload.priority_channel
+    };
     cfg.niconico.channel_name = payload.niconico_channel_name;
     cfg.niconico.channel_id = payload.niconico_channel_id;
     cfg.niconico.live_id = payload.niconico_live_id;
@@ -351,17 +362,14 @@ pub(crate) fn apply_monitored_config_to_config(cfg: &mut Config, payload: Monito
         crate::plugins::warning_exempt::split_reason_ids(payload.warning_hold_exempt_reasons).0;
     cfg.warning_hold_exempt_all_low_risk = payload.warning_hold_exempt_all_low_risk;
 
-    cfg.bililive.enable_danmaku_command = local_enable_danmaku_command;
-    cfg.enable_youtube_monitor = local_enable_youtube_monitor;
-    cfg.enable_twitch_monitor = local_enable_twitch_monitor;
-    cfg.youtube.enable_monitor = local_youtube_enable_monitor;
-    cfg.twitch.enable_monitor = local_twitch_enable_monitor;
-    cfg.priority_channel.enabled = local_priority_channel_enabled;
-    cfg.priority_channel.auto_restart = local_priority_channel_auto_restart;
-    if let Some(channels) = channels {
-        crate::config::update_priority_channel_from_value(cfg, &channels);
+    if let Some(channels) = channels.as_ref() {
+        crate::config::update_priority_channel_from_value(cfg, channels);
     } else {
         crate::config::update_priority_channel_from_channels(cfg);
+    }
+    MonitoredDocuments {
+        channels,
+        areas: payload.areas_json,
     }
 }
 
@@ -403,15 +411,11 @@ async fn push_monitored_config_to_peer_guarded(
     if !current() {
         return Err(format!("{} 同步权限已变化", peer.node_id));
     }
-    let mut request = request.clone();
-    super::version::sanitize_local_source_settings(&mut request.monitored_config);
-    request.config_version =
-        monitored_config_integrity_version_from_payload(&request.monitored_config);
     let envelope: PeerApiResponse<ClusterStatus> = super::peer_call::call(
         cfg,
         &peer.node_id,
         super::peer_call::routes::SYNC_CONFIG,
-        Some(&request),
+        Some(request),
         timeout,
     )
     .await

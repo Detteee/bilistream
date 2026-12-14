@@ -648,7 +648,7 @@ async fn operation_status(runtime: &Runtime, id: String, retry: bool) -> Respons
         return status_reply(runtime, &id, "");
     }
     if !op.finished_locally {
-        if let Some(status) = runtime.query_coordinator(&op, retry).await {
+        if let Some(status) = Box::pin(runtime.query_coordinator(&op, retry)).await {
             return reply(StatusCode::OK, Some(status), "");
         }
         let mut status = project(runtime, &op);
@@ -837,7 +837,7 @@ pub(crate) async fn peer_status(
     body: Bytes,
 ) -> Response {
     match parse::<StatusRequest>(&body) {
-        Some(request) => peer_json(auth.runtime().handle_status(&node.member_id, request).await),
+        Some(request) => peer_json(auth.runtime().handle_status(&node.member_id, request)),
         None => bad_request(),
     }
 }

@@ -149,10 +149,9 @@ fn membership_stamp(store: &Store, cfg: &Config) -> io::Result<MembershipStamp> 
 }
 
 fn membership_unchanged(store: &Store, grant: &Grant) -> bool {
-    matches!(
-        store.read_many_if_changed(&MEMBERSHIP_RECORDS, Some(&grant.membership.revisions)),
-        Ok(None)
-    )
+    store
+        .revisions(&MEMBERSHIP_RECORDS)
+        .is_ok_and(|revisions| revisions == grant.membership.revisions)
 }
 
 /// Return the remaining validity of the q-th most recent independent peer.

@@ -353,7 +353,7 @@ fn startup_monitor_plan(
     .then(|| (toggles, channel_target_state_from_config(cfg)))
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", any(test, not(feature = "tauri-build"))))]
 pub(crate) fn at_idle_exec<T>(
     cfg: Option<&Config>,
     execute: impl FnOnce() -> io::Result<T>,
