@@ -19,7 +19,10 @@ use std::time::{Duration, Instant};
 use serde_json::json;
 use tokio::sync::Notify;
 
-use super::stream_item::{StreamChannel, StreamItem};
+use super::roster::{self, asked_ids, LinkedChannel};
+#[cfg(test)]
+use super::stream_item::StreamChannel;
+use super::stream_item::StreamItem;
 use crate::config::{load_config, Config};
 
 const POLL_EVERY: Duration = Duration::from_secs(30);
@@ -61,21 +64,12 @@ struct TwitchLive {
     avatar: Option<String>,
 }
 
-/// A channels.json entry with both a YouTube channel and a Twitch login. The
-/// lists key items by the YouTube channel ID, as Holodex does.
-#[derive(Debug, Clone, PartialEq)]
-struct RosterLogin {
-    login: String,
-    youtube_id: String,
-    name: String,
-}
-
 /// Per answered login, its live stream or `None` (explicitly offline), and
 /// the roster entries the lists read them for. Missing entries are unknown.
 #[derive(Debug, Default, Clone)]
 struct Answers {
     live: HashMap<String, Option<TwitchLive>>,
-    roster: Vec<RosterLogin>,
+    roster: Vec<LinkedChannel>,
 }
 
 #[derive(Default)]
@@ -176,12 +170,7 @@ pub(crate) fn wake() {
 /// while it needs unrelayed Twitch go-lives.
 pub fn keep_roster(active: bool) {
     #[cfg(test)]
-    return watch_test::with_lock(|| set_keep_roster(active));
-    #[cfg(not(test))]
-    set_keep_roster(active);
-}
-
-fn set_keep_roster(active: bool) {
+    let _guard = WATCH_TEST.lock();
     if KEEP_ROSTER.swap(active, Ordering::SeqCst) != active {
         wake();
     }
@@ -189,59 +178,6 @@ fn set_keep_roster(active: bool) {
 
 fn roster_wanted() -> bool {
     KEEP_ROSTER.load(Ordering::SeqCst) || crate::webui::stream_list::any_leased()
-}
-
-fn asked_logins(roster: &[RosterLogin], target: Option<String>) -> Vec<String> {
-    let mut seen = HashSet::new();
-    roster
-        .iter()
-        .map(|entry| entry.login.clone())
-        .chain(target)
-        .filter(|login| seen.insert(login.clone()))
-        .collect()
-}
-
-/// The roster's Twitch logins that also name a YouTube channel.
-async fn roster_logins() -> Vec<RosterLogin> {
-    match crate::storage::read_document::<serde_json::Value>("channels.json") {
-        Ok(json) => roster_from_value(&json),
-        Err(_) => Vec::new(),
-    }
-}
-
-#[cfg(test)]
-fn parse_roster(content: &str) -> Vec<RosterLogin> {
-    let Ok(json) = serde_json::from_str::<serde_json::Value>(content) else {
-        return Vec::new();
-    };
-    roster_from_value(&json)
-}
-
-fn roster_from_value(json: &serde_json::Value) -> Vec<RosterLogin> {
-    let mut seen = HashSet::new();
-    json.get("channels")
-        .and_then(|v| v.as_array())
-        .into_iter()
-        .flatten()
-        .filter_map(|channel| {
-            let platform = |key: &str| {
-                channel
-                    .get("platforms")
-                    .and_then(|p| p.get(key))
-                    .and_then(|v| v.as_str())
-                    .map(str::trim)
-                    .filter(|v| !v.is_empty())
-            };
-            let login = normalize(platform("twitch")?);
-            let youtube_id = platform("youtube")?.to_string();
-            let name = channel.get("name").and_then(|v| v.as_str()).unwrap_or("");
-            seen.insert(login.clone()).then(|| RosterLogin {
-                login,
-                youtube_id,
-                name: name.to_string(),
-            })
-        })
-        .collect()
 }
 
 fn parse_live(
@@ -329,12 +265,11 @@ fn poll_due(attempt: Option<Instant>, new_login: bool, now: Instant) -> bool {
 /// list is keeping that roster, and about the target while its monitor is on.
 async fn poll_pass(cfg: &Config) {
     let target = target_login(cfg.twitch.enable_monitor, &cfg.twitch.channel_id);
-    let roster = if roster_wanted() {
-        roster_logins().await
-    } else {
-        Vec::new()
-    };
-    let logins = asked_logins(&roster, target.clone());
+    let snapshot = roster_wanted().then(roster::current);
+    let roster = snapshot
+        .as_ref()
+        .map_or(&[][..], |data| data.twitch.as_slice());
+    let logins = asked_ids(roster, target.as_deref());
     if logins.is_empty() {
         return;
     }
@@ -360,7 +295,14 @@ async fn poll_pass(cfg: &Config) {
                 tracing::info!("Twitch 直播状态查询恢复");
             }
             state.failing = false;
-            state.record(Answers { live, roster }, target.as_deref(), now)
+            state.record(
+                Answers {
+                    live,
+                    roster: roster.to_vec(),
+                },
+                target.as_deref(),
+                now,
+            )
         }
         Err(e) => {
             if state.failing {
@@ -387,8 +329,7 @@ async fn poll_pass(cfg: &Config) {
 /// live card is not evidence, nor is a successful answer for another login.
 pub(crate) fn offline_at(login: &str) -> Option<Instant> {
     #[cfg(test)]
-    return watch_test::with_lock(|| with_state(|state| state.offline_at(login, Instant::now())));
-    #[cfg(not(test))]
+    let _guard = WATCH_TEST.lock();
     with_state(|state| state.offline_at(login, Instant::now()))
 }
 
@@ -396,12 +337,7 @@ pub(crate) fn offline_at(login: &str) -> Option<Instant> {
 /// Empty or stale answers are absence, not a new live.
 pub(crate) fn live_stream_id(login: &str) -> Option<String> {
     #[cfg(test)]
-    return watch_test::with_lock(|| live_stream_id_unlocked(login));
-    #[cfg(not(test))]
-    live_stream_id_unlocked(login)
-}
-
-fn live_stream_id_unlocked(login: &str) -> Option<String> {
+    let _guard = WATCH_TEST.lock();
     let login = normalize(login);
     if login.is_empty() {
         return None;
@@ -426,12 +362,7 @@ fn live_stream_id_unlocked(login: &str) -> Option<String> {
 /// has not answered within `FRESH_FOR`.
 pub(crate) fn overlay(items: Vec<StreamItem>) -> Vec<StreamItem> {
     #[cfg(test)]
-    return watch_test::with_lock(|| overlay_unlocked(items));
-    #[cfg(not(test))]
-    overlay_unlocked(items)
-}
-
-fn overlay_unlocked(items: Vec<StreamItem>) -> Vec<StreamItem> {
+    let _guard = WATCH_TEST.lock();
     let now = Instant::now();
     let answers = with_state(|state| {
         let fresh = state
@@ -449,19 +380,30 @@ fn overlay_unlocked(items: Vec<StreamItem>) -> Vec<StreamItem> {
 /// has not noticed the stream; an offline answer drops the login's live items.
 /// Unasked logins keep their items as they are.
 fn apply(mut items: Vec<StreamItem>, answers: &Answers) -> Vec<StreamItem> {
+    let mut live_rows = HashMap::new();
+    let mut kept = 0;
     items.retain(|item| {
-        item.status != "live"
-            || !row_login(item).is_some_and(|login| matches!(answers.live.get(&login), Some(None)))
+        if item.status == "live" {
+            if let Some(login) = row_login(item) {
+                match answers.live.get(&login) {
+                    Some(None) => return false,
+                    Some(Some(_)) => {
+                        live_rows.entry(login).or_insert(kept);
+                    }
+                    None => {}
+                }
+            }
+        }
+        kept += 1;
+        true
     });
     for entry in &answers.roster {
-        let Some(Some(stream)) = answers.live.get(&entry.login) else {
+        let Some(Some(stream)) = answers.live.get(&entry.channel_id) else {
             continue;
         };
-        let existing = items
-            .iter_mut()
-            .find(|item| item.status == "live" && row_login(item).as_deref() == Some(&entry.login));
-        match existing {
-            Some(item) => {
+        match live_rows.get(&entry.channel_id) {
+            Some(&index) => {
+                let item: &mut StreamItem = &mut items[index];
                 if !stream.title.is_empty() {
                     item.title = stream.title.clone();
                 }
@@ -481,24 +423,9 @@ fn apply(mut items: Vec<StreamItem>, answers: &Answers) -> Vec<StreamItem> {
     items
 }
 
-fn new_item(entry: &RosterLogin, stream: &TwitchLive, items: &[StreamItem]) -> StreamItem {
-    // Holodex's name and photo for the channel, when it lists any other item.
-    let known = items
-        .iter()
-        .find(|item| item.channel.id == entry.youtube_id)
-        .map(|item| item.channel.clone());
-    let channel = StreamChannel {
-        id: entry.youtube_id.clone(),
-        name: known
-            .as_ref()
-            .map(|channel| channel.name.clone())
-            .filter(|name| !name.is_empty())
-            .unwrap_or_else(|| entry.name.clone()),
-        photo: known
-            .and_then(|channel| channel.photo)
-            .filter(|photo| !photo.is_empty())
-            .or_else(|| stream.avatar.clone()),
-    };
+fn new_item(entry: &LinkedChannel, stream: &TwitchLive, items: &[StreamItem]) -> StreamItem {
+    let mut channel = entry.display(items);
+    channel.photo = channel.photo.or_else(|| stream.avatar.clone());
     StreamItem {
         id: format!("twitch-{}", stream.stream_id),
         title: stream.title.clone(),
@@ -511,7 +438,7 @@ fn new_item(entry: &RosterLogin, stream: &TwitchLive, items: &[StreamItem]) -> S
         start_actual: stream.started_at.clone(),
         live_viewers: stream.viewers,
         channel,
-        link: Some(format!("https://twitch.tv/{}", entry.login)),
+        link: Some(format!("https://twitch.tv/{}", entry.channel_id)),
         thumbnail: stream.preview.clone(),
         placeholder_type: Some("external-stream".to_string()),
         yt_confirmed: false,
@@ -520,62 +447,11 @@ fn new_item(entry: &RosterLogin, stream: &TwitchLive, items: &[StreamItem]) -> S
 }
 
 #[cfg(test)]
-mod watch_test {
-    use super::*;
-    use std::cell::Cell;
-    use std::sync::MutexGuard;
-
-    static LOCK: Mutex<()> = Mutex::new(());
-    thread_local! {
-        static HOLDING: Cell<bool> = const { Cell::new(false) };
-    }
-
-    pub(super) fn with_lock<T>(f: impl FnOnce() -> T) -> T {
-        HOLDING.with(|holding| {
-            if holding.get() {
-                return f();
-            }
-            let _lock = LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-            holding.set(true);
-            struct Reset;
-            impl Drop for Reset {
-                fn drop(&mut self) {
-                    HOLDING.with(|holding| holding.set(false));
-                }
-            }
-            let _reset = Reset;
-            f()
-        })
-    }
-
-    pub(crate) struct Guard {
-        _lock: MutexGuard<'static, ()>,
-    }
-
-    impl Guard {
-        pub(crate) fn acquire() -> Self {
-            let lock = LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-            HOLDING.with(|holding| holding.set(true));
-            reset();
-            Self { _lock: lock }
-        }
-    }
-
-    impl Drop for Guard {
-        fn drop(&mut self) {
-            reset();
-            HOLDING.with(|holding| holding.set(false));
-        }
-    }
-
-    fn reset() {
-        super::KEEP_ROSTER.store(false, Ordering::SeqCst);
-        super::with_state(|state| *state = PollState::default());
-    }
-}
-
-#[cfg(test)]
-pub(crate) use watch_test::Guard as WatchTestGuard;
+pub(super) static WATCH_TEST: super::watch_test::WatchTest =
+    super::watch_test::WatchTest::new(|| {
+        KEEP_ROSTER.store(false, Ordering::SeqCst);
+        with_state(|state| *state = PollState::default());
+    });
 
 #[cfg(test)]
 pub(crate) fn roster_kept() -> bool {
@@ -591,52 +467,50 @@ pub(crate) fn publish_live(
     title: &str,
     thumbnail: Option<&str>,
 ) {
-    watch_test::with_lock(|| {
-        let login = normalize(login);
-        with_state(|state| {
-            state.answered_at = Some(answered_at);
-            state.answers.roster = vec![RosterLogin {
-                login: login.clone(),
-                youtube_id: youtube_id.to_string(),
-                name: String::new(),
-            }];
-            state.answers.live.insert(
-                login,
-                Some(TwitchLive {
-                    stream_id: "watch-test".into(),
-                    title: title.to_string(),
-                    game: None,
-                    viewers: None,
-                    started_at: None,
-                    preview: thumbnail.map(str::to_string),
-                    avatar: None,
-                }),
-            );
-        });
+    let _guard = WATCH_TEST.lock();
+    let login = normalize(login);
+    with_state(|state| {
+        state.answered_at = Some(answered_at);
+        state.answers.roster = vec![LinkedChannel {
+            channel_id: login.clone(),
+            youtube_id: youtube_id.to_string(),
+            name: String::new(),
+        }];
+        state.answers.live.insert(
+            login,
+            Some(TwitchLive {
+                stream_id: "watch-test".into(),
+                title: title.to_string(),
+                game: None,
+                viewers: None,
+                started_at: None,
+                preview: thumbnail.map(str::to_string),
+                avatar: None,
+            }),
+        );
     });
 }
 
 /// Test seam: the roster answered, and every login on it is offline.
 #[cfg(test)]
 pub(crate) fn publish_offline(answered_at: Instant, roster: &[(&str, &str)]) {
-    watch_test::with_lock(|| {
-        with_state(|state| {
-            state.answered_at = Some(answered_at);
-            state.answers = Answers {
-                live: roster
-                    .iter()
-                    .map(|(login, _)| (normalize(login), None))
-                    .collect(),
-                roster: roster
-                    .iter()
-                    .map(|(login, youtube_id)| RosterLogin {
-                        login: normalize(login),
-                        youtube_id: youtube_id.to_string(),
-                        name: String::new(),
-                    })
-                    .collect(),
-            };
-        });
+    let _guard = WATCH_TEST.lock();
+    with_state(|state| {
+        state.answered_at = Some(answered_at);
+        state.answers = Answers {
+            live: roster
+                .iter()
+                .map(|(login, _)| (normalize(login), None))
+                .collect(),
+            roster: roster
+                .iter()
+                .map(|(login, youtube_id)| LinkedChannel {
+                    channel_id: normalize(login),
+                    youtube_id: youtube_id.to_string(),
+                    name: String::new(),
+                })
+                .collect(),
+        };
     });
 }
 
@@ -692,9 +566,9 @@ mod tests {
         }
     }
 
-    fn toko() -> RosterLogin {
-        RosterLogin {
-            login: "urs_toko".to_string(),
+    fn toko() -> LinkedChannel {
+        LinkedChannel {
+            channel_id: "urs_toko".to_string(),
             youtube_id: "UCtoko".to_string(),
             name: "とおこ".to_string(),
         }
@@ -889,15 +763,19 @@ mod tests {
 
     #[test]
     fn the_roster_keeps_logins_that_also_name_a_youtube_channel() {
-        let roster = parse_roster(
-            r#"{"channels": [
+        let roster = roster::Roster::parse(
+            &serde_json::from_str(
+                r#"{"channels": [
                 {"name": "とおこ", "platforms": {"youtube": "UCtoko", "twitch": " URS_toko "}},
                 {"name": "twitch only", "platforms": {"twitch": "tw_only"}},
                 {"name": "youtube only", "platforms": {"youtube": "UCyt"}},
                 {"name": "dup", "platforms": {"youtube": "UCdup", "twitch": "urs_toko"}}
             ]}"#,
+            )
+            .unwrap(),
         );
-        assert_eq!(roster, vec![toko()]);
+        assert_eq!(roster.twitch, vec![toko()]);
+        assert_eq!(asked_ids(&roster.twitch, Some("urs_toko")), ["urs_toko"]);
     }
 
     #[test]
@@ -1024,23 +902,23 @@ mod tests {
 
     #[test]
     fn keep_roster_uses_the_status_page_roster_and_an_idle_pass_stays_empty() {
-        let _guard = WatchTestGuard::acquire();
+        let _guard = WATCH_TEST.isolate();
         keep_roster(true);
         assert!(roster_kept());
         assert!(roster_wanted());
         keep_roster(false);
         assert!(!roster_kept());
         assert!(
-            asked_logins(&[], None).is_empty(),
+            asked_ids(&[], None).is_empty(),
             "no lease, no keep_roster, no monitor still skips the pass"
         );
         let roster = vec![toko()];
-        assert_eq!(asked_logins(&roster, None), vec!["urs_toko".to_string()]);
+        assert_eq!(asked_ids(&roster, None), ["urs_toko"]);
     }
 
     #[test]
     fn live_stream_id_is_the_gql_stream_id_while_the_answer_is_fresh() {
-        let _guard = WatchTestGuard::acquire();
+        let _guard = WATCH_TEST.isolate();
         assert_eq!(live_stream_id("urs_toko"), None);
         publish_live(Instant::now(), "URS_toko", "UCtoko", "宿題", None);
         assert_eq!(live_stream_id("urs_toko").as_deref(), Some("watch-test"));
@@ -1049,7 +927,7 @@ mod tests {
 
     #[test]
     fn overlay_of_an_empty_list_adds_the_live_roster_card() {
-        let _guard = WatchTestGuard::acquire();
+        let _guard = WATCH_TEST.isolate();
         publish_live(
             Instant::now(),
             "URS_toko",
@@ -1067,7 +945,7 @@ mod tests {
 
     #[tokio::test]
     async fn keep_roster_wakes_only_when_the_flag_changes() {
-        let _guard = WatchTestGuard::acquire();
+        let _guard = WATCH_TEST.isolate();
         let _ = tokio::time::timeout(Duration::ZERO, WAKE.notified()).await;
 
         keep_roster(true);

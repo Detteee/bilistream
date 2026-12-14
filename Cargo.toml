@@ -94,6 +94,7 @@ ab_glyph = "0.2"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 
 [dev-dependencies]
+parking_lot = "0.12"
 tokio = { version = "1.36.0", features = ["test-util"] }
 rusqlite = { version = "0.40.1", features = ["trace"] }
 

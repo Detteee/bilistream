@@ -743,7 +743,7 @@ impl Worker {
             return;
         }
 
-        let roster = roster_channel_ids(&cfg).await;
+        let roster = roster_channel_ids(&cfg);
         let now = Instant::now();
         // A new callback URL: the old subscriptions point elsewhere, so retire
         // them there before subscribing under the new one.

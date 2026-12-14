@@ -55,29 +55,12 @@ const TARGET_POLL_INTERVAL: Duration = Duration::from_secs(60);
 const PUSH_DEBOUNCE: Duration = Duration::from_secs(2);
 
 /// YouTube channel IDs from channels.json plus the active channel.
-pub(crate) async fn roster_channel_ids(cfg: &Config) -> Vec<String> {
-    let mut ids = Vec::new();
-    let mut seen = HashSet::new();
-    let mut push = |id: &str| {
-        let id = id.trim();
-        if !id.is_empty() && seen.insert(id.to_string()) {
-            ids.push(id.to_string());
-        }
-    };
-
-    if let Ok(json) = crate::storage::read_document::<serde_json::Value>("channels.json") {
-        if let Some(channels) = json.get("channels").and_then(|v| v.as_array()) {
-            for channel in channels {
-                if let Some(id) = channel
-                    .pointer("/platforms/youtube")
-                    .and_then(|v| v.as_str())
-                {
-                    push(id);
-                }
-            }
-        }
+pub(crate) fn roster_channel_ids(cfg: &Config) -> Vec<String> {
+    let mut ids = super::roster::current().youtube.clone();
+    let target = cfg.youtube.channel_id.trim();
+    if !target.is_empty() && !ids.iter().any(|id| id == target) {
+        ids.push(target.to_owned());
     }
-    push(&cfg.youtube.channel_id);
     ids
 }
 
@@ -739,7 +722,7 @@ impl Worker {
             crate::webui::stream_list::wake();
             return Ok(());
         }
-        let roster = roster_channel_ids(&cfg).await;
+        let roster = roster_channel_ids(&cfg);
         let target = restream_target(&cfg);
         if roster != self.roster {
             self.classify_failures = FailureReport::default();

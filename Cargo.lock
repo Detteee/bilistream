@@ -370,6 +370,7 @@ dependencies = [
  "libc",
  "md-5",
  "open",
+ "parking_lot",
  "percent-encoding",
  "qrcode",
  "regex",

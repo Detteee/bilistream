@@ -15,6 +15,7 @@ pub mod niconico_live;
 pub(crate) mod niconico_session;
 pub mod priority;
 pub mod riot;
+mod roster;
 pub(crate) mod source_status;
 pub(crate) mod stream_item;
 pub mod subprocess;
@@ -22,6 +23,8 @@ pub mod twitch;
 pub mod twitch_live;
 pub(crate) mod violation_notice;
 pub mod warning_exempt;
+#[cfg(test)]
+pub(crate) mod watch_test;
 pub mod wbi;
 pub mod youtube;
 pub(crate) mod youtube_avatars;

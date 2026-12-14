@@ -30,7 +30,10 @@ use super::niconico::{
     fetch_channel_listing, live_id_from_link, normalize_channel_id, watch_url, ChannelLiveListing,
     ChannelProgram,
 };
-use super::stream_item::{StreamChannel, StreamItem};
+use super::roster::{self, asked_ids, LinkedChannel};
+#[cfg(test)]
+use super::stream_item::StreamChannel;
+use super::stream_item::StreamItem;
 use crate::config::{load_config, Config};
 use crate::plugins::source_status::SourceStatus;
 
@@ -51,23 +54,12 @@ const TICK: Duration = Duration::from_secs(10);
 /// Channel pages are fetched a few at a time.
 const CHANNELS_PER_PASS: usize = 4;
 
-/// A channels.json entry with both a YouTube channel and a Niconico slug.
-/// Overlay items reuse that YouTube channel id so the allowlist, name and
-/// photo match Holodex; they are still a separate card from the YouTube
-/// stream on the same channel.
-#[derive(Debug, Clone, PartialEq)]
-struct RosterChannel {
-    channel_id: String,
-    youtube_id: String,
-    name: String,
-}
-
 /// Per asked channel, its listing, and the roster entries the lists read
 /// them for. A missing map entry is unanswered, not idle.
 #[derive(Debug, Default, Clone, PartialEq)]
 struct Answers {
     listings: HashMap<String, ChannelLiveListing>,
-    roster: Vec<RosterChannel>,
+    roster: Vec<LinkedChannel>,
 }
 
 #[derive(Default)]
@@ -109,7 +101,7 @@ impl PollState {
     fn begin_pass(
         &mut self,
         ids: &[String],
-        roster: &[RosterChannel],
+        roster: &[LinkedChannel],
         now: Instant,
         now_local: DateTime<Local>,
     ) -> (Vec<String>, bool) {
@@ -143,7 +135,7 @@ impl PollState {
     fn record(
         &mut self,
         fetched: HashMap<String, ChannelLiveListing>,
-        roster: Vec<RosterChannel>,
+        roster: Vec<LinkedChannel>,
         asked: &[String],
         keep: &HashSet<String>,
         target: Option<&str>,
@@ -234,12 +226,7 @@ pub(crate) fn wake() {
 /// while it needs unrelayed Niconico go-lives.
 pub fn keep_roster(active: bool) {
     #[cfg(test)]
-    return watch_test::with_lock(|| set_keep_roster(active));
-    #[cfg(not(test))]
-    set_keep_roster(active);
-}
-
-fn set_keep_roster(active: bool) {
+    let _guard = WATCH_TEST.lock();
     if KEEP_ROSTER.swap(active, Ordering::SeqCst) != active {
         wake();
     }
@@ -247,62 +234,6 @@ fn set_keep_roster(active: bool) {
 
 fn roster_wanted() -> bool {
     KEEP_ROSTER.load(Ordering::SeqCst) || crate::webui::stream_list::any_leased()
-}
-
-fn asked_ids(roster: &[RosterChannel], target: Option<String>) -> Vec<String> {
-    let mut seen = HashSet::new();
-    roster
-        .iter()
-        .map(|entry| entry.channel_id.clone())
-        .chain(target)
-        .filter(|id| seen.insert(id.clone()))
-        .collect()
-}
-
-/// The roster's Niconico channels that also name a YouTube channel.
-async fn roster_channels() -> Vec<RosterChannel> {
-    match crate::storage::read_document::<serde_json::Value>("channels.json") {
-        Ok(json) => roster_from_value(&json),
-        Err(_) => Vec::new(),
-    }
-}
-
-#[cfg(test)]
-fn parse_roster(content: &str) -> Vec<RosterChannel> {
-    let Ok(json) = serde_json::from_str::<serde_json::Value>(content) else {
-        return Vec::new();
-    };
-    roster_from_value(&json)
-}
-
-fn roster_from_value(json: &serde_json::Value) -> Vec<RosterChannel> {
-    let mut seen = HashSet::new();
-    json.get("channels")
-        .and_then(|v| v.as_array())
-        .into_iter()
-        .flatten()
-        .filter_map(|channel| {
-            let platform = |key: &str| {
-                channel
-                    .get("platforms")
-                    .and_then(|p| p.get(key))
-                    .and_then(|v| v.as_str())
-                    .map(str::trim)
-                    .filter(|v| !v.is_empty())
-            };
-            let channel_id = niconico_channel_id_of(platform("niconico")?);
-            if channel_id.is_empty() {
-                return None;
-            }
-            let youtube_id = platform("youtube")?.to_string();
-            let name = channel.get("name").and_then(|v| v.as_str()).unwrap_or("");
-            seen.insert(channel_id.clone()).then(|| RosterChannel {
-                channel_id,
-                youtube_id,
-                name: name.to_string(),
-            })
-        })
-        .collect()
 }
 
 async fn fetch_listings(
@@ -495,25 +426,24 @@ pub async fn monitor_status(
 /// due. Cadence is unchanged.
 async fn poll_pass(cfg: &Config) {
     let target = target_channel(cfg.niconico.enable_monitor, &cfg.niconico.channel_id);
-    let roster = if roster_wanted() {
-        roster_channels().await
-    } else {
-        Vec::new()
-    };
-    let ids = asked_ids(&roster, target.clone());
+    let snapshot = roster_wanted().then(roster::current);
+    let roster = snapshot
+        .as_ref()
+        .map_or(&[][..], |data| data.niconico.as_slice());
+    let ids = asked_ids(roster, target.as_deref());
     if ids.is_empty() {
         return;
     }
     let now = Instant::now();
     let now_local = Local::now();
-    let (due, adopted) = with_state(|state| state.begin_pass(&ids, &roster, now, now_local));
+    let (due, adopted) = with_state(|state| state.begin_pass(&ids, roster, now, now_local));
     if due.is_empty() {
         if adopted {
             crate::webui::stream_list::wake();
         }
         return;
     }
-    let keep: HashSet<String> = ids.iter().cloned().collect();
+    let keep: HashSet<String> = ids.into_iter().collect();
     let fetched = fetch_listings(&due, cfg.niconico.proxy.as_deref()).await;
     let (woken, changed) = with_state(|state| {
         state.last_attempt.retain(|id, _| keep.contains(id));
@@ -531,7 +461,14 @@ async fn poll_pass(cfg: &Config) {
                         state.failed.insert(id.clone());
                     }
                 }
-                state.record(listings, roster, &due, &keep, target.as_deref(), now)
+                state.record(
+                    listings,
+                    roster.to_vec(),
+                    &due,
+                    &keep,
+                    target.as_deref(),
+                    now,
+                )
             }
             Err(e) => {
                 if state.failing {
@@ -576,10 +513,7 @@ fn withhold_ended(answers: &Answers) -> Answers {
 /// display filters and another channel's fresh response cannot prove it idle.
 pub(crate) fn offline_at(channel_id: &str) -> Option<Instant> {
     #[cfg(test)]
-    return watch_test::with_lock(|| {
-        with_state(|state| state.offline_at(channel_id, Instant::now()))
-    });
-    #[cfg(not(test))]
+    let _guard = WATCH_TEST.lock();
     with_state(|state| state.offline_at(channel_id, Instant::now()))
 }
 
@@ -587,12 +521,7 @@ pub(crate) fn offline_at(channel_id: &str) -> Option<Instant> {
 /// has answered within `FRESH_FOR`.
 pub(crate) fn overlay(items: Vec<StreamItem>) -> Vec<StreamItem> {
     #[cfg(test)]
-    return watch_test::with_lock(|| overlay_unlocked(items));
-    #[cfg(not(test))]
-    overlay_unlocked(items)
-}
-
-fn overlay_unlocked(items: Vec<StreamItem>) -> Vec<StreamItem> {
+    let _guard = WATCH_TEST.lock();
     let now = Instant::now();
     let answers = with_state(|state| {
         let fresh = state
@@ -638,7 +567,7 @@ fn apply(mut items: Vec<StreamItem>, answers: &Answers) -> Vec<StreamItem> {
 
 fn upsert(
     items: &mut Vec<StreamItem>,
-    entry: &RosterChannel,
+    entry: &LinkedChannel,
     program: &ChannelProgram,
     status: &str,
 ) {
@@ -681,26 +610,12 @@ fn start_rfc3339(program: &ChannelProgram) -> Option<String> {
 }
 
 fn new_item(
-    entry: &RosterChannel,
+    entry: &LinkedChannel,
     program: &ChannelProgram,
     status: &str,
     items: &[StreamItem],
 ) -> StreamItem {
-    let known = items
-        .iter()
-        .find(|item| item.channel.id == entry.youtube_id)
-        .map(|item| item.channel.clone());
-    let channel = StreamChannel {
-        id: entry.youtube_id.clone(),
-        name: known
-            .as_ref()
-            .map(|channel| channel.name.clone())
-            .filter(|name| !name.is_empty())
-            .unwrap_or_else(|| entry.name.clone()),
-        photo: known
-            .and_then(|channel| channel.photo)
-            .filter(|photo| !photo.is_empty()),
-    };
+    let channel = entry.display(items);
     let start = start_rfc3339(program);
     StreamItem {
         id: format!("niconico-{}", program.live_id),
@@ -723,62 +638,11 @@ fn new_item(
 }
 
 #[cfg(test)]
-mod watch_test {
-    use super::*;
-    use std::cell::Cell;
-    use std::sync::MutexGuard;
-
-    static LOCK: Mutex<()> = Mutex::new(());
-    thread_local! {
-        static HOLDING: Cell<bool> = const { Cell::new(false) };
-    }
-
-    pub(super) fn with_lock<T>(f: impl FnOnce() -> T) -> T {
-        HOLDING.with(|holding| {
-            if holding.get() {
-                return f();
-            }
-            let _lock = LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-            holding.set(true);
-            struct Reset;
-            impl Drop for Reset {
-                fn drop(&mut self) {
-                    HOLDING.with(|holding| holding.set(false));
-                }
-            }
-            let _reset = Reset;
-            f()
-        })
-    }
-
-    pub(crate) struct Guard {
-        _lock: MutexGuard<'static, ()>,
-    }
-
-    impl Guard {
-        pub(crate) fn acquire() -> Self {
-            let lock = LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-            HOLDING.with(|holding| holding.set(true));
-            reset();
-            Self { _lock: lock }
-        }
-    }
-
-    impl Drop for Guard {
-        fn drop(&mut self) {
-            reset();
-            HOLDING.with(|holding| holding.set(false));
-        }
-    }
-
-    fn reset() {
-        super::KEEP_ROSTER.store(false, Ordering::SeqCst);
-        super::with_state(|state| *state = PollState::default());
-    }
-}
-
-#[cfg(test)]
-pub(crate) use watch_test::Guard as WatchTestGuard;
+pub(super) static WATCH_TEST: super::watch_test::WatchTest =
+    super::watch_test::WatchTest::new(|| {
+        KEEP_ROSTER.store(false, Ordering::SeqCst);
+        with_state(|state| *state = PollState::default());
+    });
 
 #[cfg(test)]
 pub(crate) fn roster_kept() -> bool {
@@ -794,58 +658,56 @@ pub(crate) fn publish_live(
     live_id: &str,
     title: &str,
 ) {
-    watch_test::with_lock(|| {
-        let channel_id = niconico_channel_id_of(channel_id);
-        with_state(|state| {
-            state.answered_at = Some(answered_at);
-            state.failed.remove(&channel_id);
-            state.successful_at.insert(channel_id.clone(), answered_at);
-            state.answers.roster = vec![RosterChannel {
-                channel_id: channel_id.clone(),
-                youtube_id: youtube_id.to_string(),
-                name: String::new(),
-            }];
-            state.answers.listings.insert(
-                channel_id,
-                ChannelLiveListing::OnAir(ChannelProgram {
-                    live_id: live_id.to_string(),
-                    title: Some(title.to_string()),
-                    start_at: None,
-                    thumbnail: Some("https://listing-thumbnail.example/t.jpg".to_string()),
-                }),
-            );
-        });
+    let _guard = WATCH_TEST.lock();
+    let channel_id = niconico_channel_id_of(channel_id);
+    with_state(|state| {
+        state.answered_at = Some(answered_at);
+        state.failed.remove(&channel_id);
+        state.successful_at.insert(channel_id.clone(), answered_at);
+        state.answers.roster = vec![LinkedChannel {
+            channel_id: channel_id.clone(),
+            youtube_id: youtube_id.to_string(),
+            name: String::new(),
+        }];
+        state.answers.listings.insert(
+            channel_id,
+            ChannelLiveListing::OnAir(ChannelProgram {
+                live_id: live_id.to_string(),
+                title: Some(title.to_string()),
+                start_at: None,
+                thumbnail: Some("https://listing-thumbnail.example/t.jpg".to_string()),
+            }),
+        );
     });
 }
 
 /// Test seam: the roster answered, and every channel on it is idle.
 #[cfg(test)]
 pub(crate) fn publish_offline(answered_at: Instant, roster: &[(&str, &str)]) {
-    watch_test::with_lock(|| {
-        with_state(|state| {
-            state.answered_at = Some(answered_at);
-            state.failed.clear();
-            state.successful_at = roster
+    let _guard = WATCH_TEST.lock();
+    with_state(|state| {
+        state.answered_at = Some(answered_at);
+        state.failed.clear();
+        state.successful_at = roster
+            .iter()
+            .map(|(channel_id, _)| (niconico_channel_id_of(channel_id), answered_at))
+            .collect();
+        state.answers = Answers {
+            listings: roster
                 .iter()
-                .map(|(channel_id, _)| (niconico_channel_id_of(channel_id), answered_at))
-                .collect();
-            state.answers = Answers {
-                listings: roster
-                    .iter()
-                    .map(|(channel_id, _)| {
-                        (niconico_channel_id_of(channel_id), ChannelLiveListing::Idle)
-                    })
-                    .collect(),
-                roster: roster
-                    .iter()
-                    .map(|(channel_id, youtube_id)| RosterChannel {
-                        channel_id: niconico_channel_id_of(channel_id),
-                        youtube_id: youtube_id.to_string(),
-                        name: String::new(),
-                    })
-                    .collect(),
-            };
-        });
+                .map(|(channel_id, _)| {
+                    (niconico_channel_id_of(channel_id), ChannelLiveListing::Idle)
+                })
+                .collect(),
+            roster: roster
+                .iter()
+                .map(|(channel_id, youtube_id)| LinkedChannel {
+                    channel_id: niconico_channel_id_of(channel_id),
+                    youtube_id: youtube_id.to_string(),
+                    name: String::new(),
+                })
+                .collect(),
+        };
     });
 }
 
@@ -897,7 +759,7 @@ mod tests {
         Run: FnOnce(Arc<AtomicUsize>) -> Running,
         Running: Future<Output = ()>,
     {
-        let _guard = WatchTestGuard::acquire();
+        let _guard = WATCH_TEST.isolate();
         crate::install_crypto_provider();
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -1219,8 +1081,8 @@ mod tests {
         }
     }
 
-    fn vspo() -> RosterChannel {
-        RosterChannel {
+    fn vspo() -> LinkedChannel {
+        LinkedChannel {
             channel_id: "vspo".to_string(),
             youtube_id: "UCvspo".to_string(),
             name: "ぶいすぽっ!【公式】".to_string(),
@@ -1405,15 +1267,15 @@ mod tests {
 
     #[test]
     fn the_roster_keeps_channels_that_also_name_a_youtube_channel() {
-        let roster = parse_roster(
+        let roster = roster::Roster::parse(&serde_json::from_str(
             r#"{"channels": [
                 {"name": "ぶいすぽっ!【公式】", "platforms": {"youtube": "UCvspo", "niconico": " vspo "}},
                 {"name": "niconico only", "platforms": {"niconico": "ch123"}},
                 {"name": "youtube only", "platforms": {"youtube": "UCyt"}},
                 {"name": "dup", "platforms": {"youtube": "UCdup", "niconico": "vspo"}}
             ]}"#,
-        );
-        assert_eq!(roster, vec![vspo()]);
+        ).unwrap());
+        assert_eq!(roster.niconico, vec![vspo()]);
     }
 
     #[test]
@@ -1675,7 +1537,7 @@ mod tests {
         let t0 = Instant::now();
         let mut state = PollState::default();
         let vspo_asked = ["vspo".to_string()];
-        let other = RosterChannel {
+        let other = LinkedChannel {
             channel_id: "ch2".to_string(),
             youtube_id: "UCch2".to_string(),
             name: "other".to_string(),
@@ -1775,7 +1637,7 @@ mod tests {
             .answers
             .listings
             .insert("vspo".to_string(), ChannelLiveListing::Idle);
-        let other = RosterChannel {
+        let other = LinkedChannel {
             channel_id: "ch2".to_string(),
             youtube_id: "UCch2".to_string(),
             name: "other".to_string(),
@@ -1831,7 +1693,7 @@ mod tests {
 
     #[test]
     fn keep_roster_uses_the_status_page_roster_and_an_idle_pass_stays_empty() {
-        let _guard = WatchTestGuard::acquire();
+        let _guard = WATCH_TEST.isolate();
         keep_roster(true);
         assert!(roster_kept());
         assert!(roster_wanted());
@@ -1846,7 +1708,7 @@ mod tests {
 
     #[tokio::test]
     async fn keep_roster_wakes_only_when_the_flag_changes() {
-        let _guard = WatchTestGuard::acquire();
+        let _guard = WATCH_TEST.isolate();
         let _ = tokio::time::timeout(Duration::ZERO, WAKE.notified()).await;
 
         keep_roster(true);
@@ -1865,7 +1727,7 @@ mod tests {
 
     #[test]
     fn overlay_of_an_empty_list_adds_the_on_air_roster_card() {
-        let _guard = WatchTestGuard::acquire();
+        let _guard = WATCH_TEST.isolate();
         publish_live(Instant::now(), "vspo", "UCvspo", "lv-watch-9001", "激ロー");
         let items = overlay(Vec::new());
         assert_eq!(items.len(), 1);
@@ -1880,7 +1742,7 @@ mod tests {
 
     #[test]
     fn overlay_drops_an_ended_on_air_card() {
-        let _guard = WatchTestGuard::acquire();
+        let _guard = WATCH_TEST.isolate();
         crate::plugins::niconico_ended::note_ended("lv-watch-9003");
         publish_live(Instant::now(), "vspo", "UCvspo", "lv-watch-9003", "ended");
         assert!(

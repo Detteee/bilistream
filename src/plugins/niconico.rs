@@ -179,7 +179,7 @@ fn niconico_name_from_channels(
 }
 
 fn niconico_name_from_channels_file(channel_id: &str) -> Option<String> {
-    crate::config::load_channels()
+    crate::config::channel_snapshot()
         .ok()
         .and_then(|channels| niconico_name_from_channels(&channels.channels, channel_id))
 }

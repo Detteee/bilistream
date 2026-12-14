@@ -467,8 +467,7 @@ async fn cached_observation_posts_one_notice_while_qq_caption_is_blocked() {
     let mut watched = Watched::default();
     let now = crate::storage::now();
     let dispatch = {
-        let _twitch = crate::plugins::twitch_live::WatchTestGuard::acquire();
-        let _niconico = crate::plugins::niconico_live::WatchTestGuard::acquire();
+        let _watch = crate::plugins::watch_test::isolate();
         let mut index = WatchIndex::default();
         watched
             .refresh(cfg.clone(), tmp.1.clone(), &mut index, now)

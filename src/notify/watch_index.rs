@@ -567,15 +567,7 @@ mod tests {
     use super::*;
     use std::time::Instant;
 
-    fn isolate() -> (
-        crate::plugins::twitch_live::WatchTestGuard,
-        crate::plugins::niconico_live::WatchTestGuard,
-    ) {
-        (
-            crate::plugins::twitch_live::WatchTestGuard::acquire(),
-            crate::plugins::niconico_live::WatchTestGuard::acquire(),
-        )
-    }
+    use crate::plugins::watch_test::isolate;
 
     fn watched(accounts: &[(&'static str, &str)]) -> Vec<ResolvedWatchChannel> {
         vec![ResolvedWatchChannel {

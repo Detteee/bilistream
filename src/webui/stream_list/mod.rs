@@ -187,12 +187,12 @@ fn holodex_jwt(cfg: &Config) -> Option<String> {
 
 /// What a Holodex fetch for the list depends on, hashed; `None` when the list
 /// cannot fetch at all. Never logged: the favorites hash covers the JWT.
-async fn holodex_inputs(kind: ListKind, cfg: &Config) -> Option<u64> {
+fn holodex_inputs(kind: ListKind, cfg: &Config, roster: &[String]) -> Option<u64> {
     let key = holodex_key(cfg)?;
     let mut hasher = DefaultHasher::new();
     key.hash(&mut hasher);
-    let mut roster = crate::plugins::youtube_discovery::roster_channel_ids(cfg).await;
-    roster.sort();
+    let mut roster: Vec<_> = roster.iter().collect();
+    roster.sort_unstable();
     roster.hash(&mut hasher);
     if kind == ListKind::Favorites {
         holodex_jwt(cfg)?.hash(&mut hasher);
@@ -231,7 +231,7 @@ async fn holodex_items(
     let has_yt = crate::plugins::youtube_data::youtube_configured(cfg);
     let usable_yt = crate::plugins::youtube_data::youtube_answers_available(cfg);
     let now = Instant::now();
-    let roster = crate::plugins::youtube_discovery::roster_channel_ids(cfg).await;
+    let roster = crate::plugins::youtube_discovery::roster_channel_ids(cfg);
     match kind {
         ListKind::Channels => {
             if roster.is_empty() {
@@ -251,7 +251,7 @@ async fn holodex_items(
         }
     }
 
-    match holodex_inputs(kind, cfg).await {
+    match holodex_inputs(kind, cfg, &roster) {
         Some(inputs) if holodex_due(state.attempt, inputs, force, usable_yt, now) => {
             state.attempt = Some((now, inputs));
             let fetched = match kind {
@@ -421,6 +421,7 @@ async fn worker_pass(woken: bool) {
         }
     };
     let usable_yt = crate::plugins::youtube_data::youtube_answers_available(&cfg);
+    let mut roster = None;
     for kind in [ListKind::Channels, ListKind::Favorites] {
         let list = list(kind);
         let now = Instant::now();
@@ -428,7 +429,9 @@ async fn worker_pass(woken: bool) {
             go_idle(list);
             continue;
         }
-        let inputs = holodex_inputs(kind, &cfg).await;
+        let channels = roster
+            .get_or_insert_with(|| crate::plugins::youtube_discovery::roster_channel_ids(&cfg));
+        let inputs = holodex_inputs(kind, &cfg, channels);
         let (attempt, built_at) = {
             let state = list.state.lock().await;
             (state.attempt, state.built_at)
@@ -695,7 +698,8 @@ mod tests {
                 .unwrap();
             };
             save_roster("UClocal");
-            let inputs = holodex_inputs(ListKind::Favorites, &cfg).await.unwrap();
+            let roster = crate::plugins::youtube_discovery::roster_channel_ids(&cfg);
+            let inputs = holodex_inputs(ListKind::Favorites, &cfg, &roster).unwrap();
             let item = |id: &str, channel: &str| -> StreamItem {
                 serde_json::from_value(serde_json::json!({
                     "id":id, "title":id, "type":"stream", "status":"live",
@@ -740,7 +744,8 @@ mod tests {
                     );
 
                     save_roster("UCnew");
-                    let changed = holodex_inputs(ListKind::Favorites, &cfg).await.unwrap();
+                    let roster = crate::plugins::youtube_discovery::roster_channel_ids(&cfg);
+                    let changed = holodex_inputs(ListKind::Favorites, &cfg, &roster).unwrap();
                     assert_ne!(inputs, changed);
                     assert!(!holodex_due(
                         state.attempt,
@@ -763,7 +768,8 @@ mod tests {
                         ["favorite-live", "new-live"]
                     );
 
-                    let channels_inputs = holodex_inputs(ListKind::Channels, &cfg).await.unwrap();
+                    let channels_inputs =
+                        holodex_inputs(ListKind::Channels, &cfg, &roster).unwrap();
                     let mut channels_state = ListState {
                         holodex: Some(HolodexFetch {
                             items: Vec::new(),

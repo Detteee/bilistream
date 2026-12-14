@@ -1371,8 +1371,7 @@ async fn group_watch_without_private_watch_reports_live_from_the_index() {
 #[tokio::test]
 async fn watched_channel_without_relay_reports_live_from_the_twitch_cache() {
     crate::install_crypto_provider();
-    let _tw = crate::plugins::twitch_live::WatchTestGuard::acquire();
-    let _nc = crate::plugins::niconico_live::WatchTestGuard::acquire();
+    let _watch = crate::plugins::watch_test::isolate();
     let mock = MockQq::start().await;
     let (_temp, store) = store();
     configure(&store, &mock, OPENID);
@@ -1438,8 +1437,7 @@ async fn watched_channel_without_relay_reports_live_from_the_twitch_cache() {
 #[tokio::test]
 async fn watched_channel_without_relay_reports_live_from_the_niconico_cache() {
     crate::install_crypto_provider();
-    let _tw = crate::plugins::twitch_live::WatchTestGuard::acquire();
-    let _nc = crate::plugins::niconico_live::WatchTestGuard::acquire();
+    let _watch = crate::plugins::watch_test::isolate();
     let mock = MockQq::start().await;
     let (_temp, store) = store();
     configure(&store, &mock, OPENID);
