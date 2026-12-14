@@ -528,7 +528,7 @@ pub(super) fn install(
     sync_dir(&root)?;
     // A complete new target is now published. Cleanup is retried by Drop and by
     // the next public read; a stale backup is not a failed installation.
-    tracing::info!(pack_id = %id, overwrite, "packs.install_ok");
+    tracing::info!("知识包安装完成，可在知识库中选择要导入的文档");
     Ok(super::summary_from_manifest(&target, manifest))
 }
 

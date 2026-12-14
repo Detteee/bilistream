@@ -137,6 +137,18 @@ pub struct ImportItem {
     pub reason: String,
 }
 
+impl ImportItem {
+    fn skipped(path: String, bytes: u64, reason: impl Into<String>) -> Self {
+        Self {
+            path,
+            ok: false,
+            doc_id: None,
+            bytes,
+            reason: reason.into(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct ImportResult {
     pub pack_id: String,
@@ -190,8 +202,8 @@ impl Error {
 pub fn list_packs(store: &Store) -> (Vec<PackSummary>, usize) {
     let _publication = match archive::read_guard(store) {
         Ok(guard) => guard,
-        Err(error) => {
-            tracing::warn!(error = %error, "packs.recover");
+        Err(_) => {
+            tracing::warn!("知识包目录恢复失败，请检查存储空间和目录权限后重新读取");
             return (Vec::new(), 1);
         }
     };
@@ -201,30 +213,31 @@ pub fn list_packs(store: &Store) -> (Vec<PackSummary>, usize) {
     let entries = match fs::read_dir(&root) {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            tracing::info!(pack_count = 0usize, errors = 0usize, "packs.scan");
             return (packs, 0);
         }
-        Err(error) => {
-            tracing::warn!(error = %error, "packs.scan");
+        Err(_) => {
+            tracing::warn!("无法读取知识包目录，请检查目录权限");
             return (packs, 1);
         }
     };
-    for entry in entries.flatten() {
+    for entry in entries {
+        let Ok(entry) = entry else {
+            errors += 1;
+            continue;
+        };
         let path = entry.path();
         if !path.is_dir() {
             continue;
         }
-        let dir_name = entry.file_name().to_string_lossy().to_string();
         match load_manifest(&path) {
             Ok(manifest) => packs.push(summary_from_manifest(&path, manifest)),
-            Err(error) => {
-                errors += 1;
-                tracing::warn!(pack = %dir_name, error = %error, "packs.scan");
-            }
+            Err(_) => errors += 1,
         }
     }
     packs.sort_by(|a, b| a.id.cmp(&b.id));
-    tracing::info!(pack_count = packs.len(), errors, "packs.scan");
+    if errors > 0 {
+        tracing::warn!("知识包列表不完整，跳过 {errors} 项，请检查目录权限和知识包清单");
+    }
     (packs, errors)
 }
 
@@ -244,7 +257,7 @@ fn summary_from_manifest(dir: &Path, manifest: PackManifest) -> PackSummary {
             let disk_bytes = fs::metadata(&on_disk)
                 .map(|m| m.len())
                 .unwrap_or(file.bytes);
-            let skip_reason = skip_reason(file, disk_bytes);
+            let skip_reason = skip_reason(&file.path, file.uploadable, disk_bytes);
             PackFileView {
                 path: file.path.clone(),
                 title: file.title.clone(),
@@ -275,11 +288,11 @@ fn summary_from_manifest(dir: &Path, manifest: PackManifest) -> PackSummary {
     }
 }
 
-fn skip_reason(file: &PackFile, bytes: u64) -> String {
-    if !file.uploadable {
+fn skip_reason(path: &str, uploadable: bool, bytes: u64) -> String {
+    if !uploadable {
         return "非 uploadable".to_string();
     }
-    let lower = file.path.to_ascii_lowercase();
+    let lower = path.to_ascii_lowercase();
     if !(lower.ends_with(".md") || lower.ends_with(".txt")) {
         return "只收 .md 或 .txt".to_string();
     }
@@ -380,25 +393,9 @@ fn import_from_dir(
     let mut imported = Vec::new();
     let mut skipped = Vec::new();
     for raw in paths {
-        let rel = match safe_rel_path(raw) {
-            Ok(p) => p,
-            Err(_) => {
-                let item = ImportItem {
-                    path: raw.clone(),
-                    ok: false,
-                    doc_id: None,
-                    bytes: 0,
-                    reason: "路径不合法".into(),
-                };
-                tracing::info!(
-                    pack_id = %manifest.id,
-                    path = %raw,
-                    reason = %item.reason,
-                    "packs.import_skip"
-                );
-                skipped.push(item);
-                continue;
-            }
+        let Ok(rel) = safe_rel_path(raw) else {
+            skipped.push(ImportItem::skipped(raw.clone(), 0, "路径不合法"));
+            continue;
         };
         let rel_str = rel.to_string_lossy().replace('\\', "/");
         let file = by_path.get(rel_str.as_str()).copied();
@@ -407,57 +404,19 @@ fn import_from_dir(
         }
         let on_disk = dir.join(&rel);
         let meta_bytes = fs::metadata(&on_disk).map(|m| m.len()).unwrap_or(0);
-        let reason = match file {
-            Some(f) => skip_reason(f, meta_bytes),
-            None => {
-                // Allow importing a path listed by the admin even if not in
-                // manifest, as long as extension and size pass.
-                let stub = PackFile {
-                    path: rel_str.clone(),
-                    title: rel_str.clone(),
-                    bytes: meta_bytes,
-                    uploadable: true,
-                    priority: 0,
-                    suggested_scope: None,
-                    content_sha256: String::new(),
-                };
-                skip_reason(&stub, meta_bytes)
-            }
-        };
+        let reason = skip_reason(
+            &rel_str,
+            file.is_none_or(|file| file.uploadable),
+            meta_bytes,
+        );
         if !reason.is_empty() {
-            let item = ImportItem {
-                path: rel_str.clone(),
-                ok: false,
-                doc_id: None,
-                bytes: meta_bytes,
-                reason: reason.clone(),
-            };
-            tracing::info!(
-                pack_id = %manifest.id,
-                path = %rel_str,
-                reason = %reason,
-                "packs.import_skip"
-            );
-            skipped.push(item);
+            skipped.push(ImportItem::skipped(rel_str, meta_bytes, reason));
             continue;
         }
         let body = match fs::read(&on_disk) {
             Ok(bytes) => bytes,
             Err(error) => {
-                let item = ImportItem {
-                    path: rel_str.clone(),
-                    ok: false,
-                    doc_id: None,
-                    bytes: 0,
-                    reason: error.to_string(),
-                };
-                tracing::info!(
-                    pack_id = %manifest.id,
-                    path = %rel_str,
-                    reason = %item.reason,
-                    "packs.import_skip"
-                );
-                skipped.push(item);
+                skipped.push(ImportItem::skipped(rel_str, 0, error.to_string()));
                 continue;
             }
         };
@@ -512,14 +471,6 @@ fn import_from_dir(
         };
         match outcome {
             Ok(doc) => {
-                tracing::info!(
-                    pack_id = %manifest.id,
-                    path = %rel_str,
-                    doc_id = %doc.id,
-                    bytes = doc.bytes,
-                    scope = %doc.scope.summary(),
-                    "packs.import_ok"
-                );
                 imported.push(ImportItem {
                     path: rel_str,
                     ok: true,
@@ -528,32 +479,31 @@ fn import_from_dir(
                     reason: String::new(),
                 });
             }
-            Err(error) => {
-                if matches!(error, knowledge::Error::PublicationPending) {
-                    return Ok(ImportResult {
-                        pack_id: manifest.id.clone(),
-                        pack_version: manifest.version.clone(),
-                        imported,
-                        skipped,
-                        publication_pending: Some(rel_str),
-                    });
-                }
-                let item = ImportItem {
-                    path: rel_str.clone(),
-                    ok: false,
-                    doc_id: None,
-                    bytes: body.len() as u64,
-                    reason: error.to_string(),
-                };
-                tracing::info!(
-                    pack_id = %manifest.id,
-                    path = %rel_str,
-                    reason = %item.reason,
-                    "packs.import_skip"
-                );
-                skipped.push(item);
+            Err(knowledge::Error::PublicationPending) => {
+                tracing::warn!("知识包中的文档已写入，等待同步，请重新读取后核对导入结果");
+                return Ok(ImportResult {
+                    pack_id: manifest.id.clone(),
+                    pack_version: manifest.version.clone(),
+                    imported,
+                    skipped,
+                    publication_pending: Some(rel_str),
+                });
             }
+            Err(error) => skipped.push(ImportItem::skipped(
+                rel_str,
+                body.len() as u64,
+                error.to_string(),
+            )),
         }
+    }
+    if !skipped.is_empty() {
+        tracing::warn!(
+            "知识包已导入 {} 份文档，跳过 {} 份，请查看导入结果",
+            imported.len(),
+            skipped.len()
+        );
+    } else if !imported.is_empty() {
+        tracing::info!("知识包已导入 {} 份文档", imported.len());
     }
     Ok(ImportResult {
         pack_id: manifest.id.clone(),
@@ -703,94 +653,35 @@ pub fn list_view(store: &Store) -> serde_json::Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Arc;
+    use crate::notify::test_support::TestStore;
 
-    struct TempStore(PathBuf, Arc<Store>);
-    impl TempStore {
-        fn new() -> Self {
-            let mut bytes = [0u8; 8];
-            getrandom::fill(&mut bytes).unwrap();
-            let root = std::env::temp_dir().join(format!(
-                "bilistream-packs-{}",
-                bytes.iter().map(|b| format!("{b:02x}")).collect::<String>()
-            ));
-            let store = Store::open(root.join("data"), root.join("keys/master.key")).unwrap();
-            Self(root, store)
-        }
-    }
-    impl Drop for TempStore {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
-
-    fn write_vspo_like(root: &Path) {
-        let pack = root.join("knowledge-packs/vspo");
+    fn write_sample_pack(store: &Store) -> PathBuf {
+        let pack = packs_root(store).join("sample");
         fs::create_dir_all(pack.join("members")).unwrap();
-        let manifest = r#"{
-  "id": "vspo-custom-knowledge",
-  "version": "1",
-  "created": "2026-10-30",
-  "suggested_scope": "all_assistant_groups",
-  "max_upload_bytes": 524288,
-  "attribution": "Virtual YouTuber Wiki",
-  "files": [
-    {
-      "path": "vspo-relationships.md",
-      "title": "vspo-relationships",
-      "bytes": 40,
-      "uploadable": true,
-      "suggested_scope": "all_assistant_groups",
-      "priority": 1
-    },
-    {
-      "path": "sources.jsonl",
-      "title": "sources",
-      "bytes": 10,
-      "uploadable": false,
-      "priority": 99
-    },
-    {
-      "path": "members/Aizawa_Ema.md",
-      "title": "Aizawa Ema",
-      "bytes": 20,
-      "uploadable": true,
-      "priority": 4
-    }
-
-  ]
-}"#;
-        fs::write(pack.join("manifest.json"), manifest).unwrap();
-        fs::write(
-            pack.join("vspo-relationships.md"),
-            "花芽すみれ 和 花芽なずな 是姐妹。vspo-unique-marker-alpha",
-        )
-        .unwrap();
+        let manifest = json!({
+            "id": "sample-knowledge", "version": "1",
+            "files": [
+                {"path": "guide.md", "uploadable": true},
+                {"path": "members/profile.md", "uploadable": true},
+                {"path": "sources.jsonl", "uploadable": false},
+                {"path": "too-big.md", "uploadable": true}
+            ]
+        });
+        fs::write(pack.join(MANIFEST), manifest.to_string()).unwrap();
+        fs::write(pack.join("guide.md"), "活动说明 sample-marker-alpha").unwrap();
+        fs::write(pack.join("members/profile.md"), "成员资料").unwrap();
         fs::write(pack.join("sources.jsonl"), "{\"x\":1}\n").unwrap();
-        fs::write(
-            pack.join("members/Aizawa_Ema.md"),
-            "相沢えまな is a VSPO member. vspo-ema-marker",
-        )
-        .unwrap();
-        // Oversized uploadable file → skip with reason.
-        let big = "x".repeat(MAX_DOC_BYTES + 8);
-        fs::write(pack.join("too-big.md"), &big).unwrap();
-        // Patch manifest to mention it.
-        let mut parsed: serde_json::Value = serde_json::from_str(manifest).unwrap();
-        parsed["files"].as_array_mut().unwrap().push(json!({
-            "path": "too-big.md",
-            "title": "too-big",
-            "bytes": MAX_DOC_BYTES + 8,
-            "uploadable": true,
-            "priority": 9
-        }));
-        fs::write(pack.join("manifest.json"), parsed.to_string()).unwrap();
+        fs::File::create(pack.join("too-big.md"))
+            .unwrap()
+            .set_len(MAX_DOC_BYTES as u64 + 1)
+            .unwrap();
+        pack
     }
 
     #[test]
     fn committed_pack_import_with_failed_publication_is_not_reported_as_skipped() {
-        let temp = TempStore::new();
-        write_vspo_like(temp.1.data_dir());
+        let temp = TestStore::new("pack-publication");
+        write_sample_pack(&temp.1);
         knowledge::upload(
             &temp.1,
             "baseline.md",
@@ -809,26 +700,18 @@ mod tests {
             END;").unwrap();
         let result = import_paths(
             &temp.1,
-            "vspo-custom-knowledge",
-            &[
-                "vspo-relationships.md".into(),
-                "members/Aizawa_Ema.md".into(),
-            ],
+            "sample-knowledge",
+            &["guide.md".into(), "members/profile.md".into()],
             Scope::all(),
         )
         .unwrap();
-        assert_eq!(
-            result.publication_pending.as_deref(),
-            Some("vspo-relationships.md")
-        );
+        assert_eq!(result.publication_pending.as_deref(), Some("guide.md"));
         assert!(result.skipped.is_empty());
         let docs = knowledge::list(&temp.1).unwrap();
-        assert!(docs
-            .iter()
-            .any(|doc| doc.source_path == "vspo-relationships.md"));
+        assert!(docs.iter().any(|doc| doc.source_path == "guide.md"));
         assert!(!docs
             .iter()
-            .any(|doc| doc.source_path == "members/Aizawa_Ema.md"));
+            .any(|doc| doc.source_path == "members/profile.md"));
         assert!(
             crate::notify::bot_profile::load(&temp.1)
                 .unwrap()
@@ -860,8 +743,30 @@ mod tests {
     }
 
     #[test]
+    fn listing_packs_is_quiet_and_summarizes_unreadable_entries() {
+        let temp = TestStore::new("pack-list");
+        let (dispatch, logs) = crate::logging::test_capture::subscriber(tracing::Level::INFO);
+        tracing::dispatcher::with_default(&dispatch, || {
+            assert_eq!(list_packs(&temp.1).1, 0);
+            write_sample_pack(&temp.1);
+            let (packs, errors) = list_packs(&temp.1);
+            assert_eq!((packs.len(), errors), (1, 0));
+            assert!(logs.text().is_empty());
+            for name in ["private-folder-a", "private-folder-b"] {
+                fs::create_dir(packs_root(&temp.1).join(name)).unwrap();
+            }
+            let (packs, errors) = list_packs(&temp.1);
+            assert_eq!((packs.len(), errors), (1, 2));
+            let text = logs.text();
+            assert_eq!(text.lines().count(), 1);
+            assert!(text.contains("跳过 2 项"));
+            assert!(!text.contains("private-folder"));
+        });
+    }
+
+    #[test]
     fn manifest_identity_is_required_without_rewriting_installed_files() {
-        let temp = TempStore::new();
+        let temp = TestStore::new("pack-identity");
         let directory = packs_root(&temp.1).join("example");
         fs::create_dir_all(&directory).unwrap();
         let path = directory.join(MANIFEST);
@@ -882,13 +787,13 @@ mod tests {
 
     #[test]
     fn import_hits_fts_replaces_and_skips_oversized() {
-        let temp = TempStore::new();
+        let temp = TestStore::new("pack-import");
         let store = &temp.1;
-        write_vspo_like(store.data_dir());
+        let pack = write_sample_pack(store);
         let (packs, errors) = list_packs(store);
         assert_eq!(errors, 0);
         assert_eq!(packs.len(), 1);
-        assert_eq!(packs[0].id, "vspo-custom-knowledge");
+        assert_eq!(packs[0].id, "sample-knowledge");
         assert!(packs[0]
             .files
             .iter()
@@ -900,9 +805,9 @@ mod tests {
 
         let result = import_paths(
             store,
-            "vspo-custom-knowledge",
+            "sample-knowledge",
             &[
-                "vspo-relationships.md".into(),
+                "guide.md".into(),
                 "too-big.md".into(),
                 "sources.jsonl".into(),
             ],
@@ -912,30 +817,21 @@ mod tests {
         assert_eq!(result.imported.len(), 1);
         assert!(result.skipped.iter().any(|s| s.path == "too-big.md"));
         assert!(result.skipped.iter().any(|s| s.path == "sources.jsonl"));
-        let hits = knowledge::SourcePlan::default().reply(
-            store,
-            "vspo-unique-marker-alpha",
-            Some(1),
-            Vec::new(),
-        );
-        assert!(
-            hits.iter().any(|h| h.contains("vspo-unique-marker-alpha")),
-            "{hits:?}"
-        );
+        let indexed = |marker: &str| {
+            knowledge::SourcePlan::default()
+                .reply(store, marker, Some(1), Vec::new())
+                .iter()
+                .any(|hit| hit.contains(marker))
+        };
+        assert!(indexed("sample-marker-alpha"));
         let first_id = result.imported[0].doc_id.clone().unwrap();
 
         // Re-import same pack+path → replace, not duplicate.
-        fs::write(
-            store
-                .data_dir()
-                .join("knowledge-packs/vspo/vspo-relationships.md"),
-            "更新后的关系说明 vspo-unique-marker-beta",
-        )
-        .unwrap();
+        fs::write(pack.join("guide.md"), "更新后的说明 sample-marker-beta").unwrap();
         let again = import_paths(
             store,
-            "vspo-custom-knowledge",
-            &["vspo-relationships.md".into()],
+            "sample-knowledge",
+            &["guide.md".into()],
             Scope::all(),
         )
         .unwrap();
@@ -946,30 +842,13 @@ mod tests {
             "updating a source must preserve its document identity and usage settings"
         );
         let docs = knowledge::list(store).unwrap();
-        let same_path: Vec<_> = docs
+        let same_path = docs
             .iter()
-            .filter(|d| {
-                d.source_pack == "vspo-custom-knowledge" && d.source_path == "vspo-relationships.md"
-            })
-            .collect();
-        assert_eq!(same_path.len(), 1, "reimport must replace, not copy");
-        let hits = knowledge::SourcePlan::default().reply(
-            store,
-            "vspo-unique-marker-beta",
-            Some(1),
-            Vec::new(),
-        );
-        assert!(hits.iter().any(|h| h.contains("vspo-unique-marker-beta")));
-        let old = knowledge::SourcePlan::default().reply(
-            store,
-            "vspo-unique-marker-alpha",
-            Some(1),
-            Vec::new(),
-        );
-        assert!(
-            !old.iter().any(|h| h.contains("vspo-unique-marker-alpha")),
-            "old body should be gone after replace"
-        );
+            .filter(|doc| doc.source_pack == "sample-knowledge" && doc.source_path == "guide.md")
+            .count();
+        assert_eq!(same_path, 1, "reimport must replace, not copy");
+        assert!(indexed("sample-marker-beta"));
+        assert!(!indexed("sample-marker-alpha"));
     }
 
     fn make_pack_zip(id: &str, body: &str) -> Vec<u8> {
@@ -1004,7 +883,7 @@ mod tests {
 
     #[test]
     fn zip_install_writes_disk_without_fts_and_suffixes_conflict() {
-        let temp = TempStore::new();
+        let temp = TestStore::new("pack-zip");
         let store = &temp.1;
         let zip = make_pack_zip("demo-pack", "hello-pack-marker-alpha");
         let summary = install_zip(store, &zip, false).unwrap();
@@ -1053,7 +932,7 @@ mod tests {
             zip.write_all(b"nope").unwrap();
             zip.finish().unwrap();
         }
-        let temp = TempStore::new();
+        let temp = TestStore::new("pack-no-manifest");
         let err = install_zip(&temp.1, &buf.into_inner(), false).unwrap_err();
         assert!(matches!(err, Error::BadManifest(_)));
     }
