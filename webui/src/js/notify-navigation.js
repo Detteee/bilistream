@@ -145,7 +145,6 @@ export function initNotifyNavigation(doc = documentValue()) {
     }
     const link = event.target?.closest?.('[data-notify-page-link]');
     if (link) {
-      if (link.hasAttribute?.('data-learning-review')) return;
       if (link.dataset.notifyTarget) revealNotifyTarget(link.dataset.notifyTarget, { doc });
       else activateNotifyPage(link.dataset.notifyPageLink, { focus: true, doc });
       return;

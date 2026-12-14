@@ -5,9 +5,10 @@ globalThis.document??={addEventListener(){}};
 const {learningRunGroups,createLearningActivity,learningRunTrace,validLearningRun,reviewQueue}=await import('../src/js/notify-learning-runs.js');
 const {formatUtc8Seconds}=await import('../src/js/notify-state.js');
 const {changeDiff}=await import('../src/js/notify-text-diff.js');
-const binding={writer:'ny',namespace:'a'.repeat(64)};
-const shared_edit={version:1,writable:true,writer:'ny',binding};
-const ok=data=>({success:true,data,shared_edit});
+const binding = {writer:'first', namespace:'a'.repeat(64)};
+const replacement = {writer:'second', namespace:'b'.repeat(64)};
+const metadata = binding => ({version:1, writable:true, writer:binding.writer, binding});
+const ok = (data, owner = binding) => ({success:true, data, shared_edit:metadata(owner)});
 const origin={kind:'qq_group',local_id:1,binding:'a'.repeat(64)};
 const base={id:'run1',origin,domain:origin,audience:{kind:'community',domain:origin},started_at:100,finished_at:120,outcome:'empty',pending_ids:[],accepted_ids:[],received:20,admitted:12,dropped:8,model_attempts:1,search_requests:0,page_requests:0};
 const diagnostic={candidates:0,validated:0,rejected:{},lookup:'not_requested',skipped:{},proposed:0};
@@ -33,7 +34,7 @@ test('overview keeps the last run time outside the current week and never replac
   const badge = env.doc.node('notify-overview-learning-badge');
   const line = env.doc.node('notify-overview-learning-state');
   const action = env.doc.node('notify-overview-review');
-  const preview = env.controller.loadOverview();
+  const preview = env.controller.syncPage();
   await env.controller.refresh();
   held.resolve(ok({...snapshot, queue:{...queue, terms:0}}));
   await preview;
@@ -54,22 +55,76 @@ test('a knowledge change refreshes the overview and ignores its older response',
   const env = harness(async () => (++reads === 1 ? older.promise : fresh.promise));
   env.doc.node('notify-settings').dataset.notifyPage = 'overview';
   const badge = env.doc.node('notify-overview-learning-badge');
-  const first = env.controller.loadOverview();
+  const first = env.controller.syncPage();
   env.doc.dispatch('bilistream:learned-changed');
+  const updated = env.controller.syncPage();
   assert.equal(reads, 2);
   fresh.resolve(ok(snapshot));
-  await fresh.promise;
-  await Promise.resolve();
+  await updated;
   older.resolve(ok({...snapshot, queue:{...queue, facts:1, terms:0}}));
   await first;
-  await Promise.resolve();
   assert.equal(badge.textContent, '4 项待确认');
 });
 
-function harness(read=async()=>ok({available:true,items:[base],next_cursor:null})){
-  const doc=controllerDocument();for(const id of ['panel','list','message','summary','empty','refresh','prev','next','candidates'])doc.node(`notify-learning-${id}`);
-  let view={shared_edit};const calls=[];const controller=createLearningActivity({doc,getView:()=>view,read:async(...args)=>{calls.push(args);return read(...args);}});controller.wire();
-  return {controller,doc,calls,move:()=>{view={shared_edit:{...shared_edit,binding:{writer:'jp',namespace:'b'.repeat(64)},writer:'jp'}};controller.availabilityChanged();}};
+test('a new writer can refresh immediately while the old overview request is outstanding', async () => {
+  const previous = deferred();
+  const snapshot = { available:true, queue, items:[] };
+  const env = harness(() => env.calls.length === 1 ? previous.promise : ok(snapshot, replacement));
+  env.doc.node('notify-settings').dataset.notifyPage = 'overview';
+  const badge = env.doc.node('notify-overview-learning-badge');
+  const old = env.controller.syncPage();
+  env.move();
+  await env.controller.syncPage();
+  assert.equal(badge.textContent, '4 项待确认');
+  previous.resolve(ok({...snapshot, queue:{...queue, facts:0}}));
+  await old;
+  assert.equal(badge.textContent, '4 项待确认');
+  assert.equal(env.calls.length, 2);
+});
+
+test('opening activity before shared settings arrive loads one full page when ready', async () => {
+  const env = harness(undefined, null);
+  const page = 'assistants/learning';
+  env.doc.node('notify-settings').dataset.notifyPage = page;
+  env.doc.dispatch('bilistream:notify-page-change', {detail:{page}});
+  assert.equal(env.calls.length, 0);
+  env.move(binding);
+  await Promise.all([env.controller.syncPage(), env.controller.syncPage()]);
+  assert.deepEqual(env.calls, [['learning_runs', {limit:25}, null]]);
+  assert.equal(env.controller.state.loaded, true);
+  assert.equal(env.doc.getElementById('notify-learning-message').textContent, '');
+});
+
+test('changing namespace on the same writer disables old links until the page is read again', async () => {
+  const item = {...base, outcome:'proposed', pending_ids:['entry']};
+  const owner = {...binding, namespace:replacement.namespace};
+  const env = harness(() => ok({available:true, items:[item]}, env.calls.length === 1 ? binding : owner));
+  const list = env.doc.getElementById('notify-learning-list');
+  const link = () => list.children[0].children.find(node => node.className === 'notify-content-actions').children[0];
+  await env.controller.refresh();
+  assert.equal(link().disabled, false);
+  env.move(owner);
+  assert.equal(link().disabled, true);
+  await env.controller.refresh();
+  assert.equal(link().disabled, false);
+});
+
+function harness(read = async () => ok({available:true, items:[base], next_cursor:null}), initial = binding) {
+  const doc = controllerDocument();
+  for (const id of ['panel','list','message','summary','empty','refresh','prev','next','candidates']) {
+    doc.node(`notify-learning-${id}`);
+  }
+  let view = initial && {shared_edit:metadata(initial)};
+  const calls = [];
+  const controller = createLearningActivity({doc, getView:() => view, read(...args) {
+    calls.push(args);
+    return read(...args);
+  }});
+  controller.wire();
+  return {controller, doc, calls, move(owner = replacement) {
+    view = {shared_edit:metadata(owner)};
+    controller.availabilityChanged();
+  }};
 }
 test('consecutive empty runs group only when exact origin/domain/audience all match',()=>{
   const rows=[base,{...base,id:'run2'},{...base,id:'run3',origin:{...origin,binding:'b'.repeat(64)}},{...base,id:'run4',origin:null},{...base,id:'run5',origin:null}];
@@ -150,7 +205,7 @@ test('activity rows link proposal and adopted content and preserve run identity'
   assert.deepEqual(links.map(link=>link.textContent),['打开提案','打开已保存内容']);
   env.move();
   const moved=env.doc.getElementById('notify-learning-list').textContent;
-  assert.match(moved,/当前配置写入节点：jp/);
+  assert.ok(moved.includes(`当前配置写入节点：${replacement.writer}`));
 });
 
 test('running reservation can be shown; finished zero reservation is not treated as history',async()=>{

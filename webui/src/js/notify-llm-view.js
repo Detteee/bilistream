@@ -1608,25 +1608,16 @@ export function normalizeTools(raw) {
   };
 }
 
-/** Process-local kb_search counters from GET llm.kb_stats (restart clears). */
-export function normalizeKbStats(raw) {
-  const source = raw && typeof raw === 'object' ? raw : {};
-  const n = (value) => {
-    const num = Number(value);
-    return Number.isFinite(num) && num >= 0 ? Math.floor(num) : 0;
+function normalizeLookupStats(raw) {
+  const count = value => {
+    const number = Number(value);
+    return Number.isFinite(number) && number >= 0 ? Math.floor(number) : 0;
   };
-  return { ok: n(source.ok), empty: n(source.empty), fail: n(source.fail) };
+  return { ok: count(raw?.ok), empty: count(raw?.empty), fail: count(raw?.fail) };
 }
 
-/** Process-local meme_lookup counters from GET llm.meme_stats (restart clears). */
-export function normalizeMemeStats(raw) {
-  const source = raw && typeof raw === 'object' ? raw : {};
-  const n = (value) => {
-    const num = Number(value);
-    return Number.isFinite(num) && num >= 0 ? Math.floor(num) : 0;
-  };
-  return { ok: n(source.ok), empty: n(source.empty), fail: n(source.fail) };
-}
+export const normalizeKbStats = normalizeLookupStats;
+export const normalizeMemeStats = normalizeLookupStats;
 
 export function normalizeMeme(entry = {}) {
   const raw = entry && typeof entry === 'object' ? entry : {};

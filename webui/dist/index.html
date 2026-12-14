@@ -2524,7 +2524,14 @@
                 <button type="button" data-notify-page-link="resources/knowledge"><svg aria-hidden="true"><use href="#i-library" /></svg>知识库</button>
               </nav>
               <nav data-notify-menu="notifications" aria-label="通知内容" hidden><span class="notify-nav-caption">QQ 通知</span><button type="button" data-notify-page-link="notifications/account">连接与发送</button><button type="button" data-notify-page-link="notifications/rules">规则与关注</button><button type="button" data-notify-page-link="notifications/groups">QQ 群名单</button><button type="button" data-notify-page-link="notifications/appearance">查询图与字体</button><button type="button" data-notify-page-link="notifications/advanced">指令与高级</button></nav>
-              <nav data-notify-menu="assistants" aria-label="助手内容" hidden><span class="notify-nav-caption">参与与学习</span><button type="button" data-notify-page-link="assistants/qq">QQ 群与私聊</button><button type="button" data-notify-page-link="assistants/bili">B站直播间</button><button type="button" data-notify-page-link="assistants/common">学习与上下文</button><button type="button" data-notify-page-link="assistants/memory">成员与称呼</button><button type="button" data-learning-review data-notify-page-link="assistants/learning">学习活动</button></nav>
+              <nav data-notify-menu="assistants" aria-label="助手内容" hidden>
+                <span class="notify-nav-caption">参与与学习</span>
+                <button type="button" data-notify-page-link="assistants/qq">QQ 群与私聊</button>
+                <button type="button" data-notify-page-link="assistants/bili">B站直播间</button>
+                <button type="button" data-notify-page-link="assistants/common">学习与上下文</button>
+                <button type="button" data-notify-page-link="assistants/memory">成员与称呼</button>
+                <button type="button" data-notify-page-link="assistants/learning" data-notify-target="notify-learning-panel">学习活动</button>
+              </nav>
               <nav data-notify-menu="resources" aria-label="共用资源内容" hidden><span class="notify-nav-caption">内容与形象</span><button type="button" data-notify-page-link="resources/knowledge">知识库</button><button type="button" data-notify-page-link="resources/persona">人格与表达</button><button type="button" data-notify-page-link="resources/stickers">图库与素材</button><button type="button" data-notify-page-link="resources/plugins">插件与角色资料</button><span class="notify-nav-caption">服务与能力</span><button type="button" data-notify-page-link="resources/models">模型与判定</button><button type="button" data-notify-page-link="resources/search">联网搜索</button></nav>
               <details id="notify-pending-summary" class="notify-pending-summary disclosure-panel disclosure-panel--detail" hidden><summary>其他待处理</summary><ul id="notify-pending-list"></ul></details>
             </aside>
@@ -2553,7 +2560,7 @@
                   <p id="notify-overview-learning-state" role="status">正在读取学习活动…</p>
                   <div class="notify-overview-actions">
                     <button type="button" class="btn-primary" id="notify-overview-review" hidden>审核提案</button>
-                    <button type="button" class="btn-ghost" data-learning-review>学习活动<svg aria-hidden="true"><use href="#i-chevron" /></svg></button>
+                    <button type="button" class="btn-ghost" data-notify-page-link="assistants/learning" data-notify-target="notify-learning-panel">学习活动<svg aria-hidden="true"><use href="#i-chevron" /></svg></button>
                   </div>
                 </article>
               </section>
@@ -3113,7 +3120,8 @@
                   </label>
                   <div class="notify-llm-switches" id="notify-llm-switches"></div>
                   <div class="notify-llm-ready" id="notify-llm-ready" aria-label="就绪情况"></div>
-                  <p id="notify-learning-overview" class="settings-help-text">按原会话范围整理事实、术语与表达示例。</p><button type="button" class="btn-secondary compact-btn" data-learning-review>查看最近学习活动</button>
+                  <p id="notify-learning-overview" class="settings-help-text">按原会话范围整理事实、术语与表达示例。</p>
+                  <button type="button" class="btn-secondary compact-btn" data-notify-page-link="assistants/learning" data-notify-target="notify-learning-panel">查看最近学习活动</button>
                 </section>
 
                 <details class="notify-section disclosure-panel disclosure-panel--section" aria-labelledby="notify-llm-participation-title" id="notify-llm-participation" data-notify-pages="overview">
@@ -3730,7 +3738,7 @@
                     <label>每小时学习搜索/读页<input id="notify-llm-learning-searches" type="number" min="1" max="120" value="6"></label>
                   </div>
                   <p class="settings-help-text">与共用 AI 设置一起保存；搜索还需可用的搜索提供商。</p>
-                  <button type="button" class="btn-secondary" data-learning-review>查看最近学习活动</button>
+                  <button type="button" class="btn-secondary" data-notify-page-link="assistants/learning" data-notify-target="notify-learning-panel">查看最近学习活动</button>
                 </section>
                 <section id="notify-learning-panel" class="notify-section" data-notify-pages="assistants/learning" aria-labelledby="notify-learning-title">
                   <div class="notify-queue-heading"><h3 id="notify-learning-title">待确认提案</h3><button id="notify-learning-refresh" type="button" class="btn-ghost compact-btn"><svg aria-hidden="true"><use href="#i-refresh" /></svg>刷新</button></div>

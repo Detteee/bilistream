@@ -227,8 +227,10 @@ export function createLearnedBrowser({doc=document,prefix='notify-learned',kind=
     if(!response?.success||!learnedItem(data?.item)||!Number.isSafeInteger(data.operation_epoch)||!sameSharedBinding(response,getView()))throw new Error('所引用的内容未读取完整。');
     if(state.draft?.dirty&&!confirm('放弃当前未保存编辑并查看这项内容？'))return false;
     returnFocus=doc.activeElement?.id||null;resetReplacement();resetDetail();state.readVersion++;state.loading=false;state.draft=null;
-    if(state.kind!==data.item.kind){state.items=[];state.total=0;state.page=0;state.cursors=[null];state.next=null;}
-    if (state.kind !== data.item.kind) state.filters.state = '';
+    if (state.kind !== data.item.kind) {
+      Object.assign(state, { items: [], total: 0, page: 0, cursors: [null], next: null });
+      state.filters.state = '';
+    }
     state.kind=data.item.kind;state.reference=data.item;state.selected=data.item.id;state.epoch=data.operation_epoch;state.binding=sharedBinding(response);
     state.scopes=Array.isArray(data.scopes)?data.scopes:[];state.available=data.available===true;state.loaded=true;state.stale=false;
     detailSignature='';paintScopes();paintList();paintDetail();message('已读取所引用的当前内容。');focusDetail();void loadReplacement();return true;
@@ -353,8 +355,6 @@ export function createLearnedBrowser({doc=document,prefix='notify-learned',kind=
     if (!Object.hasOwn(LEARNED_KINDS, next)) return false;
     if (next === state.kind && !filters) return true;
     if (state.busy || state.pending || state.draft?.dirty && !confirm('放弃当前未保存的编辑并切换列表？')) return false;
-    resetReplacement();
-    resetDetail();
     if (filters) state.filters = filters;
     else if (['review', 'historical'].includes(state.filters.state)) state.filters.state = 'pending';
     Object.assign(state, { kind: next, items: [], selected: null, reference: null, draft: null,

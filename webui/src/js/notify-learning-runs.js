@@ -1,6 +1,5 @@
 import { sharedRead, sharedBinding, sameSharedBinding } from './notify-shared.js';
 import { contentAudience } from './notify-assistant-common.js';
-import { revealNotifyTarget } from './notify-navigation.js';
 import { openLearned } from './notify-learned.js';
 import { formatUtc8, formatUtc8Seconds } from './notify-state.js';
 
@@ -81,11 +80,12 @@ export function reviewQueue(data) {
   }
   const pending = queue.facts + queue.terms + queue.expressions;
   if (pending + queue.reserved > queue.limit) throw new Error('待确认数量超过上限，请刷新。');
-  const held = pending + queue.reserved + (queue.shared_limit ? queue.historical : 0);
+  const active = pending + queue.reserved;
+  const held = active + (queue.shared_limit ? queue.historical : 0);
   const full = held >= queue.limit;
   const reason = pending >= queue.limit ? '待确认已满，请先审核提案。'
-    : full && queue.shared_limit ? '等待所有节点确认支持历史提案分开计数。'
-    : full ? '剩余名额已由运行中的批次预留。' : '';
+    : active >= queue.limit ? '剩余名额已由运行中的批次预留。'
+    : full ? '等待所有节点确认支持历史提案分开计数。' : '';
   const latest = data.latest_at ? `最近整理 ${formatUtc8(data.latest_at)}` : '暂无整理记录';
   const summary = [`待确认 ${pending} / ${queue.limit}`, queue.reserved && `已预留 ${queue.reserved} 项`,
     queue.shared_limit && `历史占用 ${queue.historical} 项`, latest].filter(Boolean).join(' · ');
@@ -99,21 +99,25 @@ const reviewKinds = [
   { id: 'historical', count: 'historical', label: '历史提案', kind: 'fact', filter: 'historical' },
 ];
 
-export function createLearningActivity({doc=document,read=sharedRead,getView=()=>null}={}) {
-  const state={items:[],loaded:false,available:false,loading:false,stale:false,binding:null,page:0,cursors:[null],next:null};
-  let sequence=0;let listSignature='';const disclosures=new Map();
+export function createLearningActivity({ doc = document, read = sharedRead, getView = () => null } = {}) {
+  const state = {
+    items: [], loaded: false, available: false, stale: false, binding: null,
+    page: 0, cursors: [null], next: null,
+    get loading() { return pending !== null; },
+  };
+  let pending = null;
+  let listSignature = '';
+  let displayed = null;
+  const disclosures = new Map();
   const el=id=>doc.getElementById(`notify-learning-${id}`);
   const node=(tag,text,css)=>{const value=doc.createElement(tag);if(text!=null)value.textContent=text;if(css)value.className=css;return value;};
   const message=text=>{if(el('message'))el('message').textContent=text;};
   const overview = id => doc.getElementById(`notify-overview-${id}`);
   const currentPage = () => doc.getElementById('notify-settings')?.dataset.notifyPage;
-  let queue = null;
-  let overviewAt = 0;
-  let overviewPending = false;
-  let overviewBinding = null;
+  let snapshot = null;
   let failed = false;
   function paintQueue() {
-    const current = queue && sameSharedBinding(overviewBinding, getView()) ? queue : null;
+    const current = snapshot?.queue;
     const badge = overview('learning-badge');
     const summary = overview('learning-state');
     if (badge) {
@@ -134,16 +138,24 @@ export function createLearningActivity({doc=document,read=sharedRead,getView=()=
       if (!button) continue;
       button.hidden = current ? !current[entry.count] : entry.id !== 'candidates';
       button.textContent = current ? `${entry.label} ${current[entry.count]}` : '查看待确认内容';
-      button.disabled = state.stale || state.loading || failed;
+      button.disabled = !snapshot?.available || state.loading;
     }
   }
   function openQueue(entry) {
-    if (!entry || failed || queue && !sameSharedBinding(overviewBinding, getView())) return;
-    openLearned({kind: entry.kind, state: 'pending', filter: queue ? entry.filter : undefined}, doc);
+    if (!entry || !snapshot?.available || !sameSharedBinding(snapshot.binding, getView())) return;
+    openLearned({kind: entry.kind, state: 'pending', filter: snapshot.queue ? entry.filter : undefined}, doc);
   }
-  function loadOverview(force = false) {
-    if (currentPage() !== 'overview' || !sharedBinding(getView()) || state.loading) return;
-    if (!force && sameSharedBinding(overviewBinding, getView()) && Date.now() - overviewAt < 30000) return;
+  function syncPage(force = false) {
+    if (!availabilityChanged()) return;
+    const page = currentPage();
+    if (page === 'assistants/learning') {
+      if (pending && !pending.summaryOnly) return pending.promise;
+      if (!state.loaded || state.stale || pending?.summaryOnly) return refresh();
+      return;
+    }
+    if (page !== 'overview') return;
+    if (pending) return pending.promise;
+    if (!force && snapshot && Date.now() - snapshot.at < 30000) return;
     return refresh(0, true);
   }
   function batchIdentity(item) {
@@ -182,27 +194,39 @@ export function createLearningActivity({doc=document,read=sharedRead,getView=()=
     ])ids.forEach((id,index)=>{
       const button=node('button',`${label}${ids.length>1?` ${index+1}`:''}`,'btn-secondary compact-btn');button.type='button';button.dataset.learnedId=id;
       button.id=`notify-learning-${run.id}-${kind}-${id}`;
-      button.addEventListener('click',()=>openLearned({id},doc));actions.append(button);
+      button.disabled = state.stale;
+      button.addEventListener('click', () => {
+        if (!state.stale && sameSharedBinding(state.binding, getView())) openLearned({id}, doc);
+      });
+      actions.append(button);
     });
     return actions;
   }
-  function paint() {
-    const list=el('list');if(!list)return;
-    const configWriter=sharedBinding(getView())?.writer||state.binding?.writer||'';
-    const signature=JSON.stringify([state.items,configWriter]);
-    if(signature!==listSignature){
-      listSignature=signature;
-      const focus=list.contains?.(doc.activeElement)?doc.activeElement?.id:null;
-      const rows=learningRunGroups(state.items).map(group=>{
-      const run=group.items[0];const row=node('article',null,'notify-learning-run');
-      const head=node('div',null,'notify-learning-run-head');head.append(node('strong',group.items.length>1?`连续 ${group.items.length} 次无新增`:RUN_OUTCOMES[run.outcome]),node('time',formatUtc8Seconds(run.started_at)));
-      row.append(head,node('p',learningRunScope(run),'settings-help-text'));
-      if(run.pending_ids.length||run.accepted_ids.length)row.append(node('p',`本批生成 ${run.pending_ids.length} 项提案 · 后来采纳 ${run.accepted_ids.length} 项`, 'settings-help-text'),links(run));
-
-      let detail=disclosures.get(run.id);
-      if(!detail){detail=node('details',null,'disclosure-panel disclosure-panel--detail');disclosures.set(run.id,detail);}
-      const summary=node('summary','查看过程、诊断与来源');summary.id=`notify-learning-run-${run.id}`;
-      const body=node('div',null,'notify-learning-run-detail');
+  function paintRows(configWriter) {
+    if (!state.loaded || (displayed?.signature === listSignature && displayed.writer === configWriter && displayed.stale === state.stale)) return;
+    const list = el('list');
+    if (!list) return;
+    displayed = {signature: listSignature, writer: configWriter, stale: state.stale};
+    const focus = list.contains(doc.activeElement) ? doc.activeElement?.id : null;
+    const groups = learningRunGroups(state.items);
+    const retained = new Set(groups.map(group => group.items[0].id));
+    for (const id of disclosures.keys()) if (!retained.has(id)) disclosures.delete(id);
+    const rows = groups.map(group => {
+      const run = group.items[0];
+      const row = node('article', null, 'notify-learning-run');
+      const head = node('div', null, 'notify-learning-run-head');
+      const outcome = group.items.length > 1 ? `连续 ${group.items.length} 次无新增` : RUN_OUTCOMES[run.outcome];
+      head.append(node('strong', outcome), node('time', formatUtc8Seconds(run.started_at)));
+      row.append(head, node('p', learningRunScope(run), 'settings-help-text'));
+      if (run.pending_ids.length || run.accepted_ids.length) {
+        const counts = `本批生成 ${run.pending_ids.length} 项提案 · 后来采纳 ${run.accepted_ids.length} 项`;
+        row.append(node('p', counts, 'settings-help-text'), links(run));
+      }
+      const detail = disclosures.get(run.id) || node('details', null, 'disclosure-panel disclosure-panel--detail');
+      disclosures.set(run.id, detail);
+      const summary = node('summary', '查看过程、诊断与来源');
+      summary.id = `notify-learning-run-${run.id}`;
+      const body = node('div', null, 'notify-learning-run-detail');
       for (const item of group.items) {
         const section = node('section');
         const trace = learningRunTrace(item, {configWriter});
@@ -213,76 +237,113 @@ export function createLearningActivity({doc=document,read=sharedRead,getView=()=
         }
         body.append(section);
       }
-      detail.replaceChildren(summary,body);row.append(detail);return row;
+      detail.replaceChildren(summary, body);
+      row.append(detail);
+      return row;
     });
-      list.replaceChildren(...rows);
-      if(focus)(doc.getElementById(focus)||el('refresh'))?.focus?.({preventScroll:true});
-      for(const id of disclosures.keys())if(!state.items.some(run=>run.id===id))disclosures.delete(id);
-    }
-    const text=!state.loaded?state.loading?'正在读取学习活动…':'尚未读取学习活动。':!state.available?'学习活动暂不可读取。':!state.items.length?'最近 7 天没有学习活动。':`${state.stale?'上次读取 · ':''}本页 ${state.items.length} 次整理 · 第 ${state.page+1} 页`;
-    if(el('summary'))el('summary').textContent=state.items.length ? text : '';
-    if(el('empty')){el('empty').hidden=state.items.length>0;el('empty').textContent=text;}
-    if (el('overview')) el('overview').textContent = !state.stale && queue ? queue.summary : text;
-    paintQueue();
-    if(el('refresh'))el('refresh').disabled=state.loading;
-    if(el('prev'))el('prev').disabled=state.loading||state.page===0;
-    if(el('next'))el('next').disabled=state.loading||!state.next;
-    el('panel')?.setAttribute('aria-busy',String(state.loading));
+    list.replaceChildren(...rows);
+    if (focus) (doc.getElementById(focus) || el('refresh'))?.focus({preventScroll:true});
   }
-  async function refresh(page=0, summaryOnly=false) {
-    const version=++sequence;const authority=sharedBinding(getView());state.loading=true;overviewPending=summaryOnly;message('');paint();
+  function activitySummary() {
+    if (!state.loaded) return state.loading ? '正在读取学习活动…' : '尚未读取学习活动。';
+    if (!state.available) return '学习活动暂不可读取。';
+    if (!state.items.length) return '最近 7 天没有学习活动。';
+    return `${state.stale ? '上次读取 · ' : ''}本页 ${state.items.length} 次整理 · 第 ${state.page + 1} 页`;
+  }
+  function paint() {
+    paintRows(sharedBinding(getView())?.writer || '');
+    const text = activitySummary();
+    if (el('summary')) el('summary').textContent = state.items.length ? text : '';
+    if (el('empty')) {
+      el('empty').hidden = state.items.length > 0;
+      el('empty').textContent = text;
+    }
+    if (el('overview')) el('overview').textContent = snapshot?.queue?.summary || text;
+    paintQueue();
+    if (el('refresh')) el('refresh').disabled = state.loading;
+    if (el('prev')) el('prev').disabled = state.loading || state.stale || state.page === 0;
+    if (el('next')) el('next').disabled = state.loading || state.stale || !state.next;
+    el('panel')?.setAttribute('aria-busy', String(state.loading));
+  }
+  function refresh(page = 0, summaryOnly = false) {
+    const binding = sharedBinding(getView());
+    if (!binding) {
+      invalidate();
+      message('请先重新读取共用设置。');
+      return;
+    }
+    if (page && (state.stale || !state.cursors[page] || !sameSharedBinding(binding, state.binding))) return;
+    const request = { binding, summaryOnly };
+    pending = request;
+    message('');
+    paint();
+    request.promise = loadPage(request, page);
+    return request.promise;
+  }
+  async function loadPage(request, page) {
     try {
-      const query={limit:summaryOnly ? 1 : 25};if(page)query.cursor=state.cursors[page];
-      const response=await read('learning_runs',query,page?state.binding:null);
-      if (version !== sequence) return;
-      if (authority && (!sameSharedBinding(authority,getView()) || !sameSharedBinding(authority,response))) throw new Error('保存节点已变化，请重新读取活动。');
-      const data=response?.data;
-      if(!response?.success||!data||typeof data.available!=='boolean'||!Array.isArray(data.items)||data.items.length>50||!data.items.every(validLearningRun))throw new Error(response?.message||'学习活动响应不完整。');
-      queue = reviewQueue(data);
-      overviewBinding = sharedBinding(response);
+      const query = {limit: request.summaryOnly ? 1 : 25};
+      if (page) query.cursor = state.cursors[page];
+      const response = await read('learning_runs', query, page ? state.binding : null);
+      if (pending !== request) return;
+      if (!sameSharedBinding(request.binding, getView()) || !sameSharedBinding(request.binding, response)) {
+        throw new Error('保存节点已变化，请重新读取活动。');
+      }
+      const data = response?.data;
+      if (!response?.success || typeof data?.available !== 'boolean' || !Array.isArray(data.items)
+          || data.items.length > 50 || !data.items.every(validLearningRun)) {
+        throw new Error(response?.message || '学习活动响应不完整。');
+      }
+      snapshot = {queue: reviewQueue(data), available: data.available, binding: request.binding, at: Date.now()};
       failed = false;
-      overviewAt = Date.now();
-      if (summaryOnly) return;
-      state.available=data.available;state.loaded=true;state.items=data.available?data.items:[];state.binding=sharedBinding(response);state.stale=false;state.page=page;state.next=data.next_cursor||null;state.cursors[page+1]=state.next;state.cursors.length=page+2;
-    }catch(error){if(version===sequence){failed=true;queue=null;state.stale=state.loaded;message(`${error.message}${state.loaded?' 显示上次读取的活动。':''}`);}}
-    finally{if(version===sequence){state.loading=false;overviewPending=false;paint();}}
+      if (request.summaryOnly) return;
+      const items = data.available ? data.items : [];
+      listSignature = JSON.stringify(items);
+      Object.assign(state, {available:data.available, loaded:true, items, binding:request.binding,
+        stale:false, page, next:data.next_cursor || null});
+      state.cursors = [...state.cursors.slice(0, page + 1), state.next];
+    } catch (error) {
+      if (pending !== request) return;
+      failed = true;
+      snapshot = null;
+      state.stale = state.loaded;
+      message(`${error.message}${state.loaded ? ' 显示上次读取的活动。' : ''}`);
+    } finally {
+      if (pending === request) {
+        pending = null;
+        paint();
+      }
+    }
+  }
+  function invalidate() {
+    pending = null;
+    snapshot = null;
+    state.stale = state.loaded;
+    paint();
   }
   function availabilityChanged() {
-    if (overviewBinding && !sameSharedBinding(overviewBinding, getView())) {
-      overviewBinding = null;
-      queue = null;
-      overviewAt = 0;
-    }
-    if (state.binding && !sameSharedBinding(state.binding, getView())) {
-      state.stale = true;
+    const binding = sharedBinding(getView());
+    const owner = pending?.binding || snapshot?.binding || (!state.stale && state.binding);
+    if (owner && !sameSharedBinding(owner, binding)) {
+      invalidate();
       message('保存节点已变化，请重新读取活动。');
+    } else {
+      paintRows(binding?.writer || '');
     }
-    paint();
+    return binding;
   }
   function wire() {
-    el('refresh')?.addEventListener('click',()=>refresh());el('prev')?.addEventListener('click',()=>refresh(state.page-1));el('next')?.addEventListener('click',()=>refresh(state.page+1));
+    el('refresh')?.addEventListener('click', () => refresh());
+    el('prev')?.addEventListener('click', () => refresh(state.page - 1));
+    el('next')?.addEventListener('click', () => refresh(state.page + 1));
     for (const entry of reviewKinds) el(entry.id)?.addEventListener('click', () => openQueue(entry));
-    overview('review')?.addEventListener('click', () => openQueue(reviewKinds.find(entry => queue?.[entry.count])));
-    for(const button of doc.querySelectorAll?.('[data-learning-review]')||[])button.addEventListener('click',()=>{revealNotifyTarget('notify-learning-panel',{focus:true,doc});if(!state.loaded&&!state.loading)refresh();});
+    overview('review')?.addEventListener('click', () => openQueue(reviewKinds.find(entry => snapshot?.queue?.[entry.count])));
     doc.addEventListener?.('bilistream:learned-changed', () => {
-      overviewAt = 0;
-      overviewBinding = null;
-      queue = null;
-      state.stale = state.loaded;
-      if (state.loading) {
-        sequence += 1;
-        state.loading = false;
-        overviewPending = false;
-      }
-      if (currentPage() === 'overview') void loadOverview(true);
-      else if (currentPage() === 'assistants/learning') void refresh();
-      paint();
+      invalidate();
+      void syncPage();
     });
-    doc.addEventListener?.('bilistream:notify-page-change', event => {
-      if (event.detail?.page === 'overview') loadOverview();
-      if (event.detail?.page === 'assistants/learning' && (overviewPending || !state.loading && (!state.loaded || state.stale || !overviewAt))) refresh();
-    });
+    doc.addEventListener?.('bilistream:notify-page-change', () => syncPage());
     paint();
   }
-  return {state,wire,refresh,loadOverview,availabilityChanged};
+  return {state,wire,refresh,syncPage,availabilityChanged};
 }

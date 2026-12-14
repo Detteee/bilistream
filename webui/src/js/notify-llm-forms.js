@@ -2606,7 +2606,7 @@ function wire() {
     state.localSettings = data;
     state.view = llmView(data);
     state.sharedAvailable = Boolean(state.view.sharedEdit);
-    learningActivity.loadOverview();
+    learningActivity.syncPage();
     state.writer = settingsWriterView(state.writerStatus, typeof window === 'undefined' ? null : window.configData, state.view.sharedEdit);
     if (state.providerVersions && (state.providerVersions.revision !== state.view.revision || state.providerVersions.secretRevision !== state.view.secretRevision || !sameSharedBinding(state.providerVersions,state.view))) state.providerConflict = true;
     if (state.administrators.view && !sameSharedBinding(state.administrators.view,state.view)) {
@@ -2659,7 +2659,7 @@ function wire() {
     wire,
     update,
     unavailable,
-    refreshLearningOverview: () => learningActivity.loadOverview(true),
+    refreshLearningOverview: () => learningActivity.syncPage(true),
     status: updateWriterStatus,
     imageCollectionStatus: data => stickerManager.status(data),
     openModelEditor,
