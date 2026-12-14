@@ -1,24 +1,70 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { access, constants, cp, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { execFileSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { parseArgs } from 'node:util';
 
 const repository = fileURLToPath(new URL('../../', import.meta.url));
+const scripts = join(repository, '.github/scripts');
 
-test('versioned release notes are used when creating and retrying a release', async () => {
-  const workflow = await readFile(join(repository, '.github/workflows/release.yml'), 'utf8');
-  const manifest = await readFile(join(repository, 'Cargo.toml'), 'utf8');
-  const version = manifest.match(/^version = "([^"]+)"$/m)?.[1];
-  assert.ok(version);
+test('both binaries and the desktop configuration use the version with bilingual release notes', async () => {
+  const { version } = JSON.parse(await readFile(join(repository, 'src-tauri/tauri.conf.json'), 'utf8'));
+  for (const file of ['Cargo.toml', 'src-tauri/Cargo.toml']) {
+    const manifest = await readFile(join(repository, file), 'utf8');
+    assert.equal(manifest.match(/^version\s*=\s*"([^"]+)"/m)?.[1], version, file);
+  }
   const notes = await readFile(join(repository, `release-notes/v${version}.md`), 'utf8');
   assert.match(notes, /## Highlights/);
   assert.match(notes, /## 更新摘要/);
-  assert.match(workflow, /notes_file="release-notes\/\$\{TAG\}\.md"/);
-  assert.match(workflow, /gh release edit "\$TAG" --title "Bilistream \$\{TAG\}" --notes-file "\$notes_file"/);
-  assert.match(workflow, /gh release create "\$TAG" --title "Bilistream \$\{TAG\}" \\\n\s+--notes-file "\$notes_file"/);
+});
+
+const tag = 'v0.0.0-test';
+const root = `release/${tag}`;
+
+function publish(directory, exists) {
+  const stub = String.raw`
+    exec 3>&1
+    gh() {
+      printf '%s\0' "$@" '' >&3
+      [[ "$2" != view || "$EXISTS" == 1 ]]
+    }
+    source "$1"
+  `;
+  const output = execFileSync('/bin/bash', ['-c', stub, 'test', join(scripts, 'publish-release.sh')], {
+    cwd: directory, env: { PATH: '', TAG: tag, EXISTS: exists ? '1' : '0' }, encoding: 'utf8', stdio: 'pipe',
+  });
+  return output.split('\0\0').filter(Boolean).map(line => parseArgs({
+    args: line.split('\0'), allowPositionals: true,
+    options: {title:{type:'string'}, 'notes-file':{type:'string'}, clobber:{type:'boolean'}},
+  }));
+}
+
+test('creating and retrying a release attach the same notes and assets', { skip: process.platform !== 'linux' }, async context => {
+  const directory = await mkdtemp(join(tmpdir(), 'bilistream-publish-'));
+  context.after(() => rm(directory, { recursive: true, force: true }));
+  const notes = `release-notes/${tag}.md`;
+  const assets = ['bilistream_linux.tar.gz', 'bilistream_windows.zip', 'SHA256SUMS'].map(file => `${root}/${file}`);
+  await mkdir(join(directory, root), { recursive:true });
+  await mkdir(join(directory, 'release-notes'));
+  for (const path of assets) await writeFile(join(directory, path), 'fixture');
+  await writeFile(join(directory, notes), '');
+  assert.throws(() => publish(directory, false), /Missing or empty release file/);
+  await writeFile(join(directory, notes), 'Release notes');
+  const [lookup, create] = publish(directory, false);
+  const [retry, edit, upload] = publish(directory, true);
+  assert.deepEqual(lookup.positionals, ['release', 'view', tag]);
+  assert.deepEqual(retry, lookup);
+  assert.deepEqual(create.positionals, ['release', 'create', tag, ...assets]);
+  assert.deepEqual(edit.positionals, ['release', 'edit', tag]);
+  for (const command of [create, edit]) {
+    assert.equal(command.values.title, `Bilistream ${tag}`);
+    assert.equal(command.values['notes-file'], notes);
+  }
+  assert.deepEqual(upload.positionals, ['release', 'upload', tag, ...assets]);
+  assert.equal(upload.values.clobber, true);
 });
 
 test('release archives contain runnable product assets and guides without development or installation data', { skip: process.platform !== 'linux' }, async context => {
@@ -39,12 +85,11 @@ test('release archives contain runnable product assets and guides without develo
   for (const name of ['config.json', 'data/private.db', 'docs/private-note.md', 'docs/images/private-screen.png', 'webui/mock/private.mjs']) {
     await writeFile(join(directory, name), 'synthetic private sentinel');
   }
-  const workflow = await readFile(join(repository, '.github/workflows/release.yml'), 'utf8');
-  const block = workflow.match(/      - name: Package\n        run: \|\n([\s\S]*?)(?=      - name: Publish\n)/)?.[1];
-  assert.ok(block, 'execute the actual release packaging step');
-  const script = block.split('\n').map(line => line.replace(/^          /, '')).join('\n');
-  execFileSync('bash', ['-c', script], { cwd: directory, env: { ...process.env, TAG: 'v0.0.0-test' }, stdio: 'pipe', timeout: 30_000 });
-  const release = join(directory, 'release/v0.0.0-test');
+  const release = join(directory, root);
+  await mkdir(join(release, 'bilistream_linux'), { recursive: true });
+  await writeFile(join(release, 'bilistream_linux/private.txt'), 'stale file');
+  execFileSync('zip', ['-q', join(release, 'bilistream_windows.zip'), 'config.json'], { cwd: directory });
+  execFileSync('bash', [join(scripts, 'package-release.sh')], { cwd: directory, env: { PATH:process.env.PATH, TAG:tag }, stdio: 'pipe', timeout: 30_000 });
   execFileSync('sha256sum', ['-c', 'SHA256SUMS'], { cwd: release, stdio: 'pipe' });
   for (const [archive, prefix, command, args] of [
     ['bilistream_linux.tar.gz', 'bilistream_linux', 'tar', ['-tzf']],
@@ -59,6 +104,11 @@ test('release archives contain runnable product assets and guides without develo
     await mkdir(extraction);
     if (command === 'tar') execFileSync('tar', ['-xzf', join(release, archive), '-C', extraction]);
     else execFileSync('unzip', ['-q', join(release, archive), '-d', extraction]);
+    for (const binary of ['bilistream', 'bilistream-tauri']) {
+      if (command === 'tar') await access(join(extraction, prefix, binary), constants.X_OK);
+      else await access(join(extraction, prefix, `${binary}.exe`));
+    }
+    if (command === 'unzip') await access(join(extraction, prefix, 'WebView2Loader.dll'));
     for (const name of ['docs/advanced-settings.md', 'docs/advanced-settings.zh_CN.md']) {
       const content = await readFile(join(extraction, prefix, name), 'utf8');
       assert.doesNotMatch(content, /\]\(\.\.\/plugin-packs\//);

@@ -124,8 +124,6 @@ jobs:
       TAG: ${{ inputs.tag || github.ref_name }}
       RELEASE_COMMIT: ${{ needs.guard.outputs.commit }}
     steps:
-      # The notes are generated from the commits between this tag and the
-      # previous one, so the whole tag history has to be present.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.guard.outputs.commit }}
@@ -141,51 +139,8 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends zip
       - name: Package
-        run: |
-          set -euo pipefail
-          root="release/v${TAG#v}"
-          stage() {
-            local dir=$1
-            mkdir -p "$dir/assets/icons" "$dir/webui" "$dir/docs/images"
-            cp README.md README.zh_CN.md LICENSE "$dir/"
-            cp assets/icons/icon.png assets/icons/icon.svg "$dir/assets/icons/"
-            cp -R webui/dist webui/public-dist "$dir/webui/"
-            cp docs/index.md docs/first-run.md docs/dependencies.md docs/dependencies.zh_CN.md \
-              docs/remote-access.md docs/remote-access.zh_CN.md docs/build.md docs/build.zh_CN.md \
-              docs/advanced-settings.md docs/advanced-settings.zh_CN.md docs/niconico-session.md \
-              docs/public-status.md docs/websub-tunnel.md docs/youtube-discovery.md "$dir/docs/"
-            for image in area-picker cluster-membership data-backup holodex-favorites \
-              niconico-session panel-password-settings panel-password-wizard public-status \
-              screenshot_of_webui settings setup youtube-cookies; do
-              cp "docs/images/$image.png" "$dir/docs/images/"
-            done
-          }
-          stage "${root}/bilistream_linux"
-          stage "${root}/bilistream_windows"
-          # Artifacts do not carry the executable bit, so restore it before the
-          # binaries go into the archive.
-          chmod +x bins/bin-linux/bilistream bins/bin-linux/bilistream-tauri
-          cp bins/bin-linux/bilistream bins/bin-linux/bilistream-tauri "${root}/bilistream_linux/"
-          cp bins/bin-windows/bilistream.exe bins/bin-windows/bilistream-tauri.exe \
-            bins/bin-windows/WebView2Loader.dll "${root}/bilistream_windows/"
-          tar -czf "${root}/bilistream_linux.tar.gz" -C "$root" bilistream_linux
-          (cd "$root" && zip -qr bilistream_windows.zip bilistream_windows)
-          rm -rf "${root}/bilistream_linux" "${root}/bilistream_windows"
-          (cd "$root" && sha256sum bilistream_linux.tar.gz bilistream_windows.zip > SHA256SUMS)
-          ls -lh "$root"
+        run: bash .github/scripts/package-release.sh
       - name: Publish
         env:
           GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          root="release/v${TAG#v}"
-          notes_file="release-notes/${TAG}.md"
-          test -s "$notes_file"
-          assets=("$root"/bilistream_linux.tar.gz "$root"/bilistream_windows.zip "$root"/SHA256SUMS)
-          if gh release view "$TAG" > /dev/null 2>&1; then
-            gh release edit "$TAG" --title "Bilistream ${TAG}" --notes-file "$notes_file"
-            gh release upload "$TAG" "${assets[@]}" --clobber
-            exit 0
-          fi
-          gh release create "$TAG" --title "Bilistream ${TAG}" \
-            --notes-file "$notes_file" "${assets[@]}"
+        run: bash .github/scripts/publish-release.sh
