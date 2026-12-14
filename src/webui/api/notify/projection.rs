@@ -182,7 +182,7 @@ pub fn watch_candidates(cfg: Option<&crate::config::Config>) -> Vec<Value> {
             out.push(json!({"platform":platform,"channel_id":id,"name":name.trim()}));
         }
     };
-    if let Ok(channels) = crate::config::load_channels() {
+    if let Ok(channels) = crate::config::channel_snapshot() {
         for channel in &channels.channels {
             push(
                 "youtube",

@@ -73,7 +73,7 @@ fn resolve_proxy_input(
 /// The roster summary the exemption picker lists: one row per configured
 /// channel with its platform identities. Unknown/gone identities never appear.
 fn exempt_channel_catalog() -> serde_json::Value {
-    let Ok(roster) = crate::config::load_channels() else {
+    let Ok(roster) = crate::config::channel_snapshot() else {
         return serde_json::json!([]);
     };
     let mut channels = Vec::new();
@@ -936,7 +936,7 @@ pub async fn update_config(
     {
         if let Some(entries) = payload.warning_hold_exempt.take() {
             let roster =
-                crate::config::load_channels().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+                crate::config::channel_snapshot().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
             match validated_exempt_channels(entries, &roster) {
                 Ok(entries) => cfg.warning_hold_exempt = entries,
                 Err(message) => return Ok(edit_refusal(message)),

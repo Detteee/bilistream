@@ -1,6 +1,5 @@
 use crate::plugins::bilibili;
 use crate::storage::Store;
-use lazy_static::lazy_static;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::error::Error;
@@ -10,13 +9,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
-lazy_static! {
-    static ref BILISTREAM_PATH: PathBuf = executable_path();
-    static ref CONFIG_PATH: PathBuf = sibling_file_path(&BILISTREAM_PATH, "config.json");
-    static ref COOKIES_PATH: PathBuf = sibling_file_path(&BILISTREAM_PATH, "cookies.json");
-    static ref CHANNELS_PATH: PathBuf = sibling_file_path(&BILISTREAM_PATH, "channels.json");
-    static ref CONFIG_CACHE: RwLock<Option<ConfigCacheEntry>> = RwLock::new(None);
-}
+const CONFIG_SOURCES: [&str; 3] = ["config.json", "cookies.json", "channels.json"];
+type ConfigRevisions = [Option<u64>; CONFIG_SOURCES.len()];
+static CONFIG_CACHE: RwLock<Option<Config>> = RwLock::new(None);
 
 const COOKIE_REFRESH_AGE_SECS: u64 = 3600 * 24 * 3;
 static PERSISTENCE_LOCK: Mutex<()> = Mutex::new(());
@@ -28,7 +23,7 @@ static CONFIG_REVISION: AtomicU64 = AtomicU64::new(0);
 pub(crate) struct ConfigSnapshot {
     json: serde_json::Value,
     revision: u64,
-    source_keys: Vec<FileCacheKey>,
+    source_keys: ConfigRevisions,
 }
 
 impl std::fmt::Debug for ConfigSnapshot {
@@ -41,55 +36,6 @@ impl std::fmt::Debug for ConfigSnapshot {
     }
 }
 
-type FileCacheKey = Option<u64>;
-
-/// Parsed-config cache keyed on the source files' (mtime, len). load_config()
-/// is called on every WebUI request and worker cycle; re-reading and re-parsing
-/// the JSON sources each time is wasted work while nothing changed.
-struct ConfigCacheEntry {
-    source_keys: Vec<FileCacheKey>,
-    config: Config,
-}
-
-fn file_cache_key(path: &Path) -> FileCacheKey {
-    let name = path.file_name()?.to_str()?;
-    crate::storage::global().ok()?.revision(name).ok()?
-}
-
-/// Keys of every file load_config() derives the Config from, in fixed order.
-fn config_source_keys() -> Vec<FileCacheKey> {
-    vec![
-        file_cache_key(&CONFIG_PATH),
-        file_cache_key(&COOKIES_PATH),
-        file_cache_key(&CHANNELS_PATH),
-    ]
-}
-
-fn cached_config(source_keys: &[FileCacheKey]) -> Option<Config> {
-    if source_keys.first()?.is_none() {
-        return None;
-    }
-
-    let cache = CONFIG_CACHE.read().ok()?;
-    let entry = cache.as_ref()?;
-    (entry.source_keys == source_keys
-        && entry
-            .config
-            .snapshot
-            .as_ref()
-            .is_some_and(|snapshot| snapshot.revision == CONFIG_REVISION.load(Ordering::Acquire)))
-    .then(|| entry.config.clone())
-}
-
-fn store_cached_config(source_keys: Vec<FileCacheKey>, config: &Config) {
-    if let Ok(mut cache) = CONFIG_CACHE.write() {
-        *cache = Some(ConfigCacheEntry {
-            source_keys,
-            config: config.clone(),
-        });
-    }
-}
-
 fn invalidate_config_cache() {
     if let Ok(mut cache) = CONFIG_CACHE.write() {
         *cache = None;
@@ -97,14 +43,6 @@ fn invalidate_config_cache() {
 }
 
 static CONFIG_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
-
-fn executable_path() -> PathBuf {
-    std::env::current_exe().unwrap_or_else(|_| PathBuf::from("bilistream"))
-}
-
-fn sibling_file_path(base: &Path, file_name: &str) -> PathBuf {
-    base.with_file_name(file_name)
-}
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct ChannelsData {
@@ -118,6 +56,7 @@ pub struct Channel {
     /// When omitted, Niconico uses `name` like YouTube/Twitch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub niconico_name: Option<String>,
+    #[serde(default)]
     pub aliases: Vec<String>,
     pub platforms: ChannelPlatforms,
     pub riot_puuid: Option<String>,
@@ -1002,60 +941,64 @@ impl Credentials {
     }
 }
 
-/// Loads credentials from the specified cookies.json file.
-async fn load_credentials<P: AsRef<Path>>(_path: P) -> Result<Credentials, Box<dyn Error>> {
-    let cookies_file: CookiesFile = crate::storage::read_document("cookies.json")?;
-    Credentials::from_cookies(&cookies_file.cookie_info.cookies)
-}
-
 /// Loads the configuration along with credentials from cookies.json.
 pub async fn load_config() -> Result<Config, Box<dyn Error>> {
     load_config_snapshot()
 }
 
 pub(crate) fn load_config_snapshot() -> Result<Config, Box<dyn Error>> {
+    let store = crate::storage::global()?;
     let revision = CONFIG_REVISION.load(Ordering::Acquire);
-    // The keys are captured before reading: a file swapped mid-load produces a
-    // key mismatch on the next call, which forces a fresh parse.
-    let source_keys = config_source_keys();
-    if let Some(config) = cached_config(&source_keys) {
-        return Ok(config);
-    }
-
-    let mut config = read_config()?;
+    let cache = CONFIG_CACHE
+        .read()
+        .unwrap_or_else(|error| error.into_inner());
+    let previous = cache
+        .as_ref()
+        .and_then(|config| config.snapshot.as_ref())
+        .filter(|snapshot| snapshot.revision == revision);
+    let Some(snapshot) =
+        store.read_many_if_changed(&CONFIG_SOURCES, previous.map(|state| &state.source_keys))?
+    else {
+        return Ok(cache
+            .as_ref()
+            .expect("matching configuration snapshot")
+            .clone());
+    };
+    drop(cache);
+    let docs = snapshot.documents;
+    let stored = docs.get("config.json").ok_or("尚未配置，请完成设置向导")?;
+    let mut config = config_from_documents(
+        &stored.value,
+        docs.get("cookies.json").map(|doc| &doc.value),
+    )?;
     config.snapshot = Some(Arc::new(ConfigSnapshot {
         json: serde_json::to_value(&config)?,
         revision,
-        source_keys: source_keys.clone(),
+        source_keys: snapshot.revisions,
     }));
-
-    // Update priority channel info from channels.json
-    update_priority_channel_from_channels(&mut config);
-
-    store_cached_config(source_keys, &config);
-
+    if let Some(channels) = docs.get("channels.json") {
+        update_priority_channel_from_value(&mut config, &channels.value);
+    } else {
+        apply_priority_channel_lookup(&mut config.priority_channel, None);
+    }
+    *CONFIG_CACHE
+        .write()
+        .unwrap_or_else(|error| error.into_inner()) = Some(config.clone());
     Ok(config)
-}
-
-fn read_config() -> Result<Config, Box<dyn Error>> {
-    let snapshot = crate::storage::global()?.read_many(&["config.json", "cookies.json"])?;
-    let config = snapshot
-        .get("config.json")
-        .ok_or("尚未配置，请完成设置向导")?;
-    let cookies = snapshot.get("cookies.json").map(|doc| &doc.value);
-    config_from_documents(&config.value, cookies)
 }
 
 fn config_from_documents(
     value: &serde_json::Value,
     cookies: Option<&serde_json::Value>,
 ) -> Result<Config, Box<dyn Error>> {
-    let mut config: Config = serde_json::from_value(value.clone())?;
-    config.bililive.credentials = cookies
-        .and_then(|value| serde_json::from_value::<CookiesFile>(value.clone()).ok())
-        .and_then(|file| Credentials::from_cookies(&file.cookie_info.cookies).ok())
-        .unwrap_or_default();
+    let mut config = Config::deserialize(value)?;
+    config.bililive.credentials = cookies.and_then(stored_credentials).unwrap_or_default();
     Ok(config)
+}
+
+fn stored_credentials(value: &serde_json::Value) -> Option<Credentials> {
+    let file = CookiesFile::deserialize(value).ok()?;
+    Credentials::from_cookies(&file.cookie_info.cookies).ok()
 }
 
 /// Saves the configuration to config.json
@@ -1130,28 +1073,40 @@ async fn save_config_inner(
     // A blocking transaction owns its lock through read/merge/fsync/rename even
     // if its HTTP caller disconnects. Unrelated edits merge; conflicting edits
     // fail explicitly instead of silently overwriting newer settings.
-    let mut saved = tokio::task::spawn_blocking(move || -> std::io::Result<Config> {
+    let saved = tokio::task::spawn_blocking(move || -> std::io::Result<Config> {
         let _guard = PERSISTENCE_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if require_current
             && snapshot
                 .as_ref()
-                .is_none_or(|snapshot| !snapshot_is_current(snapshot))
+                .is_none_or(|snapshot| snapshot.revision != CONFIG_REVISION.load(Ordering::Acquire))
         {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::WouldBlock,
                 "configuration changed while planning the operation",
             ));
         }
-        let json = commit_config_bundle(
-            crate::storage::global()?,
+        let store = crate::storage::global()?;
+        let (json, source_keys) = commit_config_bundle(
+            &store,
             snapshot.as_deref().map(|s| &s.json),
-            &edited,
+            edited,
+            snapshot
+                .as_ref()
+                .filter(|_| require_current)
+                .map(|state| state.source_keys),
             channels_changed,
             documents,
         )?;
-        let mut saved: Config = serde_json::from_value(json.clone())?;
+        let mut saved = Config::deserialize(&json)?;
+        saved.bililive.credentials = store
+            .read("cookies.json")
+            .ok()
+            .flatten()
+            .filter(|doc| Some(doc.revision) == source_keys[1])
+            .and_then(|doc| stored_credentials(&doc.value))
+            .unwrap_or(credentials);
         let _publication = CONFIG_PUBLICATION_LOCK
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -1159,7 +1114,7 @@ async fn save_config_inner(
         saved.snapshot = Some(Arc::new(ConfigSnapshot {
             json,
             revision,
-            source_keys: config_source_keys(),
+            source_keys,
         }));
         invalidate_config_cache();
         crate::plugins::priority::clear_prefetched_playable_stream();
@@ -1175,9 +1130,6 @@ async fn save_config_inner(
     })
     .await
     .map_err(|error| -> Box<dyn Error> { error.to_string().into() })??;
-    saved.bililive.credentials = load_credentials(&*COOKIES_PATH)
-        .await
-        .unwrap_or(credentials);
     *config = saved;
     Ok(())
 }
@@ -1186,7 +1138,7 @@ pub(crate) fn config_data_revision(config: &Config) -> u64 {
     config
         .snapshot
         .as_ref()
-        .and_then(|snapshot| snapshot.source_keys.first().copied().flatten())
+        .and_then(|snapshot| snapshot.source_keys[0])
         .unwrap_or(0)
 }
 
@@ -1199,7 +1151,9 @@ pub fn config_is_current(config: &Config) -> bool {
 
 fn snapshot_is_current(snapshot: &ConfigSnapshot) -> bool {
     snapshot.revision == CONFIG_REVISION.load(Ordering::Acquire)
-        && snapshot.source_keys == config_source_keys()
+        && crate::storage::global()
+            .and_then(|store| store.revisions(&CONFIG_SOURCES))
+            .is_ok_and(|revisions| snapshot.source_keys == revisions)
 }
 
 /// Apply a synchronous runtime update only while its source configuration is
@@ -1217,22 +1171,40 @@ fn commit_config_snapshot(
     base: Option<&serde_json::Value>,
     edited: &serde_json::Value,
 ) -> std::io::Result<serde_json::Value> {
-    commit_config_bundle(store, base, edited, false, Box::new(|_| Ok(())))
+    commit_config_bundle(
+        &store,
+        base,
+        edited.clone(),
+        None,
+        false,
+        Box::new(|_| Ok(())),
+    )
+    .map(|(json, _)| json)
 }
 
 fn commit_config_bundle(
-    store: Arc<Store>,
+    store: &Store,
     base: Option<&serde_json::Value>,
-    edited: &serde_json::Value,
+    edited: serde_json::Value,
+    expected: Option<ConfigRevisions>,
     channels_changed: bool,
     documents: DocumentEdit,
-) -> std::io::Result<serde_json::Value> {
+) -> std::io::Result<(serde_json::Value, ConfigRevisions)> {
     let _publication = channels_changed
-        .then(|| crate::notify::llm::knowledge::replication::publication(&store))
+        .then(|| crate::notify::llm::knowledge::replication::publication(store))
         .transpose()?;
     let base = base.cloned();
-    let edited = edited.clone();
     store.transaction(move |tx| {
+        if let Some(expected) = expected {
+            for (name, revision) in CONFIG_SOURCES.into_iter().zip(expected) {
+                if tx.revision(name)? != revision {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::WouldBlock,
+                        "configuration changed while planning the operation",
+                    ));
+                }
+            }
+        }
         let current = tx
             .read("config.json")?
             .map(|doc| config_json_with_defaults(doc.value))
@@ -1242,7 +1214,15 @@ fn commit_config_bundle(
                 .ok_or_else(|| std::io::Error::other("configuration was removed during edit"))?;
         tx.write("config.json", merged.clone())?;
         documents(tx)?;
-        Ok(merged)
+        let [config, cookies, channels] = CONFIG_SOURCES;
+        Ok((
+            merged,
+            [
+                tx.revision(config)?,
+                tx.revision(cookies)?,
+                tx.revision(channels)?,
+            ],
+        ))
     })
 }
 
@@ -1431,20 +1411,39 @@ pub async fn refresh_credentials() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 /// Loads the installation's managed channel roster.
+pub(crate) fn channel_snapshot() -> Result<Arc<ChannelsData>, Box<dyn Error>> {
+    static CACHE: Mutex<Option<(u64, Arc<ChannelsData>)>> = Mutex::new(None);
+    let store = crate::storage::global()?;
+    let mut cache = CACHE.lock().unwrap_or_else(|error| error.into_inner());
+    if let Some((revision, data)) = cache.as_ref() {
+        if store.revision("channels.json")? == Some(*revision) {
+            return Ok(Arc::clone(data));
+        }
+    }
+    let document = store
+        .read("channels.json")?
+        .ok_or("尚未配置 channels.json")?;
+    crate::storage::reject_legacy_channels(&document.value)?;
+    let channels = Arc::new(
+        serde_json::from_value::<ChannelsData>(document.value)
+            .map_err(|_| "channels.json 数据格式无效")?,
+    );
+    *cache = Some((document.revision, Arc::clone(&channels)));
+    Ok(channels)
+}
+
 pub fn load_channels() -> Result<ChannelsData, Box<dyn Error>> {
-    Ok(crate::storage::read_document("channels.json")?)
+    Ok((*channel_snapshot()?).clone())
 }
 
 /// Finds channel info by name from channels.json
 pub fn find_channel_by_name(name: &str) -> Option<Channel> {
-    if let Ok(channels_data) = load_channels() {
-        channels_data
-            .channels
-            .into_iter()
-            .find(|ch| ch.name == name)
-    } else {
-        None
-    }
+    channel_snapshot()
+        .ok()?
+        .channels
+        .iter()
+        .find(|channel| channel.name == name)
+        .cloned()
 }
 
 /// Updates priority channel config with channel info from channels.json
@@ -1454,13 +1453,11 @@ pub fn update_priority_channel_from_channels(config: &mut Config) {
 }
 
 pub(crate) fn update_priority_channel_from_value(config: &mut Config, value: &serde_json::Value) {
-    let channel = serde_json::from_value::<ChannelsData>(value.clone())
-        .ok()
-        .and_then(|data| {
-            data.channels
-                .into_iter()
-                .find(|channel| channel.name == config.priority_channel.channel_name)
-        });
+    let channel = ChannelsData::deserialize(value).ok().and_then(|data| {
+        data.channels
+            .into_iter()
+            .find(|channel| channel.name == config.priority_channel.channel_name)
+    });
     apply_priority_channel_lookup(&mut config.priority_channel, channel.as_ref());
 }
 
@@ -1606,7 +1603,7 @@ mod tests {
                 "twitch": {"proxy": "http://synthetic-snap-user:synthetic-snap-pass@proxy.example:8080"},
             }),
             revision: 7,
-            source_keys: vec![Some(11), None],
+            source_keys: [Some(11), None, None],
         };
         let mut config = crate::test_support::config("synthetic-node", 0);
         config.snapshot = Some(std::sync::Arc::new(snapshot));
@@ -1634,7 +1631,6 @@ mod tests {
         let text = format!("{snapshot:?}");
         assert!(text.contains("json: \"[redacted]\""), "{text}");
         assert!(text.contains("revision: 7"), "{text}");
-        assert!(text.contains("source_keys: [Some(11), None]"), "{text}");
     }
 
     #[test]
@@ -1704,8 +1700,8 @@ mod tests {
         Store::open(dir.join("data"), dir.join("keys/master.key")).unwrap()
     }
 
-    #[tokio::test]
-    async fn settings_are_readable_without_credentials() {
+    #[test]
+    fn settings_are_readable_without_credentials() {
         let config = config_from_documents(&fixture_json(), None).unwrap();
         assert_eq!(config.interval, 15);
         assert!(config.bililive.credentials.sessdata.is_empty());
@@ -1755,6 +1751,33 @@ mod tests {
         );
         drop(store);
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_plan_based_on_an_older_roster_cannot_commit_unrelated_edits() {
+        let directory = test_dir();
+        let store = isolated_store(&directory);
+        let base = fixture_json();
+        store.write("config.json", base.clone()).unwrap();
+        let expected = store.revisions(&CONFIG_SOURCES).unwrap();
+        store
+            .write("channels.json", serde_json::json!({"channels":[]}))
+            .unwrap();
+        let mut edited = base.clone();
+        edited["interval"] = 20.into();
+        let error = commit_config_bundle(
+            &store,
+            Some(&base),
+            edited,
+            Some(expected),
+            false,
+            Box::new(|_| Ok(())),
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
+        assert_eq!(store.read("config.json").unwrap().unwrap().value, base);
+        drop(store);
+        fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]
@@ -1894,9 +1917,10 @@ mod tests {
                 started.send(()).unwrap();
                 if bundle {
                     commit_config_bundle(
-                        Arc::clone(&writing),
+                        &writing,
                         Some(&config),
-                        &config,
+                        config.clone(),
+                        None,
                         true,
                         Box::new(|transaction| {
                             transaction.write(

@@ -110,20 +110,11 @@ impl AppState {
     ///
     /// The first call wins; later calls return the instance already installed.
     pub fn install(self) -> Self {
-        match PROCESS.set(self.clone()) {
-            Ok(()) => self,
-            Err(_) => PROCESS
-                .get()
-                .cloned()
-                .expect("process AppState is installed"),
-        }
+        PROCESS.get_or_init(|| self).clone()
     }
 
     pub fn current() -> Self {
-        PROCESS
-            .get()
-            .cloned()
-            .unwrap_or_else(|| Self::new().install())
+        PROCESS.get_or_init(Self::new).clone()
     }
 
     pub fn init_log_buffer(&self) {
@@ -134,10 +125,10 @@ impl AppState {
     pub fn add_log_line(&self, line: String) {
         let mut buffer = recover_lock(self.inner.logs.lock(), "webui log buffer");
         if let Some(ref mut buf) = *buffer {
-            buf.push_back(line);
-            if buf.len() > LOG_CAPACITY {
+            if buf.len() == LOG_CAPACITY {
                 buf.pop_front();
             }
+            buf.push_back(line);
         }
     }
 

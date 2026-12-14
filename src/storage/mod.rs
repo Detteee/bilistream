@@ -269,7 +269,7 @@ impl Transaction<'_> {
     }
 
     pub fn compare_exchange(&mut self, name: &str, expected: u64, value: Value) -> io::Result<u64> {
-        let current = self.read(name)?.map(|d| d.revision).unwrap_or(0);
+        let current = self.revision(name)?.unwrap_or(0);
         if current != expected {
             return Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
@@ -449,6 +449,17 @@ impl Store {
             .map_err(|_| io::Error::other("数据库缓存不可用"))?
             .get(name)
             .map(|doc| doc.revision))
+    }
+
+    pub(crate) fn revisions<const N: usize>(
+        &self,
+        names: &[&str; N],
+    ) -> io::Result<[Option<u64>; N]> {
+        let cache = self
+            .cache
+            .read()
+            .map_err(|_| io::Error::other("数据库缓存不可用"))?;
+        Ok(names.map(|name| cache.get(name).map(|doc| doc.revision)))
     }
 
     pub fn read_many(&self, names: &[&str]) -> io::Result<HashMap<String, Document>> {

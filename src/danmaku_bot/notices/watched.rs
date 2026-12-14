@@ -103,8 +103,8 @@ impl Context {
                 && sync::ready(&held_cfg)
                 && held_account.is_current_in(&held_store, &held_cfg)
                 && held_store
-                    .read_many_if_changed(&INPUT_NAMES, Some(&inputs))
-                    .is_ok_and(|value| value.is_none());
+                    .revisions(&INPUT_NAMES)
+                    .is_ok_and(|current| current == inputs);
             if !current {
                 held_alive.store(false, Ordering::Release);
             }
