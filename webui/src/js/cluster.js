@@ -1,6 +1,6 @@
 // cluster.js — multi-server panel, using the shared authenticated API client.
 
-import { isDashboardVisible, readIntegerInput, setInputValue, setCheckboxChecked, setButtonLoading, showNotification, SVG_NS } from './dom.js';
+import { isDashboardVisible, readIntegerInput, reconcileChildren, setInputValue, setCheckboxChecked, setButtonLoading, showNotification, SVG_NS } from './dom.js';
 import { createSelectOption, state, syncMonitorTogglesWithClusterRole } from './state.js';
 import { getJson, postJsonApi } from './api.js';
 import { eventStreamHealthy } from './events.js';
@@ -402,16 +402,6 @@ function clusterNodeStructure(node, configVersion, nodes) {
   ]);
 }
 
-function reconcileClusterChildren(parent, desired) {
-  const retained = new Set(desired);
-  for (const element of [...parent.children]) {
-    if (!retained.has(element)) element.remove();
-  }
-  desired.forEach((element, index) => {
-    if (parent.children[index] !== element) parent.insertBefore(element, parent.children[index] || null);
-  });
-}
-
 function updateClusterNodeMetrics(element, node) {
   const seen = element.querySelector('.cluster-seen-value');
   if (seen) {
@@ -509,10 +499,10 @@ function renderClusterStatus(cluster, errorMessage) {
   if (compact.length > 0) {
     compactClusterNodes ||= document.createElement('div');
     compactClusterNodes.className = 'cluster-node-others';
-    reconcileClusterChildren(compactClusterNodes, compact);
+    reconcileChildren(compactClusterNodes, compact);
     desired.push(compactClusterNodes);
   }
-  reconcileClusterChildren(nodeList, desired);
+  reconcileChildren(nodeList, desired);
   renderedClusterNodes = nextNodes;
   syncClusterActionAvailability();
   if (action && !focused.isConnected) {

@@ -4,6 +4,7 @@
 // actually pushing, compact tiles for the rest. No heartbeat ages, no action
 // buttons, and no links into a node's WebUI.
 
+import { reconcileChildren } from '../../src/js/dom.js';
 import { createClusterNetwork, updateClusterNetwork } from '../../src/js/cluster-network.js';
 import { formatClusterNodeStatus } from '../../src/js/cluster-health.js';
 import {
@@ -165,16 +166,6 @@ function createTile(node) {
   return tile;
 }
 
-function reconcile(parent, desired) {
-  const retained = new Set(desired);
-  for (const element of [...parent.children]) {
-    if (!retained.has(element)) element.remove();
-  }
-  desired.forEach((element, index) => {
-    if (parent.children[index] !== element) parent.insertBefore(element, parent.children[index] || null);
-  });
-}
-
 export function renderNodes(nodes, message = '暂无节点状态') {
   const list = document.getElementById('cluster-node-list');
   const indicator = document.getElementById('cluster-status-indicator');
@@ -212,10 +203,10 @@ export function renderNodes(nodes, message = '暂无节点状态') {
   if (compact.length) {
     compactNodes ||= document.createElement('div');
     compactNodes.className = 'cluster-node-others';
-    reconcile(compactNodes, compact);
+    reconcileChildren(compactNodes, compact);
     desired.push(compactNodes);
   }
-  reconcile(list, desired);
+  reconcileChildren(list, desired);
   renderedNodes = nextNodes;
 }
 
