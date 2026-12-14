@@ -538,7 +538,7 @@ pub(crate) fn coverage(conn: &Connection, query: &UsageQuery) -> rusqlite::Resul
 
 fn groups(rows: BTreeMap<String, UsageGroup>) -> Vec<UsageGroup> {
     let mut rows: Vec<_> = rows.into_values().collect();
-    rows.sort_by(|left, right| {
+    rows.sort_unstable_by(|left, right| {
         right
             .totals
             .total_tokens
@@ -550,18 +550,18 @@ fn groups(rows: BTreeMap<String, UsageGroup>) -> Vec<UsageGroup> {
 
 fn add_group(
     rows: &mut BTreeMap<String, UsageGroup>,
-    key: String,
+    key: &str,
     pair: Option<(&str, &str)>,
     totals: &UsageTotals,
 ) -> bool {
-    let truncated = !rows.contains_key(&key) && rows.len() >= MAX_GROUPS - 1;
-    let key = if truncated {
-        "other_models".to_string()
-    } else {
-        key
-    };
-    let entry = rows.entry(key.clone()).or_insert_with(|| UsageGroup {
-        key,
+    if let Some(group) = rows.get_mut(key) {
+        group.totals.add(totals);
+        return false;
+    }
+    let truncated = rows.len() >= MAX_GROUPS - 1;
+    let key = if truncated { "other_models" } else { key };
+    let entry = rows.entry(key.to_owned()).or_insert_with(|| UsageGroup {
+        key: key.to_owned(),
         provider_id: if truncated {
             None
         } else {
@@ -593,13 +593,19 @@ pub(crate) fn summary(
     ))?;
     let mut rows = statement.query(params_from_iter(&values))?;
     let mut totals = UsageTotals::default();
-    let mut buckets: BTreeMap<i64, UsageTotals> = BTreeMap::new();
     let mut purposes = BTreeMap::new();
     let mut models = BTreeMap::new();
     let mut scenes = BTreeMap::new();
     let mut groups_truncated = false;
     let step = query.step();
     let start = query.grid_start();
+    let bucket_count = (query.to - start + step - 1) / step;
+    let mut buckets: Vec<_> = (0..bucket_count)
+        .map(|index| UsageBucket {
+            at: start + index * step,
+            totals: UsageTotals::default(),
+        })
+        .collect();
     while let Some(row) = rows.next()? {
         let at: i64 = row.get(0)?;
         let purpose: String = row.get(1)?;
@@ -621,10 +627,8 @@ pub(crate) fn summary(
         };
         let item = UsageTotals::one(&usage, outcome);
         totals.add(&item);
-        buckets
-            .entry(start + (at - start).div_euclid(step) * step)
-            .or_default()
-            .add(&item);
+        let bucket = ((at - start) / step) as usize;
+        buckets[bucket].totals.add(&item);
         let display = if purpose == "reply" {
             if scene == "bili_room" {
                 "danmaku"
@@ -634,22 +638,12 @@ pub(crate) fn summary(
         } else {
             &purpose
         };
-        add_group(&mut purposes, display.to_string(), None, &item);
-        add_group(&mut scenes, scene, None, &item);
+        add_group(&mut purposes, display, None, &item);
+        add_group(&mut scenes, &scene, None, &item);
         let pair_key = serde_json::to_string(&[&provider, &model])
             .map_err(|_| rusqlite::Error::InvalidQuery)?;
-        groups_truncated |= add_group(&mut models, pair_key, Some((&provider, &model)), &item);
+        groups_truncated |= add_group(&mut models, &pair_key, Some((&provider, &model)), &item);
     }
-    let bucket_count = (query.to - start + step - 1) / step;
-    let buckets = (0..bucket_count)
-        .map(|index| {
-            let at = start + index * step;
-            UsageBucket {
-                at,
-                totals: buckets.remove(&at).unwrap_or_default(),
-            }
-        })
-        .collect();
     let (operation_count, batch_count) = conn.query_row(
         &format!("SELECT count(DISTINCT nullif(operation_id,'')),count(DISTINCT nullif(batch_id,'')) FROM ai_attempts WHERE {filter}"),
         params_from_iter(values),

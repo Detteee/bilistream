@@ -1,5 +1,7 @@
 use super::*;
-use rusqlite::{types::Value as SqlValue, StatementStatus};
+use rusqlite::trace::{TraceEvent, TraceEventCodes};
+use rusqlite::StatementStatus;
+use std::cell::RefCell;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -259,86 +261,50 @@ fn verify(page: &EventsPage, expected: &(Vec<ExpectedEvent>, bool, usize)) {
     );
 }
 
-fn production_sql() -> Vec<String> {
-    let source = include_str!("query.rs");
-    let section = source
-        .split_once("fn event_candidates(")
-        .unwrap()
-        .1
-        .split_once("pub(crate) fn events(")
-        .unwrap()
-        .0;
-    let statements: Vec<_> = section
-        .match_indices("\"WITH ")
-        .map(|(offset, _)| {
-            let literal = &section[offset + 1..];
-            let end = literal.find('"').unwrap();
-            format!("{} {EVENT_PAGE_SELECT}", &literal[..end])
-        })
-        .collect();
-    assert_eq!(statements.len(), 5);
-    statements
-}
-
-fn parameters(query: &Query) -> Vec<SqlValue> {
-    vec![
-        query.from.into(),
-        query.to.into(),
-        query.subject.clone().map_or(SqlValue::Null, SqlValue::Text),
-        query
-            .cursor
-            .as_ref()
-            .map_or(SqlValue::Null, |cursor| cursor.0.into()),
-        query
-            .cursor
-            .as_ref()
-            .map_or(SqlValue::Null, |cursor| cursor.1.clone().into()),
-        serde_json::json!(query.kinds).to_string().into(),
-        serde_json::json!(query.severities).to_string().into(),
-        serde_json::json!(query.groups).to_string().into(),
-        CUT_OFF_END_LABEL.to_string().into(),
-        WARNING_STOP_END_LABEL.to_string().into(),
-        WARNING_STOP_WINDOW_SECS.into(),
-        ((query.limit + 1) as i64).into(),
-        query
-            .to
-            .min(query.cursor.as_ref().map_or(query.to, |cursor| cursor.0))
-            .into(),
-    ]
-}
-
 fn statement_costs(conn: &Connection, query: &Query) -> Vec<serde_json::Value> {
-    let parameters = parameters(query);
-    production_sql().iter().zip(["stored", "starts", "ends", "runs", "notify"]).map(|(sql, source)| {
-        let included = match source {
-            "starts" => event_source_matches(query, &[("stream.started", "info")]),
-            "ends" => event_source_matches(query, &[("stream.ended", "info"), ("stream.ended", "warn"), ("stream.ended", "error")]),
-            "runs" => event_source_matches(query, &[("stream.failed", "error"), ("stream.reconnecting", "warn")]),
-            "notify" => query.subject.is_none() && event_source_matches(query, &[("notify.sent", "info"), ("notify.sent", "warn")]),
-            _ => true,
-        };
-        if !included {
-            return serde_json::json!({"source":source,"skipped":true});
-        }
-        let plan: Vec<String> = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap()
-            .query_map(rusqlite::params_from_iter(&parameters), |row| row.get(3)).unwrap()
-            .collect::<rusqlite::Result<_>>().unwrap();
-        let mut statement = conn.prepare(sql).unwrap();
-        let mut count = 0;
-        {
-            let mut rows = statement.query(rusqlite::params_from_iter(&parameters)).unwrap();
+    thread_local! {
+        static STATEMENTS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    }
+    conn.trace_v2(
+        TraceEventCodes::SQLITE_TRACE_STMT,
+        Some(|event| {
+            if let TraceEvent::Stmt(statement, _) = event {
+                STATEMENTS
+                    .with_borrow_mut(|entries| entries.push(statement.expanded_sql().unwrap()));
+            }
+        }),
+    );
+    let result = event_candidates(conn, query);
+    conn.trace_v2(TraceEventCodes::empty(), None);
+    let statements = STATEMENTS.with_borrow_mut(std::mem::take);
+    result.unwrap();
+    assert!(!statements.is_empty());
+    statements
+        .into_iter()
+        .map(|sql| {
+            let plan = conn
+                .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+                .unwrap()
+                .query_map([], |row| row.get::<_, String>(3))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap();
+            let mut statement = conn.prepare(&sql).unwrap();
+            let mut rows = statement.query([]).unwrap();
+            let mut count = 0;
             while rows.next().unwrap().is_some() {
                 count += 1;
             }
-        }
-        assert!(count <= query.limit + 1);
-        serde_json::json!({
-            "source":source,"rows":count,"vm_steps":statement.get_status(StatementStatus::VmStep),
-            "fullscan_steps":statement.get_status(StatementStatus::FullscanStep),
-            "sorts":statement.get_status(StatementStatus::Sort),
-            "statement_bytes":statement.get_status(StatementStatus::MemUsed),"plan":plan,
+            drop(rows);
+            assert!(count <= query.limit + 1);
+            serde_json::json!({
+                "rows": count, "vm_steps": statement.get_status(StatementStatus::VmStep),
+                "fullscan_steps": statement.get_status(StatementStatus::FullscanStep),
+                "sorts": statement.get_status(StatementStatus::Sort),
+                "statement_bytes": statement.get_status(StatementStatus::MemUsed), "plan": plan,
+            })
         })
-    }).collect()
+        .collect()
 }
 
 fn legacy_projection_cost(conn: &Connection, query: &Query) -> serde_json::Value {

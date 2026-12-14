@@ -654,6 +654,23 @@ fn query_steps(conn: &Connection, query: &Query) -> (EventsPage, u64) {
 }
 
 #[test]
+fn filtered_same_second_violations_keep_the_same_echo_as_the_full_feed() {
+    let conn = database();
+    session(&conn, 1, 1, None, None);
+    for (eid, kind) in [("first", "bili.cut_off"), ("last", "bili.warning.stop")] {
+        let mut item = event(eid, 100, kind, "warn");
+        item.session_id = Some("session1".into());
+        item.detail = "当前直播间涉嫌违规".into();
+        insert_event(&conn, &item, None);
+    }
+    let mut query = window(100, 100, 10);
+    let full = events(&conn, &query).unwrap();
+    assert_eq!(full.items.len(), 1);
+    query.kinds = vec!["bili".into(), "bili.warning".into()];
+    assert_eq!(events(&conn, &query).unwrap(), full);
+}
+
+#[test]
 fn cursor_bounds_and_fixed_source_rejection_avoid_unrelated_history_scans() {
     let conn = database();
     insert_event(
@@ -666,6 +683,11 @@ fn cursor_bounds_and_fixed_source_rejection_avoid_unrelated_history_scans() {
     query.cursor = Some((100, "zzzz".into()));
     let (expected, before_steps) = query_steps(&conn, &query);
     assert_eq!(expected.items.len(), 1);
+    let mut filtered = window(0, 10_000, 20);
+    filtered.kinds = vec!["absent".into(), "other".into()];
+    insert_event(&conn, &event("other:1", 80, "other.child", "info"), None);
+    let (filtered_page, filtered_steps) = query_steps(&conn, &filtered);
+    assert_eq!(filtered_page.items[0].eid, "other:1");
     conn.execute_batch(
         "WITH RECURSIVE sequence(value) AS (SELECT 1 UNION ALL SELECT value+1 FROM sequence WHERE value<3000)
          INSERT INTO events(eid,at,node,kind,severity,title,detail)
@@ -683,5 +705,11 @@ fn cursor_bounds_and_fixed_source_rejection_avoid_unrelated_history_scans() {
     assert!(
         after_steps < before_steps + 1000,
         "unrelated rows added VM steps: {before_steps} -> {after_steps}"
+    );
+    let (actual, steps) = query_steps(&conn, &filtered);
+    assert_eq!(actual, filtered_page);
+    assert!(
+        steps < filtered_steps + 1000,
+        "unrelated event kinds added VM steps: {filtered_steps} -> {steps}"
     );
 }

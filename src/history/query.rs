@@ -622,14 +622,16 @@ fn median_bitrate(
     if values.is_empty() {
         return Ok((None, None));
     }
-    values.sort_by(|a, b| a.total_cmp(b));
     let mid = values.len() / 2;
-    let m = if values.len().is_multiple_of(2) {
-        values[mid - 1] / 2.0 + values[mid] / 2.0
+    let even = values.len().is_multiple_of(2);
+    let (lower, middle, _) = values.select_nth_unstable_by(mid, f64::total_cmp);
+    let median = if even {
+        let previous = lower.iter().copied().max_by(f64::total_cmp).unwrap();
+        previous / 2.0 + *middle / 2.0
     } else {
-        values[mid]
+        *middle
     };
-    Ok((Some(m.round()), Some(basis)))
+    Ok((Some(median.round()), Some(basis)))
 }
 
 fn online_peak(
@@ -1240,11 +1242,6 @@ const EVENT_PAGE_SELECT: &str = "
 SELECT * FROM candidates
  WHERE at>=?1 AND at<=?2
    AND (?4 IS NULL OR at<?4 OR (at=?4 AND eid<?5 COLLATE BINARY))
-   AND (json_array_length(?6)=0 OR EXISTS (
-       SELECT 1 FROM json_each(?6) requested
-        WHERE kind=requested.value COLLATE BINARY
-           OR substr(CAST(kind AS BLOB),1,length(CAST(requested.value AS BLOB))+1)
-              =CAST(requested.value||'.' AS BLOB)))
    AND (json_array_length(?7)=0 OR severity IN (SELECT value FROM json_each(?7)))
    AND (json_array_length(?8)=0 OR EXISTS (
        SELECT 1 FROM json_each(?8) requested WHERE
@@ -1255,12 +1252,14 @@ SELECT * FROM candidates
            OR instr(kind,'stream.failed.')=1 OR instr(kind,'stream.reconnecting.')=1
            OR instr(kind,'ffmpeg.')=1))
        OR (requested.value='infra' AND (kind='cluster' OR instr(kind,'cluster.')=1
-           OR kind='notify.sent'))))
- ORDER BY at DESC,eid COLLATE BINARY DESC LIMIT ?12";
+           OR kind='notify.sent'))))";
+
+const EVENT_PAGE_ORDER: &str = "ORDER BY at DESC,eid COLLATE BINARY DESC LIMIT ?12";
 
 fn event_branch(
     conn: &Connection,
     query: &Query,
+    exact_kind: Option<&str>,
     source: &str,
     render: impl FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<EventItem>,
 ) -> rusqlite::Result<Vec<EventItem>> {
@@ -1269,32 +1268,35 @@ fn event_branch(
         .iter()
         .filter(|group| EVENT_GROUPS.contains(&group.as_str()))
         .collect();
-    let mut events = {
-        let mut statement = conn.prepare_cached(&format!("{source} {EVENT_PAGE_SELECT}"))?;
-        let rows = statement.query_map(
-            params![
-                query.from,
-                query.to,
-                query.subject,
-                query.cursor.as_ref().map(|cursor| cursor.0),
-                query.cursor.as_ref().map(|cursor| cursor.1.as_str()),
-                serde_json::json!(&query.kinds).to_string(),
-                serde_json::json!(&query.severities).to_string(),
-                serde_json::json!(groups).to_string(),
-                CUT_OFF_END_LABEL,
-                WARNING_STOP_END_LABEL,
-                WARNING_STOP_WINDOW_SECS,
-                (query.limit + 1) as i64,
-                query
-                    .to
-                    .min(query.cursor.as_ref().map_or(query.to, |cursor| cursor.0)),
-            ],
-            render,
-        )?;
-        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    let kind_filter = if exact_kind.is_some() {
+        "AND kind=?6"
+    } else {
+        ""
     };
-    attach_end_reason(conn, &mut events)?;
-    Ok(events)
+    let mut statement = conn.prepare_cached(&format!(
+        "{source} {EVENT_PAGE_SELECT} {kind_filter} {EVENT_PAGE_ORDER}"
+    ))?;
+    let rows = statement.query_map(
+        params![
+            query.from,
+            query.to,
+            query.subject,
+            query.cursor.as_ref().map(|cursor| cursor.0),
+            query.cursor.as_ref().map(|cursor| cursor.1.as_str()),
+            exact_kind,
+            serde_json::to_string(&query.severities).unwrap(),
+            serde_json::to_string(&groups).unwrap(),
+            CUT_OFF_END_LABEL,
+            WARNING_STOP_END_LABEL,
+            WARNING_STOP_WINDOW_SECS,
+            (query.limit + 1) as i64,
+            query
+                .to
+                .min(query.cursor.as_ref().map_or(query.to, |cursor| cursor.0)),
+        ],
+        render,
+    )?;
+    rows.collect()
 }
 
 /// The 转播结束 line keeps its fixed label at the end (the feed filter matches
@@ -1305,6 +1307,15 @@ fn attach_end_reason(conn: &Connection, events: &mut [EventItem]) -> rusqlite::R
         .filter(|event| event.kind == "stream.ended")
     {
         let Some(eid) = event.session_id.as_deref() else {
+            continue;
+        };
+        let Some((head, label)) = [WARNING_STOP_END_LABEL, CUT_OFF_END_LABEL]
+            .into_iter()
+            .find_map(|label| {
+                let head = event.detail.strip_suffix(label)?.strip_suffix(" · ")?;
+                Some((head, label))
+            })
+        else {
             continue;
         };
         let Some((id, node, started_at, ended_at, end_reason)) = conn
@@ -1332,13 +1343,7 @@ fn attach_end_reason(conn: &Connection, events: &mut [EventItem]) -> rusqlite::R
         else {
             continue;
         };
-        for label in [WARNING_STOP_END_LABEL, CUT_OFF_END_LABEL] {
-            let suffix = format!(" · {label}");
-            if let Some(head) = event.detail.strip_suffix(&suffix) {
-                event.detail = format!("{head} · {text} · {label}");
-                break;
-            }
-        }
+        event.detail = format!("{head} · {text} · {label}");
     }
     Ok(())
 }
@@ -1358,11 +1363,8 @@ fn event_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<EventItem> {
     })
 }
 
-fn event_candidates(conn: &Connection, query: &Query) -> rusqlite::Result<Vec<EventItem>> {
-    let mut candidates = event_branch(
-        conn,
-        query,
-        "WITH candidates AS (
+fn stored_events(conn: &Connection, query: &Query) -> rusqlite::Result<Vec<EventItem>> {
+    const SOURCE: &str = "WITH candidates AS (
             SELECT e.eid,e.at,e.node,e.kind,s.eid AS session_eid,e.title,e.detail,e.severity,
               (e.kind='stream.ended' AND (
                  substr(CAST(e.detail AS BLOB),-length(CAST(?9 AS BLOB)))=CAST(?9 AS BLOB)
@@ -1370,13 +1372,37 @@ fn event_candidates(conn: &Connection, query: &Query) -> rusqlite::Result<Vec<Ev
               )) AS bili_end
             FROM events e LEFT JOIN sessions s ON s.id=e.session_id
             WHERE e.at>=?1 AND e.at<=?13 AND (?3 IS NULL OR e.subject=?3 COLLATE BINARY)
-        )",
-        event_row,
-    )?;
+        )";
+    if query.kinds.is_empty() {
+        return event_branch(conn, query, None, SOURCE, event_row);
+    }
+    let mut next_kind =
+        conn.prepare_cached("SELECT kind FROM events WHERE kind>?1 ORDER BY kind LIMIT 1")?;
+    let mut previous = String::new();
+    let mut candidates = Vec::new();
+    while let Some(kind) = next_kind
+        .query_row([&previous], |row| row.get::<_, String>(0))
+        .optional()?
+    {
+        if kind_matches(&query.kinds, &kind) {
+            candidates.extend(event_branch(conn, query, Some(&kind), SOURCE, event_row)?);
+            if candidates.len() > query.limit + 1 {
+                candidates.select_nth_unstable_by(query.limit, newest_event_first);
+                candidates.truncate(query.limit + 1);
+            }
+        }
+        previous = kind;
+    }
+    Ok(candidates)
+}
+
+fn event_candidates(conn: &Connection, query: &Query) -> rusqlite::Result<Vec<EventItem>> {
+    let mut candidates = stored_events(conn, query)?;
     if event_source_matches(query, &[("stream.started", "info")]) {
         candidates.extend(event_branch(
             conn,
             query,
+            None,
             "WITH candidates AS (
             SELECT s.eid||'/start' AS eid,s.started_at AS at,s.node,'stream.started' AS kind,
               s.eid AS session_eid,s.channel_name,coalesce(s.title,'') AS detail,
@@ -1402,6 +1428,7 @@ fn event_candidates(conn: &Connection, query: &Query) -> rusqlite::Result<Vec<Ev
         candidates.extend(event_branch(
             conn,
             query,
+            None,
             "WITH ended AS (
             SELECT s.eid,s.node,s.channel_name,s.started_at,s.ended_at,s.end_reason,
               CASE WHEN s.end_reason='bili_stopped' THEN EXISTS (
@@ -1452,13 +1479,18 @@ fn event_candidates(conn: &Connection, query: &Query) -> rusqlite::Result<Vec<Ev
             },
         )?);
     }
-    if event_source_matches(
-        query,
-        &[("stream.failed", "error"), ("stream.reconnecting", "warn")],
-    ) {
+    let failures = event_source_matches(query, &[("stream.failed", "error")]);
+    let retries = event_source_matches(query, &[("stream.reconnecting", "warn")]);
+    if failures || retries {
+        let kind = match (failures, retries) {
+            (true, false) => Some("stream.failed"),
+            (false, true) => Some("stream.reconnecting"),
+            _ => None,
+        };
         candidates.extend(event_branch(
             conn,
             query,
+            kind,
             "WITH candidates AS (
             SELECT s.eid||'/run'||(SELECT count(*) FROM runs earlier
                 WHERE earlier.session_id=r.session_id
@@ -1496,6 +1528,7 @@ fn event_candidates(conn: &Connection, query: &Query) -> rusqlite::Result<Vec<Ev
         candidates.extend(event_branch(
             conn,
             query,
+            None,
             "WITH candidates AS (
                 SELECT eid,at,node,event_key,ok,code,dedup_key,phase,mode,trace_id,test,
                   suppressed,undelivered,'notify.sent' AS kind,
@@ -1561,37 +1594,33 @@ fn suppress_paired_echoes(events: &mut Vec<EventItem>) {
         .filter(|(_, event)| violation(&event.kind))
         .map(|(index, _)| index)
         .collect();
-    let mut drop = Vec::new();
-    for index in &indexes {
-        let event = &events[*index];
-        let echo = indexes.iter().any(|other_index| {
-            if *index == *other_index {
-                return false;
-            }
-            let other = &events[*other_index];
-            let same_session = event.session_id.is_some() && event.session_id == other.session_id;
-            if !same_session || (event.at - other.at).abs() > super::VIOLATION_WINDOW_SECS {
-                return false;
-            }
-            generic(&event.detail)
-                && (labelled(&other.detail)
-                    || (generic(&other.detail)
-                        && (other.at > event.at
-                            || (other.at == event.at && *other_index > *index))))
-        });
-        if echo {
-            drop.push(*index);
+    if indexes.len() < 2 {
+        return;
+    }
+    let mut remove = vec![false; events.len()];
+    for &index in &indexes {
+        let event = &events[index];
+        if event.session_id.is_none() || !generic(&event.detail) {
+            continue;
         }
+        remove[index] = indexes.iter().any(|&other_index| {
+            let other = &events[other_index];
+            index != other_index
+                && event.session_id == other.session_id
+                && event.at.abs_diff(other.at) <= super::VIOLATION_WINDOW_SECS as u64
+                && (labelled(&other.detail)
+                    || generic(&other.detail)
+                        && (other.at > event.at || other.at == event.at && other.eid < event.eid))
+        });
     }
-    drop.sort_unstable_by(|a, b| b.cmp(a));
-    drop.dedup();
-    for index in drop {
-        events.remove(index);
-    }
+    let mut flags = remove.into_iter();
+    events.retain(|_| !flags.next().unwrap());
 }
 
 pub(crate) fn events(conn: &Connection, q: &Query) -> rusqlite::Result<EventsPage> {
-    Ok(page_events(event_candidates(conn, q)?, q.limit))
+    let mut page = page_events(event_candidates(conn, q)?, q.limit);
+    attach_end_reason(conn, &mut page.items)?;
+    Ok(page)
 }
 
 #[cfg(test)]
@@ -1602,8 +1631,12 @@ mod event_query_tests;
 #[path = "query_cost_tests.rs"]
 mod query_cost_tests;
 
+fn newest_event_first(left: &EventItem, right: &EventItem) -> std::cmp::Ordering {
+    (right.at, &right.eid).cmp(&(left.at, &left.eid))
+}
+
 fn page_events(mut all: Vec<EventItem>, limit: usize) -> EventsPage {
-    all.sort_by(|a, b| (b.at, &b.eid).cmp(&(a.at, &a.eid)));
+    all.sort_by(newest_event_first);
     all.dedup_by(|a, b| a.eid == b.eid);
     let more = all.len() > limit;
     all.truncate(limit);
