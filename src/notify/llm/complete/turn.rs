@@ -151,7 +151,7 @@ pub(super) async fn run(
                 (&mut state, current),
             );
             let result = if index > 0 {
-                usage::fallback(attempt).await
+                usage::fallback(Box::pin(attempt)).await
             } else {
                 attempt.await
             };
@@ -176,7 +176,7 @@ pub(super) async fn run(
         let Some((url, headers)) = route.wire() else {
             continue;
         };
-        match usage::fallback(talk(
+        match usage::fallback(Box::pin(talk(
             http,
             (&url, &headers),
             route,
@@ -184,7 +184,7 @@ pub(super) async fn run(
             false,
             tools,
             (&mut state, current),
-        ))
+        )))
         .await
         {
             Ok(text) => return Ok(state.completed(text)),

@@ -24,22 +24,20 @@ pub(crate) fn context(purpose: Purpose, scope: Scope) -> UsageContext {
     }
 }
 
-pub(crate) async fn scope<Output>(
+pub(crate) fn scope<Output>(
     context: UsageContext,
     sources: Vec<SourceCount>,
     omissions: Vec<Omission>,
     future: impl std::future::Future<Output = Output>,
-) -> Output {
-    CONTEXT
-        .scope(
-            Capture {
-                context,
-                sources,
-                omissions,
-            },
-            future,
-        )
-        .await
+) -> impl std::future::Future<Output = Output> {
+    CONTEXT.scope(
+        Capture {
+            context,
+            sources,
+            omissions,
+        },
+        future,
+    )
 }
 
 pub(crate) fn reply_context(previous: Option<&UsageContext>, scope: Scope) -> UsageContext {
@@ -60,29 +58,28 @@ pub(crate) async fn stage<Output>(
     stage: Stage,
     future: impl std::future::Future<Output = Output>,
 ) -> Output {
-    let mut capture = CONTEXT.try_with(Clone::clone).unwrap_or_else(|_| Capture {
-        context: UsageContext::new(purpose, Scene::Background, None),
-        sources: Vec::new(),
-        omissions: Vec::new(),
-    });
-    let purpose = if capture.context.purpose == Purpose::Probe {
-        Purpose::Probe
-    } else {
-        purpose
-    };
-    let stage = if purpose == Purpose::Probe {
-        Stage::Probe
-    } else if stage == Stage::ImageFacts
-        && matches!(capture.context.stage, Stage::LiveView | Stage::VideoView)
-    {
-        capture.context.stage
-    } else {
-        stage
-    };
-    capture.context = capture.context.clone_for_stage(purpose, stage);
-    capture.sources.clear();
-    capture.omissions.clear();
-    CONTEXT.scope(capture, future).await
+    let context = CONTEXT
+        .try_with(|capture| {
+            let prior = &capture.context;
+            if prior.purpose == Purpose::Probe || purpose == Purpose::Probe {
+                return prior.clone_for_stage(Purpose::Probe, Stage::Probe);
+            }
+            let stage = match (stage, prior.stage) {
+                (Stage::ImageFacts, Stage::LiveView | Stage::VideoView) => prior.stage,
+                _ => stage,
+            };
+            prior.clone_for_stage(purpose, stage)
+        })
+        .unwrap_or_else(|_| {
+            let mut context = UsageContext::new(purpose, Scene::Background, None);
+            context.stage = if purpose == Purpose::Probe {
+                Stage::Probe
+            } else {
+                stage
+            };
+            context
+        });
+    scope(context, Vec::new(), Vec::new(), future).await
 }
 
 pub(crate) async fn fallback<Output>(future: impl std::future::Future<Output = Output>) -> Output {

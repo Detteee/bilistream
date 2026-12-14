@@ -147,8 +147,11 @@ impl Capture {
 
 tokio::task_local! { static CURRENT: Capture; }
 
-pub(crate) async fn scope<T>(capture: Capture, future: impl std::future::Future<Output = T>) -> T {
-    CURRENT.scope(capture, future).await
+pub(crate) fn scope<T>(
+    capture: Capture,
+    future: impl std::future::Future<Output = T>,
+) -> impl std::future::Future<Output = T> {
+    CURRENT.scope(capture, future)
 }
 
 pub(crate) struct Request {

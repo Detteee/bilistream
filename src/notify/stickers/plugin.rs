@@ -306,7 +306,7 @@ pub(crate) fn stage(
     let old = library(store)?;
     let id = operation_id(&request.operation);
     if let Some(item) = old.items.iter().find(|item| item.id == id) {
-        let mut expected = owner.clone();
+        let mut expected = owner;
         expected.ready = item.plugin_owner.as_ref().is_some_and(|owner| owner.ready);
         if item.plugin_owner.as_ref() != Some(&expected) || item.sha256 != asset.sha256 {
             return Err(Error::Conflict);

@@ -980,49 +980,43 @@ pub(crate) async fn run(mut job: Job) -> Option<String> {
     if !job.is_current() {
         return None;
     }
+    log_outcome(&job, &outcome);
     if !outcome.sent {
         // The relay answered but QQ refused the message: the group never saw
         // this turn, so remembering it would teach the next reply from a reply
         // that never happened.
-        log_outcome(&job, &outcome);
         return None;
     }
-    log_outcome(&job, &outcome);
-    {
-        // What the group saw stays in the history as what it saw: a caption plus
-        // a sticker. Without the marker the next turn reads its own sticker as a
-        // plain sentence and starts explaining the picture it just sent.
-        let remembered = match sticker_sent.as_deref() {
-            Some(name) => format!("{text}\n[[sticker:{name}]]"),
-            None => text.clone(),
-        };
-        if matches!(scope, memory::Scope::Direct) {
-            memory::lock(&job.memory).remember_current(
-                &job.lease,
-                &job.user_text,
-                &remembered,
-                job.now,
-                memory::RingBudgets::from_config(&job.memory_cfg),
-            );
-        }
-        // Keep the handles QQ gave us so a later message quoting it can be
-        // answered without an `@`. A quote names the message by `ref_idx`; the
-        // id is kept too in case a frame carries `message_reference` instead.
-        // A missing handle costs only that trigger.
-        if matches!(scope, memory::Scope::Group(_)) {
-            let mut memory = memory::lock(&job.memory);
-            for id in [outcome.id.as_deref(), outcome.ref_idx.as_deref()]
-                .into_iter()
-                .flatten()
-            {
-                memory.note_said(scope, id);
-            }
-        }
-    }
-    Some(match sticker_sent {
+    // What the group saw stays in the history as what it saw: a caption plus
+    // a sticker. Without the marker the next turn reads its own sticker as a
+    // plain sentence and starts explaining the picture it just sent.
+    let remembered = match sticker_sent.as_deref() {
         Some(name) => format!("{text}\n[[sticker:{name}]]"),
         None => text,
-    })
+    };
+    if matches!(scope, memory::Scope::Direct) {
+        memory::lock(&job.memory).remember_current(
+            &job.lease,
+            &job.user_text,
+            &remembered,
+            job.now,
+            memory::RingBudgets::from_config(&job.memory_cfg),
+        );
+    }
+    // Keep the handles QQ gave us so a later message quoting it can be
+    // answered without an `@`. A quote names the message by `ref_idx`; the
+    // id is kept too in case a frame carries `message_reference` instead.
+    // A missing handle costs only that trigger.
+    if matches!(scope, memory::Scope::Group(_)) {
+        let mut memory = memory::lock(&job.memory);
+        for id in [outcome.id.as_deref(), outcome.ref_idx.as_deref()]
+            .into_iter()
+            .flatten()
+        {
+            memory.note_said(scope, id);
+        }
+    }
+    Some(remembered)
 }
 
 /// One terminal generation failure, distinct from the subsequent QQ outcome.

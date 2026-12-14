@@ -574,7 +574,7 @@ pub(crate) fn adopt(
         }),
     });
     next.generated_artifacts[*index].phase = Phase::Consumed;
-    next.generated_artifacts[*index].item_id = Some(item_id.clone());
+    next.generated_artifacts[*index].item_id = Some(item_id);
     next.generated_artifacts[*index].asset = None;
     if !current() {
         return Err(Error::RevisionConflict);
