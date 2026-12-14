@@ -158,7 +158,9 @@ pub(crate) async fn refresh_status_snapshot() -> Result<u64, String> {
             );
         }
     } else if !crate::plugins::niconico_configured(&cfg.niconico) {
-        update_status_cache_with(|status| status.niconico = None);
+        crate::config::with_current_config(&cfg, || {
+            update_status_cache_with(|status| status.niconico = None)
+        });
     }
 
     if cfg.priority_channel.enabled && !cfg.priority_channel.channel_name.is_empty() {
@@ -357,25 +359,26 @@ pub(crate) async fn refresh_niconico_status_cache_with_config(cfg: &Config) -> R
     let area_name = crate::plugins::area_name_or_unknown(cfg.niconico.area_v2);
     let (channel_id, channel_name) = crate::plugins::niconico_channel_identity(&cfg.niconico);
 
-    update_status_cache_with(|status| {
-        status.niconico = Some(NicoStatus {
-            is_live,
-            enable_monitor: cfg.niconico.enable_monitor,
-            warning_held: crate::plugins::danmaku::source_warning_held(cfg, "NC"),
-            title,
-            channel_name,
-            channel_id,
-            live_id,
-            // Niconico covers need a per-program API call; out of scope for now.
-            thumbnail: None,
-            scheduled_start: scheduled_start.map(|start| start.to_rfc3339()),
-            quality: cfg.niconico.quality.clone(),
-            area_id: cfg.niconico.area_v2,
-            area_name,
-            crop_enabled: cfg.niconico.crop.is_some(),
-            ffmpeg_cache_enabled: cfg.niconico.ffmpeg_cache.enabled,
-            ffmpeg_cache_latency_secs: cfg.niconico.ffmpeg_cache.latency_secs,
-        });
+    let snapshot = NicoStatus {
+        is_live,
+        enable_monitor: cfg.niconico.enable_monitor,
+        warning_held: crate::plugins::danmaku::source_warning_held(cfg, "NC"),
+        title,
+        channel_name,
+        channel_id,
+        live_id,
+        // Niconico covers need a per-program API call; out of scope for now.
+        thumbnail: None,
+        scheduled_start: scheduled_start.map(|start| start.to_rfc3339()),
+        quality: cfg.niconico.quality.clone(),
+        area_id: cfg.niconico.area_v2,
+        area_name,
+        crop_enabled: cfg.niconico.crop.is_some(),
+        ffmpeg_cache_enabled: cfg.niconico.ffmpeg_cache.enabled,
+        ffmpeg_cache_latency_secs: cfg.niconico.ffmpeg_cache.latency_secs,
+    };
+    crate::config::with_current_config(cfg, || {
+        update_status_cache_with(|status| status.niconico = Some(snapshot));
     });
 
     Ok(())

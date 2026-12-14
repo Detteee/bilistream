@@ -97,10 +97,9 @@ async fn rebuild_public_streams() -> bool {
     let Ok(cfg) = crate::config::load_config().await else {
         return false;
     };
-    let Ok(channels_data) = crate::config::load_channels() else {
+    let Ok(channels) = crate::config::channel_snapshot() else {
         return false;
     };
-    let channels = channels_data.channels;
 
     // Already merged with discovery, overlaid by YouTube and filtered, the same
     // items the dashboard shows. Reading it also extends the list's lease.
@@ -124,7 +123,8 @@ async fn rebuild_public_streams() -> bool {
     let danmaku_enabled = super::super::snapshot::public_danmaku_enabled(&cluster);
 
     let banned = danmaku_banned_keywords();
-    let mut public = build_public_streams(list.items.clone(), &channels, danmaku_enabled, &banned);
+    let mut public =
+        build_public_streams(&list.items, &channels.channels, danmaku_enabled, &banned);
 
     prepare_images(&mut public, &cfg);
 
@@ -152,7 +152,7 @@ pub(crate) async fn query_stream_facts() -> Result<QueryStreams, ()> {
 
 async fn query_streams_with_images(images: bool) -> Result<QueryStreams, ()> {
     let cfg = crate::config::load_config().await.map_err(|_| ())?;
-    let channels = crate::config::load_channels().map_err(|_| ())?.channels;
+    let channels = crate::config::channel_snapshot().map_err(|_| ())?;
     let list =
         crate::webui::stream_list::current(crate::webui::stream_list::ListKind::Channels, false)
             .await
@@ -161,7 +161,7 @@ async fn query_streams_with_images(images: bool) -> Result<QueryStreams, ()> {
     let danmaku_enabled = super::super::snapshot::public_danmaku_enabled(&cluster);
     let banned = crate::plugins::banned_keywords::danmaku_banned_keywords();
     let mut streams =
-        build_public_streams(list.items.to_vec(), &channels, danmaku_enabled, &banned);
+        build_public_streams(&list.items, &channels.channels, danmaku_enabled, &banned);
     if images {
         super::images::hydrate_query_images(&mut streams, &cfg);
     }

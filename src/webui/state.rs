@@ -435,8 +435,8 @@ pub(crate) fn apply_status_cache_config(cached_status: &mut StatusData, cfg: &Co
         }
         if let Some(ref mut nico_status) = cached_status.niconico {
             nico_status.enable_monitor = cfg.niconico.enable_monitor;
-            nico_status.channel_name = nico_channel_name.clone();
-            nico_status.channel_id = nico_channel_id.clone();
+            nico_status.channel_name = nico_channel_name;
+            nico_status.channel_id = nico_channel_id;
             nico_status.area_id = cfg.niconico.area_v2;
             nico_status.area_name = nico_area_name;
             nico_status.quality = cfg.niconico.quality.clone();

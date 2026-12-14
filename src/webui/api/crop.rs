@@ -413,9 +413,9 @@ pub async fn get_ffmpeg_cache(
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
     let cache = match platform.as_str() {
-        "youtube" => cfg.youtube.ffmpeg_cache.clone(),
-        "twitch" => cfg.twitch.ffmpeg_cache.clone(),
-        "niconico" => cfg.niconico.ffmpeg_cache.clone(),
+        "youtube" => cfg.youtube.ffmpeg_cache,
+        "twitch" => cfg.twitch.ffmpeg_cache,
+        "niconico" => cfg.niconico.ffmpeg_cache,
         _ => {
             return Ok(Json(ApiResponse {
                 success: false,

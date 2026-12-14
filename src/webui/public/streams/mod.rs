@@ -88,6 +88,6 @@ mod test_support {
         banned: &[&str],
     ) -> Vec<PublicStream> {
         let banned: Vec<String> = banned.iter().map(|k| k.to_string()).collect();
-        build_public_streams(streams, &kamito(), enabled, &banned)
+        build_public_streams(&streams, &kamito(), enabled, &banned)
     }
 }

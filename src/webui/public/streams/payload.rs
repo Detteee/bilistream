@@ -339,7 +339,7 @@ fn platform_is_supported(target: Option<&CommandTarget>) -> bool {
 }
 
 pub(super) fn build_public_streams(
-    streams: Vec<StreamItem>,
+    streams: &[StreamItem],
     channels: &[Channel],
     danmaku_enabled: bool,
     banned: &[String],
@@ -348,18 +348,18 @@ pub(super) fn build_public_streams(
     let photos = crate::plugins::youtube_avatars::photos();
     let group_keys: Vec<String> = streams.iter().map(switch_group_key).collect();
     let mut public: Vec<PublicStream> = streams
-        .into_iter()
+        .iter()
         .map(|stream| {
             let target = channels.command_target(&stream.channel.id, stream.link.as_deref());
             let (reason, reason_keywords) =
                 if !platform_is_supported(target.as_ref()) && target.is_some() {
                     (Some(NotSwitchable::UnsupportedPlatform), Vec::new())
                 } else {
-                    switchability(&stream, target.as_ref(), danmaku_enabled, banned)
+                    switchability(stream, target.as_ref(), danmaku_enabled, banned)
                 };
 
-            let facts = resolve_stream_facts(&stream);
-            let thumbnail = thumbnail_for(&stream);
+            let facts = resolve_stream_facts(stream);
+            let thumbnail = thumbnail_for(stream);
             let channel_photo = crate::plugins::youtube_avatars::channel_photo(
                 &facts.channel_id,
                 facts.channel_photo,
@@ -451,7 +451,7 @@ mod tests {
         ];
         let banned = vec!["asmr".to_string()];
         let built = build_public_streams(
-            vec![
+            &[
                 stream("Late night ASMR", None, "UCkamito"),
                 stream("ランク", None, "UCnazuna"),
             ],
@@ -762,12 +762,8 @@ mod tests {
             Some("UCkamito"),
             None,
         )];
-        let built = build_public_streams(
-            vec![stream("ランク", None, "UCkamito")],
-            &channels,
-            true,
-            &[],
-        );
+        let built =
+            build_public_streams(&[stream("ランク", None, "UCkamito")], &channels, true, &[]);
 
         assert!(!built[0].switchable);
         assert_eq!(built[0].reason, Some(NotSwitchable::NoCommandName));
@@ -782,12 +778,8 @@ mod tests {
             Some("UCkamito"),
             None,
         )];
-        let built = build_public_streams(
-            vec![stream("ランク", None, "UCkamito")],
-            &channels,
-            true,
-            &[],
-        );
+        let built =
+            build_public_streams(&[stream("ランク", None, "UCkamito")], &channels, true, &[]);
 
         assert_eq!(built[0].command_channel.as_deref(), Some("spaced"));
         assert!(built[0].switchable);
@@ -947,7 +939,7 @@ mod tests {
             )
             .unwrap();
             let admin = crate::webui::api::admin_stream_list::map_stream_list(&snapshot.items);
-            let public = build_public_streams(snapshot.items.clone(), &[], true, &[]);
+            let public = build_public_streams(&snapshot.items, &[], true, &[]);
             assert_eq!(admin[0].suggested_area_id, Some(id));
             assert_eq!(admin[0].suggested_area_name.as_deref(), Some(name));
             assert_eq!(public[0].suggested_area_id, Some(id));
@@ -973,12 +965,8 @@ mod tests {
         upcoming.title = "clean".to_string();
         upcoming.status = "upcoming".to_string();
         upcoming.link = Some("http://twitch.tv/example_channel_001".to_string());
-        let items = build_public_streams(
-            vec![live, upcoming],
-            &channels,
-            true,
-            &["blocked".to_string()],
-        );
+        let items =
+            build_public_streams(&[live, upcoming], &channels, true, &["blocked".to_string()]);
         assert_eq!(items[0].command_platform.as_deref(), Some("TW"));
         assert_eq!(items[0].command_channel.as_deref(), Some("Example"));
         assert_eq!(items[0].link.as_deref(), Some(link));
