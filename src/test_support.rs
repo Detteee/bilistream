@@ -13,6 +13,30 @@ use crate::config::{
 };
 use std::collections::HashMap;
 
+pub(crate) fn zip64(bytes: Vec<u8>) -> Vec<u8> {
+    let offset = bytes.len() - 22;
+    let mut footer = bytes[offset..].to_vec();
+    let entries = u16::from_le_bytes(footer[10..12].try_into().unwrap()) as u64;
+    let size = u32::from_le_bytes(footer[12..16].try_into().unwrap()) as u64;
+    let start = u32::from_le_bytes(footer[16..20].try_into().unwrap()) as u64;
+    let mut result = bytes[..offset].to_vec();
+    result.extend_from_slice(b"PK\x06\x06");
+    result.extend_from_slice(&44u64.to_le_bytes());
+    result.extend_from_slice(&45u16.to_le_bytes());
+    result.extend_from_slice(&45u16.to_le_bytes());
+    result.extend_from_slice(&[0; 8]);
+    for value in [entries, entries, size, start] {
+        result.extend_from_slice(&value.to_le_bytes());
+    }
+    result.extend_from_slice(b"PK\x06\x07");
+    result.extend_from_slice(&[0; 4]);
+    result.extend_from_slice(&(offset as u64).to_le_bytes());
+    result.extend_from_slice(&1u32.to_le_bytes());
+    footer[8..12].copy_from_slice(&[0xff; 4]);
+    result.extend_from_slice(&footer);
+    result
+}
+
 /// A complete config for tests: cluster enabled under `node_id`, one YouTube
 /// and one Twitch channel, no credentials, no proxies.
 ///

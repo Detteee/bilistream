@@ -10,15 +10,15 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 /// Every non-test Rust source under `src/notify`, as (path, text).
-fn sources() -> Vec<(PathBuf, String)> {
+fn sources() -> &'static [(PathBuf, String)] {
+    static SOURCES: std::sync::OnceLock<Vec<(PathBuf, String)>> = std::sync::OnceLock::new();
     fn walk(dir: &Path, out: &mut Vec<(PathBuf, String)>) {
-        let Ok(entries) = fs::read_dir(dir) else {
-            return;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
+        for entry in fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
             if path.is_dir() {
-                walk(&path, out);
+                if !path.ends_with("tests") {
+                    walk(&path, out);
+                }
                 continue;
             }
             let name = path
@@ -28,25 +28,18 @@ fn sources() -> Vec<(PathBuf, String)> {
             if !name.ends_with(".rs") || name.ends_with("_tests.rs") || name == "tests.rs" {
                 continue;
             }
-            // Test bodies live in `…/tests/` now; they are allowed to reach
-            // into whatever they are testing.
-            if path.components().any(|part| part.as_os_str() == "tests") {
-                continue;
-            }
-            if let Ok(text) = fs::read_to_string(&path) {
-                out.push((path, text));
-            }
+            let text = fs::read_to_string(&path).unwrap();
+            out.push((path, code_only(&text)));
         }
     }
-    let mut out = Vec::new();
-    walk(
-        Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("src/notify")
-            .as_path(),
-        &mut out,
-    );
-    assert!(out.len() > 20, "源码扫描没读到文件，路径规则变了");
-    out
+    SOURCES.get_or_init(|| {
+        let mut files = Vec::new();
+        walk(
+            &Path::new(env!("CARGO_MANIFEST_DIR")).join("src/notify"),
+            &mut files,
+        );
+        files
+    })
 }
 
 /// One function body, from its header line to the first closing brace at the
@@ -86,12 +79,11 @@ fn code_only(text: &str) -> String {
 
 #[test]
 fn the_assistant_layer_never_reaches_back_at_the_worker() {
-    for (path, text) in sources() {
+    for (path, body) in sources() {
         let shown = path
             .file_name()
             .and_then(|name| name.to_str())
             .unwrap_or("");
-        let body = code_only(&text);
         assert!(
             !body.contains("notify::worker") && !body.contains("super::worker"),
             "{shown} 引用了 worker：助手层只能被装配，不能反过来指挥主循环"
@@ -101,12 +93,11 @@ fn the_assistant_layer_never_reaches_back_at_the_worker() {
 
 #[test]
 fn notify_only_reads_the_public_webui_surfaces() {
-    for (path, text) in sources() {
+    for (path, body) in sources() {
         let shown = path
             .file_name()
             .and_then(|name| name.to_str())
             .unwrap_or("");
-        let body = code_only(&text);
         for (index, _) in body.match_indices("crate::webui::") {
             let tail = &body[index + "crate::webui::".len()..];
             assert!(
@@ -114,7 +105,7 @@ fn notify_only_reads_the_public_webui_surfaces() {
                     || tail.starts_with("state::")
                     || tail.starts_with("events::"),
                 "{shown} 用了 crate::webui::{tail_head}：面板处理器不进 notify，只读公开快照",
-                tail_head = &tail[..tail.len().min(20)]
+                tail_head = tail.chars().take(20).collect::<String>()
             );
         }
     }
@@ -128,7 +119,7 @@ fn no_module_level_mutable_state() {
             .and_then(|name| name.to_str())
             .unwrap_or("");
         assert!(
-            !code_only(&text).contains("static mut"),
+            !text.contains("static mut"),
             "{shown} 有 static mut：状态放进 struct，用工厂构造"
         );
     }
@@ -168,11 +159,10 @@ fn every_platform_number_has_one_home() {
 #[test]
 fn group_messages_have_exactly_one_exit() {
     let all = sources();
-    let (_, text) = all
+    let (_, body) = all
         .iter()
         .find(|(path, _)| path.file_name().is_some_and(|name| name == "group_send.rs"))
         .expect("group_send.rs 不见了");
-    let body = code_only(text);
     assert_eq!(
         body.matches("api::send_group_text_tracked(").count(),
         1,
@@ -180,7 +170,7 @@ fn group_messages_have_exactly_one_exit() {
     );
     // The one place allowed to send without a message id is the openid push
     // (`deliver_group`): an 开播通知 answers nothing, so it has no sequence.
-    let push = block(&body, "async fn deliver_group(");
+    let push = block(body, "async fn deliver_group(");
     let untracked = body.matches("api::send_group_text(").count();
     assert_eq!(
         push.matches("api::send_group_text(").count(),
@@ -191,39 +181,32 @@ fn group_messages_have_exactly_one_exit() {
 
 #[test]
 fn reply_numbers_come_from_the_gate() {
-    // The three files that used to hardcode `msg_seq: 1`.
-    let all = sources();
-    let find = |name: &str| -> String {
-        all.iter()
-            .find(|(path, _)| path.file_name().is_some_and(|file| file == name))
-            .map(|(_, text)| code_only(text))
-            .unwrap_or_else(|| panic!("{name} 不见了"))
-    };
-    // Every path that answers an inbound message: the sequence has to come
-    // from the gate, or two answers to one message collide on msg_seq 1 and
-    // QQ keeps only the first.
-    let worker = all
+    let worker = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/notify/worker");
+    for (path, body) in sources()
         .iter()
-        .filter(|(path, _)| path.to_string_lossy().contains("/notify/worker/"))
-        .map(|(_, text)| code_only(text))
-        .collect::<Vec<_>>()
-        .join("\n");
-    for entry in [
-        "fn answer_group_at(",
-        "fn answer_group_query(",
-        "fn answer_group_chat(",
-        "fn answer_group_message(",
-        "fn answer_private_chat(",
-    ] {
-        assert!(
-            !block(&worker, entry).contains("msg_seq: 1"),
-            "{entry} 里写死了 msg_seq: 1：序号只由 outbound::Gate 发"
+        .filter(|(path, _)| path.starts_with(&worker))
+    {
+        let binding = if path.ends_with("commands_io.rs") {
+            block(body, "async fn finish_bind(")
+                .matches("msg_seq: 1")
+                .count()
+        } else {
+            0
+        };
+        assert_eq!(
+            body.matches("msg_seq: 1").count(),
+            binding,
+            "{} 写死了回复序号",
+            path.display()
         );
     }
     // `deliver_group` is the openid push: it answers nothing, so it keeps the
     // platform's only legal constant sequence.
-    let group = find("group_send.rs");
-    let push = block(&group, "async fn deliver_group(");
+    let (_, group) = sources()
+        .iter()
+        .find(|(path, _)| path.ends_with("group_send.rs"))
+        .unwrap();
+    let push = block(group, "async fn deliver_group(");
     assert_eq!(
         push.matches("msg_seq: 1").count(),
         group.matches("msg_seq: 1").count(),
@@ -234,21 +217,17 @@ fn reply_numbers_come_from_the_gate() {
 #[test]
 fn asking_whether_a_card_can_be_drawn_reads_no_font_file() {
     let (_, text) = sources()
-        .into_iter()
+        .iter()
         .find(|(path, _)| path.ends_with("qq/card.rs"))
         .expect("找不到 qq/card.rs");
-    let text = code_only(&text);
     for header in [
         "pub fn available() -> bool",
         "pub(crate) fn emoji_available() -> bool",
         "pub(crate) fn set_font_pool(",
     ] {
-        let body = block(&text, header);
+        let body = block(text, header);
         for forbidden in ["load_font(", "load_emoji_font(", "font()", "fallback_face("] {
-            assert!(
-                !body.contains(forbidden),
-                "{header} 会读字体：面板每次刷新都问一次，读进去就是一个 CJK 字体的常驻内存（CA 的五套字体曾因此占 80 MB）"
-            );
+            assert!(!body.contains(forbidden), "{header} 会在状态刷新时加载字体");
         }
     }
 }

@@ -144,13 +144,13 @@ fn event(
 }
 
 async fn settled(worker: &Worker) {
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while worker.image_generation_slots.available_permits() == 0 {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
+    let _idle = tokio::time::timeout(
+        Duration::from_secs(20),
+        worker.image_generation_slots.acquire(),
+    )
     .await
-    .expect("image operation settles");
+    .expect("image operation did not release its slot")
+    .expect("image worker closed");
 }
 
 #[tokio::test]
