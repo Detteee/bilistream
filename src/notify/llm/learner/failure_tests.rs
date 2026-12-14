@@ -1,17 +1,6 @@
-use super::*;
+use super::{stored_record as record, *};
 use crate::notify::assistant_error::Error;
 use storage::{FailureReason, Outcome};
-
-fn record(store: &Store, id: &str) -> (String, String, String) {
-    knowledge::open(store)
-        .unwrap()
-        .query_row(
-            "SELECT meta_json,digest,body FROM learning_runs WHERE id=?1",
-            [format!("learning_run_{id}")],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        )
-        .unwrap()
-}
 
 fn admit(
     store: &Store,
@@ -45,6 +34,12 @@ fn fixed_failure_reasons_persist_without_free_text_or_replayed_spend() {
         "commit",
         "model",
         "source_capacity",
+    ] {
+        let reason = FailureReason::from_code(code);
+        assert_eq!(serde_json::to_value(reason).unwrap(), code);
+    }
+    for code in [
+        "timeout",
         "unrecognized https://example.invalid/?key=fixture-secret",
     ] {
         let (temp, config, binding) = setup("learning-failure-code");
@@ -401,10 +396,9 @@ async fn execution_errors_timeout_and_cancellation_record_only_typed_causes() {
             seen.load(Ordering::SeqCst),
             usize::from(code != "input_budget")
         );
-        assert!(!record(&temp.1, &admitted.id).2.contains("fixture-secret"));
-        assert!(!record(&temp.1, &admitted.id)
-            .2
-            .contains("fixture-model-body"));
+        let body = record(&temp.1, &admitted.id).2;
+        assert!(!body.contains("fixture-secret"));
+        assert!(!body.contains("fixture-model-body"));
         assert!(learned::catalogue(&temp.1, &Default::default())
             .unwrap()
             .items

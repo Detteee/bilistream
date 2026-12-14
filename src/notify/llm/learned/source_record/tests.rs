@@ -308,11 +308,11 @@ fn historical_pending_facts_leave_room_for_new_evidence() {
         *source_record = None;
     }
     knowledge::replication::edit_with_guarded(&fixture.1, &|| true, |tx| {
-        storage::write_in(tx, &historical)?;
+        storage::stage_proposal_in(tx, &historical, None)?;
         for index in 1..MAX_PENDING {
             let mut copy = historical.clone();
             copy.id = format!("li_{index:064x}");
-            storage::write_in(tx, &copy)?;
+            storage::stage_proposal_in(tx, &copy, None)?;
         }
         storage::collect_sources_in(tx)
     })
@@ -326,9 +326,9 @@ fn historical_pending_facts_leave_room_for_new_evidence() {
     );
     assert!(window_in(&conn, &fresh).unwrap().is_some());
     storage::validate_inventory_in(&conn).unwrap();
-    let mut queue = storage::review_queue_in(&conn)
-        .unwrap()
-        .for_writer(&fixture.1);
+    let inventory = storage::inventory_in(&conn).unwrap();
+    assert_eq!(inventory.items, MAX_PENDING + 1);
+    let mut queue = inventory.queue.for_writer(&fixture.1);
     assert_eq!(
         (queue.historical, queue.facts, queue.available()),
         (MAX_PENDING, 1, MAX_PENDING - 1)

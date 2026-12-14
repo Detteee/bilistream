@@ -19,6 +19,17 @@ mod diagnostic_tests;
 #[path = "failure_tests.rs"]
 mod failure_tests;
 
+fn stored_record(store: &Store, id: &str) -> (String, String, String) {
+    knowledge::open(store)
+        .unwrap()
+        .query_row(
+            "SELECT meta_json,digest,body FROM learning_runs WHERE id=?1",
+            [format!("learning_run_{id}")],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap()
+}
+
 fn setup(
     label: &str,
 ) -> (
@@ -461,10 +472,8 @@ async fn failed_dispatched_admission_is_not_replayed() {
     server.abort();
 }
 
-#[test]
-fn the_last_review_slot_is_reserved_until_the_run_finishes() {
-    let (temp, config, binding) = setup("learner-near-capacity");
-    let term = |index| learned::Proposal {
+fn term(index: usize) -> learned::Proposal {
+    learned::Proposal {
         source_window: None,
         content: learned::Content::Term {
             term: format!("测试术语{index}"),
@@ -485,14 +494,23 @@ fn the_last_review_slot_is_reserved_until_the_run_finishes() {
         }],
         replaces: None,
         expires_at: None,
-    };
-    knowledge::replication::edit_with_guarded(&temp.1, &|| true, |tx| {
-        for index in 0..learned::MAX_PENDING - 1 {
-            learned::propose_in(&temp.1, tx, &term(index), crate::storage::now())?;
+    }
+}
+
+fn stage_terms(store: &Store, count: usize) {
+    knowledge::replication::edit_with(store, |tx| {
+        for index in 0..count {
+            learned::propose_in(store, tx, &term(index), crate::storage::now())?;
         }
-        learned::inventory_in(tx)?.validate_output(&temp.1)
+        Ok::<_, crate::notify::assistant_error::Error>(())
     })
     .unwrap();
+}
+
+#[test]
+fn the_last_review_slot_is_reserved_until_the_run_finishes() {
+    let (temp, config, binding) = setup("learner-near-capacity");
+    stage_terms(&temp.1, learned::MAX_PENDING - 1);
     let origin = memory_binding::origin_for_scope(&temp.1, binding.source_scope).unwrap();
     let held = storage::begin(
         &temp.1,

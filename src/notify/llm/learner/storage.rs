@@ -730,13 +730,19 @@ pub(crate) fn catalogue(store: &Store, query: &Query) -> Result<Page, Error> {
             id.to_owned(),
         )
     };
-    let mut stmt=conn.prepare("SELECT body FROM (SELECT id,started_at,body FROM learning_runs ORDER BY started_at DESC,id DESC LIMIT 200) WHERE (started_at<?1 OR (started_at=?1 AND id<?2)) AND started_at>=?3 ORDER BY started_at DESC,id DESC LIMIT ?4")?;
+    let mut stmt = conn.prepare(
+        "SELECT body FROM (SELECT id,started_at,body FROM learning_runs
+         ORDER BY started_at DESC,id DESC LIMIT ?5)
+         WHERE (started_at<?1 OR (started_at=?1 AND id<?2)) AND started_at>=?3
+         ORDER BY started_at DESC,id DESC LIMIT ?4",
+    )?;
     let rows = stmt.query_map(
         params![
             before.min(i64::MAX as u64),
             id,
             crate::storage::now().saturating_sub(7 * 86400),
-            limit + 1
+            limit + 1,
+            RUN_LIMIT
         ],
         |row| row.get::<_, String>(0),
     )?;

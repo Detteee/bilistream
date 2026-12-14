@@ -27,14 +27,6 @@ pub(crate) use storage::{
     review_queue_in, source_cost, validate_inventory_in, ReviewQueue,
 };
 
-#[cfg(test)]
-pub(crate) fn write_historical_fixture_in(
-    tx: &rusqlite::Transaction<'_>,
-    item: &Item,
-) -> Result<(), Error> {
-    storage::write_historical_fixture_in(tx, item)
-}
-
 pub(crate) const MAX_ITEMS: usize = 4096;
 pub(crate) const MAX_PENDING: usize = 128;
 pub(crate) const MAX_BYTES: usize = 8 * 1024 * 1024;

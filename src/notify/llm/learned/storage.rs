@@ -155,11 +155,6 @@ pub(super) fn write_in(tx: &Transaction<'_>, item: &Item) -> Result<(), Error> {
     inventory_in(tx)?.validate()
 }
 
-#[cfg(test)]
-pub(super) fn write_historical_fixture_in(tx: &Transaction<'_>, item: &Item) -> Result<(), Error> {
-    store_record(tx, &Record::Item(Box::new(item.clone())))
-}
-
 pub(crate) fn source_cost(window: &source_record::SourceWindow) -> Result<usize, Error> {
     window.validate()?;
     Ok(encode(&Record::SourceWindow(Box::new(window.clone())))?.len() + 128)
@@ -507,7 +502,7 @@ fn validate_sources_in(conn: &Connection) -> Result<(), Error> {
     Ok(())
 }
 
-pub(crate) fn collect_sources_in(tx: &Transaction<'_>) -> Result<(), Error> {
+pub(super) fn collect_sources_in(tx: &Transaction<'_>) -> Result<(), Error> {
     tx.execute("DELETE FROM learned_source_windows WHERE id NOT IN (
         SELECT 'learned_'||json_extract(body,'$.value.content.source_record.window_id') FROM learned_items WHERE json_extract(body,'$.value.content.source_record.window_id') IS NOT NULL
         UNION SELECT 'learned_'||json_extract(prior.value,'$.content.content.source_record.window_id') FROM learned_items,json_each(learned_items.body,'$.value.prior') prior WHERE json_extract(prior.value,'$.content.content.source_record.window_id') IS NOT NULL)", [])?;
