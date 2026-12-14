@@ -18,7 +18,7 @@ export function nodeManagementUrl(config, nodeId) {
 export function settingsWriterView(status, config, shared) {
   const unknown = { writable: false, state: 'unknown', nodeId: '', url: '', text: '正在确认设置保存节点…' };
   if (shared !== undefined) {
-    if (!shared?.binding || shared.version !== 1 || shared.writable !== true) {
+    if (!shared?.binding || shared.version !== 1) {
       return { ...unknown, text: '共用设置尚未读取完成；已有草稿保留，请重新读取后保存。' };
     }
     const writer = status?.openid_writer;
@@ -31,6 +31,10 @@ export function settingsWriterView(status, config, shared) {
     if (status && Object.hasOwn(status, 'openid_writer') && writer?.node_id !== shared.writer) {
       return { ...unknown, state: 'changed', nodeId: shared.writer,
         text: `保存节点已变化${writer?.node_id ? `为 ${writer.node_id}` : ''}，已有草稿保留；请重新读取并核对后保存。` };
+    }
+    if (shared.writable !== true) {
+      return { ...unknown, state: 'readonly', nodeId: shared.writer,
+        text: `当前只读，保存节点为 ${shared.writer}。已有草稿保留，请重新读取后再试。` };
     }
     return { writable: true, state: writer?.is_local ? 'local' : 'remote', nodeId: shared.writer, url: '',
       text: `可在本页编辑；由 ${shared.writer} 保存后自动同步到其他节点。` };

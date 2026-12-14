@@ -58,7 +58,11 @@ export function createLearnedBrowser({doc=document,prefix='notify-learned',kind=
   }
   function paintList() {
     const list=element('list');if(!list)return;
-    if(element('state'))element('state').value=state.filters.state;
+    const selector = element('state');
+    for (const option of selector?.options || []) {
+      if (['review','historical'].includes(option.value)) option.hidden = state.kind !== 'fact';
+    }
+    if (selector) selector.value = state.filters.state;
     if(element('query')&&doc.activeElement!==element('query'))element('query').value=state.filters.q;
     const focus=list.contains?.(doc.activeElement)?doc.activeElement?.id:null;
     list.replaceChildren(...state.items.map(item=>{
@@ -224,6 +228,7 @@ export function createLearnedBrowser({doc=document,prefix='notify-learned',kind=
     if(state.draft?.dirty&&!confirm('放弃当前未保存编辑并查看这项内容？'))return false;
     returnFocus=doc.activeElement?.id||null;resetReplacement();resetDetail();state.readVersion++;state.loading=false;state.draft=null;
     if(state.kind!==data.item.kind){state.items=[];state.total=0;state.page=0;state.cursors=[null];state.next=null;}
+    if (state.kind !== data.item.kind) state.filters.state = '';
     state.kind=data.item.kind;state.reference=data.item;state.selected=data.item.id;state.epoch=data.operation_epoch;state.binding=sharedBinding(response);
     state.scopes=Array.isArray(data.scopes)?data.scopes:[];state.available=data.available===true;state.loaded=true;state.stale=false;
     detailSignature='';paintScopes();paintList();paintDetail();message('已读取所引用的当前内容。');focusDetail();void loadReplacement();return true;
@@ -269,6 +274,7 @@ export function createLearnedBrowser({doc=document,prefix='notify-learned',kind=
     resetReplacement();resetDetail();state.draft=null;
     state.selected=payload.action==='reject'?null:version.id;
     state.reference=learnedItem(data?.item)&&data.item.id===state.selected?data.item:null;
+    if (doc.defaultView?.CustomEvent) doc.dispatchEvent(new doc.defaultView.CustomEvent('bilistream:learned-changed'));
   }
   async function send(operation,payload){
     const binding=state.draft?.binding||state.binding;state.busy=true;message('正在保存…');paintList();paintDetail();
@@ -343,7 +349,19 @@ export function createLearnedBrowser({doc=document,prefix='notify-learned',kind=
       await copy(learnedMarkdown(complete));message(`已复制 ${items.length} 项 Markdown，保留范围和来源。`);
     }catch(error){message(error.message||'复制未完成，请检查浏览器权限。',true);}
   }
-  function setKind(next){if(!LEARNED_KINDS[next]||next===state.kind)return true;if(state.busy||state.pending||state.draft?.dirty&&!confirm('切换类型会放弃当前未保存编辑，继续？'))return false;resetReplacement();resetDetail();state.readVersion++;state.kind=next;state.items=[];state.selected=null;state.reference=null;state.draft=null;state.page=0;refresh();return true;}
+  function setKind(next, filters) {
+    if (!Object.hasOwn(LEARNED_KINDS, next)) return false;
+    if (next === state.kind && !filters) return true;
+    if (state.busy || state.pending || state.draft?.dirty && !confirm('放弃当前未保存的编辑并切换列表？')) return false;
+    resetReplacement();
+    resetDetail();
+    if (filters) state.filters = filters;
+    else if (['review', 'historical'].includes(state.filters.state)) state.filters.state = 'pending';
+    Object.assign(state, { kind: next, items: [], selected: null, reference: null, draft: null,
+      page: 0, total: 0, cursors: [null], next: null, loaded: false, available: false });
+    refresh();
+    return true;
+  }
   function availabilityChanged(){if(state.binding&&!sameSharedBinding(state.binding,getView())){resetReplacement();resetDetail();state.readVersion++;state.loading=false;state.stale=true;if(state.draft)state.draft.conflict=true;message('保存节点已变化。草稿保留，请重新读取。');}paintList();paintDetail();}
   function wire(){
     element('refresh')?.addEventListener('click',()=>refresh());element('new')?.addEventListener('click',create);element('copy')?.addEventListener('click',()=>copyText(state.items));
@@ -362,12 +380,13 @@ export function createKnowledgeHub(options={}) {
   const browser=createLearnedBrowser({...options,doc});
   let tab='fact';
   let referenceVersion=0;
-  function select(next){
+  function select(next, filters){
     if(!['fact','term','documents'].includes(next))return;
-    if(next!=='documents'&&!browser.setKind(next))return;
+    if(next!=='documents'&&!browser.setKind(next, filters))return;
     tab=next;
     for(const button of [...(doc.querySelectorAll?.('[data-knowledge-view]') || [])])button.setAttribute('aria-pressed',String(button.dataset.knowledgeView===next));
     for(const node of [...(doc.querySelectorAll?.('[data-knowledge-content]') || [])])node.hidden=node.dataset.knowledgeContent!== (next==='documents'?'documents':'learned');
+    return true;
   }
   function wire(){browser.wire();for(const button of [...(doc.querySelectorAll?.('[data-knowledge-view]') || [])])button.addEventListener('click',()=>select(button.dataset.knowledgeView));
     for(const name of ['bilistream:prepare-publication','bilistream:open-knowledge-document','bilistream:show-knowledge-documents'])doc.addEventListener(name,()=>select('documents'));
@@ -386,6 +405,16 @@ export function createKnowledgeHub(options={}) {
           activateNotifyPage(target===browser?'resources/knowledge':'resources/persona',{doc});
           target.focusDetail();
         }catch(error){if(version!==referenceVersion||!sameSharedBinding(binding,options.getView?.()))return;const target=doc.getElementById('notify-learned-message');if(target)target.textContent=`所引用的内容不可读取：${error.message}`;activateNotifyPage('resources/knowledge',{doc});}
+        return;
+      }
+      if (detail.state === 'pending') {
+        const kind = detail.kind || 'fact';
+        const filters = {state: detail.filter || 'pending', q: '', audience: null};
+        const expression = kind === 'expression';
+        const opened = expression ? options.expressionBrowser?.()?.setKind(kind, filters) : select(kind, filters);
+        if (opened) activateNotifyPage(expression ? 'resources/persona' : 'resources/knowledge', {
+          doc, target: expression ? 'notify-expression-panel' : 'notify-learned-panel',
+        });
         return;
       }
       if(detail.state&&LEARNED_STATES[detail.state])browser.state.filters.state=detail.state;

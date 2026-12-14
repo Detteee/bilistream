@@ -5792,16 +5792,6 @@ html.light-theme .analytics {
    所有尺寸、色值继续走 shared.css 的 token，只增加布局和层次。
    ========================================================================== */
 
-#view-notify .notify-settings {
-  gap: var(--sp-6);
-}
-
-#view-notify .notify-overview { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: var(--sp-3); }
-#view-notify .notify-overview article { display: grid; grid-template-rows: auto auto 1fr auto; align-items: start; gap: var(--sp-3); padding: var(--sp-5); border: 1px solid var(--line); border-radius: var(--r-md); background: var(--surface-1); }
-#view-notify .notify-overview article > svg { width: 24px; height: 24px; color: var(--brand); }
-#view-notify .notify-overview h3 { font-size: var(--fs-md); }
-#view-notify .notify-overview p { color: var(--text-mute); font-size: var(--fs-sm); line-height: 1.6; overflow-wrap: anywhere; }
-#view-notify .notify-overview button { font-size: var(--fs-sm); }
 #view-notify .notify-workspace-main > #notify-llm { border: 0; box-shadow: none; background: transparent; }
 #view-notify .notify-workspace-main > #notify-llm > .panel__head { padding: 0 0 var(--sp-3); background: transparent; }
 #view-notify .notify-workspace-main > #notify-llm > .panel__body { padding: var(--sp-3) 0 0; }

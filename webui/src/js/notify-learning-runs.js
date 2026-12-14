@@ -2,9 +2,9 @@ import { sharedRead, sharedBinding, sameSharedBinding } from './notify-shared.js
 import { contentAudience } from './notify-assistant-common.js';
 import { revealNotifyTarget } from './notify-navigation.js';
 import { openLearned } from './notify-learned.js';
-import { formatUtc8Seconds } from './notify-state.js';
+import { formatUtc8, formatUtc8Seconds } from './notify-state.js';
 
-export const RUN_OUTCOMES = {running:'正在整理',empty:'本次无新增',proposed:'有内容待确认',failed:'整理未完成',revoked:'范围或授权已变化',capacity:'本次达到容量上限'};
+export const RUN_OUTCOMES = {running:'正在整理',empty:'本次无新增',proposed:'本批生成了提案',failed:'整理未完成',revoked:'范围或授权已变化',capacity:'本次达到容量上限'};
 const COUNTERS = [['received','收到消息'],['admitted','纳入整理'],['dropped','未纳入的输入消息'],['model_attempts','模型调用'],['search_requests','搜索请求'],['page_requests','读页请求']];
 const REJECTIONS = {shape:'候选格式不符',sources:'引用来源无效',quote:'引文无法核验',missing_context:'缺少所回答的问题',no_new_evidence:'缺少本次新依据',alias:'术语或别名依据不足',replacement:'更正目标未提供',expiry:'截止时间依据无效',invalid_proposal:'未通过内容校验',
   doc_authority:'与授权文档冲突',source_window_empty:'原文窗口为空',source_window_kind:'原文来源类型无效',source_window_binding:'原文来源绑定不一致',source_window_invalid:'原文窗口未通过校验'};
@@ -30,7 +30,7 @@ function validDiagnostics(run) {
 }
 const exactScope = run => run.origin?.kind && run.domain?.kind && run.audience?.kind ? JSON.stringify([run.origin,run.domain,run.audience]) : null;
 export function validLearningRun(run) {
-  return run && typeof run.id==='string' && run.id && RUN_OUTCOMES[run.outcome] && Number.isSafeInteger(run.started_at)
+  return run && typeof run.id==='string' && run.id && Object.hasOwn(RUN_OUTCOMES,run.outcome) && Number.isSafeInteger(run.started_at)
     && Array.isArray(run.pending_ids) && Array.isArray(run.accepted_ids)
     && [...run.pending_ids,...run.accepted_ids].every(id=>typeof id==='string'&&id)
     && (run.failure_reason == null || ['failed','revoked'].includes(run.outcome)
@@ -53,38 +53,51 @@ export function learningRunScope(run) {
 
 export function learningRunTrace(run, { configWriter } = {}) {
   const writer = String(configWriter ?? '').trim();
-  const hasUsage = run && run.usage != null && typeof run.usage === 'object' && !Array.isArray(run.usage);
-  const usageState = hasUsage ? run.usage.state : null;
-  const usageKnown = hasUsage && usageState === 'complete'
-    && Number.isFinite(Number(run.usage.total_tokens ?? run.usage.total));
-  const execute = run?.execute_node || run?.executed_on || run?.executor_node || run?.execution_node;
   const reason = typeof run?.failure_reason === 'string' && Object.hasOwn(FAILURE_REASONS,run.failure_reason)
     ? FAILURE_REASONS[run.failure_reason] : null;
   return {
     id: run?.id ? String(run.id) : '',
     started: formatUtc8Seconds(run?.started_at),
     finished: run?.finished_at == null ? '尚未结束' : formatUtc8Seconds(run.finished_at),
-    configWriter: writer
-      ? `配置写入节点：${writer}。这是当前共享配置的保存节点，不是这次整理的执行节点，也不能当作该批次的历史来源。`
-      : '配置写入节点：未知（尚未取得当前共享配置的写入节点）。',
-    executor: execute
-      ? `执行节点：${execute}`
-      : '执行节点：未记录（此列表未提供实际执行节点，不能把配置写入节点当作执行节点）。',
-    usage: usageKnown
-      ? `模型用量：${Number(run.usage.total_tokens ?? run.usage.total)} Token（${usageState}）。`
-      : '模型用量：未知（未记录），不能把缺失值显示为零。',
+    configWriter: writer ? `当前配置写入节点：${writer}` : '',
     reservation: run?.outcome === 'running'
       ? (Number.isSafeInteger(run.reserved_slots) && run.reserved_slots > 0
         ? `当前预约：${run.reserved_slots} 槽 / ${run.reserved_bytes ?? '未记录'} 字节。`
-        : '当前预约：未记录或尚未占用；不能把缺失值显示为零。')
-      : '当前预约已释放。历史预约变化未随此列表提供，不能把现在的 0 当作从未预约。',
+        : '当前预约信息未记录。')
+      : '运行时预约已释放。',
     failure: run?.outcome === 'failed' ? `失败原因：${reason || '未知（未记录）'}。`
       : run?.outcome === 'revoked' && reason ? `终止原因：${reason}。` : '',
-    pendingNote: run?.pending_ids?.length
-      ? `有 ${run.pending_ids.length} 项待确认，尚未作为已学习内容生效；需审核通过后才会采用。`
-      : '',
   };
 }
+
+export function reviewQueue(data) {
+  const queue = data.queue;
+  if (queue == null || !data.available) return null;
+  const counts = ['facts', 'terms', 'expressions', 'historical', 'reserved', 'limit'];
+  if (!counts.every(key => Number.isSafeInteger(queue[key]) && queue[key] >= 0)
+      || !queue.limit || typeof queue.shared_limit !== 'boolean'
+      || (data.latest_at != null && (!Number.isSafeInteger(data.latest_at) || data.latest_at <= 0 || data.latest_at > 8640000000000))) {
+    throw new Error('待确认数量读取异常，请刷新。');
+  }
+  const pending = queue.facts + queue.terms + queue.expressions;
+  if (pending + queue.reserved > queue.limit) throw new Error('待确认数量超过上限，请刷新。');
+  const held = pending + queue.reserved + (queue.shared_limit ? queue.historical : 0);
+  const full = held >= queue.limit;
+  const reason = pending >= queue.limit ? '待确认已满，请先审核提案。'
+    : full && queue.shared_limit ? '等待所有节点确认支持历史提案分开计数。'
+    : full ? '剩余名额已由运行中的批次预留。' : '';
+  const latest = data.latest_at ? `最近整理 ${formatUtc8(data.latest_at)}` : '暂无整理记录';
+  const summary = [`待确认 ${pending} / ${queue.limit}`, queue.reserved && `已预留 ${queue.reserved} 项`,
+    queue.shared_limit && `历史占用 ${queue.historical} 项`, latest].filter(Boolean).join(' · ');
+  return { ...queue, pending, full, reason, latest, summary };
+}
+
+const reviewKinds = [
+  { id: 'candidates', count: 'facts', label: '事实', kind: 'fact', filter: 'review' },
+  { id: 'terms', count: 'terms', label: '术语', kind: 'term' },
+  { id: 'expressions', count: 'expressions', label: '表达示例', kind: 'expression' },
+  { id: 'historical', count: 'historical', label: '历史提案', kind: 'fact', filter: 'historical' },
+];
 
 export function createLearningActivity({doc=document,read=sharedRead,getView=()=>null}={}) {
   const state={items:[],loaded:false,available:false,loading:false,stale:false,binding:null,page:0,cursors:[null],next:null};
@@ -92,6 +105,60 @@ export function createLearningActivity({doc=document,read=sharedRead,getView=()=
   const el=id=>doc.getElementById(`notify-learning-${id}`);
   const node=(tag,text,css)=>{const value=doc.createElement(tag);if(text!=null)value.textContent=text;if(css)value.className=css;return value;};
   const message=text=>{if(el('message'))el('message').textContent=text;};
+  const overview = id => doc.getElementById(`notify-overview-${id}`);
+  const currentPage = () => doc.getElementById('notify-settings')?.dataset.notifyPage;
+  let queue = null;
+  let overviewAt = 0;
+  let overviewPending = false;
+  let overviewBinding = null;
+  let failed = false;
+  function paintQueue() {
+    const current = queue && sameSharedBinding(overviewBinding, getView()) ? queue : null;
+    const badge = overview('learning-badge');
+    const summary = overview('learning-state');
+    if (badge) {
+      badge.className = `cluster-badge${current?.full ? ' sync-warning' : ''}`;
+      badge.textContent = current ? current.full ? '名额已满' : `${current.pending} 项待确认`
+        : state.loading ? '读取中' : state.stale ? '需刷新' : '未读取';
+    }
+    if (summary) {
+      const text = current ? current.reason || current.latest
+        : state.loading ? '正在读取学习活动…' : failed || state.stale ? '暂时无法确认队列，请刷新状态。' : '暂无队列信息';
+      if (summary.textContent !== text) summary.textContent = text;
+    }
+    if (overview('review')) overview('review').hidden = !current?.pending;
+    if (el('queue')) el('queue').textContent = current ? [current.summary, current.reason].filter(Boolean).join('。') : '';
+    if (el('history-note')) el('history-note').hidden = !current?.historical;
+    for (const entry of reviewKinds) {
+      const button = el(entry.id);
+      if (!button) continue;
+      button.hidden = current ? !current[entry.count] : entry.id !== 'candidates';
+      button.textContent = current ? `${entry.label} ${current[entry.count]}` : '查看待确认内容';
+      button.disabled = state.stale || state.loading || failed;
+    }
+  }
+  function openQueue(entry) {
+    if (!entry || failed || queue && !sameSharedBinding(overviewBinding, getView())) return;
+    openLearned({kind: entry.kind, state: 'pending', filter: queue ? entry.filter : undefined}, doc);
+  }
+  function loadOverview(force = false) {
+    if (currentPage() !== 'overview' || !sharedBinding(getView()) || state.loading) return;
+    if (!force && sameSharedBinding(overviewBinding, getView()) && Date.now() - overviewAt < 30000) return;
+    return refresh(0, true);
+  }
+  function batchIdentity(item) {
+    const line = node('p', null, 'settings-help-text');
+    const code = node('code', item.id);
+    code.id = `notify-learning-run-id-${item.id}`;
+    const copy = node('button', '复制批次 ID', 'btn-ghost compact-btn');
+    copy.type = 'button';
+    copy.addEventListener('click', async () => {
+      try { await navigator.clipboard.writeText(item.id); copy.textContent = '已复制'; }
+      catch { copy.textContent = '请手动复制'; }
+    });
+    line.append('批次 ID：', code, ' ', copy);
+    return line;
+  }
   function metrics(run) {
     const list=node('dl',null,'notify-learning-run-metrics');
     for(const [key,label] of COUNTERS)list.append(node('dt',label),node('dd',String(run[key])));
@@ -108,7 +175,11 @@ export function createLearningActivity({doc=document,read=sharedRead,getView=()=
   }
   function links(run) {
     const actions=node('div',null,'notify-content-actions');
-    for(const [ids,label,kind] of [[run.pending_ids,'查看待确认内容','pending'],[run.accepted_ids,'查看已保存内容','accepted']])ids.forEach((id,index)=>{
+    const accepted = new Set(run.accepted_ids);
+    for(const [ids,label,kind] of [
+      [run.pending_ids.filter(id => !accepted.has(id)), '打开提案', 'proposal'],
+      [run.accepted_ids, '打开已保存内容', 'accepted'],
+    ])ids.forEach((id,index)=>{
       const button=node('button',`${label}${ids.length>1?` ${index+1}`:''}`,'btn-secondary compact-btn');button.type='button';button.dataset.learnedId=id;
       button.id=`notify-learning-${run.id}-${kind}-${id}`;
       button.addEventListener('click',()=>openLearned({id},doc));actions.append(button);
@@ -126,46 +197,92 @@ export function createLearningActivity({doc=document,read=sharedRead,getView=()=
       const run=group.items[0];const row=node('article',null,'notify-learning-run');
       const head=node('div',null,'notify-learning-run-head');head.append(node('strong',group.items.length>1?`连续 ${group.items.length} 次无新增`:RUN_OUTCOMES[run.outcome]),node('time',formatUtc8Seconds(run.started_at)));
       row.append(head,node('p',learningRunScope(run),'settings-help-text'));
-      if(run.id){const idLine=node('p',null,'settings-help-text');const code=node('code',run.id);code.id=`notify-learning-run-id-${run.id}`;idLine.append('批次 ID：',code,' ');const copy=node('button','复制批次 ID','btn-ghost compact-btn');copy.type='button';copy.addEventListener('click',()=>{if(typeof navigator!=='undefined'&&navigator.clipboard?.writeText)navigator.clipboard.writeText(run.id);});idLine.append(copy);row.append(idLine);}
-      if(run.pending_ids.length||run.accepted_ids.length)row.append(node('p',`${run.pending_ids.length} 项待确认 · ${run.accepted_ids.length} 项已保存。待确认尚未作为已学习内容生效。`, 'settings-help-text'),links(run));
+      if(run.pending_ids.length||run.accepted_ids.length)row.append(node('p',`本批生成 ${run.pending_ids.length} 项提案 · 后来采纳 ${run.accepted_ids.length} 项`, 'settings-help-text'),links(run));
 
       let detail=disclosures.get(run.id);
       if(!detail){detail=node('details',null,'disclosure-panel disclosure-panel--detail');disclosures.set(run.id,detail);}
-      const summary=node('summary','查看过程、诊断、用量与来源');summary.id=`notify-learning-run-${run.id}`;
+      const summary=node('summary','查看过程、诊断与来源');summary.id=`notify-learning-run-${run.id}`;
       const body=node('div',null,'notify-learning-run-detail');
-      for(const item of group.items){const section=node('section');const trace=learningRunTrace(item,{configWriter});section.append(node('p',`${trace.started}${item.finished_at?` → ${trace.finished}`:' · 尚未结束'}`,'settings-help-text'),metrics(item),diagnostics(item),node('p',trace.usage,'settings-help-text'),node('p',trace.reservation,'settings-help-text'),node('p',trace.configWriter,'settings-help-text'),node('p',trace.executor,'settings-help-text'));if(trace.failure)section.append(node('p',trace.failure,'settings-help-text'));if(trace.pendingNote)section.append(node('p',trace.pendingNote,'settings-help-text'));body.append(section);}
+      for (const item of group.items) {
+        const section = node('section');
+        const trace = learningRunTrace(item, {configWriter});
+        section.append(node('p', `${trace.started}${item.finished_at ? ` → ${trace.finished}` : ' · 尚未结束'}`, 'settings-help-text'),
+          batchIdentity(item), metrics(item), diagnostics(item));
+        for (const text of [trace.reservation, trace.configWriter, trace.failure]) {
+          if (text) section.append(node('p', text, 'settings-help-text'));
+        }
+        body.append(section);
+      }
       detail.replaceChildren(summary,body);row.append(detail);return row;
     });
       list.replaceChildren(...rows);
       if(focus)(doc.getElementById(focus)||el('refresh'))?.focus?.({preventScroll:true});
       for(const id of disclosures.keys())if(!state.items.some(run=>run.id===id))disclosures.delete(id);
     }
-    const text=!state.loaded?state.loading?'正在读取学习活动…':'尚未读取学习活动。':!state.available?'学习活动暂不可读取。':!state.items.length?'当前没有学习活动。':`${state.stale?'上次读取 · ':''}本页 ${state.items.length} 次整理 · 第 ${state.page+1} 页`;
-    if(el('summary'))el('summary').textContent=text;
+    const text=!state.loaded?state.loading?'正在读取学习活动…':'尚未读取学习活动。':!state.available?'学习活动暂不可读取。':!state.items.length?'最近 7 天没有学习活动。':`${state.stale?'上次读取 · ':''}本页 ${state.items.length} 次整理 · 第 ${state.page+1} 页`;
+    if(el('summary'))el('summary').textContent=state.items.length ? text : '';
     if(el('empty')){el('empty').hidden=state.items.length>0;el('empty').textContent=text;}
-    for(const id of ['overview','notify-overview-learning-state']){const target=id==='overview'?el(id):doc.getElementById(id);if(target)target.textContent=text;}
+    if (el('overview')) el('overview').textContent = !state.stale && queue ? queue.summary : text;
+    paintQueue();
     if(el('refresh'))el('refresh').disabled=state.loading;
     if(el('prev'))el('prev').disabled=state.loading||state.page===0;
     if(el('next'))el('next').disabled=state.loading||!state.next;
     el('panel')?.setAttribute('aria-busy',String(state.loading));
   }
-  async function refresh(page=0) {
-    const version=++sequence;const authority=sharedBinding(getView());state.loading=true;message('');paint();
+  async function refresh(page=0, summaryOnly=false) {
+    const version=++sequence;const authority=sharedBinding(getView());state.loading=true;overviewPending=summaryOnly;message('');paint();
     try {
-      const query={limit:25};if(page)query.cursor=state.cursors[page];
+      const query={limit:summaryOnly ? 1 : 25};if(page)query.cursor=state.cursors[page];
       const response=await read('learning_runs',query,page?state.binding:null);
-      if(version!==sequence||authority&&!sameSharedBinding(authority,getView()))return;
+      if (version !== sequence) return;
+      if (authority && (!sameSharedBinding(authority,getView()) || !sameSharedBinding(authority,response))) throw new Error('保存节点已变化，请重新读取活动。');
       const data=response?.data;
       if(!response?.success||!data||typeof data.available!=='boolean'||!Array.isArray(data.items)||data.items.length>50||!data.items.every(validLearningRun))throw new Error(response?.message||'学习活动响应不完整。');
+      queue = reviewQueue(data);
+      overviewBinding = sharedBinding(response);
+      failed = false;
+      overviewAt = Date.now();
+      if (summaryOnly) return;
       state.available=data.available;state.loaded=true;state.items=data.available?data.items:[];state.binding=sharedBinding(response);state.stale=false;state.page=page;state.next=data.next_cursor||null;state.cursors[page+1]=state.next;state.cursors.length=page+2;
-    }catch(error){if(version===sequence){state.stale=state.loaded;message(`${error.message}${state.loaded?' 显示上次读取的活动。':''}`);}}
-    finally{if(version===sequence){state.loading=false;paint();}}
+    }catch(error){if(version===sequence){failed=true;queue=null;state.stale=state.loaded;message(`${error.message}${state.loaded?' 显示上次读取的活动。':''}`);}}
+    finally{if(version===sequence){state.loading=false;overviewPending=false;paint();}}
   }
-  function availabilityChanged(){if(state.binding&&!sameSharedBinding(state.binding,getView())){sequence++;state.loading=false;state.stale=true;message('保存节点已变化，请重新读取活动。');}paint();}
+  function availabilityChanged() {
+    if (overviewBinding && !sameSharedBinding(overviewBinding, getView())) {
+      overviewBinding = null;
+      queue = null;
+      overviewAt = 0;
+    }
+    if (state.binding && !sameSharedBinding(state.binding, getView())) {
+      state.stale = true;
+      message('保存节点已变化，请重新读取活动。');
+    }
+    paint();
+  }
   function wire() {
-    el('refresh')?.addEventListener('click',()=>refresh());el('prev')?.addEventListener('click',()=>refresh(state.page-1));el('next')?.addEventListener('click',()=>refresh(state.page+1));el('candidates')?.addEventListener('click',()=>openLearned({state:'pending'},doc));
+    el('refresh')?.addEventListener('click',()=>refresh());el('prev')?.addEventListener('click',()=>refresh(state.page-1));el('next')?.addEventListener('click',()=>refresh(state.page+1));
+    for (const entry of reviewKinds) el(entry.id)?.addEventListener('click', () => openQueue(entry));
+    overview('review')?.addEventListener('click', () => openQueue(reviewKinds.find(entry => queue?.[entry.count])));
     for(const button of doc.querySelectorAll?.('[data-learning-review]')||[])button.addEventListener('click',()=>{revealNotifyTarget('notify-learning-panel',{focus:true,doc});if(!state.loaded&&!state.loading)refresh();});
-    doc.addEventListener?.('bilistream:notify-page-change',event=>{if(event.detail?.page==='assistants/learning'&&!state.loaded&&!state.loading)refresh();});paint();
+    doc.addEventListener?.('bilistream:learned-changed', () => {
+      overviewAt = 0;
+      overviewBinding = null;
+      queue = null;
+      state.stale = state.loaded;
+      if (state.loading) {
+        sequence += 1;
+        state.loading = false;
+        overviewPending = false;
+      }
+      if (currentPage() === 'overview') void loadOverview(true);
+      else if (currentPage() === 'assistants/learning') void refresh();
+      paint();
+    });
+    doc.addEventListener?.('bilistream:notify-page-change', event => {
+      if (event.detail?.page === 'overview') loadOverview();
+      if (event.detail?.page === 'assistants/learning' && (overviewPending || !state.loading && (!state.loaded || state.stale || !overviewAt))) refresh();
+    });
+    paint();
   }
-  return {state,wire,refresh,availabilityChanged};
+  return {state,wire,refresh,loadOverview,availabilityChanged};
 }

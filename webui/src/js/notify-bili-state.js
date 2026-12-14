@@ -224,7 +224,7 @@ export function deliveryScope(transport = {}) {
 export function assistantLine(assistant, policy, account = {}) {
   if (policyMode(policy) === 'learn') {
     if (account.learning_account_ready === false) return '只学习：等待登录账号就绪，聊天保持静默';
-    return assistant?.learning_ready ? '只学习：正在接收和整理，聊天保持静默' : '只学习：等待接收或记忆同步，聊天保持静默';
+    return assistant?.learning_ready ? '接收条件已就绪，聊天保持静默' : '等待接收或记忆同步，聊天保持静默';
   }
   if (policyMode(policy) === 'off') return '聊天回复已关闭';
   if (assistant?.ready) return '聊天回复已就绪';

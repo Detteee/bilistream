@@ -41,6 +41,16 @@ export async function checkNotifyWorkspace(tools) {
   await open('resources/persona');
   await waitFor("document.querySelectorAll('.notify-llm-persona-edit').length === 2");
   const baseline = await mutations();
+  await open('overview');
+  await waitFor("document.getElementById('notify-overview-review').checkVisibility()");
+  assert.match(await evaluate("document.getElementById('notify-overview-learning-badge').textContent"), /2 项待确认/);
+  await click('notify-overview-review');
+  await waitFor("document.getElementById('notify-learned-state').value === 'review' && document.querySelector('#notify-learned-list button')?.checkVisibility()");
+  assert.equal(await evaluate("document.getElementById('notify-settings').dataset.notifyPage"), 'resources/knowledge');
+  await open('assistants/learning');
+  await waitFor("document.getElementById('notify-learning-expressions').checkVisibility() && !document.getElementById('notify-learning-expressions').disabled");
+  await click('notify-learning-expressions');
+  await waitFor("document.getElementById('notify-expression-state').value === 'pending' && document.querySelector('#notify-expression-list button')?.checkVisibility()");
   assert.equal(await evaluate("document.querySelectorAll('#notify-workspace-nav button[data-notify-workspace]').length"), 4);
   const actualDestinations = JSON.parse(await evaluate("JSON.stringify([...new Set([...document.querySelectorAll('.notify-workspace-sidebar [data-notify-page-link]')].map(node => node.dataset.notifyPageLink))].sort())"));
   assert.deepEqual(actualDestinations, [...destinations].sort(), 'the unified navigation exposes every existing destination once');
@@ -141,6 +151,18 @@ export async function checkNotifyWorkspace(tools) {
     await evaluate(`document.documentElement.classList.toggle('light-theme', ${theme === 'light'})`);
     for (const width of [320, 375, 768, 1440]) {
       await viewport(width);
+      for (const page of ['overview', 'notifications/account', 'notifications/rules', 'assistants/learning']) {
+        await open(page);
+        await evaluate("window.scrollTo({top:0, behavior:'instant'})");
+        const fits = await evaluate(`(() => {
+          const menu = document.querySelector('#notify-settings [data-notify-menu]:not([hidden])');
+          const buttons = [...document.querySelectorAll('#notify-workspace-nav button, #notify-overview button, [data-notify-menu] button, .notify-queue-actions button')];
+          return document.documentElement.scrollWidth <= innerWidth + 1 && menu.scrollWidth <= menu.clientWidth + 1
+            && buttons.filter(button => button.checkVisibility()).every(button => button.getBoundingClientRect().height >= 43.5);
+        })()`);
+        assert.ok(fits, `${page} menu and actions fit at ${width}/${theme}`);
+        await capture(join(captureDir, `workspace-${page.split('/').at(-1)}-${width}-${theme}.png`));
+      }
       for (const resource of resourcePages) {
         await open(resource.page);
         await evaluate("window.scrollTo({top: 0, behavior: 'instant'})");

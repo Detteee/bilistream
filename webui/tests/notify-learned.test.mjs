@@ -32,6 +32,15 @@ function harness({read,write,hub=false}={}){
   controller.wire();return {controller,doc,calls,copies,find:text=>descendants(doc.getElementById('notify-learned-detail')).find(node=>node.tagName==='BUTTON'&&node.textContent===text),move:()=>{view={shared_edit:{...shared_edit,writer:'jp',binding:{writer:'jp',namespace:'b'.repeat(64)}}};}};
 }
 
+test('queue shortcuts reset previous search constraints and keep the filter on later pages', async () => {
+  const env = harness({hub:true});
+  env.controller.state.filters = {state:'enabled', q:'old', audience:fact.audience};
+  env.doc.dispatch('bilistream:open-learned', {detail:{kind:'fact',state:'pending',filter:'review'}});
+  assert.deepEqual(env.calls.map(call=>call.payload), [{kind:'fact',q:'',limit:25,state:'pending',historical:false}]);
+  assert.equal(learnedQuery({kind:'fact',state:'historical'}, 'next').historical, true);
+  assert.throws(() => learnedQuery({kind:'term',state:'historical'}));
+});
+
 test('typed items reject generic Entry/profile JSON and preserve fact qualifiers in Markdown',()=>{
   assert.equal(learnedItem(fact),fact);assert.equal(learnedItem({id:'old',revision:1,value:{kind:'knowledge',text:'old'}}),null);
   assert.equal(learnedItem({...fact,kind:'character_profile'}),null);

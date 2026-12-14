@@ -1,5 +1,5 @@
 export const NOTIFY_PAGES = Object.freeze({
-  overview: { workspace: 'overview', title: '通知与助手', description: '查看已有运行状态，再进入对应设置或最近学习。', scope: '运行概况 · 只读', saveScope: 'overview' },
+  overview: { workspace: 'overview', title: '通知与助手', description: '', scope: '', saveScope: 'overview' },
   'notifications/account': { workspace: 'notifications', title: 'QQ 连接与发送', description: '配置机器人凭据、管理员绑定与发送位置。', scope: 'QQ 通知设置 · 优先节点独立保存', saveScope: 'notify' },
   'notifications/rules': { workspace: 'notifications', title: '通知规则与关注', description: '选择需要发送的事件，以及私聊和群通知关注的频道。', scope: '通知设置 · AI 开播附句归共用 AI 保存', saveScope: 'notify ai' },
   'notifications/groups': { workspace: 'notifications', title: 'QQ 群名单', description: '群通知和群助手分别启用；群名单的勾选与改名立即提交。', scope: '群名单 · 独立即时保存', saveScope: 'independent' },
@@ -9,7 +9,7 @@ export const NOTIFY_PAGES = Object.freeze({
   'assistants/bili': { workspace: 'assistants', title: 'B站直播间', description: '管理本直播间的模式、账号、资料授权和记忆关联。', scope: '本直播间策略 · 独立保存', saveScope: 'independent' },
   'assistants/common': { workspace: 'assistants', title: '学习与上下文', description: '调整共同学习目标、调用限额和会话参考窗口。', scope: '共用 AI 设置 · 群聊、直播间及私聊参数分别说明', saveScope: 'ai' },
   'assistants/memory': { workspace: 'assistants', title: '成员与称呼', description: '按原会话身份维护称呼与人工备注。', scope: '当前内容逐项保存 · 称呼与设置独立提交', saveScope: 'ai' },
-  'assistants/learning': { workspace: 'assistants', title: '学习活动', description: '查看每次整理的结果、原会话范围与实际调用。', scope: '活动只读 · 待确认内容逐项核对', saveScope: 'independent' },
+  'assistants/learning': { workspace: 'assistants', title: '学习活动', description: '核对原文后再采纳提案。展开批次可查看整理范围与诊断。', scope: '', saveScope: 'independent' },
   'resources/models': { workspace: 'resources', title: '模型与判定', description: '配置共用提供商、回话线路、Image View 与 Jev。', scope: 'QQ 与 B站共用能力 · 提供商和 Jev 独立保存', saveScope: 'ai' },
   'resources/persona': { workspace: 'resources', title: '人格与表达', description: '选择使用的人格，统一编辑说明、称呼和角色形象。', scope: '人格独立保存 · 置顶与表达分别维护', saveScope: 'ai' },
   'resources/knowledge': { workspace: 'resources', title: '知识库', description: '查找事实、术语和文档，核对来源与适用范围。', scope: '正文与资料草稿独立保存 · 使用规则归共用 AI', saveScope: 'ai' },
@@ -19,7 +19,6 @@ export const NOTIFY_PAGES = Object.freeze({
 });
 
 const workspaceDefaults = { overview: 'overview', notifications: 'notifications/account', assistants: 'assistants/qq', resources: 'resources/knowledge' };
-const workspaceNames = { overview: '概览', notifications: '通知', assistants: '助手', resources: '共用资源' };
 const states = new WeakMap();
 const documentValue = () => typeof document === 'undefined' ? null : document;
 const pagesFor = element => String(element?.dataset?.notifyPages || '').split(/\s+/).filter(Boolean);
@@ -83,7 +82,7 @@ export function activateNotifyPage(page, { focus = false, target = null, returnT
   for (const element of root.querySelectorAll('[data-save-scope]')) element.dataset.notifyScopeCurrent = String(saveScopes.includes(element.dataset.saveScope));
   for (const element of root.querySelectorAll('[data-notify-pages]')) element.dataset.notifyHidden = String(!pagesFor(element).includes(page));
   for (const element of root.querySelectorAll('[data-notify-menu]')) element.hidden = element.dataset.notifyMenu !== definition.workspace;
-  for (const button of root.querySelectorAll('[data-notify-workspace]')) {
+  for (const button of doc.getElementById('notify-workspace-nav').querySelectorAll('[data-notify-workspace]')) {
     const selected = button.dataset.notifyWorkspace === definition.workspace;
     button.setAttribute('aria-pressed', String(selected));
     button.tabIndex = selected ? 0 : -1;
@@ -95,7 +94,7 @@ export function activateNotifyPage(page, { focus = false, target = null, returnT
     }
     else button.removeAttribute('aria-current');
   }
-  for (const [id, text] of Object.entries({ 'notify-page-title': definition.title, 'notify-page-description': definition.description, 'notify-page-scope': definition.scope, 'notify-page-location': workspaceNames[definition.workspace] })) {
+  for (const [id, text] of Object.entries({ 'notify-page-title': definition.title, 'notify-page-description': definition.description, 'notify-page-scope': definition.scope })) {
     const element = doc.getElementById(id);
     if (element) element.textContent = text;
   }
@@ -112,7 +111,11 @@ export function activateNotifyPage(page, { focus = false, target = null, returnT
     const location = state.locations.get(page);
     if (location.focus?.isConnected !== false) location.focus?.focus?.({ preventScroll: true });
     doc.defaultView?.scrollTo?.({ top: location.scroll, behavior: 'instant' });
-  } else if (focus) focusTarget(doc.getElementById('notify-page-title'));
+  } else if (focus) {
+    const title = doc.getElementById('notify-page-title');
+    focusTarget(title, { scroll: false });
+    if (title?.getBoundingClientRect?.().top < 120) root.scrollIntoView?.({ block: 'start' });
+  }
   return true;
 }
 
@@ -142,6 +145,7 @@ export function initNotifyNavigation(doc = documentValue()) {
     }
     const link = event.target?.closest?.('[data-notify-page-link]');
     if (link) {
+      if (link.hasAttribute?.('data-learning-review')) return;
       if (link.dataset.notifyTarget) revealNotifyTarget(link.dataset.notifyTarget, { doc });
       else activateNotifyPage(link.dataset.notifyPageLink, { focus: true, doc });
       return;
@@ -162,8 +166,9 @@ export function initNotifyNavigation(doc = documentValue()) {
       if (eventType) doc.dispatchEvent?.(new eventType('bilistream:show-ai-usage'));
     }
   });
-  doc.getElementById('notify-workspace-nav').addEventListener('keydown', event => {
-    const buttons = [...root.querySelectorAll('[data-notify-workspace]')];
+  const navigation = doc.getElementById('notify-workspace-nav');
+  navigation.addEventListener('keydown', event => {
+    const buttons = [...navigation.querySelectorAll('[data-notify-workspace]')];
     const index = buttons.indexOf(event.target);
     if (index < 0) return;
     const direction = { ArrowRight: 1, ArrowDown: 1, ArrowLeft: -1, ArrowUp: -1 }[event.key];

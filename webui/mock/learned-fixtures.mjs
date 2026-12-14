@@ -39,6 +39,7 @@ export function createLearnedFixture() {
     }
     if(operation==='learned_catalogue'){
       let selected=items.filter(item=>item.kind===payload.kind&&(!payload.state||item.state===payload.state)&&(!payload.audience||JSON.stringify(item.audience)===JSON.stringify(payload.audience)));
+      if (typeof payload.historical === 'boolean') selected = selected.filter(item => (item.source_review?.kind === 'historical_chat') === payload.historical);
       if(payload.q)selected=selected.filter(item=>JSON.stringify(item.content).includes(payload.q));
       const offset=Number(payload.cursor)||0;const limit=Math.min(25,payload.limit||25);
       return ok({available:true,operation_epoch:1,items:selected.slice(offset,offset+limit).map(summary),total:selected.length,next_cursor:offset+limit<selected.length?String(offset+limit):null,scopes});
@@ -79,5 +80,12 @@ export function createLearnedFixture() {
       result:{kind:'entries',entries:[{id:item?.id||payload.id,revision:item?.revision||payload.expected_revision+1}]}};
     receipts.set(payload.operation.id,receipt);return ok({receipt,item:summary(item)});
   }
-  return {route,item:id=>structuredClone(items.find(item=>item.id===id))};
+  function queue() {
+    const pending = items.filter(item => item.state === 'pending');
+    const count = kind => pending.filter(item => item.kind === kind).length;
+    const historical = pending.filter(item => item.source_review?.kind === 'historical_chat').length;
+    return {facts: count('fact') - historical, terms: count('term'), expressions: count('expression'),
+      historical, reserved: 0, limit: 128, shared_limit: false};
+  }
+  return {route,queue,item:id=>structuredClone(items.find(item=>item.id===id))};
 }

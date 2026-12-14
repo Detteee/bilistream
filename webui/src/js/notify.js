@@ -912,7 +912,12 @@ function render() {
   if (unbindText) summary = unbindText;
   const summaryEl = $('notify-summary');
   if (summaryEl.textContent !== (summary || '')) summaryEl.textContent = summary || '';
-  if ($('notify-overview-qq-state')) $('notify-overview-qq-state').textContent = summary || '尚未读取 QQ 状态。';
+  setBadge($('notify-overview-qq-badge'), st.badge, st.tone);
+  const overview = $('notify-overview-qq-state');
+  const line = !unbindText && ['sender', 'standby'].includes(st.key)
+    ? `发送节点 ${status?.authority_node_id || node}${st.key === 'sender' ? '（本机）' : ''}`
+    : summary || '尚未读取 QQ 状态。';
+  if (overview && overview.textContent !== line) overview.textContent = line;
 
   let alert = null;   // { lead, text, tone, action }
   if (st.key === 'incomplete') alert = { lead: '本节点无法发送通知。', text: '填写缺少的项目并保存。', tone: 'warn' };

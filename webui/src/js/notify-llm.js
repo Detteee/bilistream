@@ -40,6 +40,10 @@ export function notifyLlmStatus(data) {
   panel?.status(data);
 }
 
+export function refreshLearningOverview() {
+  return panel?.refreshLearningOverview();
+}
+
 // 由 notify.js 在每次 GET /api/notify 成功后调用（它已经拿到整份 view）。
 export function notifyLlmUpdate(local, shared) {
   const data = mergeSharedSettings(local, shared?.response);

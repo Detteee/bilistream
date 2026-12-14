@@ -2236,9 +2236,9 @@
           <div class="panel__head">
             <h2 class="panel__title" id="notify-log-title">
               <svg aria-hidden="true"><use href="#i-bell" /></svg>
-              QQ 日志
+              QQ 通知与助手日志
             </h2>
-            <span class="panel__sub">QQ 通知与群助手的收发记录，不含直播与平台日志。</span>
+            <span class="panel__sub">消息收发、助手运行与知识库变更</span>
           </div>
           <div class="panel__body" id="notify-log-container">
             <div id="notify-log-scroll" class="log-scroll">
@@ -2259,7 +2259,7 @@
               <label class="log-filter">
                 <svg class="log-filter-icon" aria-hidden="true"><use href="#i-search" /></svg>
                 <input id="notify-log-filter-input" type="search" placeholder="筛选日志" autocomplete="off" spellcheck="false"
-                  aria-label="筛选 QQ 日志">
+                  aria-label="筛选 QQ 通知与助手日志">
               </label>
               <button id="notify-log-refresh-btn" class="btn-primary compact-btn icon-text-btn" type="button">
                 <svg class="btn-icon" aria-hidden="true"><use href="#i-refresh" /></svg>
@@ -2508,11 +2508,6 @@
       </section>
       <!-- ============================ 通知 ============================ -->
       <section class="view" id="view-notify" role="tabpanel" aria-labelledby="tab-notify" tabindex="-1">
-        <!-- #notify-settings and .notify-settings are load-bearing: notify.js
-             queries the id, and styles.css scopes every notify rule under the
-             class. Both stay exactly as they were. .stack gives the four panels
-             and the save row a 20px rhythm; the card layout is added at the end
-             of styles.css so the existing scoped rules stay untouched. -->
         <div class="notify-settings stack" id="notify-settings" data-state="loading">
           <nav class="notify-workspaces" id="notify-workspace-nav" aria-label="通知工作区">
             <button type="button" data-notify-workspace="overview" aria-pressed="true"><svg aria-hidden="true"><use href="#i-gauge" /></svg><span><strong>概览</strong><small>运行状态与最近活动</small></span></button>
@@ -2522,20 +2517,45 @@
           </nav>
           <div class="notify-workspace-layout">
             <aside class="notify-workspace-sidebar" aria-label="工作区内容">
-              <nav data-notify-menu="overview" aria-label="概览内容"><span class="notify-nav-caption">运行与阅读</span><button type="button" data-notify-page-link="overview" aria-current="page">运行概况</button><button type="button" data-learning-review>最近学习</button></nav>
+              <nav data-notify-menu="overview" aria-label="常用操作">
+                <button type="button" data-notify-page-link="overview" aria-current="page"><svg aria-hidden="true"><use href="#i-gauge" /></svg>运行概况</button>
+                <button type="button" data-notify-page-link="notifications/rules"><svg aria-hidden="true"><use href="#i-bell" /></svg>规则与关注</button>
+                <button type="button" data-notify-page-link="notifications/groups"><svg aria-hidden="true"><use href="#i-channel" /></svg>QQ 群名单</button>
+                <button type="button" data-notify-page-link="resources/knowledge"><svg aria-hidden="true"><use href="#i-library" /></svg>知识库</button>
+              </nav>
               <nav data-notify-menu="notifications" aria-label="通知内容" hidden><span class="notify-nav-caption">QQ 通知</span><button type="button" data-notify-page-link="notifications/account">连接与发送</button><button type="button" data-notify-page-link="notifications/rules">规则与关注</button><button type="button" data-notify-page-link="notifications/groups">QQ 群名单</button><button type="button" data-notify-page-link="notifications/appearance">查询图与字体</button><button type="button" data-notify-page-link="notifications/advanced">指令与高级</button></nav>
               <nav data-notify-menu="assistants" aria-label="助手内容" hidden><span class="notify-nav-caption">参与与学习</span><button type="button" data-notify-page-link="assistants/qq">QQ 群与私聊</button><button type="button" data-notify-page-link="assistants/bili">B站直播间</button><button type="button" data-notify-page-link="assistants/common">学习与上下文</button><button type="button" data-notify-page-link="assistants/memory">成员与称呼</button><button type="button" data-learning-review data-notify-page-link="assistants/learning">学习活动</button></nav>
               <nav data-notify-menu="resources" aria-label="共用资源内容" hidden><span class="notify-nav-caption">内容与形象</span><button type="button" data-notify-page-link="resources/knowledge">知识库</button><button type="button" data-notify-page-link="resources/persona">人格与表达</button><button type="button" data-notify-page-link="resources/stickers">图库与素材</button><button type="button" data-notify-page-link="resources/plugins">插件与角色资料</button><span class="notify-nav-caption">服务与能力</span><button type="button" data-notify-page-link="resources/models">模型与判定</button><button type="button" data-notify-page-link="resources/search">联网搜索</button></nav>
-              <p class="notify-sidebar-note">切换页面保留草稿。每项设置沿自己的范围保存。</p>
               <details id="notify-pending-summary" class="notify-pending-summary disclosure-panel disclosure-panel--detail" hidden><summary>其他待处理</summary><ul id="notify-pending-list"></ul></details>
             </aside>
             <div class="notify-workspace-main">
-              <header class="notify-page-heading"><div><p class="page-eyebrow" id="notify-page-location">概览</p><h2 id="notify-page-title" tabindex="-1">通知与助手</h2><p id="notify-page-description">查看已有运行状态，再进入对应设置或最近学习。</p></div><button type="button" id="notify-page-back" class="btn-secondary compact-btn" hidden>返回来源页</button><p id="notify-page-scope" class="notify-scope-note">运行概况 · 只读</p></header>
+              <header class="notify-page-heading">
+                <h2 id="notify-page-title" tabindex="-1">通知与助手</h2>
+                <p id="notify-page-scope" class="notify-scope-note"></p>
+                <button type="button" id="notify-page-back" class="btn-ghost compact-btn" hidden>返回来源页</button>
+                <button type="button" id="notify-overview-refresh" class="btn-ghost" data-notify-pages="overview"><svg aria-hidden="true"><use href="#i-refresh" /></svg>刷新状态</button>
+                <p id="notify-page-description"></p>
+              </header>
               <div class="hint notify-alert" id="notify-alert" data-tone="danger" role="alert" hidden></div>
               <section id="notify-overview" class="notify-overview" data-notify-pages="overview" aria-label="运行概况">
-                <article><svg aria-hidden="true"><use href="#i-plug" /></svg><h3>QQ 通知</h3><p id="notify-overview-qq-state" role="status">尚未读取运行状态</p><button type="button" class="btn-secondary" data-notify-page-link="notifications/account">连接与发送</button></article>
-                <article><svg aria-hidden="true"><use href="#i-channel" /></svg><h3>B站直播间</h3><p id="notify-overview-bili-state" role="status">尚未读取。进入直播间页面后核对模式与状态。</p><button type="button" class="btn-secondary" data-notify-page-link="assistants/bili">查看直播间</button></article>
-                <article><svg aria-hidden="true"><use href="#i-library" /></svg><h3>最近学习</h3><p id="notify-overview-learning-state" role="status">尚未读取学习活动</p><button type="button" class="btn-secondary" data-learning-review>查看最近活动</button></article>
+                <article>
+                  <header><svg aria-hidden="true"><use href="#i-plug" /></svg><h3>QQ 通知</h3><span id="notify-overview-qq-badge" class="cluster-badge">读取中</span></header>
+                  <p id="notify-overview-qq-state" role="status">正在读取发送状态…</p>
+                  <button type="button" class="btn-ghost" data-notify-page-link="notifications/account">连接与发送<svg aria-hidden="true"><use href="#i-chevron" /></svg></button>
+                </article>
+                <article>
+                  <header><svg aria-hidden="true"><use href="#i-channel" /></svg><h3>B站直播间</h3><span id="notify-overview-bili-badge" class="cluster-badge">读取中</span></header>
+                  <p id="notify-overview-bili-state" role="status">正在读取直播间状态…</p>
+                  <button type="button" class="btn-ghost" data-notify-page-link="assistants/bili">账号与参与模式<svg aria-hidden="true"><use href="#i-chevron" /></svg></button>
+                </article>
+                <article>
+                  <header><svg aria-hidden="true"><use href="#i-library" /></svg><h3>学习队列</h3><span id="notify-overview-learning-badge" class="cluster-badge">读取中</span></header>
+                  <p id="notify-overview-learning-state" role="status">正在读取学习活动…</p>
+                  <div class="notify-overview-actions">
+                    <button type="button" class="btn-primary" id="notify-overview-review" hidden>审核提案</button>
+                    <button type="button" class="btn-ghost" data-learning-review>学习活动<svg aria-hidden="true"><use href="#i-chevron" /></svg></button>
+                  </div>
+                </article>
               </section>
 
           <details class="panel notify-bili" id="notify-bili-panel" data-notify-pages="assistants/bili">
@@ -3713,9 +3733,16 @@
                   <button type="button" class="btn-secondary" data-learning-review>查看最近学习活动</button>
                 </section>
                 <section id="notify-learning-panel" class="notify-section" data-notify-pages="assistants/learning" aria-labelledby="notify-learning-title">
-                  <h3 class="subsection-title" id="notify-learning-title">学习活动</h3>
-                  <p class="settings-help-text">查看每次整理的结果、原会话范围、批次 ID 与当前共享配置的写入节点。待确认内容可逐项核对来源后使用，审核通过前不会当作已学习生效。未记录的模型用量不会显示为 0；列表中的配置写入节点不是执行节点，也不能当作该批次的历史来源。</p>
-                  <div class="notify-content-actions"><button id="notify-learning-refresh" type="button" class="btn-secondary compact-btn">重新读取</button><button id="notify-learning-candidates" type="button" class="btn-ghost compact-btn">查看待确认内容</button></div>
+                  <div class="notify-queue-heading"><h3 id="notify-learning-title">待确认提案</h3><button id="notify-learning-refresh" type="button" class="btn-ghost compact-btn"><svg aria-hidden="true"><use href="#i-refresh" /></svg>刷新</button></div>
+                  <p id="notify-learning-queue" role="status" class="settings-help-text"></p>
+                  <div class="notify-queue-actions">
+                    <button id="notify-learning-candidates" type="button" class="btn-secondary">查看待确认内容</button>
+                    <button id="notify-learning-terms" type="button" class="btn-secondary" hidden>术语</button>
+                    <button id="notify-learning-expressions" type="button" class="btn-secondary" hidden>表达示例</button>
+                    <button id="notify-learning-historical" type="button" class="btn-ghost" hidden>历史提案</button>
+                  </div>
+                  <p class="settings-help-text" id="notify-learning-history-note" hidden>历史提案缺少完整聊天原文，仅供查阅，不能采纳。</p>
+                  <h3 class="notify-run-heading">最近 7 天</h3>
                   <p id="notify-learning-summary" class="settings-help-text" role="status">尚未读取学习活动。</p>
                   <p id="notify-learning-message" class="settings-help-text" role="status" aria-live="polite"></p>
                   <div id="notify-learning-list" class="notify-learning-runs"></div>
@@ -3808,7 +3835,7 @@
                   <div data-knowledge-content="learned"><section id="notify-learned-panel" class="notify-learned-panel" aria-label="知识内容">
   <div class="notify-content-toolbar">
     <label>范围<select id="notify-learned-scope"><option value="">全部范围</option></select></label>
-    <label>状态<select id="notify-learned-state"><option value="">全部状态</option><option value="pending">待确认</option><option value="enabled">使用中</option><option value="disabled">已停用</option></select></label>
+    <label>状态<select id="notify-learned-state"><option value="">全部状态</option><option value="pending">全部待确认</option><option value="review">待确认 · 有原文</option><option value="historical">历史提案 · 缺原文</option><option value="enabled">使用中</option><option value="disabled">已停用</option></select></label>
     <label class="notify-content-search">查找<input id="notify-learned-query" type="search" maxlength="128" placeholder="主题或正文" autocomplete="off"></label>
     <button id="notify-learned-refresh" type="button" class="btn-ghost">重新读取</button>
   </div>

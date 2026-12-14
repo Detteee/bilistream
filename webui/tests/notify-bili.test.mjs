@@ -67,7 +67,7 @@ test('main Learn account readiness stays separate from runtime learning and AI s
   assert.match(policyAccountError({ mode: 'participate' }, account), /AI 发言需专用账号/);
   assert.equal(policyAccountError({ mode: 'off' }, account), '');
   assert.match(assistantLine({ learning_ready: false }, { mode: 'learn' }, account), /等待接收或记忆同步/);
-  assert.match(assistantLine({ learning_ready: true }, { mode: 'learn' }, account), /正在接收和整理.*保持静默/);
+  assert.match(assistantLine({ learning_ready: true }, { mode: 'learn' }, account), /接收条件已就绪.*保持静默/);
   assert.match(assistantLine({ learning_ready: true }, { mode: 'learn' }, { ...account, learning_account_ready: false }), /等待登录账号就绪/);
   assert.equal(policyAccountError({ mode: 'participate' }, { effective_sender: 'bot', ai_account_ready: true }), '');
 });
@@ -556,7 +556,7 @@ test('controller saves main-account Learn from Off while blocking Participate an
   view.control({ account: { learning_account_ready: true }, assistant: { learning_ready: true } });
   await view.controller.refresh();
   assert.match(view.get('effective').textContent, /只学习账号已就绪/);
-  assert.match(view.get('assistant').textContent, /正在接收和整理.*保持静默/);
+  assert.match(view.get('assistant').textContent, /接收条件已就绪.*保持静默/);
   await view.input('talk-value', '87');
   await view.input('mode', 'participate', 'change');
   assert.equal(view.get('save').disabled, true);

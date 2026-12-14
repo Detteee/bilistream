@@ -159,7 +159,7 @@ export function createLlmPanel({ onReload } = {}) {
   let searchProbeVersion=0;
   let groupModes = {};
   const learningElement = id => document.getElementById(`notify-llm-learning-${id}`);
-  const learningActivity = createLearningActivity({getView:()=>state.view});
+  const learningActivity = createLearningActivity({getView:()=>state.sharedAvailable ? state.view : null});
   const contentManager = createKnowledgeHub({getView:()=>state.view,canWrite:()=>state.writer.writable,expressionBrowser:()=>expressionManager});
   const expressionManager = createLearnedBrowser({prefix:'notify-expression',kind:'expression',getView:()=>state.view,canWrite:()=>state.writer.writable});
   const rulesManager = createRulesEditor({getView:()=>state.view,canWrite:()=>state.writer.writable});
@@ -2606,6 +2606,7 @@ function wire() {
     state.localSettings = data;
     state.view = llmView(data);
     state.sharedAvailable = Boolean(state.view.sharedEdit);
+    learningActivity.loadOverview();
     state.writer = settingsWriterView(state.writerStatus, typeof window === 'undefined' ? null : window.configData, state.view.sharedEdit);
     if (state.providerVersions && (state.providerVersions.revision !== state.view.revision || state.providerVersions.secretRevision !== state.view.secretRevision || !sameSharedBinding(state.providerVersions,state.view))) state.providerConflict = true;
     if (state.administrators.view && !sameSharedBinding(state.administrators.view,state.view)) {
@@ -2658,6 +2659,7 @@ function wire() {
     wire,
     update,
     unavailable,
+    refreshLearningOverview: () => learningActivity.loadOverview(true),
     status: updateWriterStatus,
     imageCollectionStatus: data => stickerManager.status(data),
     openModelEditor,

@@ -64,7 +64,7 @@ export async function checkNotifyBot({ base, context, command, evaluate, waitFor
     await waitFor(`!${el('notify-llm-decide-error')}.hidden`);
     assert.equal(await evaluate(`${el('notify-llm-decide-key')}.value`), 'fixture-judge-draft');
     assert.equal(await evaluate(`${el('notify-llm-decide-threshold')}.value`), '61');
-    assert.match(await evaluate(`${el('notify-llm-decide-error')}.textContent`), /example-primary.*草稿已保留/);
+    assert.match(await evaluate(`${el('notify-llm-decide-error')}.textContent`), /保存节点或成员版本已变化.*草稿已保留.*重新读取/);
     assert.equal(await evaluate(`${el('view-notify')}.textContent.includes('fixture-judge-draft')`), false);
     console.log('Bot failover panel: proactive writer guidance, race refusal with draft retention, and 375/1440 dark/light passed.');
   } finally {

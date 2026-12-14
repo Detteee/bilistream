@@ -147,7 +147,13 @@ export function learnedQuery({kind,state='',q='',audience=null},cursor=null) {
   if (!LEARNED_KINDS[kind]) throw new Error('请选择事实、术语或表达示例。');
   const query={kind,q:q.trim(),limit:25};
   if ([...query.q].length>128) throw new Error('查询最多 128 字。');
-  if (state) {if(!LEARNED_STATES[state])throw new Error('内容状态无效。');query.state=state;}
+  if (kind === 'fact' && ['review', 'historical'].includes(state)) {
+    query.state = 'pending';
+    query.historical = state === 'historical';
+  } else if (state) {
+    if (!Object.hasOwn(LEARNED_STATES, state)) throw new Error('内容状态无效。');
+    query.state = state;
+  }
   if (audience) query.audience=structuredClone(audience);
   if (cursor) query.cursor=cursor;
   return query;

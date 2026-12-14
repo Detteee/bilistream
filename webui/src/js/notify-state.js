@@ -402,6 +402,8 @@ export function botProfileWriteError(error) {
   const data = error?.body?.data;
   const owner = typeof data?.owner === 'string' ? data.owner.trim() : '';
   switch (data?.code) {
+    case 'shared_binding_changed':
+      return '保存节点或成员版本已变化。草稿已保留，请重新读取并核对后保存。';
     case 'not_owner':
       return owner
         ? `请在当前可写节点 ${owner} 保存。此处草稿已保留。`

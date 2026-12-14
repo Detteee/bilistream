@@ -7,7 +7,7 @@ import { openLearned } from './notify-learned.js';
 import { referencePreviewText, validReferencePreview } from './notify-reference-preview.js';
 import {
   createBiliDraft, accountLine, lengthLine, nodeLine, sourceRows, deliveryLine, deliveryDetails, deliveryScope,
-  assistantLine, biliManagementView, policySummary, liveViewLine, policyMode, policyAccountError, memoryLinkLine, biliMemoryRows, biliMemoryPage, biliMemoryScope,
+  assistantLine, biliManagementView, policySummary, liveViewLine, policyMode, modeLabel, policyAccountError, memoryLinkLine, biliMemoryRows, biliMemoryPage, biliMemoryScope,
 } from './notify-bili-state.js';
 
 const PATH = '/api/danmaku-bot';
@@ -49,6 +49,7 @@ export function createBiliController({
 
   const visible = () => active() && !doc.hidden && Boolean($('panel')?.open)
     && !$('panel')?.closest?.('[data-notify-hidden="true"]');
+  const onOverview = () => active() && !doc.hidden && doc.getElementById('notify-settings')?.dataset.notifyPage === 'overview';
   const management = () => biliManagementView(status, config());
   const savedMemoryBinding = () => JSON.stringify([status?.account?.room_id, status?.policy?.memory_link, status?.memory_link?.generation]);
   const staleMemory = () => memory && memoryBinding !== savedMemoryBinding();
@@ -267,7 +268,15 @@ export function createBiliController({
     publishNotifyScope({id:'bili-memory',label:'直播间记忆与称呼',target:'notify-bili-memory-panel',
       state:memoryPending||names.some(value=>value.pending)?'pending':names.some(value=>value.dirty)?'dirty':'clean'},doc);
     const overview = doc.getElementById('notify-overview-bili-state');
-    if (overview) overview.textContent = status ? assistantLine(status.assistant, status.policy, account) : '尚未读取直播间状态，进入 B站助手后查看。';
+    const badge = doc.getElementById('notify-overview-bili-badge');
+    if (overview && badge) {
+      const mode = policyMode(status?.policy);
+      const ready = mode === 'learn' ? status?.assistant?.learning_ready : status?.assistant?.ready;
+      badge.textContent = status ? modeLabel(mode) : refreshing ? '读取中' : '未读取';
+      badge.className = `cluster-badge${!status || mode === 'off' ? '' : ready ? ' active' : ' sync-warning'}`;
+      const line = status ? assistantLine(status.assistant, status.policy, account) : refreshing ? '正在读取直播间状态…' : '暂时无法读取，请刷新状态。';
+      if (overview.textContent !== line) overview.textContent = line;
+    }
     for (const button of $('panel').querySelectorAll('button[data-bili-action]')) button.disabled = busy;
     $('refresh').disabled = busy || Boolean(refreshing);
     text('management-text', view.text);
@@ -318,24 +327,24 @@ export function createBiliController({
     } catch (error) { sourceError = error.message || '读取知识来源失败'; }
     finally { sourcesLoading = false; paintSources(); }
   }
-  async function refresh({ sources = false } = {}) {
-    if (!visible() || busy) return;
+  async function refresh({ sources = false, overview = false } = {}) {
+    if ((!visible() && !(overview && onOverview())) || busy) return;
     refreshSourcesRequested ||= sources;
     if (refreshing) return refreshing;
     refreshing = (async () => {
       try {
         const data = await readStatus();
-        if (!visible()) return;
+        if (!visible() && !onOverview()) return;
         status = data; draft.receive(data);
         if (attempt && (!management().bind || status.account.revision !== attempt.base)) attempt.retired = true;
         paint(); schedulePoll();
-        if (documents === null || refreshSourcesRequested) {
+        if (visible() && (documents === null || refreshSourcesRequested)) {
           refreshSourcesRequested = false;
           await loadSources();
         }
       } catch (error) {
         refreshSourcesRequested = false;
-        if (visible()) { status = null; message(error.message, true); paint(); }
+        if (visible() || onOverview()) { status = null; message(error.message, true); paint(); }
       }
     })();
     try { await refreshing; }
@@ -521,11 +530,14 @@ export function createBiliController({
     paint();
     if (previousFocus) input.focus({ preventScroll: true });
   }
-  const onVisibility = () => { if (visible()) { refresh(); schedulePoll(); } else stopPoll(); };
+  const onVisibility = () => {
+    if (visible() || onOverview()) refresh({ overview: true });
+    if (visible()) schedulePoll(); else stopPoll();
+  };
   function init() {
-    $('memory-current')?.addEventListener('click',async()=>{if(!memory)await loadMemory();if(memory?.domain&&!staleMemory())openLearned({domain:memory.domain},doc);});
     if (initialized || !$('panel')) return;
     initialized = true;
+    $('memory-current')?.addEventListener('click',async()=>{if(!memory)await loadMemory();if(memory?.domain&&!staleMemory())openLearned({domain:memory.domain},doc);});
     $('panel').addEventListener('toggle', onVisibility);
     doc.addEventListener('visibilitychange', onVisibility);
     doc.addEventListener('bilistream:notify-page-change', onVisibility);
@@ -662,6 +674,7 @@ export function createBiliController({
     }));
     $('preview-input')?.addEventListener('input', paintPreview);
     paint();
+    if (onOverview()) refresh({ overview: true });
   }
   function destroy() {
     memoryRead += 1;
@@ -679,4 +692,4 @@ export function initBili() {
   controller ||= createBiliController();
   controller.init();
 }
-export async function refreshBili() { await controller?.refresh(); }
+export async function refreshBili(options) { await controller?.refresh(options); }

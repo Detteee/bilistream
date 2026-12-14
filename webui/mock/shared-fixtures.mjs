@@ -39,7 +39,7 @@ export function createSharedFixture(notify, learning, record = () => {}) {
   const calls = [];
   const learned = createLearnedFixture();
   const rules = createRuleFixture();
-  const runs = createLearningRunFixture();
+  const runs = createLearningRunFixture(learned.queue);
   const characters = createCharacterFixture(learning.characters);
   const plugins = createPluginFixture();
   const publication = createPublicationFixture(learned);

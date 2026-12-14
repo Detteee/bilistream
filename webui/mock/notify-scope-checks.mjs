@@ -87,6 +87,7 @@ export async function checkNotifyScopes(tools) {
     await open('resources/knowledge');
     await waitFor("document.querySelectorAll('#notify-learned-list .notify-learned-row').length===1");
     await click('notify-learned-item-fact_demo');
+    await waitFor("document.querySelector('#notify-learned-detail .notify-learned-source-message') && !document.querySelector('#notify-learned-detail .btn-primary').disabled");
     const contentBefore=await evaluate("document.getElementById('notify-learned-detail').textContent");
     await evaluate("window.__notifyScopeProbe.failed='learned_catalogue'");
     await click('notify-learned-refresh');
@@ -98,7 +99,7 @@ export async function checkNotifyScopes(tools) {
     await click('notify-learned-refresh');
     await waitFor("!document.querySelector('#notify-learned-detail .btn-primary').disabled");
     await control({unknown_next:'learned_command'});
-    await evaluate("[...document.querySelectorAll('#notify-learned-detail button')].find(button=>button.textContent==='确认并使用').click()");
+    await evaluate("[...document.querySelectorAll('#notify-learned-detail button')].find(button=>button.textContent==='允许引用原文').click()");
     await waitFor("!document.getElementById('notify-learned-recover').hidden");
     const original=(await writes('learned_command'))[0].payload;
     assert.equal(original.id,'fact_demo');assert.equal(original.expected_revision,1);

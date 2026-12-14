@@ -1,4 +1,4 @@
-export function createLearningRunFixture() {
+export function createLearningRunFixture(queue) {
   const origin={kind:'qq_group',local_id:1,binding:'a'.repeat(64)};
   const domain={...origin};const audience={kind:'community',domain};
   const now=Math.floor(Date.now()/1000);
@@ -17,6 +17,6 @@ export function createLearningRunFixture() {
   return {route(operation,payload={}) {
     if(operation!=='learning_runs')return null;
     const offset=Number(payload.cursor)||0;const limit=payload.limit||25;
-    return [200,{success:true,data:{available:true,items:structuredClone(runs.slice(offset,offset+limit)),next_cursor:offset+limit<runs.length?String(offset+limit):null}}];
+    return [200,{success:true,data:{available:true,queue:queue?.(),latest_at:runs[0]?.started_at,items:structuredClone(runs.slice(offset,offset+limit)),next_cursor:offset+limit<runs.length?String(offset+limit):null}}];
   }};
 }
