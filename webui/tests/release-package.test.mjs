@@ -10,7 +10,10 @@ const repository = fileURLToPath(new URL('../../', import.meta.url));
 
 test('versioned release notes are used when creating and retrying a release', async () => {
   const workflow = await readFile(join(repository, '.github/workflows/release.yml'), 'utf8');
-  const notes = await readFile(join(repository, 'release-notes/v0.8.1.md'), 'utf8');
+  const manifest = await readFile(join(repository, 'Cargo.toml'), 'utf8');
+  const version = manifest.match(/^version = "([^"]+)"$/m)?.[1];
+  assert.ok(version);
+  const notes = await readFile(join(repository, `release-notes/v${version}.md`), 'utf8');
   assert.match(notes, /## Highlights/);
   assert.match(notes, /## 更新摘要/);
   assert.match(workflow, /notes_file="release-notes\/\$\{TAG\}\.md"/);
