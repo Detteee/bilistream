@@ -229,6 +229,63 @@ async fn paired() -> (Installation, Installation) {
 }
 
 #[tokio::test]
+async fn invalid_group_scope_rejects_shared_writes_before_publication() {
+    use crate::notify::llm::knowledge;
+
+    let (writer, source) = paired().await;
+    notify_store::save_config(
+        writer.store(),
+        &crate::notify::NotifyConfig::default(),
+        None,
+    )
+    .unwrap();
+    let (_, read) = source
+        .call("ny", json!({"operation":"settings","payload":{}}))
+        .await
+        .unwrap();
+    let binding = &read["shared_edit"]["binding"];
+    let receipt = knowledge::replication::receipt(writer.store()).unwrap();
+    let term = json!({"term":"demo", "meaning":"sample definition", "scope":"unknown"});
+    for (operation, payload, code) in [
+        (
+            "knowledge_upload",
+            json!({"query":{"filename":"demo.md", "scope":"1,bad"}, "base64":"c2FtcGxl"}),
+            "knowledge_bad_scope",
+        ),
+        (
+            "pack_import",
+            json!({"pack_id":"demo", "scope":"0"}),
+            "knowledge_bad_scope",
+        ),
+        ("meme_create", term.clone(), "meme_bad_scope"),
+        (
+            "meme_save",
+            json!({"id":"demo", "body":term}),
+            "meme_bad_scope",
+        ),
+        (
+            "meme_bulk",
+            json!({"text":"demo", "scope":"2,"}),
+            "meme_bad_scope",
+        ),
+    ] {
+        let (status, response) = source
+            .call(
+                "ny",
+                json!({"binding":binding, "operation":operation, "payload":payload}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(status, 400, "{operation} {response}");
+        assert_eq!(response["data"]["code"], code, "{operation}");
+    }
+    assert_eq!(
+        knowledge::replication::receipt(writer.store()).unwrap(),
+        receipt
+    );
+}
+
+#[tokio::test]
 async fn signed_editor_uses_writer_revision_and_existing_replication_preserves_local_transport() {
     let (writer, source) = paired().await;
     let saved = crate::notify::NotifyConfig::default();

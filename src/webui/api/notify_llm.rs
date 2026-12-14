@@ -33,6 +33,7 @@ use crate::notify::{
     store::{self, LlmProvider},
     Refusal,
 };
+use crate::webui::api::notify_knowledge;
 use crate::webui::api::notify_resources::{ResourcePermit, ResourceReadPermit};
 use crate::webui::api::notify_shared::Mutation;
 use crate::webui::listen::{AuthGeneration, AuthState};
@@ -1612,7 +1613,10 @@ pub(crate) async fn knowledge_upload_authorized(
                 return forbidden_origin();
             }
             let store = auth.store();
-            let scope = parse_knowledge_scope(&query.scope);
+            let scope = match notify_knowledge::scope(&query.scope) {
+                Ok(scope) => scope,
+                Err(error) => return notify_knowledge::error_reply(error),
+            };
             match crate::notify::llm::knowledge::upload_guarded(
                 &store,
                 &query.filename,
@@ -1631,22 +1635,6 @@ pub(crate) async fn knowledge_upload_authorized(
             }
         })
         .await
-}
-
-fn parse_knowledge_scope(raw: &str) -> crate::notify::llm::knowledge::Scope {
-    let raw = raw.trim();
-    if raw.is_empty() || raw == "all" {
-        return crate::notify::llm::knowledge::Scope::all();
-    }
-    let ids: Vec<u32> = raw
-        .split(',')
-        .filter_map(|part| part.trim().parse().ok())
-        .collect();
-    if ids.is_empty() {
-        crate::notify::llm::knowledge::Scope::all()
-    } else {
-        crate::notify::llm::knowledge::Scope::local_ids(ids)
-    }
 }
 
 /// `GET /api/notify/llm/knowledge` — list metadata, never bodies.
@@ -1723,22 +1711,6 @@ pub(crate) struct MemeBody {
 
 fn default_true() -> bool {
     true
-}
-
-fn parse_meme_scope(raw: &str) -> crate::notify::llm::knowledge::Scope {
-    let raw = raw.trim();
-    if raw.is_empty() || raw == "all" {
-        return crate::notify::llm::knowledge::Scope::all();
-    }
-    let ids: Vec<u32> = raw
-        .split(',')
-        .filter_map(|part| part.trim().parse().ok())
-        .collect();
-    if ids.is_empty() {
-        crate::notify::llm::knowledge::Scope::all()
-    } else {
-        crate::notify::llm::knowledge::Scope::local_ids(ids)
-    }
 }
 
 fn meme_error_reply(error: crate::notify::llm::meme::Error) -> Response {
@@ -1826,7 +1798,9 @@ pub(crate) async fn meme_create_authorized(
                 return forbidden_origin();
             }
             let store = auth.store();
-            let scope = parse_meme_scope(&body.scope);
+            let Ok(scope) = notify_knowledge::scope(&body.scope) else {
+                return meme_error_reply(crate::notify::llm::meme::Error::BadScope);
+            };
             match crate::notify::llm::meme::create_guarded(
                 &store,
                 &body.term,
@@ -1879,20 +1853,8 @@ pub(crate) async fn meme_bulk_authorized(
     if !auth.current() {
         return forbidden_origin();
     }
-    let raw = body.scope.trim();
-    let scope = if raw.is_empty() || raw == "all" {
-        crate::notify::llm::knowledge::Scope::all()
-    } else {
-        let ids = raw
-            .split(',')
-            .map(|part| part.trim().parse::<u32>())
-            .collect::<Result<Vec<_>, _>>();
-        match ids {
-            Ok(ids) if !ids.is_empty() && ids.iter().all(|id| *id > 0) => {
-                crate::notify::llm::knowledge::Scope::local_ids(ids)
-            }
-            _ => return meme_error_reply(crate::notify::llm::meme::Error::BadScope),
-        }
+    let Ok(scope) = notify_knowledge::scope(&body.scope) else {
+        return meme_error_reply(crate::notify::llm::meme::Error::BadScope);
     };
     let store = auth.store();
     match permit
@@ -1939,7 +1901,9 @@ pub(crate) async fn meme_save_authorized(
                 return forbidden_origin();
             }
             let store = auth.store();
-            let scope = parse_meme_scope(&body.scope);
+            let Ok(scope) = notify_knowledge::scope(&body.scope) else {
+                return meme_error_reply(crate::notify::llm::meme::Error::BadScope);
+            };
             match crate::notify::llm::meme::update_guarded(
                 &store,
                 &id,
@@ -2051,7 +2015,10 @@ pub(crate) async fn pack_import_authorized(
                 return forbidden_origin();
             }
             let store = auth.store();
-            let scope = parse_knowledge_scope(&body.scope);
+            let scope = match notify_knowledge::scope(&body.scope) {
+                Ok(scope) => scope,
+                Err(error) => return notify_knowledge::error_reply(error),
+            };
             match crate::notify::llm::packs::import_paths_guarded(
                 &store,
                 &body.pack_id,
