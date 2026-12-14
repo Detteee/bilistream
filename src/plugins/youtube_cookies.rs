@@ -717,13 +717,9 @@ print('synthetic-result')
 
     #[tokio::test]
     async fn playback_command_captures_phases_without_exposing_raw_diagnostics() {
-        use std::os::unix::fs::PermissionsExt;
         let directory = Directory::new();
         let store = directory.store();
-        let executable = directory.0.join("yt-dlp");
-        fs::write(
-            &executable,
-            r#"#!/usr/bin/env python3
+        const DIAGNOSTICS: &str = r#"
 import sys
 assert {'--quiet', '--verbose', '--no-colors'} <= set(sys.argv)
 print('[youtube] Downloading webpage', file=sys.stderr)
@@ -731,19 +727,15 @@ print('[youtube] Downloading tv player API JSON', file=sys.stderr)
 print('WARNING: skipped Cookie: PRIVATE_COOKIE_SENTINEL', file=sys.stderr)
 print('ERROR: [youtube] Unable to download API page: HTTP Error 403 https://media.invalid/live?token=PRIVATE_URL_SENTINEL', file=sys.stderr)
 sys.exit(1)
-"#,
-        )
-        .unwrap();
-        fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+"#;
         let config = crate::test_support::config("diagnostic-test", 0);
         for video_id in [None, Some("Synthetic01")] {
             let target =
                 crate::plugins::youtube::YoutubeTarget::new("UCexample", video_id).unwrap();
-            let command = crate::plugins::youtube::playback_command(
-                executable.to_str().unwrap(),
-                &target,
-                &config.youtube,
-            );
+            let playback =
+                crate::plugins::youtube::playback_command("yt-dlp", &target, &config.youtube);
+            let mut command = Command::new("python3");
+            command.args(["-c", DIAGNOSTICS]).args(playback.get_args());
             let output = run_with_store(Arc::clone(&store), command, None, Duration::from_secs(5))
                 .await
                 .unwrap();
