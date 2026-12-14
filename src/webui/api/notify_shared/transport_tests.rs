@@ -863,37 +863,37 @@ async fn current_profile_readiness_requires_every_committed_member_fresh_and_cau
     crate::cluster::cluster_state_write().nodes.clear();
     let ready =
         || serde_json::to_value(bot_profile::plugin_readiness(writer.store()).unwrap()).unwrap();
+    let separate = || bot_profile::separate_historical_reviews(writer.store());
+    let publish_peer = |peer| {
+        crate::cluster::cluster_state_write()
+            .nodes
+            .insert("ca".into(), peer);
+    };
+    assert!(!separate());
     assert_eq!(ready()["all_members_ready"], false);
-    crate::cluster::cluster_state_write()
-        .nodes
-        .insert("ca".into(), peer.clone());
+    publish_peer(peer.clone());
     assert_eq!(ready()["all_members_ready"], false);
     peer.notify_bot_profile_sync_version = Some(bot_profile::SUPPORTED_SCHEMA);
-    crate::cluster::cluster_state_write()
-        .nodes
-        .insert("ca".into(), peer.clone());
+    publish_peer(peer.clone());
     assert_eq!(ready()["all_members_ready"], true);
+    assert!(!separate());
+    peer.separate_historical_reviews = true;
+    publish_peer(peer.clone());
+    assert!(separate());
     peer.last_seen = Some(now.saturating_sub(10_000));
-    crate::cluster::cluster_state_write()
-        .nodes
-        .insert("ca".into(), peer.clone());
+    publish_peer(peer.clone());
     assert_eq!(ready()["all_members_ready"], false);
+    assert!(!separate());
     peer.last_seen = Some(now);
     peer.notify_bot_profile.as_mut().unwrap().pending_revision = Some(profile.revision + 1);
-    crate::cluster::cluster_state_write()
-        .nodes
-        .insert("ca".into(), peer.clone());
+    publish_peer(peer.clone());
     assert_eq!(ready()["all_members_ready"], false);
     peer.notify_bot_profile = Some(profile.clone());
     peer.notify_bot_profile.as_mut().unwrap().revision = profile.revision.saturating_sub(1);
-    crate::cluster::cluster_state_write()
-        .nodes
-        .insert("ca".into(), peer.clone());
+    publish_peer(peer.clone());
     assert_eq!(ready()["all_members_ready"], false);
     peer.notify_bot_profile = Some(profile);
-    crate::cluster::cluster_state_write()
-        .nodes
-        .insert("ca".into(), peer);
+    publish_peer(peer);
     let view = ready();
     assert_eq!(view["all_members_ready"], true);
     assert_eq!(view["members"].as_array().unwrap().len(), 2);

@@ -462,36 +462,37 @@ async fn failed_dispatched_admission_is_not_replayed() {
 }
 
 #[test]
-fn near_capacity_operator_writes_and_second_run_respect_reserved_slots() {
+fn the_last_review_slot_is_reserved_until_the_run_finishes() {
     let (temp, config, binding) = setup("learner-near-capacity");
-    for index in 0..127 {
-        let proposal = learned::Proposal {
-            source_window: None,
-            content: learned::Content::Term {
-                term: format!("测试术语{index}"),
-                aliases: vec![],
-                meaning: "明确的示例定义".into(),
-                context: "测试".into(),
+    let term = |index| learned::Proposal {
+        source_window: None,
+        content: learned::Content::Term {
+            term: format!("测试术语{index}"),
+            aliases: vec![],
+            meaning: "明确的示例定义".into(),
+            context: "测试".into(),
+        },
+        audience: Audience::Global,
+        evidence: vec![learned::Evidence {
+            source: learned::Source::Web {
+                url: "https://example.org/source".into(),
+                provider: "test_provider".into(),
             },
             audience: Audience::Global,
-            evidence: vec![learned::Evidence {
-                source: learned::Source::Web {
-                    url: "https://example.org/source".into(),
-                    provider: "test_provider".into(),
-                },
-                audience: Audience::Global,
-                observed_at: crate::storage::now(),
-                excerpt: "明确的示例定义".into(),
-                context: None,
-            }],
-            replaces: None,
-            expires_at: None,
-        };
-        knowledge::replication::edit_with_guarded(&temp.1, &|| true, |tx| {
-            learned::propose_in(&temp.1, tx, &proposal, crate::storage::now())
-        })
-        .unwrap();
-    }
+            observed_at: crate::storage::now(),
+            excerpt: "明确的示例定义".into(),
+            context: None,
+        }],
+        replaces: None,
+        expires_at: None,
+    };
+    knowledge::replication::edit_with_guarded(&temp.1, &|| true, |tx| {
+        for index in 0..learned::MAX_PENDING - 1 {
+            learned::propose_in(&temp.1, tx, &term(index), crate::storage::now())?;
+        }
+        learned::inventory_in(tx)?.validate_output(&temp.1)
+    })
+    .unwrap();
     let origin = memory_binding::origin_for_scope(&temp.1, binding.source_scope).unwrap();
     let held = storage::begin(
         &temp.1,
@@ -501,38 +502,57 @@ fn near_capacity_operator_writes_and_second_run_respect_reserved_slots() {
     )
     .unwrap();
     assert_eq!(held.reserved_slots, 1);
-    let conn = knowledge::open(&temp.1).unwrap();
-    let held_before: usize = conn
-        .query_row("SELECT SUM(reserved_slots) FROM learning_runs", [], |row| {
-            row.get(0)
-        })
-        .unwrap();
-    assert_eq!(held_before, 1);
+    let activity = || storage::catalogue(&temp.1, &Default::default()).unwrap();
+    let page = activity();
+    assert_eq!(page.latest_at, Some(held.started_at));
+    assert_eq!(
+        (
+            page.queue.terms,
+            page.queue.reserved,
+            page.queue.available()
+        ),
+        (learned::MAX_PENDING - 1, 1, 0)
+    );
     let other = Origin::BiliRoom {
         room_id: 2,
         binding: hash_json(&("bilistream-bili-origin-v1", 2u64)),
     };
-    assert!(storage::begin(
+    assert!(matches!(
+        storage::begin(
+            &temp.1,
+            run_draft(&binding, other, "competing"),
+            &config.learning,
+            &|| true
+        ),
+        Err(crate::notify::assistant_error::Error::Capacity(
+            "learning_review_queue"
+        ))
+    ));
+    storage::attempt(
         &temp.1,
-        run_draft(&binding, other, "competing"),
+        &held.id,
+        storage::AttemptKind::Model,
         &config.learning,
-        &|| true
+        &|| true,
     )
-    .is_err());
+    .unwrap();
+    storage::finish(
+        &temp.1,
+        &held.id,
+        &[term(learned::MAX_PENDING)],
+        diagnostics::Diagnostics {
+            candidates: 1,
+            validated: 1,
+            ..Default::default()
+        },
+        &|| true,
+    )
+    .unwrap();
+    let queue = activity().queue;
     assert_eq!(
-        storage::get_in(&conn, &held.id)
-            .unwrap()
-            .unwrap()
-            .model_attempts,
-        0
+        (queue.terms, queue.reserved, queue.available()),
+        (learned::MAX_PENDING, 0, 0)
     );
-    storage::abandon(&temp.1, &held.id, storage::Outcome::Failed, None, &|| true).unwrap();
-    let held_after: usize = conn
-        .query_row("SELECT SUM(reserved_slots) FROM learning_runs", [], |row| {
-            row.get(0)
-        })
-        .unwrap();
-    assert_eq!(held_after, 0);
 }
 
 #[test]

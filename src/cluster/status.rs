@@ -391,6 +391,7 @@ pub(crate) fn empty_node(
         notify_credentials_generation: None,
         notify_openid_rebind: None,
         notify_bot_profile_sync_version: None,
+        separate_historical_reviews: false,
         danmaku_bot_version: None,
         notify_bot_profile: None,
         notify_bot_owner: None,

@@ -13,7 +13,7 @@ use std::io;
 
 mod lifecycle;
 mod resources;
-pub(crate) use lifecycle::plugin_readiness;
+pub(crate) use lifecycle::{plugin_readiness, separate_historical_reviews};
 pub(crate) use resources::changed as resources_changed;
 pub(crate) use resources::changed_locked as resources_changed_locked;
 pub(crate) use resources::changing as resources_changing;

@@ -143,13 +143,6 @@ impl SourceWindow {
         Ok(())
     }
 
-    pub(crate) fn current(&self, store: &Store, publication: bool) -> bool {
-        let Ok(conn) = knowledge::read(store) else {
-            return false;
-        };
-        self.current_in(store, &conn, publication)
-    }
-
     pub(crate) fn current_in(&self, store: &Store, conn: &Connection, publication: bool) -> bool {
         let binding = if publication {
             crate::notify::scope::source_binding_current_for_publication(

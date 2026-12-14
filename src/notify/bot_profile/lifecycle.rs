@@ -5,6 +5,8 @@ use crate::notify::llm::knowledge;
 pub(crate) struct MemberReadiness {
     node: String,
     ready: bool,
+    #[serde(skip)]
+    separate_reviews: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -14,20 +16,15 @@ pub(crate) struct Readiness {
 }
 
 fn current_members(store: &Store) -> io::Result<Vec<MemberReadiness>> {
-    let records = store.read_many(&[
+    let mut records = store.read_many(&[
         RECORD,
         "config.json",
         crate::cluster::membership::LOCAL_RECORD,
         crate::cluster::membership::MANIFEST_RECORD,
     ])?;
-    current_members_from(&|name| Ok(records.get(name).cloned()))
-}
-
-fn current_members_from(
-    read: &dyn Fn(&str) -> io::Result<Option<Document>>,
-) -> io::Result<Vec<MemberReadiness>> {
-    let local_profile = parse_meta(read(RECORD)?)?;
-    let configuration: Option<crate::config::Config> = read("config.json")?
+    let local_profile = parse_meta(records.remove(RECORD))?;
+    let configuration: Option<crate::config::Config> = records
+        .remove("config.json")
         .map(|document| serde_json::from_value(document.value).map_err(|_| invalid()))
         .transpose()?;
     let local_node = configuration
@@ -36,6 +33,7 @@ fn current_members_from(
     let local = MemberReadiness {
         node: local_node.to_owned(),
         ready: true,
+        separate_reviews: true,
     };
     let Some(configuration) = configuration.filter(|configuration| configuration.cluster.enabled)
     else {
@@ -45,10 +43,10 @@ fn current_members_from(
         Lifecycle, LocalState, Manifest, LOCAL_RECORD, MANIFEST_RECORD,
     };
     let local_state: LocalState =
-        serde_json::from_value(read(LOCAL_RECORD)?.ok_or_else(invalid)?.value)
+        serde_json::from_value(records.remove(LOCAL_RECORD).ok_or_else(invalid)?.value)
             .map_err(|_| invalid())?;
     let manifest: Manifest =
-        serde_json::from_value(read(MANIFEST_RECORD)?.ok_or_else(invalid)?.value)
+        serde_json::from_value(records.remove(MANIFEST_RECORD).ok_or_else(invalid)?.value)
             .map_err(|_| invalid())?;
     manifest.validate()?;
     if local_state.lifecycle != Lifecycle::Managed
@@ -74,7 +72,7 @@ fn current_members_from(
         let supported = node.and_then(|node| node.notify_bot_profile_sync_version);
         let profile = node.and_then(|node| node.notify_bot_profile.as_ref());
         let protocol = node.and_then(|node| node.danmaku_bot_version);
-        let ready = node.is_some_and(|node| {
+        let fresh = node.is_some_and(|node| {
             node.health.healthy
                 && !node.health.stale
                 && !node.draining
@@ -82,26 +80,32 @@ fn current_members_from(
                 && node.last_seen.is_some_and(|seen| {
                     now.saturating_sub(seen) <= configuration.cluster.failover_timeout_secs.max(1)
                 })
-                && supported.is_some_and(|version| version >= SUPPORTED_SCHEMA)
-                && profile.is_some_and(|profile| {
-                    profile.profile_current
-                        && profile.text_data_current
-                        && profile.pending_revision.is_none()
-                        && profile.schema == Some(SCHEMA)
-                        && local_profile.as_ref().is_some_and(|local| {
-                            profile.revision == local.stamp.revision
-                                && profile.writer == local.stamp.writer
-                        })
-                })
-                && matches!(protocol, Some(crate::danmaku_bot::PROTOCOL_VERSION))
         });
+        let ready = fresh
+            && supported.is_some_and(|version| version >= SUPPORTED_SCHEMA)
+            && profile.is_some_and(|profile| {
+                profile.profile_current
+                    && profile.text_data_current
+                    && profile.pending_revision.is_none()
+                    && profile.schema == Some(SCHEMA)
+                    && local_profile.as_ref().is_some_and(|local| {
+                        profile.revision == local.stamp.revision
+                            && profile.writer == local.stamp.writer
+                    })
+            })
+            && matches!(protocol, Some(crate::danmaku_bot::PROTOCOL_VERSION));
         result.push(MemberReadiness {
             node: node_id.clone(),
             ready,
+            separate_reviews: fresh && node.is_some_and(|node| node.separate_historical_reviews),
         });
     }
     result.sort_by(|left, right| left.node.cmp(&right.node));
     Ok(result)
+}
+
+pub(crate) fn separate_historical_reviews(store: &Store) -> bool {
+    current_members(store).is_ok_and(|members| members.iter().all(|member| member.separate_reviews))
 }
 
 pub(crate) fn plugin_readiness(store: &Store) -> io::Result<Readiness> {

@@ -577,6 +577,7 @@ pub(crate) async fn collect_local_snapshot(
         notify_credentials_generation: Some(crate::notify::local_credentials_sync().0),
         notify_openid_rebind: Some(crate::notify::local_credentials_sync().1),
         notify_bot_profile_sync_version: Some(crate::notify::bot_profile::SUPPORTED_SCHEMA),
+        separate_historical_reviews: true,
         danmaku_bot_version: Some(crate::danmaku_bot::PROTOCOL_VERSION),
         notify_bot_profile: crate::notify::local_bot_profile(),
         notify_bot_owner: crate::notify::local_bot_owner(),

@@ -300,6 +300,73 @@ fn historical_chat_remains_visible_but_cannot_be_adopted_or_recalled() {
 }
 
 #[test]
+fn historical_pending_facts_leave_room_for_new_evidence() {
+    let fixture = fixture("historical-pending-capacity");
+    let first = proposal(&fixture.1, "活动安排仍待公布", "活动尚未确定");
+    let mut historical = create(&fixture.1, &first);
+    if let Content::Fact { source_record, .. } = &mut historical.content {
+        *source_record = None;
+    }
+    knowledge::replication::edit_with_guarded(&fixture.1, &|| true, |tx| {
+        storage::write_in(tx, &historical)?;
+        for index in 1..MAX_PENDING {
+            let mut copy = historical.clone();
+            copy.id = format!("li_{index:064x}");
+            storage::write_in(tx, &copy)?;
+        }
+        storage::collect_sources_in(tx)
+    })
+    .unwrap();
+    let next = proposal(&fixture.1, "第二轮已开始", "第二轮比赛已经开始");
+    let fresh = create(&fixture.1, &next);
+    let conn = knowledge::read(&fixture.1).unwrap();
+    assert_eq!(
+        storage::item_in(&conn, &historical.id).unwrap(),
+        Some(historical)
+    );
+    assert!(window_in(&conn, &fresh).unwrap().is_some());
+    storage::validate_inventory_in(&conn).unwrap();
+    let mut queue = storage::review_queue_in(&conn)
+        .unwrap()
+        .for_writer(&fixture.1);
+    assert_eq!(
+        (queue.historical, queue.facts, queue.available()),
+        (MAX_PENDING, 1, MAX_PENDING - 1)
+    );
+    queue.shared_limit = true;
+    assert!(matches!(
+        queue.require_slot(),
+        Err(Error::Capacity("learning_peer_capacity"))
+    ));
+    let mut query = Query {
+        kind: Some(Kind::Fact),
+        state: Some(State::Pending),
+        historical: Some(false),
+        ..Default::default()
+    };
+    let page = catalogue(&fixture.1, &query).unwrap();
+    assert_eq!(page.total, 1);
+    assert_eq!(page.items, vec![fresh]);
+    query.historical = Some(true);
+    let history = catalogue(&fixture.1, &query).unwrap();
+    assert_eq!(history.total, MAX_PENDING);
+    query.cursor = Some(history.next_cursor.unwrap());
+    let second = catalogue(&fixture.1, &query).unwrap();
+    assert_eq!(second.total, MAX_PENDING);
+    assert!(second.items[0].id > history.items.last().unwrap().id);
+    assert!(history
+        .items
+        .iter()
+        .chain(&second.items)
+        .all(|item| reference(&item.content).is_none()));
+    query.kind = Some(Kind::Term);
+    assert!(matches!(
+        catalogue(&fixture.1, &query),
+        Err(Error::Invalid("learned_query"))
+    ));
+}
+
+#[test]
 fn overlong_source_is_omitted_whole_and_host_reference_cannot_be_forged() {
     let fixture = fixture("source-oversize");
     let mut proposal = proposal(&fixture.1, "原文可能并非如此", "简短确定概括");

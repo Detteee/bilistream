@@ -61,6 +61,31 @@ fn all_valid(count: u8) -> Diagnostics {
     }
 }
 
+fn term(run: &storage::Run, index: usize) -> learned::Proposal {
+    learned::Proposal {
+        source_window: None,
+        content: learned::Content::Term {
+            term: format!("容量术语{index}"),
+            aliases: vec![],
+            meaning: "明确的容量竞态测试定义".into(),
+            context: "测试".into(),
+        },
+        audience: Audience::Global,
+        evidence: vec![learned::Evidence {
+            source: learned::Source::Web {
+                url: "https://example.org/capacity".into(),
+                provider: "test_provider".into(),
+            },
+            audience: Audience::Global,
+            observed_at: run.started_at,
+            excerpt: "明确的容量竞态测试定义".into(),
+            context: None,
+        }],
+        replaces: None,
+        expires_at: None,
+    }
+}
+
 fn stored_record(store: &Store, id: &str) -> (String, String, String) {
     knowledge::open(store)
         .unwrap()
@@ -244,6 +269,79 @@ fn cancelled_or_inconsistent_writeback_rolls_back_diagnostics_and_content() {
     .unwrap();
     assert_eq!(repeated.outcome, storage::Outcome::Revoked);
     assert_eq!(repeated.model_attempts, 1);
+}
+
+#[test]
+fn capacity_consumed_during_batch_rolls_back_the_entire_learning_batch() {
+    let (temp, config, binding) = setup("learner-capacity-race");
+    let seed_run = admitted_run(&temp.1, &config, &binding, "capacity_seed");
+    storage::abandon(
+        &temp.1,
+        &seed_run.id,
+        storage::Outcome::Revoked,
+        None,
+        &|| true,
+    )
+    .unwrap();
+    knowledge::replication::edit_with_guarded(&temp.1, &|| true, |tx| {
+        for index in 0..learned::MAX_ITEMS.saturating_sub(1) {
+            let proposal = term(&seed_run, index);
+            let mut item = learned::propose_in(&temp.1, tx, &proposal, seed_run.started_at)?
+                .created()
+                .ok_or(crate::notify::assistant_error::Error::Invalid(
+                    "historical_fixture",
+                ))?;
+            item.state = learned::State::Enabled;
+            learned::write_historical_fixture_in(tx, &item)?;
+        }
+        Ok::<(), crate::notify::assistant_error::Error>(())
+    })
+    .unwrap();
+
+    let run = admitted_run(&temp.1, &config, &binding, "capacity_race");
+    knowledge::replication::edit_with_guarded(&temp.1, &|| true, |tx| {
+        let proposal = term(&run, learned::MAX_ITEMS);
+        let mut item = learned::propose_in(&temp.1, tx, &proposal, run.started_at)?
+            .created()
+            .ok_or(crate::notify::assistant_error::Error::Invalid(
+                "capacity_fixture",
+            ))?;
+        item.state = learned::State::Enabled;
+        learned::write_historical_fixture_in(tx, &item)
+    })
+    .unwrap();
+
+    let before = stored_record(&temp.1, &run.id);
+    let error = storage::finish(
+        &temp.1,
+        &run.id,
+        &[fact(&run, "本轮新事实", "new_evidence")],
+        all_valid(1),
+        &|| true,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            crate::notify::assistant_error::Error::Capacity("learned_items")
+        ),
+        "{error:?}"
+    );
+    assert_eq!(stored_record(&temp.1, &run.id), before);
+    let conn = knowledge::open(&temp.1).unwrap();
+    let queue = learned::review_queue_in(&conn).unwrap();
+    assert_eq!(queue.facts + queue.terms + queue.expressions, 0);
+    assert_eq!(queue.reserved, 1);
+    let run = storage::get_in(&conn, &run.id).unwrap().unwrap();
+    assert_eq!(run.outcome, storage::Outcome::Running);
+    assert_eq!(run.reserved_slots, 1);
+    assert!(run.diagnostics.is_none());
+    assert_eq!(
+        learned::catalogue(&temp.1, &Default::default())
+            .unwrap()
+            .total,
+        learned::MAX_ITEMS
+    );
 }
 
 #[test]

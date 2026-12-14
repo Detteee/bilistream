@@ -318,6 +318,11 @@ pub(crate) fn command(
             Decision::Edit => {
                 source_record::require_reviewable_in(tx, &item)?;
                 let review_again = item.is_chat_fact();
+                if review_again && item.state != State::Pending {
+                    storage::review_queue_in(tx)?
+                        .for_writer(store)
+                        .require_slot()?;
+                }
                 let mut content = Content::from_payload(
                     item.content.kind(),
                     request
@@ -421,7 +426,9 @@ pub(crate) fn command(
         if matches!(request.action, Decision::Accept) {
             crate::notify::llm::learner::storage::accepted_in(tx, &request.id, &item.id)?;
         }
-        storage::collect_sources_in(tx)?;
+        if matches!(request.action, Decision::Edit) || item.id != request.id {
+            storage::collect_sources_in(tx)?;
+        }
         operations::operation_finish_in(
             tx,
             &request.operation,
@@ -467,9 +474,12 @@ pub(crate) fn propose_in(
         let reference = source_record::reference(&item.content)
             .ok_or(Error::Invalid("learned_source_required"))?;
         window.validate_item(&item, reference)?;
-        if !window.current(store, true) {
+        if !window.current_in(store, tx, true) {
             return Err(Error::Revoked);
         }
+    } else if proposal.source_window.is_some() || source_record::reference(&item.content).is_some()
+    {
+        return Err(Error::Invalid("learned_source_reference"));
     }
     if storage::denied_in(tx, &item.id)? {
         return Ok(ProposalWrite::Denied);
@@ -477,11 +487,7 @@ pub(crate) fn propose_in(
     if storage::item_in(tx, &item.id)?.is_some() {
         return Ok(ProposalWrite::Existing);
     }
-    if let Some(window) = &proposal.source_window {
-        storage::save_source_in(tx, window)?;
-    }
-    storage::capacity_in(tx, 1, encode(&item)?.len() + 128)?;
-    storage::write_in(tx, &item)?;
+    storage::stage_proposal_in(tx, &item, proposal.source_window.as_deref())?;
     Ok(ProposalWrite::Created(Box::new(item)))
 }
 
@@ -554,14 +560,5 @@ fn proposal_item(proposal: &Proposal, at: u64) -> Item {
     }
 }
 pub(crate) fn proposal_current_for_publication(store: &Store, proposal: &Proposal) -> bool {
-    let mut item = proposal_item(proposal, crate::storage::now());
-    if let Some(window) = &proposal.source_window {
-        if !window.current(store, true) {
-            return false;
-        }
-        if let Content::Fact { source_record, .. } = &mut item.content {
-            *source_record = None;
-        }
-    }
-    super::sources_current_for_publication(store, &item)
+    super::evidence_current(store, &proposal.audience, &proposal.evidence, true)
 }

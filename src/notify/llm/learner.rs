@@ -283,7 +283,17 @@ pub(crate) async fn run(request: Request<'_>) -> Result<memory::ConsolidationCou
     })
     .await
     .map_err(|_| "store")?
-    .map_err(|_| "capacity")?;
+    .map_err(|error| match error {
+        crate::notify::assistant_error::Error::Capacity("learning_review_queue") => {
+            "review_queue_full"
+        }
+        crate::notify::assistant_error::Error::Capacity("learning_peer_capacity") => {
+            "review_peer_limit"
+        }
+        crate::notify::assistant_error::Error::Capacity(_) => "capacity",
+        crate::notify::assistant_error::Error::Revoked => "revoked",
+        _ => "store",
+    })?;
     if run.model_attempts > 0 || run.outcome != storage::Outcome::Running {
         session
             .consumed

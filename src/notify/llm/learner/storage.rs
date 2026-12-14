@@ -512,18 +512,15 @@ pub(super) fn begin(
         if active.len() >= 2 || active.iter().any(|old| old.origin == run.origin) {
             return Err(Error::Capacity("learning_active_runs"));
         }
-        let (count, pending): (usize, usize) = tx.query_row(
-            "SELECT COUNT(*),COALESCE(SUM(state='\"pending\"'),0) FROM learned_items",
-            [],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )?;
-        let bytes = learned::used_bytes_in(tx)?;
-        let (held_slots,held_bytes):(usize,usize)=tx.query_row("SELECT COALESCE(SUM(reserved_slots),0),COALESCE(SUM(reserved_bytes),0) FROM learning_runs",[],|row|Ok((row.get(0)?,row.get(1)?)))?;
+        let inventory = learned::inventory_in(tx)?;
+        let queue = inventory.queue.for_writer(store);
+        queue.require_slot()?;
         let slots = 8
-            .min(learned::MAX_ITEMS.saturating_sub(count + held_slots))
-            .min(learned::MAX_PENDING.saturating_sub(pending + held_slots))
+            .min(learned::MAX_ITEMS.saturating_sub(inventory.items))
+            .min(queue.available())
             .min(
-                learned::MAX_BYTES.saturating_sub(bytes + held_bytes + run.reserved_source_bytes)
+                learned::MAX_BYTES
+                    .saturating_sub(inventory.bytes.saturating_add(run.reserved_source_bytes))
                     / OUTPUT_BYTES,
             );
         if slots == 0 {
@@ -608,7 +605,6 @@ pub(super) fn finish(
         let finished_at = crate::storage::now();
         run.finished_at = Some(finished_at);
         run.outcome = Outcome::Empty;
-        write(tx, &Record::Run(Box::new(run.clone())))?;
         let mut bytes = 0;
         let mut source_bytes = 0;
         let mut windows = std::collections::HashSet::new();
@@ -657,9 +653,11 @@ pub(super) fn finish(
             run.outcome = Outcome::Proposed;
         }
         diagnostics.proposed = run.pending_ids.len() as u8;
-        learned::collect_sources_in(tx)?;
         run.diagnostics = Some(diagnostics);
         write(tx, &Record::Run(Box::new(run.clone())))?;
+        if !run.pending_ids.is_empty() {
+            learned::inventory_in(tx)?.validate_output(store)?;
+        }
         Ok(run)
     })
 }
@@ -701,6 +699,8 @@ pub(crate) struct Query {
 #[derive(Serialize)]
 pub(crate) struct Page {
     pub available: bool,
+    pub queue: learned::ReviewQueue,
+    pub latest_at: Option<u64>,
     pub items: Vec<Run>,
     pub next_cursor: Option<String>,
 }
@@ -715,7 +715,8 @@ pub(crate) fn catalogue(store: &Store, query: &Query) -> Result<Page, Error> {
     {
         return Err(Error::Invalid("learning_runs_query"));
     }
-    let conn = knowledge::read(store)?;
+    let connection = knowledge::read(store)?;
+    let conn = connection.unchecked_transaction()?;
     let cursor = query.cursor.as_deref().unwrap_or("");
     let (before, id) = if cursor.is_empty() {
         (u64::MAX, String::new())
@@ -758,6 +759,10 @@ pub(crate) fn catalogue(store: &Store, query: &Query) -> Result<Page, Error> {
         .flatten();
     Ok(Page {
         available: true,
+        queue: learned::review_queue_in(&conn)?.for_writer(store),
+        latest_at: conn.query_row("SELECT MAX(started_at) FROM learning_runs", [], |row| {
+            row.get(0)
+        })?,
         items,
         next_cursor,
     })

@@ -9,6 +9,13 @@ pub(crate) fn initialize(conn: &Connection) -> Result<(), Error> {
         digest TEXT NOT NULL, body TEXT NOT NULL, search_text TEXT NOT NULL
     );
     CREATE INDEX IF NOT EXISTS learned_selection ON learned_items(state,kind,audience,id);
+    CREATE VIEW IF NOT EXISTS learned_review_queue AS
+        SELECT id,kind,CASE WHEN kind='\"fact\"'
+            AND json_extract(body,'$.value.content.source_record') IS NULL
+            AND EXISTS (SELECT 1 FROM json_each(body,'$.value.evidence')
+                        WHERE json_extract(value,'$.source.kind')='message')
+            THEN 1 ELSE 0 END AS historical
+        FROM learned_items WHERE state='\"pending\"';
     CREATE TABLE IF NOT EXISTS learned_denials (
         id TEXT PRIMARY KEY, bytes INTEGER NOT NULL, meta_json TEXT NOT NULL,
         digest TEXT NOT NULL, body TEXT NOT NULL
@@ -17,20 +24,19 @@ pub(crate) fn initialize(conn: &Connection) -> Result<(), Error> {
         id TEXT PRIMARY KEY, bytes INTEGER NOT NULL, meta_json TEXT NOT NULL,
         digest TEXT NOT NULL, body TEXT NOT NULL
     );
-    CREATE VIEW IF NOT EXISTS learned_inventory AS
-        SELECT id,bytes,meta_json,digest,body FROM learned_items
-        UNION ALL SELECT id,bytes,meta_json,digest,body FROM learned_denials
-        UNION ALL SELECT id,bytes,meta_json,digest,body FROM learned_source_windows;",
+    ",
     )?;
-    let view: String = conn.query_row(
-        "SELECT sql FROM sqlite_master WHERE name='learned_inventory'",
-        [],
-        |row| row.get(0),
-    )?;
-    if !view.contains("learned_source_windows") {
+    let view: Option<String> = conn
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type='view' AND name='learned_inventory'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if view.is_none_or(|sql| !sql.contains("learned_source_windows")) {
         let tx = conn.unchecked_transaction()?;
         tx.execute_batch(
-            "DROP VIEW learned_inventory;
+            "DROP VIEW IF EXISTS learned_inventory;
              CREATE VIEW learned_inventory AS
              SELECT id,bytes,meta_json,digest,body FROM learned_items
              UNION ALL SELECT id,bytes,meta_json,digest,body FROM learned_denials
@@ -146,7 +152,12 @@ fn store_record(tx: &Transaction<'_>, record: &Record) -> Result<(), Error> {
 
 pub(super) fn write_in(tx: &Transaction<'_>, item: &Item) -> Result<(), Error> {
     store_record(tx, &Record::Item(Box::new(item.clone())))?;
-    capacity_in(tx, 0, 0)
+    inventory_in(tx)?.validate()
+}
+
+#[cfg(test)]
+pub(super) fn write_historical_fixture_in(tx: &Transaction<'_>, item: &Item) -> Result<(), Error> {
+    store_record(tx, &Record::Item(Box::new(item.clone())))
 }
 
 pub(crate) fn source_cost(window: &source_record::SourceWindow) -> Result<usize, Error> {
@@ -154,15 +165,15 @@ pub(crate) fn source_cost(window: &source_record::SourceWindow) -> Result<usize,
     Ok(encode(&Record::SourceWindow(Box::new(window.clone())))?.len() + 128)
 }
 
-pub(crate) fn save_source_in(
+pub(super) fn stage_proposal_in(
     tx: &Transaction<'_>,
-    window: &source_record::SourceWindow,
-) -> Result<usize, Error> {
-    if source_window_in(tx, &window.id())?.is_some() {
-        return Ok(0);
+    item: &Item,
+    window: Option<&source_record::SourceWindow>,
+) -> Result<(), Error> {
+    if let Some(window) = window {
+        store_record(tx, &Record::SourceWindow(Box::new(window.clone())))?;
     }
-    store_record(tx, &Record::SourceWindow(Box::new(window.clone())))?;
-    source_cost(window)
+    store_record(tx, &Record::Item(Box::new(item.clone())))
 }
 
 pub(crate) fn source_window_in(
@@ -191,9 +202,123 @@ pub(crate) fn source_window_in(
     .transpose()
 }
 
-pub(crate) fn used_bytes_in(conn: &Connection) -> Result<usize, Error> {
-    Ok(conn.query_row("SELECT COALESCE(SUM(bytes),0) FROM (SELECT bytes FROM learned_items UNION ALL SELECT bytes FROM learned_source_windows)", [], |row| row.get(0))?)
+#[derive(Debug, Serialize)]
+pub(crate) struct ReviewQueue {
+    pub facts: usize,
+    pub terms: usize,
+    pub expressions: usize,
+    pub historical: usize,
+    pub reserved: usize,
+    pub limit: usize,
+    pub shared_limit: bool,
 }
+
+impl ReviewQueue {
+    fn active(&self) -> usize {
+        self.facts + self.terms + self.expressions + self.reserved
+    }
+
+    fn occupied(&self) -> usize {
+        self.active()
+            + if self.shared_limit {
+                self.historical
+            } else {
+                0
+            }
+    }
+
+    pub(crate) fn available(&self) -> usize {
+        self.limit.saturating_sub(self.occupied())
+    }
+
+    pub(crate) fn for_writer(mut self, store: &Store) -> Self {
+        self.shared_limit =
+            self.historical > 0 && !crate::notify::bot_profile::separate_historical_reviews(store);
+        self
+    }
+
+    pub(crate) fn require_slot(&self) -> Result<(), Error> {
+        if self.available() > 0 {
+            return Ok(());
+        }
+        let reason = if self.shared_limit && self.active() < self.limit {
+            "learning_peer_capacity"
+        } else {
+            "learning_review_queue"
+        };
+        Err(Error::Capacity(reason))
+    }
+}
+
+pub(crate) struct Inventory {
+    pub queue: ReviewQueue,
+    pub items: usize,
+    pub bytes: usize,
+    denied: usize,
+}
+
+impl Inventory {
+    fn validate(&self) -> Result<(), Error> {
+        if self.items > MAX_ITEMS
+            || self.bytes > MAX_BYTES
+            || self.queue.occupied() > MAX_PENDING
+            || self.denied > MAX_ITEMS
+        {
+            return Err(Error::Capacity("learned_items"));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn validate_output(mut self, store: &Store) -> Result<(), Error> {
+        self.queue = self.queue.for_writer(store);
+        self.validate()
+    }
+}
+
+pub(crate) fn review_queue_in(conn: &Connection) -> Result<ReviewQueue, Error> {
+    Ok(conn.query_row(
+        "SELECT COUNT(*) FILTER (WHERE kind='\"fact\"'),
+                COUNT(*) FILTER (WHERE kind='\"term\"'),
+                COUNT(*) FILTER (WHERE kind='\"expression\"'),
+                COUNT(*) FILTER (WHERE historical=1),
+                (SELECT COALESCE(SUM(reserved_slots),0) FROM learning_runs)
+         FROM learned_review_queue",
+        [],
+        |row| {
+            let historical: usize = row.get(3)?;
+            Ok(ReviewQueue {
+                facts: row.get::<_, usize>(0)? - historical,
+                terms: row.get(1)?,
+                expressions: row.get(2)?,
+                historical,
+                reserved: row.get(4)?,
+                limit: MAX_PENDING,
+                shared_limit: false,
+            })
+        },
+    )?)
+}
+
+pub(crate) fn inventory_in(conn: &Connection) -> Result<Inventory, Error> {
+    let queue = review_queue_in(conn)?;
+    Ok(conn.query_row(
+        "SELECT COUNT(*), COALESCE(SUM(bytes),0) +
+                (SELECT COALESCE(SUM(bytes),0) FROM learned_source_windows) +
+                (SELECT COALESCE(SUM(reserved_bytes),0) FROM learning_runs),
+                (SELECT COUNT(*) FROM learned_denials)
+         FROM learned_items",
+        [],
+        |row| {
+            Ok(Inventory {
+                items: row.get::<_, usize>(0)? + queue.reserved,
+                bytes: row.get(1)?,
+                denied: row.get(2)?,
+                queue,
+            })
+        },
+    )?)
+}
+
 pub(super) fn deny_in(tx: &Transaction<'_>, item: &Item, at: u64) -> Result<(), Error> {
     store_record(
         tx,
@@ -203,7 +328,7 @@ pub(super) fn deny_in(tx: &Transaction<'_>, item: &Item, at: u64) -> Result<(), 
             at,
         },
     )?;
-    capacity_in(tx, 0, 0)
+    inventory_in(tx)?.validate()
 }
 pub(super) fn denied_in(conn: &Connection, id: &str) -> Result<bool, Error> {
     Ok(conn.query_row(
@@ -233,63 +358,41 @@ fn decode_item(body: &str) -> Result<Item, Error> {
     }
 }
 
-pub(super) fn capacity_in(conn: &Connection, pending: usize, bytes: usize) -> Result<(), Error> {
-    let (count, pending_count): (usize, usize) = conn.query_row(
-        "SELECT COUNT(*),COALESCE(SUM(state='\"pending\"'),0) FROM learned_items",
-        [],
-        |row| Ok((row.get(0)?, row.get(1)?)),
-    )?;
-    let total = used_bytes_in(conn)?;
-    let denied: usize =
-        conn.query_row("SELECT COUNT(*) FROM learned_denials", [], |row| row.get(0))?;
-    let (reserved_slots, reserved_bytes): (usize, usize) = conn.query_row(
-        "SELECT COALESCE(SUM(reserved_slots),0), COALESCE(SUM(reserved_bytes),0) FROM learning_runs",
-        [], |row| Ok((row.get(0)?, row.get(1)?)),
-    )?;
-    if count.saturating_add(pending).saturating_add(reserved_slots) > MAX_ITEMS
-        || total.saturating_add(bytes).saturating_add(reserved_bytes) > MAX_BYTES
-        || pending_count
-            .saturating_add(pending)
-            .saturating_add(reserved_slots)
-            > MAX_PENDING
-        || denied > MAX_ITEMS
-    {
-        return Err(Error::Capacity("learned_items"));
-    }
-    Ok(())
-}
-
 pub(super) fn query_in(
     conn: &Connection,
     query: &Query,
     maximum: usize,
-) -> Result<Vec<Item>, Error> {
-    let mut stmt=conn.prepare("SELECT body FROM learned_items WHERE (?1 IS NULL OR kind=?1) AND (?2 IS NULL OR state=?2) AND (?3 IS NULL OR audience=?3) AND (?4='' OR instr(search_text,?4)>0) AND (?6='' OR id>?6) ORDER BY id LIMIT ?5")?;
-    let rows = stmt.query_map(
-        params![
-            query.kind.map(|kind| encode(&kind)).transpose()?,
-            query.state.map(|state| encode(&state)).transpose()?,
-            query.audience.as_ref().map(encode).transpose()?,
-            knowledge::retrieval::normalize(query.q.trim()),
-            maximum,
-            query
-                .cursor
-                .as_ref()
-                .map(|id| format!("learned_{id}"))
-                .unwrap_or_default()
-        ],
-        |row| row.get::<_, String>(0),
+) -> Result<(Vec<Item>, usize), Error> {
+    const FILTER: &str = "(?1 IS NULL OR kind=?1) AND (?2 IS NULL OR state=?2)
+        AND (?3 IS NULL OR audience=?3) AND (?4='' OR instr(search_text,?4)>0)
+        AND (?5 IS NULL OR id IN (SELECT id FROM learned_review_queue WHERE historical=?5))";
+    let filters = params![
+        query.kind.map(|kind| encode(&kind)).transpose()?,
+        query.state.map(|state| encode(&state)).transpose()?,
+        query.audience.as_ref().map(encode).transpose()?,
+        knowledge::retrieval::normalize(query.q.trim()),
+        query.historical,
+    ];
+    let total = conn.query_row(
+        &format!("SELECT COUNT(*) FROM learned_items WHERE {FILTER}"),
+        filters,
+        |row| row.get(0),
     )?;
-    rows.map(|row| {
-        match serde_json::from_str::<Record>(&row?).map_err(|_| Error::Invalid("learned_record"))? {
-            Record::Item(item) => {
-                validate(&item)?;
-                Ok(*item)
-            }
-            _ => Err(Error::Invalid("learned_record")),
-        }
-    })
-    .collect()
+    let cursor = query
+        .cursor
+        .as_ref()
+        .map(|id| format!("learned_{id}"))
+        .unwrap_or_default();
+    let mut stmt = conn.prepare(&format!(
+        "SELECT body FROM learned_items WHERE {FILTER} AND id>?6 ORDER BY id LIMIT ?7"
+    ))?;
+    let page = params![cursor, maximum];
+    let parameters = rusqlite::params_from_iter(filters.iter().chain(page));
+    let items = stmt
+        .query_map(parameters, |row| row.get::<_, String>(0))?
+        .map(|body| decode_item(&body?))
+        .collect::<Result<_, _>>()?;
+    Ok((items, total))
 }
 
 pub(crate) fn restore_in(
@@ -411,7 +514,7 @@ pub(crate) fn collect_sources_in(tx: &Transaction<'_>) -> Result<(), Error> {
     validate_sources_in(tx)
 }
 pub(crate) fn validate_inventory_in(conn: &Connection) -> Result<(), Error> {
-    capacity_in(conn, 0, 0)?;
+    inventory_in(conn)?.validate()?;
     let mut stmt = conn.prepare("SELECT meta_json,digest,body FROM learned_inventory")?;
     for row in stmt.query_map([], |row| {
         Ok((
@@ -437,9 +540,4 @@ pub(crate) fn validate_inventory_in(conn: &Connection) -> Result<(), Error> {
     }
     validate_sources_in(conn)?;
     Ok(())
-}
-
-pub(super) fn count_in(conn: &Connection, query: &Query) -> Result<usize, Error> {
-    Ok(conn.query_row("SELECT COUNT(*) FROM learned_items WHERE (?1 IS NULL OR kind=?1) AND (?2 IS NULL OR state=?2) AND (?3 IS NULL OR audience=?3) AND (?4='' OR instr(search_text,?4)>0)",
-        params![query.kind.map(|kind|encode(&kind)).transpose()?,query.state.map(|state|encode(&state)).transpose()?,query.audience.as_ref().map(encode).transpose()?,knowledge::retrieval::normalize(query.q.trim())],|row|row.get(0))?)
 }

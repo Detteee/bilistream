@@ -22,11 +22,18 @@ pub(crate) use commands::{
 pub(crate) use references::references_current;
 pub(crate) use references::{candidate_rows, comparison_rows, ComparisonUse, ItemUse};
 pub(crate) use references::{comparison_references_current_in, references_current_in};
-pub(crate) use storage::{collect_sources_in, restore_sources_in};
 pub(crate) use storage::{
-    initialize, item_in, restore_in, retain_staged_in, validate_inventory_in,
+    initialize, inventory_in, item_in, restore_in, restore_sources_in, retain_staged_in,
+    review_queue_in, source_cost, validate_inventory_in, ReviewQueue,
 };
-pub(crate) use storage::{source_cost, used_bytes_in};
+
+#[cfg(test)]
+pub(crate) fn write_historical_fixture_in(
+    tx: &rusqlite::Transaction<'_>,
+    item: &Item,
+) -> Result<(), Error> {
+    storage::write_historical_fixture_in(tx, item)
+}
 
 pub(crate) const MAX_ITEMS: usize = 4096;
 pub(crate) const MAX_PENDING: usize = 128;
@@ -457,7 +464,7 @@ fn sources_current_with(store: &Store, item: &Item, publication: bool) -> bool {
         };
         return sources_current_in(store, &tx, item, publication);
     }
-    evidence_current(store, item, publication)
+    evidence_current(store, &item.audience, &item.evidence, publication)
 }
 
 pub(crate) fn sources_current_in(
@@ -473,12 +480,17 @@ pub(crate) fn sources_current_in(
     {
         return false;
     }
-    evidence_current(store, item, publication)
+    evidence_current(store, &item.audience, &item.evidence, publication)
 }
 
-fn evidence_current(store: &Store, item: &Item, publication: bool) -> bool {
-    crate::notify::scope::audience_current(store, &item.audience)
-        && item.evidence.iter().all(|evidence| {
+fn evidence_current(
+    store: &Store,
+    audience: &Audience,
+    evidence: &[Evidence],
+    publication: bool,
+) -> bool {
+    crate::notify::scope::audience_current(store, audience)
+        && evidence.iter().all(|evidence| {
             crate::notify::scope::audience_current(store, &evidence.audience)
                 && match &evidence.source {
                     Source::Message {
@@ -517,6 +529,8 @@ fn evidence_current(store: &Store, item: &Item, publication: bool) -> bool {
 pub(crate) struct Query {
     pub kind: Option<Kind>,
     pub state: Option<State>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub historical: Option<bool>,
     pub q: String,
     pub audience: Option<Audience>,
     pub cursor: Option<String>,
@@ -586,6 +600,8 @@ pub(crate) fn scopes(store: &Store) -> Result<Vec<ScopeChoice>, Error> {
 
 pub(crate) fn catalogue(store: &Store, query: &Query) -> Result<Page, Error> {
     if query.q.chars().count() > 128
+        || query.historical.is_some()
+            && (query.kind != Some(Kind::Fact) || query.state != Some(State::Pending))
         || query.cursor.as_ref().is_some_and(|id| !valid_id(id))
         || query.limit.is_some_and(|limit| limit == 0 || limit > 50)
     {
@@ -599,10 +615,10 @@ pub(crate) fn catalogue(store: &Store, query: &Query) -> Result<Page, Error> {
     {
         return Err(Error::Revoked);
     }
-    let conn = knowledge::read(store)?;
+    let connection = knowledge::read(store)?;
+    let conn = connection.unchecked_transaction()?;
     let limit = query.limit.unwrap_or(25);
-    let mut items = storage::query_in(&conn, query, limit + 1)?;
-    let total = storage::count_in(&conn, query)?;
+    let (mut items, total) = storage::query_in(&conn, query, limit + 1)?;
     let more = items.len() > limit;
     items.truncate(limit);
     Ok(Page {
