@@ -365,60 +365,40 @@ impl LiveLedger {
     /// Commutative, associative, idempotent.
     pub fn join(&mut self, other: &LiveLedger) {
         self.term = self.term.max(other.term);
-        let mine = self.broadcast.clone();
-        let theirs = other.broadcast.clone();
-        let same_session = theirs.generation == mine.generation
-            && theirs.started_at == mine.started_at
-            && theirs.stream_key == mine.stream_key;
-        if (theirs.generation, theirs.started_at, &theirs.stream_key)
-            > (mine.generation, mine.started_at, &mine.stream_key)
-        {
-            // A newer broadcast: older records are cleared (rule 14).
-            let ended = if same_session {
-                theirs.ended_at.max(mine.ended_at)
-            } else {
-                theirs.ended_at
-            };
-            let end_cause = if !same_session {
-                theirs.end_cause
-            } else if mine.ended_at > theirs.ended_at {
-                mine.end_cause
-            } else {
-                theirs.end_cause.or(mine.end_cause)
-            };
+        let mine = &mut self.broadcast;
+        let theirs = &other.broadcast;
+        let order = (theirs.generation, theirs.started_at, &theirs.stream_key).cmp(&(
+            mine.generation,
+            mine.started_at,
+            &mine.stream_key,
+        ));
+        if order.is_gt() {
             if theirs.generation > mine.generation {
                 self.delivery = other.delivery.clone();
             } else {
                 merge_records(&mut self.delivery, &other.delivery);
             }
-            let end_detail = if same_session && end_cause == mine.end_cause {
-                mine.end_detail.clone()
-            } else {
-                None
-            };
-            self.broadcast = theirs;
-            self.broadcast.ended_at = ended;
-            self.broadcast.end_cause = end_cause;
-            self.broadcast.end_detail = end_detail;
-        } else if same_session {
+            mine.clone_from(theirs);
+            mine.end_detail = None;
+        } else if order.is_eq() {
             if theirs.ended_at > mine.ended_at {
-                self.broadcast.ended_at = theirs.ended_at;
-                if self.broadcast.end_cause != theirs.end_cause {
-                    self.broadcast.end_detail = None;
+                mine.ended_at = theirs.ended_at;
+                if mine.end_cause != theirs.end_cause {
+                    mine.end_detail = None;
                 }
-                self.broadcast.end_cause = theirs.end_cause;
-            } else if theirs.ended_at == mine.ended_at && self.broadcast.end_cause.is_none() {
-                self.broadcast.end_cause = theirs.end_cause;
+                mine.end_cause = theirs.end_cause;
+            } else if theirs.ended_at == mine.ended_at && mine.end_cause.is_none() {
+                mine.end_cause = theirs.end_cause;
             }
             // Switch state is monotonic: a node that has not seen the newest
             // source yet loses only that field, never the whole session.
             if theirs.switch_seq > mine.switch_seq
                 || (theirs.switch_seq == mine.switch_seq && theirs.recent.len() > mine.recent.len())
             {
-                self.broadcast.switch_seq = theirs.switch_seq.max(mine.switch_seq);
-                self.broadcast.recent = theirs.recent.clone();
+                mine.switch_seq = theirs.switch_seq;
+                mine.recent.clone_from(&theirs.recent);
                 if !theirs.current_key.is_empty() {
-                    self.broadcast.current_key = theirs.current_key.clone();
+                    mine.current_key.clone_from(&theirs.current_key);
                 }
             }
             merge_records(&mut self.delivery, &other.delivery);

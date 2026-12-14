@@ -258,9 +258,16 @@ impl ResolvedWatchChannel {
         let observed: Vec<_> = self
             .accounts
             .iter()
-            .filter_map(|(p, id)| {
-                let ident = watch_account_ident(p, id);
-                seen.iter().find(|obs| obs.ident() == ident)
+            .filter_map(|(platform, id)| {
+                let id = id.trim();
+                seen.iter().find(|observation| {
+                    observation.platform == *platform
+                        && if *platform == "twitch" {
+                            observation.channel_id.trim().eq_ignore_ascii_case(id)
+                        } else {
+                            observation.channel_id.trim() == id
+                        }
+                })
             })
             .collect();
         if observed.is_empty() {
@@ -460,12 +467,15 @@ impl LiveWatch {
     ) -> GroupEvents {
         let mut events = Vec::new();
         let mut resolved = false;
+        let observations: Vec<_> = watched
+            .iter()
+            .map(|channel| channel.live_info(seen))
+            .collect();
         for (local_id, _) in groups {
-            for channel in watched {
-                let absence = format!("g{local_id}:{}", channel.key());
+            for (channel, info) in watched.iter().zip(&observations) {
                 let key = group_live_key(channel, *local_id);
-                if let Some(info) = channel.live_info(seen) {
-                    self.absent_since.remove(&absence);
+                if let Some(info) = info {
+                    self.absent_since.remove(&key);
                     if !enabled || !can_send {
                         continue;
                     }
@@ -476,27 +486,23 @@ impl LiveWatch {
                         ledger.record_resolved(&key, start - 1);
                         resolved = true;
                     }
-                    events.push((*local_id, key, info));
+                    events.push((*local_id, key, info.clone()));
                     continue;
                 }
-                if !can_send || !session_open(ledger, &key) {
-                    self.absent_since.remove(&absence);
-                    continue;
-                }
-                if !ledger
-                    .mark(&key)
-                    .is_some_and(|mark| channel.answered_offline(silent, mark.notified_at))
+                if !can_send
+                    || !open_notice_at(ledger, &key)
+                        .is_some_and(|at| channel.answered_offline(silent, at))
                 {
-                    self.absent_since.remove(&absence);
+                    self.absent_since.remove(&key);
                     continue;
                 }
-                let since = *self.absent_since.entry(absence.clone()).or_insert(now);
+                let since = *self.absent_since.entry(key.clone()).or_insert(now);
                 if now.saturating_sub(since) < END_HOLD_SECS {
                     continue;
                 }
                 ledger.record_resolved(&key, now);
                 resolved = true;
-                self.absent_since.remove(&absence);
+                self.absent_since.remove(&key);
             }
         }
         self.absent_since

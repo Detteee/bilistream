@@ -71,14 +71,6 @@ impl Pending {
         );
     }
 
-    pub fn drain(&mut self) -> Vec<Delivered> {
-        let mut delivered = Vec::new();
-        while let Ok(result) = self.delivered_rx.try_recv() {
-            delivered.push(result);
-        }
-        delivered
-    }
-
     pub async fn recv(&mut self) -> Option<Delivered> {
         self.delivered_rx.recv().await
     }
@@ -87,7 +79,7 @@ impl Pending {
 impl Worker {
     pub(super) fn drain_group_deliveries(&mut self) {
         self.dirty |= self.active_messages.reconcile(&mut self.ledger);
-        for delivered in self.group_notices.drain() {
+        while let Ok(delivered) = self.group_notices.delivered_rx.try_recv() {
             self.apply_group_delivery(delivered);
         }
     }
@@ -137,18 +129,23 @@ impl Worker {
             true,
         );
         self.dirty |= tick.resolved;
-        let keys: HashSet<_> = self
-            .group_channels
-            .iter()
-            .flat_map(|channel| {
-                groups
-                    .iter()
-                    .map(move |(local_id, _, _)| live::group_live_key(channel, *local_id))
-            })
-            .collect();
-        self.group_notices.flights.retain(|key, flight| {
-            keys.contains(key) && (!flight.task.is_finished() || now < flight.retry_at)
-        });
+        if !self.group_notices.flights.is_empty() {
+            let keys: HashSet<_> = self
+                .group_channels
+                .iter()
+                .flat_map(|channel| {
+                    groups
+                        .iter()
+                        .map(move |(local_id, _, _)| live::group_live_key(channel, *local_id))
+                })
+                .collect();
+            self.group_notices.flights.retain(|key, flight| {
+                keys.contains(key) && (!flight.task.is_finished() || now < flight.retry_at)
+            });
+        }
+        if tick.events.is_empty() {
+            return;
+        }
         let Some(sender) = self.group_sender().filter(group_send::Sender::is_current) else {
             return;
         };

@@ -708,9 +708,9 @@ fn export_copy_snapshot_with(
             .map(|id| id.expose().to_string())
             .unwrap_or_default(),
         bound_at: state.bound_at,
-        via: state.via.clone(),
+        via: state.via,
         revision: state.revision,
-        writer: state.writer.clone(),
+        writer: state.writer,
         credentials: super::credentials::export_snapshot(&snapshot)?,
         watch: super::watch_sync::export_snapshot(super::watch_sync::List::Private, &snapshot)?,
         group_watch: super::watch_sync::export_snapshot(super::watch_sync::List::Group, &snapshot)?,

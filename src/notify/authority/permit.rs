@@ -281,7 +281,7 @@ impl Permit {
 
     fn current(&self, writing: bool, publishing_text: bool) -> bool {
         let held = &self.held;
-        let evidence = held
+        let mut evidence = held
             .evidence
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -350,7 +350,7 @@ impl Permit {
                     last_authority_seen,
                 }) == super::Authority::Fallback;
         }
-        let mut profile = evidence.profile.clone();
+        let mut profile = evidence.profile;
         if let Some(meta) = &snapshot.bot_profile {
             // Content-only publication may advance the profile while this
             // reply remains valid under the unchanged send revision.
@@ -374,7 +374,7 @@ impl Permit {
                 recovery_secs: evidence.recovery_secs,
                 observed_at: std::time::Instant::now(),
             },
-            &mut evidence.recovery.clone(),
+            &mut evidence.recovery,
         );
         if result.writer.as_deref() != Some(digest.local.as_str()) {
             self.revoke();

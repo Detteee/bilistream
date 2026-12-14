@@ -689,13 +689,16 @@ async fn query_answer(sender: &Sender, scope: QueryScope) -> QueryAnswer {
         Err(()) => return QueryAnswer::Unavailable,
     };
     let restream = query.restream;
-    let channels = sql_channels();
+    let roster = crate::config::channel_snapshot().ok();
+    let channels = roster
+        .as_ref()
+        .map_or(&[][..], |data| data.channels.as_slice());
     let watched = matches!(scope, QueryScope::GroupWatch).then(group_watch_names);
-    let (live, upcoming) = select_query_rows(&query.streams, &channels, watched.as_deref());
+    let (live, upcoming) = select_query_rows(&query.streams, channels, watched.as_deref());
     if live.is_empty() && upcoming.is_empty() {
         return QueryAnswer::Empty;
     }
-    let fallback = text_list(&live, &upcoming, &channels);
+    let fallback = text_list(&live, &upcoming, channels);
     if !card::available() || card::canvas_dimensions(live.len(), upcoming.len()).is_none() {
         return QueryAnswer::Text(fallback);
     }
@@ -712,7 +715,7 @@ async fn query_answer(sender: &Sender, scope: QueryScope) -> QueryAnswer {
                 sender,
                 stream,
                 restream.as_ref(),
-                &channels,
+                channels,
                 Arc::clone(&assembly),
             )
         })
@@ -778,12 +781,6 @@ async fn card_entry(
         card::prepare_entry_images(entry)
     })
     .await
-}
-
-fn sql_channels() -> Vec<Channel> {
-    crate::config::load_channels()
-        .map(|data| data.channels)
-        .unwrap_or_default()
 }
 
 fn group_watch_names() -> Vec<String> {

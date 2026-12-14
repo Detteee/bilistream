@@ -700,7 +700,7 @@ impl Parts {
         // 未送达 line always survive.
         let fixed = self.assemble(&[], 0);
         let fixed_len = fixed.chars().count();
-        let mut middle: Vec<String> = stripped.clone();
+        let mut middle = stripped;
         middle.extend(self.items.iter().take(MIN_LINES).cloned());
         let middle = decorate_tail(middle, self.markdown).join("\n");
         let budget = MAX_CHARS.saturating_sub(fixed_len + 2);
