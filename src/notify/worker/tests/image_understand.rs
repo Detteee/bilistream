@@ -463,11 +463,9 @@ async fn cached_facts_and_reviewed_group_meanings_remain_separate() {
 async fn concurrent_groups_do_not_purchase_the_same_hash_twice() {
     let mock = MockQq::start().await;
     let writer = Relay::start((0..3).map(|_| (200, answer("收到了")))).await;
-    let eyes = Relay::with_delay(
-        [(200, image_facts("共享的像素事实"))],
-        Duration::from_millis(100),
-    )
-    .await;
+    let eyes = Relay::start([(200, image_facts("共享的像素事实"))]).await;
+    let recognition = eyes.hold_next();
+    let reply = writer.hold_next();
     let (_temp, store) = store();
     configure(&store, &mock, OPENID);
     configure_image_roles(&store, &writer, &eyes, true);
@@ -478,19 +476,20 @@ async fn concurrent_groups_do_not_purchase_the_same_hash_twice() {
     worker
         .handle_gateway_event(with_image(at("图片", "concurrent-one", now), &eyes))
         .await;
-    for _ in 0..200 {
-        if eyes.calls() == 1 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(1)).await;
-    }
-    assert_eq!(eyes.calls(), 1);
+    tokio::time::timeout(Duration::from_secs(5), recognition.entered.notified())
+        .await
+        .expect("first group did not reach image recognition");
     worker
         .handle_gateway_event(for_group(
             with_image(at("图片", "concurrent-two", now), &eyes),
             "concurrent-group",
         ))
         .await;
+    tokio::time::timeout(Duration::from_secs(5), reply.entered.notified())
+        .await
+        .expect("second group did not start its reply during recognition");
+    reply.release.notify_one();
+    recognition.release.notify_one();
     assert_eq!(wait_messages(&mock, 2).await.len(), 2);
     wait_idle(&worker).await;
     assert_eq!(eyes.calls(), 1);
