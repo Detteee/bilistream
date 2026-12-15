@@ -36,7 +36,7 @@ export const LOG_SHAPES = [
 // module for LOG_SHAPES only must never boot the browser, so `main()` runs
 // solely when this file is the direct entry point.
 async function main() {
-  const server = createMockServer();
+  const server = createMockServer({ uploads: process.env.MOCK_CHECKS === 'uploads' });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   const base = `http://127.0.0.1:${server.address().port}`;
   const profile = await mkdtemp(join(tmpdir(), 'bilistream-mock-'));
@@ -80,6 +80,12 @@ async function main() {
     await command('browsingContext.setViewport', { context, viewport: { width: 1440, height: 1320 }, devicePixelRatio: 1 });
     await command('browsingContext.navigate', { context, url: base, wait: 'complete' });
     await waitFor("document.documentElement.classList.contains('app-ready') && document.getElementById('yt-title').textContent.includes('示例')");
+    if (process.env.MOCK_CHECKS === 'uploads') {
+      const { checkUploads } = await import('./upload-checks.mjs');
+      await checkUploads({ context, command, evaluate, waitFor });
+      await command('session.end', {});
+      return;
+    }
     if (process.env.MOCK_CHECKS === 'restart') {
       await checkRestartFlows({ context, command, evaluate, waitFor });
       await command('session.end', {});

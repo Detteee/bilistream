@@ -343,6 +343,9 @@ async function refreshClusterStatus() {
 }
 
 function renderClusterStatusAndSyncDashboard(cluster, errorMessage, options = {}) {
+  if (cluster?.local_node_id) {
+    state.hooks.setUploadAvailability?.(cluster.local_node_id.trim().toLowerCase() === 'sg');
+  }
   renderClusterStatus(cluster, errorMessage);
   observeProgramRestarts(cluster);
 

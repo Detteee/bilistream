@@ -17,6 +17,7 @@ import { configureEventStream, initEventStream } from './events.js';
 import { startLogRefresh, initLogControls, refreshLogs } from './logs.js';
 import { initNotifyLogs, startNotifyLogRefresh, refreshNotifyLogs } from './notify-logs.js';
 import { initManagementControls, loadManagementListsOnce } from './manage.js';
+import { showUploads } from './uploads.js';
 import {
   initAntiCollisionControls,
   initSystemSettingsActions,
@@ -52,7 +53,7 @@ import {
 } from './status-refresh.js';
 import { initAreaModalControls, switchToStream } from './switch-flow.js';
 
-const VIEW_IDS = ['overview', 'manage', 'settings', 'logs', 'analytics', 'notify'];
+const VIEW_IDS = ['overview', 'uploads', 'manage', 'settings', 'logs', 'analytics', 'notify'];
 const viewsLoaded = new Set();
 
 // 统计 is a lazy chunk (W14 P1). It must not import stateful app modules, so
@@ -129,12 +130,21 @@ function loadViewData(name) {
   }
 }
 
+function setUploadAvailability(available) {
+  const tab = document.getElementById('tab-uploads');
+  if (!tab) return;
+  tab.hidden = !available;
+  if (!available && isViewActive('uploads')) activateView('overview');
+  markNavOverflow();
+}
+
 function activateView(name, options = {}) {
-  if (!VIEW_IDS.includes(name)) {
+  if (!VIEW_IDS.includes(name) || document.getElementById(`tab-${name}`)?.hidden) {
     name = 'overview';
   }
 
   state.activeView = name;
+  showUploads(name === 'uploads');
 
   for (const id of VIEW_IDS) {
     const panel = document.getElementById(`view-${id}`);
@@ -189,7 +199,7 @@ function initViewRouter() {
   nav?.addEventListener('scroll', markNavOverflow, { passive: true });
   window.addEventListener('resize', markNavOverflow);
 
-  tabs.forEach((tab, index) => {
+  tabs.forEach(tab => {
     if (tab.dataset.view === 'analytics') {
       // P4: start fetching the chunk on intent; import() is memoised.
       for (const type of ['pointerenter', 'focus', 'touchstart']) {
@@ -202,7 +212,8 @@ function initViewRouter() {
       if (!offset) return;
 
       event.preventDefault();
-      const next = tabs[(index + offset + tabs.length) % tabs.length];
+      const visible = tabs.filter(item => !item.hidden);
+      const next = visible[(visible.indexOf(tab) + offset + visible.length) % visible.length];
       next.focus();
       activateView(next.dataset.view);
     });
@@ -258,7 +269,27 @@ function bindEventStream() {
   });
 }
 
-function boot() {
+async function boot() {
+  loadTheme();
+  const access = await ensureWebUiAccess();
+  if (access?.uploads_only) {
+    initThemeControls();
+    document.title = '录像投稿 · Bilistream';
+    const page = document.getElementById('main-page');
+    const view = document.getElementById('view-uploads');
+    page.querySelector('.tabbar').remove();
+    page.querySelector('#app-live-badge').remove();
+    page.querySelector('#check-updates-btn').remove();
+    page.querySelector('.views').replaceChildren(view);
+    view.removeAttribute('aria-labelledby');
+    view.removeAttribute('role');
+    view.classList.add('is-active');
+    document.documentElement.classList.add('app-ready');
+    showUploads(true);
+    return;
+  }
+  setUploadAvailability(access?.uploads_available === true);
+  state.hooks.setUploadAvailability = setUploadAvailability;
   state.hooks.switchToStream = switchToStream;
   state.hooks.refreshStatus = refreshStatus;
   state.hooks.reloadServerConfig = reloadServerConfig;
@@ -306,11 +337,8 @@ function boot() {
     }
   });
 
-  loadTheme();
-  ensureWebUiAccess().then(() => {
-    initEventStream();
-    return checkSetupStatus();
-  }).then(needsSetup => {
+  initEventStream();
+  checkSetupStatus().then(needsSetup => {
     if (!needsSetup) {
       if (isViewActive('notify')) notify.mount();
       loadVersion();

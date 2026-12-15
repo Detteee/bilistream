@@ -44,7 +44,7 @@ function streamActionFixtures() {
   };
 }
 
-export function createMockServer({ publicPage = false } = {}) {
+export function createMockServer({ publicPage = false, uploads = false } = {}) {
   const staticRoot = publicPage ? resolve(fileURLToPath(new URL('../public-dist/', import.meta.url))) : root;
   const learning = createCharacterAssociationFixture();
   let needsSetup = false;
@@ -208,7 +208,7 @@ export function createMockServer({ publicPage = false } = {}) {
       }
       if (path === '/mock/membership-stats') return send({ membership: membershipView(), operations: [...operations.keys()], operationPolls });
       const authenticated = !panelPassword || req.headers.cookie?.split('; ').includes(`mock_panel=${panelGeneration}`);
-      if (path === '/api/auth') return send({ required: !!panelPassword, authenticated: !!authenticated, can_create_password: !panelPassword && !remoteListener, can_clear_password: !!panelPassword && !remoteListener });
+      if (path === '/api/auth') return send({ uploads_available: uploads, required: !!panelPassword, authenticated: !!authenticated, can_create_password: !panelPassword && !remoteListener, can_clear_password: !!panelPassword && !remoteListener });
       if (path === '/api/auth/password') passwordAttempts++;
       if (path === '/api/setup/save-config') setupAttempts++;
       if (path.startsWith('/api/') && !['/api/login', '/api/logout'].includes(path) && !authenticated) return send({ success: false, message: '需要登录' }, 401);

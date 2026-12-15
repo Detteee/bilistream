@@ -428,11 +428,6 @@
   overflow-wrap: anywhere;
 }
 
-.cluster-member-tags {
-  flex-wrap: wrap;
-  justify-content: flex-end;
-}
-
 .cluster-member-tags .is-active {
   border-color: color-mix(in srgb, var(--ok) 40%, transparent);
   background: color-mix(in srgb, var(--ok) 10%, transparent);
@@ -521,6 +516,30 @@
   align-items: center;
   flex: 0 0 auto;
   gap: var(--sp-2);
+}
+
+/* Keep identities and role badges aligned across the member grid. */
+.cluster-member-card .cluster-peer-card-header { flex-direction: column; align-items: start; }
+.cluster-member-card .cluster-peer-identity { width: 100%; }
+.cluster-member-card .cluster-member-tags { max-width: 100%; flex-wrap: wrap; }
+.cluster-member-card :is(.cluster-peer-name, .cluster-peer-id) {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+@media (max-width: 560px) {
+  #cluster-card .cluster-header, #cluster-card .card-header-actions { gap: var(--sp-1); }
+  #cluster-card .cluster-header { padding-inline: var(--sp-3); }
+  #cluster-card .icon-btn.compact-btn {
+    width: 40px;
+    min-width: 40px;
+    height: 40px;
+    min-height: 40px;
+  }
+  #cluster-card .cluster-auto-failover-toggle { min-height: 40px; padding-inline: var(--sp-2); }
+  #cluster-card .cluster-node-tile { flex-wrap: wrap; }
+  #cluster-card .cluster-node-tile-head { flex-basis: max-content; }
+  #cluster-card .cluster-node-actions { margin-inline-start: auto; }
 }
 
 .cluster-peer-priority {
@@ -728,6 +747,215 @@
   border: 1px solid var(--line);
   border-radius: var(--r-md);
   background: var(--surface-3);
+}
+
+.bili-accounts-body {
+  display: grid;
+  gap: var(--sp-5);
+}
+
+.bili-accounts-body > .management-status:empty,
+.bili-account-role-status:empty {
+  display: none;
+}
+
+.bili-account-section-heading {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: var(--sp-2) var(--sp-3);
+  margin-bottom: var(--sp-3);
+}
+
+.bili-account-section-heading h3,
+.bili-account-login-copy h3 {
+  margin: 0;
+  font-size: var(--fs-md);
+}
+
+.bili-account-section-heading p {
+  margin: 0;
+  color: var(--text-mute);
+  font-size: var(--fs-sm);
+}
+
+.bili-account-role-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 245px), 1fr));
+  gap: var(--sp-3);
+}
+
+.bili-account-role {
+  display: grid;
+  align-content: start;
+  gap: var(--sp-2);
+  min-width: 0;
+  padding: var(--sp-3);
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+  background: var(--surface-3);
+}
+
+.bili-account-role select {
+  width: 100%;
+  min-width: 0;
+}
+
+.bili-account-role-save {
+  justify-self: start;
+}
+
+.bili-account-role-description {
+  line-height: 1.5;
+}
+
+.bili-account-list {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 285px), 1fr));
+  gap: var(--sp-3);
+}
+
+.bili-account-card {
+  display: grid;
+  align-content: start;
+  gap: var(--sp-3);
+  min-width: 0;
+  padding: var(--sp-4);
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+  background: var(--surface-3);
+}
+
+.bili-account-card-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--sp-3);
+}
+
+.bili-account-identity {
+  display: grid;
+  gap: var(--sp-1);
+  min-width: 0;
+}
+
+.bili-account-name {
+  overflow-wrap: anywhere;
+  color: var(--text);
+}
+
+.bili-account-uid,
+.bili-account-note {
+  color: var(--text-mute);
+  font-size: var(--fs-sm);
+}
+
+.bili-account-health {
+  flex: 0 0 auto;
+  padding: 2px var(--sp-2);
+  border: 1px solid var(--line);
+  border-radius: var(--r-pill);
+  color: var(--text-mute);
+  font-size: var(--fs-sm);
+  white-space: nowrap;
+}
+
+.bili-account-health[data-health="valid"] {
+  border-color: color-mix(in srgb, var(--ok) 40%, var(--line));
+  color: var(--ok);
+}
+
+.bili-account-health[data-health="invalid"] {
+  border-color: color-mix(in srgb, var(--danger) 45%, var(--line));
+  color: var(--danger);
+}
+
+.bili-account-roles-line {
+  margin: 0;
+  color: var(--text-dim);
+  font-size: var(--fs-sm);
+  overflow-wrap: anywhere;
+}
+
+.bili-account-capabilities {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--sp-1);
+}
+
+.bili-account-badge {
+  padding: 2px var(--sp-2);
+  border: 1px solid color-mix(in srgb, var(--brand) 28%, var(--line));
+  border-radius: var(--r-pill);
+  background: color-mix(in srgb, var(--brand) 8%, transparent);
+  color: var(--text-dim);
+  font-size: var(--fs-xs);
+}
+
+.bili-account-card-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--sp-2);
+  padding-top: var(--sp-2);
+  border-top: 1px solid var(--line);
+}
+
+.bili-account-login {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: var(--sp-4);
+  padding: var(--sp-4);
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-md);
+  background: var(--surface-2);
+}
+
+.bili-account-login[hidden] {
+  display: none;
+}
+
+.bili-account-login-copy {
+  display: grid;
+  gap: var(--sp-2);
+}
+
+.bili-account-login-copy .management-status {
+  margin: 0;
+}
+
+.bili-account-login-identity {
+  margin: 0;
+  color: var(--text);
+  font-weight: 650;
+}
+
+.bili-account-login-qr {
+  display: block;
+  width: min(180px, 38vw);
+  height: auto;
+  padding: var(--sp-2);
+  border: 1px solid var(--line);
+  border-radius: var(--r-sm);
+  background: #fff;
+}
+
+.bili-account-login-qr[hidden] {
+  display: none;
+}
+
+.bili-account-login-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--sp-2);
+  grid-column: 1 / -1;
+}
+
+.bili-account-login-actions [hidden] {
+  display: none;
 }
 
 .management-form-title {

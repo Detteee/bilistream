@@ -156,8 +156,17 @@ export async function checkNotifyWorkspace(tools) {
         await evaluate("window.scrollTo({top:0, behavior:'instant'})");
         const fits = await evaluate(`(() => {
           const menu = document.querySelector('#notify-settings [data-notify-menu]:not([hidden])');
+          const active = menu?.querySelector('[aria-current="page"]');
+          const activeBounds = active?.getBoundingClientRect();
+          const menuBounds = menu?.getBoundingClientRect();
+          const mobileMenuScrolls = innerWidth <= 900 && getComputedStyle(menu).overflowX === 'auto';
+          const activeFitsMenu = activeBounds && menuBounds
+            && activeBounds.left >= menuBounds.left + menu.clientLeft - 1
+            && activeBounds.right <= menuBounds.left + menu.clientLeft + menu.clientWidth + 1;
           const buttons = [...document.querySelectorAll('#notify-workspace-nav button, #notify-overview button, [data-notify-menu] button, .notify-queue-actions button')];
-          return document.documentElement.scrollWidth <= innerWidth + 1 && menu.scrollWidth <= menu.clientWidth + 1
+          const menuFits = menu.scrollWidth <= menu.clientWidth + 1;
+          return document.documentElement.scrollWidth <= innerWidth + 1
+            && (innerWidth <= 900 ? mobileMenuScrolls && activeFitsMenu : menuFits)
             && buttons.filter(button => button.checkVisibility()).every(button => button.getBoundingClientRect().height >= 43.5);
         })()`);
         assert.ok(fits, `${page} menu and actions fit at ${width}/${theme}`);

@@ -93,6 +93,29 @@
 #view-notify #notify-page-title:focus { outline: none; }
 #view-notify .notify-section { min-width: 0; }
 #view-notify .notify-section > .subsection-title { margin-bottom: 14px; }
+#view-notify #notify-settings[data-notify-page="notifications/rules"] #notify-rules .notify-rules-body > :is(.notify-types, .notify-section) {
+  padding-inline: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+}
+#view-notify #notify-settings[data-notify-page="notifications/rules"] #notify-llm {
+  border: 0;
+  background: transparent;
+  box-shadow: none;
+}
+#view-notify #notify-settings[data-notify-page="notifications/rules"] #notify-llm > .panel__head { display: none; }
+#view-notify #notify-settings[data-notify-page="notifications/rules"] #notify-llm > .panel__body { padding: 0; }
+#view-notify #notify-settings[data-notify-page="notifications/rules"] #notify-llm-management[data-state="local"] { display: none; }
+#view-notify #notify-settings[data-notify-page="notifications/rules"] #notify-llm-management:not([data-state="local"]) {
+  margin-top: var(--sp-3);
+  padding: var(--sp-2) 0;
+  border: 0;
+  border-bottom: 1px solid var(--line);
+  border-radius: 0;
+  background: transparent;
+}
 #view-notify :is(.notify-llm-knowledge-manager, .notify-persona-workspace, .notify-persona-selection, .notify-sticker-workspace) :is(button, select, input:not([type="checkbox"]):not([type="radio"]), summary) { min-height: 44px; }
 #view-notify :is(.notify-knowledge-tabs, .notify-sticker-tabs, .notify-plugin-tabs) {
   display: flex;
@@ -139,8 +162,21 @@
   #view-notify .notify-workspace-layout { grid-template-columns: minmax(0, 1fr); gap: 12px; }
   #view-notify .notify-workspace-sidebar { position: static; padding: 0; gap: 12px; }
   #view-notify .notify-workspaces button { justify-content: center; min-height: 44px; }
-  #view-notify .notify-workspace-sidebar nav { display: flex; flex-wrap: wrap; border-bottom: 1px solid var(--line); padding-bottom: 6px; }
-  #view-notify .notify-workspace-sidebar nav button { flex: 1 0 auto; width: auto; justify-content: center; padding-inline: 8px; }
+  #view-notify .notify-workspace-sidebar nav:not([hidden]) {
+    display: flex;
+    flex-wrap: nowrap;
+    gap: 4px;
+    width: 100%;
+    overflow-x: auto;
+    overflow-y: hidden;
+    overscroll-behavior-x: contain;
+    scrollbar-width: thin;
+    border-bottom: 1px solid var(--line);
+    padding-bottom: 6px;
+    -webkit-overflow-scrolling: touch;
+  }
+  #view-notify .notify-workspace-sidebar nav[hidden] { display: none !important; }
+  #view-notify .notify-workspace-sidebar nav button { flex: 0 0 auto; width: max-content; justify-content: center; padding-inline: 8px; white-space: nowrap; }
   #view-notify .notify-workspace-sidebar nav button[aria-current="page"] { box-shadow: inset 0 -2px var(--brand); }
   #view-notify .notify-nav-caption, #view-notify .notify-workspace-sidebar svg { display: none; }
 }
@@ -160,8 +196,7 @@
   #view-notify .notify-workspaces svg { width: 15px; height: 15px; flex-basis: 15px; }
   #view-notify .notify-page-heading h2 { font-size: 20px; }
   #view-notify .notify-workspace-sidebar nav button { font-size: 12px; padding-inline: 6px; }
-  #view-notify .notify-workspace-sidebar nav:not([data-notify-menu="overview"]) button { flex-basis: 29%; }
-  #view-notify .notify-workspace-sidebar nav[data-notify-menu="overview"] button { padding-inline: 2px; }
+  #view-notify .notify-workspace-sidebar nav[data-notify-menu="overview"] button { padding-inline: 6px; }
   #view-notify .notify-resource-editor-empty svg { width: 26px; height: 26px; }
 }
 

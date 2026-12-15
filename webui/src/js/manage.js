@@ -1,4 +1,5 @@
 import { bindYoutubeResolver } from './channel-resolver.js';
+import { initBilibiliAccountManagement, loadBilibiliAccountsOnce } from './bilibili-account-management.js';
 // manage.js — extracted from app.js
 
 import { loadAreaCatalog, fillAreaCatalog } from './area-catalog.js';
@@ -57,6 +58,7 @@ async function loadManagedAreaCatalog() {
   finally { button.disabled = false; }
 }
 function initManagementControls() {
+  initBilibiliAccountManagement();
   bindYoutubeResolver('channel-youtube', 'manage-resolve-youtube');
   document.getElementById('area-catalog-load')?.addEventListener('click', loadManagedAreaCatalog);
   document.getElementById('area-catalog-select')?.addEventListener('change', event => {
@@ -114,6 +116,8 @@ function createManagementMeta(label, values, extraClass = '') {
 // Areas and channels are fetched the first time the management view is
 // opened, then only on explicit refresh.
 function loadManagementListsOnce() {
+  loadBilibiliAccountsOnce();
+
   const areasContent = document.getElementById('areas-content');
   if (areasContent && areasContent.dataset.loaded !== 'true') {
     loadAreas();

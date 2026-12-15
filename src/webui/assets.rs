@@ -11,6 +11,7 @@ macro_rules! asset {
 pub(crate) const BUNDLED_ASSETS: &[(&str, &[u8])] = &[
     asset!("webui/dist/index.html"),
     asset!("webui/dist/styles.css"),
+    asset!("webui/dist/uploads.css"),
     asset!("webui/dist/shared.css"),
     asset!("webui/dist/responsive.css"),
     asset!("webui/dist/notify-workspace.css"),
