@@ -16,6 +16,8 @@ struct LaunchArgs {
     port: u16,
     ffmpeg_log_level: String,
     tray: bool,
+    uploads_only: bool,
+    upload_preview: bool,
 }
 
 impl std::fmt::Debug for LaunchArgs {
@@ -64,6 +66,8 @@ Options:\n\
   --ffmpeg-log-level LEVEL    error, info, or debug (default error)\n\
   --tray                      System tray (default on Windows)\n\
   --webui                     Console Web UI (default on Linux/macOS)\n\
+  --sg-uploads-only           Run the standalone SG recording queue on loopback\n\
+  --upload-preview            Isolated 30-second samples, submission disabled\n\
   --reset-panel-password      Clear panel password and sessions offline, then exit\n\
   -h, --help                  Print help\n\
   -V, --version               Print version",
@@ -135,6 +139,8 @@ fn parse_launch_args_with(
         None => "error".to_string(),
     };
 
+    let mut uploads_only = false;
+    let mut upload_preview = false;
     let mut i = 1;
     while i < argv.len() {
         let arg = argv[i].as_str();
@@ -147,6 +153,8 @@ fn parse_launch_args_with(
             "-h" | "--help" => return Ok(ParseOutcome::Help),
             "-V" | "--version" => return Ok(ParseOutcome::Version),
             "--bind" => bind = take_value(argv, &mut i, inline, "--bind")?,
+            "--sg-uploads-only" if inline.is_none() => uploads_only = true,
+            "--upload-preview" if inline.is_none() => upload_preview = true,
             "--password" => {
                 password = Some(take_value(argv, &mut i, inline, "--password")?);
             }
@@ -202,6 +210,12 @@ fn parse_launch_args_with(
         bind = "127.0.0.1".to_string();
     }
     let password = password.filter(|value| !value.trim().is_empty());
+    if !uploads_only && upload_preview {
+        return Err("--upload-preview requires --sg-uploads-only".into());
+    }
+    if uploads_only && !crate::webui::parse_bind(&bind)?.is_loopback() {
+        return Err("--sg-uploads-only requires a loopback address".into());
+    }
 
     Ok(ParseOutcome::Launch(LaunchArgs {
         bind,
@@ -211,6 +225,8 @@ fn parse_launch_args_with(
         port,
         ffmpeg_log_level,
         tray,
+        uploads_only,
+        upload_preview,
     }))
 }
 
@@ -298,6 +314,7 @@ pub struct BackendRuntime {
     monitor: Option<std::thread::JoinHandle<()>>,
     server: tokio::task::JoinHandle<()>,
     dependencies: tokio::task::JoinHandle<()>,
+    uploads: tokio::task::JoinHandle<()>,
     watch_index: crate::notify::watch_index::Service,
     _notify_worker: Option<crate::notify::NotifyWorker>,
     _bili_worker: crate::notify::bilibili::BiliWorker,
@@ -347,7 +364,7 @@ impl BackendRuntime {
             .await
             .map_err(|error| error.to_string())?;
         crate::cluster::handoff::reconcile_startup().await?;
-        // Register both consumers before allowing any producer to run. Their
+        // Register consumers before allowing any producer to run. Their
         // lifetime belongs to the backend, independently of listener rebinds.
         crate::history::start().await;
         let (watch_index, qq_watch, bili_watch) = crate::notify::watch_index::Service::start();
@@ -357,6 +374,7 @@ impl BackendRuntime {
             tokio::spawn(crate::danmaku_bot::transport::run_conversation_receiver());
         let bili_sync = tokio::spawn(crate::cluster::danmaku_bot::run());
         let bili_notices = crate::danmaku_bot::notices::start(bili_watch);
+        let uploads = crate::uploads::start(state.clone());
         crate::events::seal();
         let (stop_monitor, monitor) =
             spawn_monitor_loop(log_level.to_owned()).map_err(|e| e.to_string())?;
@@ -383,6 +401,7 @@ impl BackendRuntime {
             monitor: Some(monitor),
             server,
             dependencies,
+            uploads,
             watch_index,
             _notify_worker: notify_worker,
             _bili_worker: bili_worker,
@@ -395,6 +414,8 @@ impl BackendRuntime {
     pub async fn shutdown(mut self) {
         let _ = self.stop_monitor.send(true);
         self.dependencies.abort();
+        self.uploads.abort();
+        let _ = (&mut self.uploads).await;
         self.watch_index.stop();
         self._bili_worker.stop();
         self.bili_receiver.abort();
@@ -421,6 +442,7 @@ impl Drop for BackendRuntime {
         // Fallback for entry-point cancellation; explicit shutdown also joins.
         let _ = self.stop_monitor.send(true);
         self.dependencies.abort();
+        self.uploads.abort();
         self.watch_index.stop();
         self.server.abort();
         self._bili_worker.stop();
@@ -611,6 +633,22 @@ pub async fn cli_main() -> Result<(), Box<dyn std::error::Error>> {
         },
     )?;
 
+    if launch.uploads_only {
+        state.uploads().standalone(launch.upload_preview).await?;
+        let listener = crate::webui::server::bind_webui(launch.port).await?;
+        let auth = crate::webui::listen::prepare_auth(listener.local_addr()?.ip()).await?;
+        let app = crate::webui::server::uploads_app(state.clone(), auth);
+        let worker = crate::uploads::start(state);
+        crate::events::seal();
+        let outcome = tokio::select! {
+            result = axum::serve(listener, app.into_make_service_with_connect_info::<std::net::SocketAddr>()) => result,
+            result = shutdown_signal() => result,
+        };
+        worker.abort();
+        let _ = worker.await;
+        return outcome.map_err(Into::into);
+    }
+
     let readiness = tokio::task::spawn_blocking(|| -> std::io::Result<bool> {
         Ok(!crate::storage::contains("config.json")? || !crate::storage::contains("cookies.json")?)
     })
@@ -767,6 +805,8 @@ mod tests {
             port: 1,
             ffmpeg_log_level: "error".into(),
             tray: false,
+            uploads_only: false,
+            upload_preview: false,
         };
         let text = format!("{:?}", ParseOutcome::Launch(args));
         assert!(!text.contains("synthetic-panel-password-9"), "{text}");
@@ -918,6 +958,18 @@ mod tests {
             .chain(args.iter().map(|s| (*s).to_string()))
             .collect();
         parse_launch_args_with(&argv, None, None, None, None, false)
+    }
+
+    #[test]
+    fn standalone_preview_is_local_and_explicit() {
+        assert!(parse_test_args(&["--upload-preview"]).is_err());
+        assert!(parse_test_args(&["--sg-uploads-only", "--bind", "0.0.0.0"]).is_err());
+        let ParseOutcome::Launch(args) =
+            parse_test_args(&["--sg-uploads-only", "--upload-preview"]).unwrap()
+        else {
+            panic!("expected preview");
+        };
+        assert!(args.uploads_only && args.upload_preview);
     }
 
     #[test]

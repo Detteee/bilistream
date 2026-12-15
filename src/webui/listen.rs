@@ -476,6 +476,8 @@ fn logical_path(path: &str) -> String {
 
 #[derive(Serialize)]
 pub struct AuthStatus {
+    pub uploads_only: bool,
+    pub uploads_available: bool,
     pub required: bool,
     pub authenticated: bool,
     pub can_create_password: bool,
@@ -496,6 +498,8 @@ pub(super) async fn auth_status(
         .get::<ConnectInfo<SocketAddr>>()
         .map(|peer| peer.0);
     Json(AuthStatus {
+        uploads_only: crate::AppState::current().uploads().is_standalone(),
+        uploads_available: authenticated && crate::uploads::sg_config().is_some(),
         required,
         authenticated,
         can_create_password: !required && local_creation(auth.bind, request.headers(), peer),

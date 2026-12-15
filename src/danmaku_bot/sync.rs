@@ -230,6 +230,7 @@ pub(crate) fn accept(
         if let Some(incoming) = incoming.account {
             let (held, _) = account::parse(tx.read(account::RECORD)?)?;
             if incoming.stamp > held.stamp {
+                crate::bilibili_accounts::sync_bot_record_tx(tx, &incoming)?;
                 tx.write(
                     account::RECORD,
                     serde_json::to_value(incoming).map_err(|_| invalid())?,

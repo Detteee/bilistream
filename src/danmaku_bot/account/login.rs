@@ -221,6 +221,8 @@ pub(crate) async fn commit_login(store: Arc<Store>, id: String, expected: u64) -
             let (old, revision) = parse(tx.read(RECORD)?)?;
             check_revision(expected, revision)?;
             let now = crate::storage::now();
+            let saved_login = login.clone();
+            let saved_identity = identity.clone();
             let record = Record {
                 stamp: old.stamp.next(&guard.node)?,
                 generation: old.generation.checked_add(1).ok_or_else(invalid)?,
@@ -232,7 +234,16 @@ pub(crate) async fn commit_login(store: Arc<Store>, id: String, expected: u64) -
                 refreshed_at: now,
             };
             record.validate()?;
-            tx.write(RECORD, serde_json::to_value(record).map_err(|_| invalid())?)
+            let revision =
+                tx.write(RECORD, serde_json::to_value(record).map_err(|_| invalid())?)?;
+            crate::bilibili_accounts::sync_role_login_tx(
+                tx,
+                crate::bilibili_accounts::Role::Bot,
+                saved_login,
+                Some(saved_identity.name),
+                None,
+            )?;
+            Ok(revision)
         })?;
         *held = None;
         Ok(revision)

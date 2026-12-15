@@ -37,6 +37,7 @@ use crate::updater;
 
 pub(crate) mod admin_stream_list;
 pub(crate) mod ai_usage;
+pub(crate) mod bilibili_accounts;
 mod cluster;
 mod cluster_membership;
 mod config;
@@ -61,6 +62,7 @@ mod status;
 mod storage;
 mod stream_control;
 pub(crate) mod stream_switch;
+pub(crate) mod uploads;
 pub(crate) mod youtube_api_status;
 
 pub use cluster::*;

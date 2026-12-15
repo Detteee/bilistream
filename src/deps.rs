@@ -333,7 +333,7 @@ const MAX_FFMPEG_BYTES: u64 = 512 * 1024 * 1024;
 #[cfg(any(windows, test))]
 const FFMPEG_EXECUTABLES: [&str; 2] = ["ffmpeg.exe", "ffprobe.exe"];
 
-async fn check_command_installed(command: &str) -> bool {
+pub(crate) async fn check_command_installed(command: &str) -> bool {
     let mut process = std::process::Command::new(command);
     crate::plugins::subprocess::configure_no_window(&mut process);
     process.arg(if matches!(command, "ffmpeg" | "ffprobe") {

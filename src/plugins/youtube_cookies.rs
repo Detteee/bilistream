@@ -231,6 +231,32 @@ pub async fn run(command: Command, browser: Option<String>, limit: Duration) -> 
     run_with_store(storage::global()?, command, browser, limit).await
 }
 
+/// A replay can take hours. Give it an isolated, read-only snapshot so live
+/// probes never wait on a download or receive an old jar on completion.
+pub(crate) async fn download(
+    command: Command,
+    browser: Option<String>,
+    limit: Duration,
+) -> io::Result<Output> {
+    let store = storage::global()?;
+    let (mut sender, receiver) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        let result = run_owned(
+            store,
+            command,
+            browser,
+            tokio::time::Instant::now() + limit,
+            sender.closed(),
+            false,
+        )
+        .await;
+        let _ = sender.send(result);
+    });
+    receiver
+        .await
+        .map_err(|_| io::Error::other("录像下载已停止"))?
+}
+
 async fn run_with_store(
     store: Arc<Store>,
     command: Command,
@@ -240,7 +266,7 @@ async fn run_with_store(
     let deadline = tokio::time::Instant::now() + limit;
     let (mut sender, receiver) = tokio::sync::oneshot::channel();
     tokio::spawn(async move {
-        let result = run_owned(store, command, browser, deadline, sender.closed()).await;
+        let result = run_owned(store, command, browser, deadline, sender.closed(), true).await;
         let _ = sender.send(result);
     });
     receiver
@@ -256,7 +282,15 @@ pub(crate) async fn run_cancellable(
     deadline: tokio::time::Instant,
     cancelled: impl std::future::Future<Output = ()>,
 ) -> io::Result<Output> {
-    run_owned(storage::global()?, command, browser, deadline, cancelled).await
+    run_owned(
+        storage::global()?,
+        command,
+        browser,
+        deadline,
+        cancelled,
+        true,
+    )
+    .await
 }
 
 async fn run_owned(
@@ -265,13 +299,18 @@ async fn run_owned(
     browser: Option<String>,
     deadline: tokio::time::Instant,
     cancelled: impl std::future::Future<Output = ()>,
+    write_back: bool,
 ) -> io::Result<Output> {
     tokio::pin!(cancelled);
     let queue = queue(&store);
-    let _guard = tokio::select! {
-        biased;
-        _ = &mut cancelled => return Err(io::Error::new(io::ErrorKind::Interrupted, "Cookie 查询已取消")),
-        result = tokio::time::timeout_at(deadline, queue.lock()) => result.map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "Cookie 查询等待超时"))?,
+    let _guard = if write_back {
+        Some(tokio::select! {
+            biased;
+            _ = &mut cancelled => return Err(io::Error::new(io::ErrorKind::Interrupted, "Cookie 查询已取消")),
+            result = tokio::time::timeout_at(deadline, queue.lock()) => result.map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "Cookie 查询等待超时"))?,
+        })
+    } else {
+        None
     };
     let mut jar = None;
     let mut expected = 0;
@@ -302,7 +341,7 @@ async fn run_owned(
             .as_deref(),
     )
     .await?;
-    if let Some(jar) = jar {
+    if let Some(jar) = jar.filter(|_| write_back) {
         let current = store.read(NAME)?.map(|d| d.revision).unwrap_or(0);
         if current != expected {
             return Err(io::Error::new(
@@ -907,6 +946,7 @@ sys.exit(1)
                 async {
                     let _ = cancelled.await;
                 },
+                true,
             )
             .await
         });

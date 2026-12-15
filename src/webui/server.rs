@@ -81,15 +81,35 @@ pub(crate) async fn serve_prepared(
     Ok(())
 }
 
-/// Exact production router and response layers; tests serve this too.
-pub(crate) fn build_app(state: AppState, auth: std::sync::Arc<super::listen::AuthState>) -> Router {
-    let api_router = Router::new()
+fn base_routes() -> Router<AppState> {
+    Router::new()
         .route("/health", get(health_check))
         .route("/auth", get(auth_status))
         .route("/auth/password", post(change_password))
         .route("/login", post(login))
         .route("/logout", post(logout))
         .route("/version", get(api::get_version))
+        .route(
+            "/uploads",
+            get(api::uploads::list).post(api::uploads::change),
+        )
+        .route("/uploads/{key}/cover", get(api::uploads::cover))
+}
+
+pub(crate) fn uploads_app(
+    state: AppState,
+    auth: std::sync::Arc<super::listen::AuthState>,
+) -> Router {
+    admin_router(
+        base_routes().route("/manage/channels", get(api::get_channels_manage)),
+        state,
+        auth,
+    )
+}
+
+/// Exact production router and response layers; tests serve this too.
+pub(crate) fn build_app(state: AppState, auth: std::sync::Arc<super::listen::AuthState>) -> Router {
+    let api_router = base_routes()
         .route("/status", get(api::get_status))
         .route("/events", get(events::sse_events))
         .route("/network-status", get(api::get_network_status))
@@ -538,6 +558,34 @@ pub(crate) fn build_app(state: AppState, auth: std::sync::Arc<super::listen::Aut
         .route("/manage/channels", post(api::add_channel))
         .route("/manage/channels", put(api::update_channel_manage))
         .route("/manage/channels/{name}", delete(api::delete_channel))
+        .route(
+            "/manage/bilibili-accounts",
+            get(api::bilibili_accounts::list),
+        )
+        .route(
+            "/manage/bilibili-accounts/login",
+            post(api::bilibili_accounts::login_begin),
+        )
+        .route(
+            "/manage/bilibili-accounts/poll",
+            post(api::bilibili_accounts::login_poll),
+        )
+        .route(
+            "/manage/bilibili-accounts/save",
+            post(api::bilibili_accounts::login_save),
+        )
+        .route(
+            "/manage/bilibili-accounts/login/cancel",
+            post(api::bilibili_accounts::login_cancel),
+        )
+        .route(
+            "/manage/bilibili-accounts/assign",
+            post(api::bilibili_accounts::assign),
+        )
+        .route(
+            "/manage/bilibili-accounts/remove",
+            post(api::bilibili_accounts::remove),
+        )
         .route("/crop/capture/{platform}", post(api::capture_frame))
         .route("/crop/update", post(api::update_crop))
         .route("/ffmpeg-cache/update", post(api::update_ffmpeg_cache))
@@ -562,7 +610,16 @@ pub(crate) fn build_app(state: AppState, auth: std::sync::Arc<super::listen::Aut
                     }
                 },
             ),
-        )
+        );
+    admin_router(api_router, state, auth)
+}
+
+fn admin_router(
+    routes: Router<AppState>,
+    state: AppState,
+    auth: std::sync::Arc<super::listen::AuthState>,
+) -> Router {
+    let api_router = routes
         .layer(middleware::from_fn(require_webui_auth))
         .layer(Extension(auth));
 

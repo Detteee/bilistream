@@ -9,7 +9,12 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
-const CONFIG_SOURCES: [&str; 3] = ["config.json", "cookies.json", "channels.json"];
+const CONFIG_SOURCES: [&str; 4] = [
+    "config.json",
+    "cookies.json",
+    "channels.json",
+    crate::bilibili_accounts::RECORD,
+];
 type ConfigRevisions = [Option<u64>; CONFIG_SOURCES.len()];
 static CONFIG_CACHE: RwLock<Option<Config>> = RwLock::new(None);
 
@@ -970,6 +975,8 @@ pub(crate) fn load_config_snapshot() -> Result<Config, Box<dyn Error>> {
     let mut config = config_from_documents(
         &stored.value,
         docs.get("cookies.json").map(|doc| &doc.value),
+        docs.get(crate::bilibili_accounts::RECORD)
+            .map(|doc| &doc.value),
     )?;
     config.snapshot = Some(Arc::new(ConfigSnapshot {
         json: serde_json::to_value(&config)?,
@@ -990,9 +997,16 @@ pub(crate) fn load_config_snapshot() -> Result<Config, Box<dyn Error>> {
 fn config_from_documents(
     value: &serde_json::Value,
     cookies: Option<&serde_json::Value>,
+    accounts: Option<&serde_json::Value>,
 ) -> Result<Config, Box<dyn Error>> {
     let mut config = Config::deserialize(value)?;
-    config.bililive.credentials = cookies.and_then(stored_credentials).unwrap_or_default();
+    let selected = accounts
+        .map(crate::bilibili_accounts::restream_credentials_from_value)
+        .transpose()?
+        .flatten();
+    config.bililive.credentials = selected
+        .or_else(|| cookies.and_then(stored_credentials))
+        .unwrap_or_default();
     Ok(config)
 }
 
@@ -1100,13 +1114,17 @@ async fn save_config_inner(
             documents,
         )?;
         let mut saved = Config::deserialize(&json)?;
-        saved.bililive.credentials = store
-            .read("cookies.json")
-            .ok()
-            .flatten()
+        let selected = store
+            .read(crate::bilibili_accounts::RECORD)?
+            .filter(|doc| Some(doc.revision) == source_keys[3])
+            .map(|doc| crate::bilibili_accounts::restream_credentials_from_value(&doc.value))
+            .transpose()?
+            .flatten();
+        let legacy = store
+            .read("cookies.json")?
             .filter(|doc| Some(doc.revision) == source_keys[1])
-            .and_then(|doc| stored_credentials(&doc.value))
-            .unwrap_or(credentials);
+            .and_then(|doc| stored_credentials(&doc.value));
+        saved.bililive.credentials = selected.or(legacy).unwrap_or(credentials);
         let _publication = CONFIG_PUBLICATION_LOCK
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -1214,13 +1232,14 @@ fn commit_config_bundle(
                 .ok_or_else(|| std::io::Error::other("configuration was removed during edit"))?;
         tx.write("config.json", merged.clone())?;
         documents(tx)?;
-        let [config, cookies, channels] = CONFIG_SOURCES;
+        let [config, cookies, channels, accounts] = CONFIG_SOURCES;
         Ok((
             merged,
             [
                 tx.revision(config)?,
                 tx.revision(cookies)?,
                 tx.revision(channels)?,
+                tx.revision(accounts)?,
             ],
         ))
     })
@@ -1353,6 +1372,10 @@ fn managed_document_committed() {
     crate::webui::stream_list::wake();
 }
 
+pub(crate) fn bilibili_accounts_committed() {
+    managed_document_committed();
+}
+
 pub(crate) fn write_file_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let (tmp_path, mut tmp_file) = create_unique_tmp_file(path)?;
     let write_result = tmp_file.write_all(bytes).and_then(|_| tmp_file.sync_all());
@@ -1400,10 +1423,13 @@ fn unique_tmp_path(path: &Path) -> PathBuf {
 }
 
 pub async fn refresh_credentials() -> Result<(), Box<dyn std::error::Error>> {
-    let doc = crate::storage::global()?
-        .read("cookies.json")?
+    let store = crate::storage::global()?;
+    let selected_updated_at = crate::bilibili_accounts::restream_updated_at(&store)?;
+    let legacy_updated_at = store.read("cookies.json")?.map(|doc| doc.updated_at);
+    let updated_at = selected_updated_at
+        .or(legacy_updated_at)
         .ok_or("请在设置向导中登录哔哩哔哩")?;
-    if crate::storage::now().saturating_sub(doc.updated_at) > COOKIE_REFRESH_AGE_SECS {
+    if crate::storage::now().saturating_sub(updated_at) > COOKIE_REFRESH_AGE_SECS {
         tracing::info!("正在刷新哔哩哔哩登录状态");
         bilibili::renew().await?;
     }
@@ -1603,7 +1629,7 @@ mod tests {
                 "twitch": {"proxy": "http://synthetic-snap-user:synthetic-snap-pass@proxy.example:8080"},
             }),
             revision: 7,
-            source_keys: [Some(11), None, None],
+            source_keys: [Some(11), None, None, None],
         };
         let mut config = crate::test_support::config("synthetic-node", 0);
         config.snapshot = Some(std::sync::Arc::new(snapshot));
@@ -1702,7 +1728,7 @@ mod tests {
 
     #[test]
     fn settings_are_readable_without_credentials() {
-        let config = config_from_documents(&fixture_json(), None).unwrap();
+        let config = config_from_documents(&fixture_json(), None, None).unwrap();
         assert_eq!(config.interval, 15);
         assert!(config.bililive.credentials.sessdata.is_empty());
     }
@@ -1796,7 +1822,7 @@ mod tests {
         }
         old["extension"] = serde_json::json!({"keep":"old-custom-value"});
         store.write("config.json", old.clone()).unwrap();
-        let loaded = config_from_documents(&old, None).unwrap();
+        let loaded = config_from_documents(&old, None, None).unwrap();
         assert!(!loaded.show_priority_channel);
         assert!(loaded.show_twitch);
         assert!(loaded.youtube_rss_enabled);
@@ -1819,7 +1845,7 @@ mod tests {
         base["history"]["retention"]["rollup_days"] = serde_json::json!(90);
         base["history"]["retention"]["event_days"] = serde_json::json!(180);
         store.write("config.json", base.clone()).unwrap();
-        let mut edited = config_from_documents(&base, None).unwrap();
+        let mut edited = config_from_documents(&base, None, None).unwrap();
         edited.history.retention = edited.history.retention.effective();
         edited.history.retention.max_mb = 1024;
         let edited = serde_json::to_value(edited).unwrap();
@@ -1837,7 +1863,7 @@ mod tests {
             store.read("config.json").unwrap().unwrap().value,
             concurrent
         );
-        let mut fresh = config_from_documents(&concurrent, None).unwrap();
+        let mut fresh = config_from_documents(&concurrent, None, None).unwrap();
         fresh.history.retention = fresh.history.retention.effective();
         fresh.history.retention.max_mb = 1024;
         let saved = commit_config_snapshot(

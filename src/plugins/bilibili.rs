@@ -1717,7 +1717,22 @@ async fn save_login_info(credential: &Credential, info: LoginInfo) -> Result<(),
     });
 
     let store = crate::storage::global()?;
-    tokio::task::spawn_blocking(move || store.write("cookies.json", final_info)).await??;
+    tokio::task::spawn_blocking(move || {
+        store.transaction(move |tx| {
+            let login = serde_json::from_value(final_info.clone())
+                .map_err(|_| std::io::Error::other("Bilibili 登录信息无效"))?;
+            crate::bilibili_accounts::sync_role_login_tx(
+                tx,
+                crate::bilibili_accounts::Role::Restream,
+                login,
+                None,
+                None,
+            )?;
+            tx.write("cookies.json", final_info)
+        })
+    })
+    .await??;
+    crate::config::bilibili_accounts_committed();
     crate::webui::state::request_status_refresh();
 
     Ok(())
@@ -1794,7 +1809,22 @@ pub async fn login() -> Result<(), Box<dyn Error>> {
     });
 
     let store = crate::storage::global()?;
-    tokio::task::spawn_blocking(move || store.write("cookies.json", final_info)).await??;
+    tokio::task::spawn_blocking(move || {
+        store.transaction(move |tx| {
+            let login = serde_json::from_value(final_info.clone())
+                .map_err(|_| std::io::Error::other("Bilibili 登录信息无效"))?;
+            crate::bilibili_accounts::sync_role_login_tx(
+                tx,
+                crate::bilibili_accounts::Role::Restream,
+                login,
+                None,
+                None,
+            )?;
+            tx.write("cookies.json", final_info)
+        })
+    })
+    .await??;
+    crate::config::bilibili_accounts_committed();
     crate::webui::state::request_status_refresh();
     println!("登录成功，凭据已加密保存");
 
@@ -1804,6 +1834,18 @@ pub async fn login() -> Result<(), Box<dyn Error>> {
 /// Renews the authentication tokens using the existing login info
 pub async fn renew() -> Result<(), Box<dyn Error>> {
     let store = crate::storage::global()?;
+    if let Some((revision, account_id, login_info, _)) =
+        crate::bilibili_accounts::restream_login(&store)?
+    {
+        let credential = Credential::new()?;
+        let new_info = credential
+            .renew_tokens(login_info)
+            .await
+            .map_err(|error| -> Box<dyn Error> { error })?;
+        crate::bilibili_accounts::update_login(&store, revision, account_id, new_info)?;
+        crate::config::bilibili_accounts_committed();
+        return Ok(());
+    }
     let snapshot = store.read("cookies.json")?.ok_or("尚未登录哔哩哔哩")?;
     let credential = Credential::new()?;
     let login_info: LoginInfo = serde_json::from_value(snapshot.value)?;

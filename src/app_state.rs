@@ -34,6 +34,7 @@ struct Inner {
     cluster_monitoring_changed: Notify,
     cluster_node_mode_apply: tokio::sync::Mutex<()>,
     cluster_switch: tokio::sync::Mutex<()>,
+    uploads: crate::uploads::Service,
     /// The live group-assistant book, installed by the running worker. The
     /// panel reads mute deadlines, recent decisions and counters from it; the
     /// default `None` keeps every Web UI test and a headless process honest.
@@ -52,9 +53,14 @@ impl AppState {
                 cluster_monitoring_changed: Notify::new(),
                 cluster_node_mode_apply: tokio::sync::Mutex::new(()),
                 cluster_switch: tokio::sync::Mutex::new(()),
+                uploads: crate::uploads::Service::default(),
                 notify_book: RwLock::new(None),
             }),
         }
+    }
+
+    pub(crate) fn uploads(&self) -> &crate::uploads::Service {
+        &self.inner.uploads
     }
 
     /// Publish the running worker's social book to the panel. Called once per

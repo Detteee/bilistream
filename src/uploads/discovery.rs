@@ -1,0 +1,319 @@
+use super::model::{Job, Platform, WEEK};
+use super::queue::Queue;
+use crate::plugins::{holodex, http, subprocess, twitch};
+use chrono::{DateTime, Local};
+use serde_json::{json, Value};
+use std::time::Duration;
+
+fn timestamp(row: &Value) -> Option<DateTime<Local>> {
+    ["start_actual", "available_at", "published_at", "createdAt"]
+        .iter()
+        .find_map(|field| {
+            DateTime::parse_from_rfc3339(row[*field].as_str()?)
+                .ok()
+                .map(|t| t.with_timezone(&Local))
+        })
+}
+
+pub(super) async fn scan(
+    queue: &Queue,
+    platform: Platform,
+    channel: &str,
+    preview: bool,
+) -> Result<bool, &'static str> {
+    let error = "保存录像列表失败";
+    let (mut jobs, pending, found) = match platform {
+        Platform::YouTube => (youtube(channel).await?, None, None),
+        Platform::Twitch => {
+            let pending = queue
+                .pending_end(channel.to_owned())
+                .await
+                .map_err(|_| error)?;
+            let (jobs, found) = twitch_videos(channel, pending, preview).await?;
+            (jobs, pending, found)
+        }
+    };
+    if preview {
+        jobs.truncate(1);
+    }
+    let found = found.filter(|key| jobs.iter().any(|job| job.key == *key));
+    queue.insert(jobs).await.map_err(|_| error)?;
+    if let Some(ended) = pending {
+        let Some(key) = found else {
+            return Ok(true);
+        };
+        queue
+            .finish_scan(channel.to_owned(), ended, key)
+            .await
+            .map_err(|_| error)?;
+    }
+    Ok(false)
+}
+
+pub(super) async fn event_date(job: &Job) -> Option<DateTime<Local>> {
+    let key = holodex::holodex_api_key().await.ok()?;
+    let client = http::pooled_client(None).ok()?;
+    let url = format!("https://holodex.net/api/v2/videos/{}", job.video);
+    let row = holodex::holodex_body(&client, &url, &key).await.ok()?;
+    if row["id"] != job.video {
+        return None;
+    }
+    timestamp(&row)
+}
+
+async fn youtube(channel: &str) -> Result<Vec<Job>, &'static str> {
+    let Ok(key) = holodex::holodex_api_key().await else {
+        return public_streams(channel).await;
+    };
+    let client = http::pooled_client(None).map_err(|_| "Holodex 连接失败")?;
+    let since = Local::now() - chrono::Duration::seconds(WEEK as i64);
+    let mut jobs = Vec::new();
+    let mut offset = 0;
+    let mut previous = None;
+    loop {
+        let url = format!("https://holodex.net/api/v2/videos?channel_id={channel}&type=stream&status=past&sort=available_at&order=desc&limit=50&offset={offset}");
+        let body = holodex::holodex_body(&client, &url, &key)
+            .await
+            .map_err(|_| "Holodex 回放列表查询失败")?;
+        let items = holodex::videos(&body);
+        if items.is_empty() {
+            break;
+        }
+        let first = items[0]["id"].as_str().ok_or("Holodex 回放列表格式异常")?;
+        if previous.as_deref() == Some(first) {
+            return Err("Holodex 分页未前进");
+        }
+        previous = Some(first.to_owned());
+        let mut older = true;
+        for row in &items {
+            let date = timestamp(row).unwrap_or_else(Local::now);
+            if date < since {
+                continue;
+            }
+            older = false;
+            if row["channel"]["id"]
+                .as_str()
+                .is_some_and(|id| id != channel)
+            {
+                continue;
+            }
+            if let Some(job) = Job::new(
+                Platform::YouTube,
+                channel,
+                row["id"].as_str().unwrap_or_default(),
+                row["title"].as_str().unwrap_or_default(),
+                date,
+            ) {
+                jobs.push(job);
+            }
+        }
+        offset += items.len();
+        if older || items.len() < 50 {
+            break;
+        }
+    }
+    Ok(jobs)
+}
+
+// Enumerate public replays when no Holodex key is configured. The individual
+// probe resolves the actual start time.
+async fn public_streams(channel: &str) -> Result<Vec<Job>, &'static str> {
+    // Flat playlists do not consistently honor --dateafter. Ask for one page
+    // at a time and stop once the list is older than the lookback window.
+    const PAGE: usize = 30;
+    let error = "YouTube 公开回放列表查询失败";
+    let mut jobs = Vec::new();
+    let since = Local::now() - chrono::Duration::days(7);
+    let mut offset = 0;
+    loop {
+        let mut cmd =
+            std::process::Command::new(subprocess::executable_command("yt-dlp.exe", "yt-dlp"));
+        subprocess::configure_no_window(&mut cmd);
+        cmd.args([
+            "--ignore-config",
+            "--no-cookies",
+            "--no-cookies-from-browser",
+            "--flat-playlist",
+            "--extractor-args",
+            "youtubetab:approximate_date",
+            "--playlist-items",
+            &format!("{}:{}", offset + 1, offset + PAGE),
+            "--print",
+            "%(.{id,title,live_status,timestamp})j",
+        ])
+        .arg(format!("https://www.youtube.com/channel/{channel}/streams"));
+        let output =
+            subprocess::command_output_with_timeout(cmd, Duration::from_secs(45), "yt-dlp")
+                .await
+                .map_err(|_| error)?;
+        if !output.status.success() {
+            return Err(error);
+        }
+        let rows = String::from_utf8_lossy(&output.stdout);
+        let mut older = false;
+        for line in rows.lines() {
+            let row: Value = serde_json::from_str(line).map_err(|_| error)?;
+            if row["live_status"] != "was_live" {
+                continue;
+            }
+            let Some(date) = row["timestamp"]
+                .as_i64()
+                .and_then(|t| DateTime::from_timestamp(t, 0))
+            else {
+                continue;
+            };
+            if date < since {
+                older = true;
+                continue;
+            }
+            if let Some(mut job) = Job::new(
+                Platform::YouTube,
+                channel,
+                row["id"].as_str().unwrap_or_default(),
+                row["title"].as_str().unwrap_or_default(),
+                date.with_timezone(&Local),
+            ) {
+                job.from_event = true;
+                jobs.push(job);
+            }
+        }
+        if older || rows.lines().count() < PAGE {
+            break;
+        }
+        offset += PAGE;
+    }
+    Ok(jobs)
+}
+
+async fn graphql(query: &'static str, variables: Value) -> Result<Value, &'static str> {
+    let error = "Twitch 录像查询失败";
+    let response = http::pooled_client(None)
+        .map_err(|_| error)?
+        .post("https://gql.twitch.tv/gql")
+        .timeout(Duration::from_secs(15))
+        .header("Client-ID", twitch::GQL_CLIENT_ID)
+        .json(&json!({"query":query, "variables":variables}))
+        .send()
+        .await
+        .and_then(|r| r.error_for_status())
+        .map_err(|_| error)?;
+    let value: Value = http::response_json_limited(response)
+        .await
+        .map_err(|_| error)?;
+    if value["errors"].as_array().is_some_and(|e| !e.is_empty()) {
+        return Err(error);
+    }
+    Ok(value["data"].clone())
+}
+
+async fn twitch_videos(
+    channel: &str,
+    pending: Option<u64>,
+    preview: bool,
+) -> Result<(Vec<Job>, Option<String>), &'static str> {
+    let mut jobs = Vec::new();
+    let mut found = None;
+    let mut after = None;
+    let today = Local::now();
+    let since = today - chrono::Duration::seconds(WEEK as i64);
+    loop {
+        let result = graphql(
+            "query Archives($login:String!, $after:Cursor) {
+                user(login:$login) {
+                    videos(first:30, after:$after, type:ARCHIVE, sort:TIME) {
+                        edges { cursor node { id title createdAt lengthSeconds } }
+                        pageInfo { hasNextPage }
+                    }
+                }
+            }",
+            json!({"login":channel,"after":after}),
+        )
+        .await?;
+        let videos = &result["user"]["videos"];
+        let rows = videos["edges"]
+            .as_array()
+            .ok_or("Twitch 频道录像列表不可用")?;
+        for row in rows {
+            let video = &row["node"];
+            let Some(mut job) = Job::new(
+                Platform::Twitch,
+                channel,
+                video["id"].as_str().unwrap_or_default(),
+                video["title"].as_str().unwrap_or_default(),
+                today,
+            ) else {
+                continue;
+            };
+            if let Some(date) = timestamp(video) {
+                // Match yt-dlp's UTC upload_date for the recording title.
+                job.title = Job::dated_title(
+                    video["title"].as_str().unwrap_or_default(),
+                    date.naive_utc().date(),
+                );
+                if date < since && !(preview && jobs.is_empty()) {
+                    return Ok((jobs, found));
+                }
+                if let (Some(ended), Some(length)) = (pending, video["lengthSeconds"].as_u64()) {
+                    let start = date.timestamp().max(0) as u64;
+                    // A VOD may already have been listed while recording was in progress.
+                    if found.is_none()
+                        && start <= ended
+                        && start.saturating_add(length).saturating_add(300) >= ended
+                    {
+                        found = Some(job.key.clone());
+                    }
+                }
+            }
+            jobs.push(job);
+        }
+        if videos["pageInfo"]["hasNextPage"] != true {
+            break;
+        }
+        let cursor = rows
+            .last()
+            .and_then(|row| row["cursor"].as_str())
+            .ok_or("Twitch 分页异常")?;
+        if after.as_deref() == Some(cursor) {
+            return Err("Twitch 分页未前进");
+        }
+        after = Some(cursor.to_owned());
+    }
+    Ok((jobs, found))
+}
+
+pub(super) async fn twitch_ready(job: &Job) -> Result<(), &'static str> {
+    let result = graphql(
+        "query Recording($id:ID!) { video(id:$id) { id status animatedPreviewURL } }",
+        json!({"id":job.video}),
+    )
+    .await?;
+    let video = &result["video"];
+    if video["id"] == job.video
+        && video["status"] == "RECORDED"
+        && video["animatedPreviewURL"]
+            .as_str()
+            .is_some_and(|url| !url.is_empty())
+    {
+        Ok(())
+    } else {
+        Err("Twitch 录像仍在处理")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn twitch_filename_date_and_processing_day_can_differ() {
+        let started = timestamp(&json!({"createdAt":"2026-12-06T01:00:00Z"})).unwrap();
+        let processed = chrono::NaiveDate::from_ymd_opt(2026, 12, 7).unwrap();
+        assert_eq!(
+            Job::dated_title("配信", started.naive_utc().date()),
+            "【12.06】配信"
+        );
+        assert!(
+            Job::description(processed).starts_with(" 直播日期：2026年12月07日 Kamito YouTube ➡ ")
+        );
+    }
+}

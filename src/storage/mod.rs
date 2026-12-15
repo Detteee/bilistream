@@ -188,6 +188,16 @@ pub struct Transaction<'a> {
 }
 
 impl Transaction<'_> {
+    // Bind the separate upload login to this installation without making it
+    // part of a Store backup, the live account, or a cluster settings export.
+    pub(crate) fn seal_upload_login(&self, bytes: &[u8]) -> io::Result<Vec<u8>> {
+        crypto::seal(self.key, &context(self.id, "upload-login", 1), bytes)
+    }
+
+    pub(crate) fn open_upload_login(&self, bytes: &[u8]) -> io::Result<Vec<u8>> {
+        crypto::open(self.key, &context(self.id, "upload-login", 1), bytes)
+    }
+
     /// Upgrade in the same FULL-sync transaction as the first identity or hold.
     /// SQLite rolls the PRAGMA back together with the documents on failure.
     pub fn require_managed_schema(&mut self) -> io::Result<()> {

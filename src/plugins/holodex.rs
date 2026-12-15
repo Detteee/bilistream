@@ -409,7 +409,7 @@ pub async fn live_collabs(channel_id: &str) -> Result<Vec<String>, String> {
 
 /// The configured key, or why there is none. String, not `Box<dyn Error>`:
 /// these run inside a spawned task that must stay `Send`.
-async fn holodex_api_key() -> Result<String, String> {
+pub(crate) async fn holodex_api_key() -> Result<String, String> {
     let cfg = load_config().await.map_err(|error| error.to_string())?;
     match cfg.holodex_api_key {
         Some(key) if !key.is_empty() => Ok(key),
@@ -417,7 +417,7 @@ async fn holodex_api_key() -> Result<String, String> {
     }
 }
 
-async fn holodex_body(
+pub(crate) async fn holodex_body(
     client: &reqwest::Client,
     url: &str,
     api_key: &str,
@@ -439,7 +439,7 @@ async fn holodex_body(
 
 /// The video objects of an answer: a bare array, or the `items` of a paginated
 /// one. `/channels/{id}/videos` answers with either.
-fn videos(body: &serde_json::Value) -> Vec<&serde_json::Value> {
+pub(crate) fn videos(body: &serde_json::Value) -> Vec<&serde_json::Value> {
     match body {
         serde_json::Value::Array(items) => items.iter().collect(),
         serde_json::Value::Object(fields) => fields

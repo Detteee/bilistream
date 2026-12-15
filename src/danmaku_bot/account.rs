@@ -134,6 +134,7 @@ pub(crate) struct WriterGuard {
     membership: crate::notify::openid_sync::MemberGuard,
     config_revision: Option<u64>,
     main_revision: Option<u64>,
+    accounts_revision: Option<u64>,
     pub node: String,
     admission: Option<AdmissionCheck>,
 }
@@ -159,12 +160,19 @@ impl WriterGuard {
             ));
         }
         let node = cfg.cluster.node_id.clone();
-        let docs = store.read_many(&["config.json", "cookies.json"])?;
+        let docs = store.read_many(&[
+            "config.json",
+            "cookies.json",
+            crate::bilibili_accounts::RECORD,
+        ])?;
         Ok(Self {
             cfg: cfg.clone(),
             membership: crate::notify::openid_sync::MemberGuard::capture(store, &node, None)?,
             config_revision: docs.get("config.json").map(|doc| doc.revision),
             main_revision: docs.get("cookies.json").map(|doc| doc.revision),
+            accounts_revision: docs
+                .get(crate::bilibili_accounts::RECORD)
+                .map(|doc| doc.revision),
             node,
             admission: None,
         })
@@ -177,6 +185,7 @@ impl WriterGuard {
         }
         if tx.revision("config.json")? != self.config_revision
             || tx.revision("cookies.json")? != self.main_revision
+            || tx.revision(crate::bilibili_accounts::RECORD)? != self.accounts_revision
             || (self.cfg.snapshot.is_some() && !crate::config::config_is_current(&self.cfg))
             || !crate::cluster::local_monitoring_allowed(&self.cfg)
             || !super::sync::ready(&self.cfg)
@@ -412,17 +421,66 @@ fn invalid_record() -> io::Error {
 
 pub(crate) fn clear(store: &Store, expected: u64, guard: WriterGuard) -> io::Result<u64> {
     store.transaction(move |tx| {
-        guard.check(tx)?;
-        let (old, revision) = parse(tx.read(RECORD)?)?;
-        check_revision(expected, revision)?;
-        let record = Record {
-            stamp: old.stamp.next(&guard.node)?,
-            generation: old.generation.checked_add(1).ok_or_else(invalid)?,
-            credential_revision: old.credential_revision.checked_add(1).ok_or_else(invalid)?,
-            ..Record::default()
-        };
-        tx.write(RECORD, serde_json::to_value(record).map_err(|_| invalid())?)
+        let revision = clear_tx(tx, expected, guard.clone())?;
+        crate::bilibili_accounts::clear_bot_tx(tx)?;
+        Ok(revision)
     })
+}
+
+pub(crate) fn assign_saved_tx(
+    tx: &mut Transaction<'_>,
+    expected: u64,
+    guard: WriterGuard,
+    login: LoginInfo,
+    identity: Identity,
+    verified: bool,
+) -> io::Result<u64> {
+    guard.check(tx)?;
+    if positive_uid(&guard.config().bililive.credentials.dede_user_id) == Some(identity.uid) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "直播间助手账号须与转播账号使用不同的 Bilibili UID",
+        ));
+    }
+    if !crate::cluster::danmaku_bot::takeover_ready(guard.config()) {
+        return Err(conflict());
+    }
+    let (old, revision) = parse(tx.read(RECORD)?)?;
+    check_revision(expected, revision)?;
+    let now = crate::storage::now();
+    let record = Record {
+        stamp: old.stamp.next(&guard.node)?,
+        generation: old.generation.checked_add(1).ok_or_else(invalid)?,
+        credential_revision: old.credential_revision.checked_add(1).ok_or_else(invalid)?,
+        identity: Some(identity),
+        login: Some(login),
+        health: if verified {
+            Health::Valid
+        } else {
+            Health::Unknown
+        },
+        checked_at: if verified { now } else { 0 },
+        refreshed_at: now,
+    };
+    record.validate()?;
+    tx.write(RECORD, serde_json::to_value(record).map_err(|_| invalid())?)
+}
+
+pub(crate) fn clear_tx(
+    tx: &mut Transaction<'_>,
+    expected: u64,
+    guard: WriterGuard,
+) -> io::Result<u64> {
+    guard.check(tx)?;
+    let (old, revision) = parse(tx.read(RECORD)?)?;
+    check_revision(expected, revision)?;
+    let record = Record {
+        stamp: old.stamp.next(&guard.node)?,
+        generation: old.generation.checked_add(1).ok_or_else(invalid)?,
+        credential_revision: old.credential_revision.checked_add(1).ok_or_else(invalid)?,
+        ..Record::default()
+    };
+    tx.write(RECORD, serde_json::to_value(record).map_err(|_| invalid())?)
 }
 
 fn invalidate_local(store: &Store, snapshot: &AccountSnapshot) -> io::Result<bool> {
@@ -457,6 +515,7 @@ fn commit_invalid(store: &Store, key: InvalidKey, guard: WriterGuard) -> io::Res
         record.health = Health::Invalid;
         record.checked_at = crate::storage::now();
         record.stamp = record.stamp.next(&guard.node)?;
+        crate::bilibili_accounts::sync_bot_record_tx(tx, &record)?;
         tx.write(RECORD, serde_json::to_value(record).map_err(|_| invalid())?)?;
         Ok(())
     })
@@ -558,6 +617,7 @@ fn commit_check(
         current.checked_at = crate::storage::now();
         current.stamp = current.stamp.next(&guard.node)?;
         current.validate()?;
+        crate::bilibili_accounts::sync_bot_record_tx(tx, &current)?;
         tx.write(
             RECORD,
             serde_json::to_value(current).map_err(|_| invalid())?,
@@ -636,6 +696,7 @@ pub(crate) async fn maintain(cfg: &Config) -> io::Result<()> {
                 current.checked_at = now;
                 current.refreshed_at = now;
                 current.validate()?;
+                crate::bilibili_accounts::sync_bot_record_tx(tx, &current)?;
                 tx.write(
                     RECORD,
                     serde_json::to_value(current).map_err(|_| invalid())?,

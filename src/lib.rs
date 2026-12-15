@@ -1,6 +1,7 @@
 pub mod ai_usage;
 pub mod app_state;
 pub(crate) mod archive;
+pub(crate) mod bilibili_accounts;
 pub mod cluster;
 pub mod config;
 pub mod crop;
@@ -15,6 +16,7 @@ pub mod runtime;
 pub mod storage;
 pub mod tray;
 pub mod updater;
+pub(crate) mod uploads;
 pub mod webui;
 
 #[cfg(test)]
