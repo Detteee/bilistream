@@ -16,6 +16,7 @@ import { checkNotifyTalk } from './notify-talk-checks.mjs';
 import { checkRestartFlows } from './restart-checks.mjs';
 import { checkLearnedSources } from './learned-source-checks.mjs';
 import { checkLearningReasons } from './learning-reason-checks.mjs';
+import { checkBilibiliAccounts } from './bilibili-account-checks.mjs';
 // Owner-decided record fixtures (log wording ratchet): session numbers fuse
 // as `频道_N` one tone before the first `：`/`；` separator, platform codes
 // stay bracket tokens for the chip pass, and no ASCII `( )`, `，` chains or
@@ -100,6 +101,13 @@ async function main() {
       const { data } = await command('browsingContext.captureScreenshot', { context, origin: 'viewport' });
       await writeFile(path, Buffer.from(data, 'base64'));
     };
+    if (process.env.MOCK_CHECKS === 'accounts') {
+      await evaluate("document.getElementById('tab-manage').click()");
+      await waitFor("document.getElementById('bili-accounts-list').dataset.loaded==='true'");
+      await checkBilibiliAccounts({ base, context, command, evaluate, waitFor, capture, captureDir });
+      await command('session.end', {});
+      return;
+    }
     if (process.env.MOCK_CHECKS === 'passwords') {
       await evaluate("document.getElementById('tab-settings').click()");
       await waitFor("document.getElementById('system-config-feedback').dataset.state==='ready'");

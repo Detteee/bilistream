@@ -5,20 +5,26 @@ const roleDefinitions = [
   {
     id: 'restream',
     label: '转播',
+    icon: 'i-restart',
+    description: '直播推流与互动',
     defaultLabel: '使用本节点现有直播账号',
-    defaultDescription: '恢复使用本节点当前保存的直播账号。',
+    defaultDescription: '使用本节点已保存的直播账号。',
   },
   {
     id: 'upload',
     label: '录像投稿',
+    icon: 'i-upload',
+    description: '录像稿件与封面',
     defaultLabel: '保留投稿队列当前登录',
-    defaultDescription: '恢复使用投稿队列已有的登录信息。',
+    defaultDescription: '使用投稿队列已保存的登录信息。',
   },
   {
     id: 'bot',
     label: '直播间助手',
+    icon: 'i-bell',
+    description: '专用账号须与转播 UID 不同',
     defaultLabel: '解除专用账号绑定',
-    defaultDescription: '恢复直播间助手的默认账号行为。',
+    defaultDescription: '使用直播间助手的默认账号。',
   },
 ];
 
@@ -114,19 +120,33 @@ function roleCanUse(role, account) {
   return account.capabilities?.[role] === true && distinctFromOtherRole(role, account);
 }
 
-function roleCurrentDescription(role) {
-  const account = roleAccount(role.id);
-  if (!account) return role.defaultDescription;
-  return `当前使用 ${accountLabel(account)}。`;
-}
-
 function renderRoleControls() {
   const container = document.getElementById('bili-account-roles');
   if (!container) return;
+  const active = document.activeElement;
+  const focusedId = container.contains(active) && active.id ? active.id : null;
 
   const rows = roleDefinitions.map(role => {
     const row = element('div', 'bili-account-role');
-    const label = element('label', 'management-field-label', `${role.label}账号`);
+    row.setAttribute('role', 'listitem');
+    const identity = element('div', 'bili-account-role-identity');
+    const mark = element('span', 'bili-account-role-mark');
+    const icon = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    const use = document.createElementNS('http://www.w3.org/2000/svg', 'use');
+    if (role.icon === 'i-upload') icon.classList.add('is-outline');
+    icon.setAttribute('aria-hidden', 'true');
+    use.setAttribute('href', `#${role.icon}`);
+    icon.appendChild(use);
+    mark.append(icon);
+    const copy = element('div', 'bili-account-role-copy');
+    const title = element('strong', 'bili-account-role-title', role.label);
+    title.id = `bili-account-role-title-${role.id}`;
+    row.setAttribute('aria-labelledby', title.id);
+    copy.append(title,
+      element('small', 'bili-account-role-description', role.description));
+    identity.append(mark, copy);
+
+    const label = element('label', 'sr-only', `${role.label}账号`);
     const select = document.createElement('select');
     const selectId = `bili-account-role-${role.id}`;
     select.id = selectId;
@@ -140,6 +160,7 @@ function renderRoleControls() {
 
     const currentId = roleAccountId(role.id);
     const selectedId = roleDraftId(role.id);
+    select.setAttribute('aria-describedby', `bili-account-role-help-${role.id}`);
     for (const account of accountState.accounts) {
       const option = document.createElement('option');
       option.value = String(account.id);
@@ -164,19 +185,26 @@ function renderRoleControls() {
     select.disabled = accountState.loading || Boolean(accountState.busy) || !accountState.authorized
       || accountState.revision == null;
 
-    const save = element('button', 'btn-secondary bili-account-role-save', '保存用途');
+    const save = element('button', 'btn-secondary bili-account-role-save', '已应用');
     save.type = 'button';
     save.id = `bili-account-role-save-${role.id}`;
     save.dataset.role = role.id;
     save.setAttribute('aria-label', `保存${role.label}账号用途`);
-    save.disabled = accountState.loading || Boolean(accountState.busy) || !accountState.authorized || accountState.revision == null
-      || select.value === currentId;
+    const changed = select.value !== currentId;
+    save.textContent = accountState.busy === `assign-${role.id}` ? '保存中…' : changed ? '保存' : '已应用';
+    save.disabled = accountState.loading || Boolean(accountState.busy) || !accountState.authorized || accountState.revision == null || !changed;
+    save.classList.toggle('has-changes', changed);
 
-    const description = element('small', 'management-field-note bili-account-role-description', roleCurrentDescription(role));
-    row.append(label, select, save, description);
+    const actions = element('div', 'bili-account-role-actions');
+    actions.append(save);
+    const help = element('small', 'bili-account-role-help', role.defaultDescription);
+    help.id = `bili-account-role-help-${role.id}`;
+    help.hidden = Boolean(selectedId);
+    row.append(identity, label, select, actions, help);
     return row;
   });
   container.replaceChildren(...rows);
+  if (focusedId) document.getElementById(focusedId)?.focus({ preventScroll: true });
 
   const restream = roleAccount('restream');
   const bot = roleAccount('bot');
@@ -187,60 +215,75 @@ function renderRoleControls() {
   }
 }
 
-function createRoleBadge(label) {
-  return element('span', 'bili-account-badge', label);
-}
-
 function renderAccountCards() {
   const list = document.getElementById('bili-accounts-list');
   const count = document.getElementById('bili-account-count');
   if (!list) return;
-  if (count) count.textContent = accountState.loaded ? `${accountState.accounts.length} 个账号` : '';
+  if (count) count.textContent = accountState.loaded ? `${accountState.accounts.length} 个` : '';
 
   if (!accountState.accounts.length) {
     const message = accountState.loadError
       ? '账号列表暂时不可用，请刷新重试。'
       : accountState.loading ? '正在读取账号…'
-      : '还没有保存的 Bilibili 账号。添加账号后，可在上方分配用途。';
-    list.replaceChildren(element(
-      'p',
-      accountState.loadError ? 'management-error-message' : 'management-empty-message',
-      message,
-    ));
+      : '还没有保存的 Bilibili 账号。添加账号后即可分配用途。';
+    const empty = element('div', accountState.loadError ? 'bili-account-empty is-error' : 'bili-account-empty');
+    const mark = element('span', 'bili-account-empty-mark');
+    const icon = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    const use = document.createElementNS('http://www.w3.org/2000/svg', 'use');
+    icon.setAttribute('aria-hidden', 'true');
+    use.setAttribute('href', '#i-bilibili');
+    icon.appendChild(use);
+    mark.append(icon);
+    empty.append(mark, element('p', '', message));
+    list.replaceChildren(empty);
     return;
   }
 
   const cards = accountState.accounts.map(account => {
     const card = element('article', 'bili-account-card');
+    card.setAttribute('role', 'listitem');
     const header = element('div', 'bili-account-card-header');
     const identity = element('div', 'bili-account-identity');
+    const mark = element('span', 'bili-account-mark');
+    const icon = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    const use = document.createElementNS('http://www.w3.org/2000/svg', 'use');
+    icon.setAttribute('aria-hidden', 'true');
+    use.setAttribute('href', '#i-bilibili');
+    icon.appendChild(use);
+    mark.append(icon);
+    const copy = element('div', 'bili-account-identity-copy');
     const title = element('strong', 'bili-account-name', account.name || 'Bilibili 账号');
     const uid = element('span', 'bili-account-uid', `UID ${account.uid}`);
-    identity.append(title, uid);
+    copy.append(title, uid);
+    identity.append(mark, copy);
 
     const health = element('span', 'bili-account-health', healthLabel(account.health));
     health.dataset.health = ['valid', 'invalid', 'unknown'].includes(account.health) ? account.health : 'unknown';
     header.append(identity, health);
 
     const assignedRoles = roleLabelsForAccount(account.id);
-    const assigned = element(
-      'p',
-      'bili-account-roles-line',
-      assignedRoles.length ? `当前用途：${assignedRoles.join('、')}` : '尚未分配用途',
-    );
+    const assigned = element('div', 'bili-account-roles-line');
+    assigned.setAttribute('aria-label', assignedRoles.length ? `当前用途：${assignedRoles.join('、')}` : '尚未分配用途');
+    if (assignedRoles.length) {
+      assigned.append(element('span', 'bili-account-assignment-label', '已分配'));
+      assigned.append(...assignedRoles.map(role => element('span', 'bili-account-role-chip', role)));
+    } else {
+      assigned.append(element('span', 'bili-account-unassigned', '尚未分配用途'));
+    }
 
     const capabilityLabels = roleDefinitions
       .filter(role => account.capabilities?.[role.id] === true)
       .map(role => role.label);
     const capabilities = element('div', 'bili-account-capabilities');
+    capabilities.append(element('span', 'bili-account-capability-label', '可用于'));
     if (capabilityLabels.length) {
-      capabilities.append(...capabilityLabels.map(createRoleBadge));
+      capabilities.append(...capabilityLabels.map(label => element('span', 'bili-account-capability', label)));
     } else {
       capabilities.append(element('span', 'bili-account-note', '暂不可用于已知用途'));
     }
 
     const actions = element('div', 'bili-account-card-actions');
-    const remove = element('button', 'btn-ghost compact-btn', '移除账号');
+    const remove = element('button', 'btn-ghost bili-account-remove', '移除');
     remove.type = 'button';
     remove.dataset.accountId = String(account.id);
     remove.setAttribute('aria-label', `移除 ${accountLabel(account)}`);
@@ -249,9 +292,6 @@ function renderAccountCards() {
     if (inUse) remove.title = '请先解除此账号的所有用途，再移除账号';
     actions.append(remove);
 
-    if (inUse) {
-      actions.append(element('small', 'bili-account-note', '请先解除所有用途'));
-    }
     card.append(header, assigned, capabilities, actions);
     return card;
   });
@@ -296,9 +336,9 @@ function paintLoginAttempt() {
     status.textContent = attempt.error;
   } else if (attempt.state === 'waiting') {
     const expires = new Date(attempt.expiresAt * 1000).toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' });
-    status.textContent = `请使用 Bilibili 客户端扫描二维码。二维码仅在本页临时显示，有效至 ${expires}。`;
+    status.textContent = `使用哔哩哔哩客户端扫码，有效至 ${expires}。`;
   } else if (attempt.state === 'ready') {
-    status.textContent = `已识别 ${attempt.identity?.name || 'Bilibili 账号'}（UID ${attempt.identity?.uid || '待确认'}），保存后即可分配用途。`;
+    status.textContent = '扫码已确认，保存后可分配用途。';
   } else if (attempt.state === 'expired') {
     status.textContent = '二维码已过期，请重新添加账号。';
   } else if (attempt.state === 'cancelling') {
@@ -320,6 +360,14 @@ function renderAccountManagement() {
   paintLoginAttempt();
 }
 
+function restoreAccountFocus(id, fallbackId) {
+  if (!id || document.activeElement !== document.body || !loginViewVisible()) return;
+  const control = document.getElementById(id);
+  const target = control && !control.disabled && !control.hidden
+    ? control : document.getElementById(fallbackId);
+  target?.focus({ preventScroll: true });
+}
+
 function validateSnapshot(data) {
   if (!data || !Number.isSafeInteger(data.revision) || !Array.isArray(data.accounts)) {
     throw new Error('账号列表响应格式无效');
@@ -337,6 +385,7 @@ function validateSnapshot(data) {
 
 async function loadBilibiliAccounts({ quiet = false } = {}) {
   if (accountState.loading || !accountState.authorized) return false;
+  const focusedId = document.activeElement?.id;
   accountState.loading = true;
   const generation = ++accountState.loadGeneration;
   if (!quiet) setStatus('bili-accounts-status', '正在读取账号…', 'loading');
@@ -374,6 +423,7 @@ async function loadBilibiliAccounts({ quiet = false } = {}) {
     if (generation === accountState.loadGeneration) {
       accountState.loading = false;
       renderAccountManagement();
+      restoreAccountFocus(focusedId);
     }
   }
 }
@@ -424,6 +474,7 @@ function expireLoginAttempt(attempt, message = '') {
 
 async function startAccountLogin() {
   if (!loginViewVisible()) return;
+  const focusedId = document.activeElement?.id;
   if (accountState.attempt?.state === 'expired') {
     accountState.attempt = null;
     ++accountState.scanGeneration;
@@ -467,7 +518,7 @@ async function startAccountLogin() {
       qr.src = qrImage;
       qr.hidden = false;
     }
-    setStatus('bili-accounts-status', '等待扫码确认。', 'loading');
+    setStatus('bili-accounts-status', '', 'ready');
     startLoginPolling();
   } catch (error) {
     if (generation === accountState.scanGeneration) {
@@ -477,6 +528,7 @@ async function startAccountLogin() {
     if (authGeneration === accountState.authGeneration) {
       accountState.busy = '';
       renderAccountManagement();
+      restoreAccountFocus(focusedId, 'bili-account-login-cancel');
     }
   }
 }
@@ -541,6 +593,7 @@ async function pollAccountLogin(generation) {
 async function cancelAccountLogin() {
   const attempt = accountState.attempt;
   if (!attempt || accountState.busy) return;
+  const focusedId = document.activeElement?.id;
   stopLoginPolling();
   ++accountState.scanGeneration;
   const previousState = attempt.state;
@@ -565,6 +618,9 @@ async function cancelAccountLogin() {
     if (authGeneration === accountState.authGeneration) {
       accountState.busy = '';
       renderAccountManagement();
+      if (focusedId === 'bili-account-login-cancel') {
+        restoreAccountFocus(accountState.attempt ? focusedId : 'bili-account-add');
+      }
     }
   }
 }
@@ -572,6 +628,7 @@ async function cancelAccountLogin() {
 async function saveAccountLogin() {
   const attempt = accountState.attempt;
   if (!attempt || attempt.state !== 'ready' || accountState.busy) return;
+  const focusedId = document.activeElement?.id;
   accountState.busy = 'save-login';
   const authGeneration = accountState.authGeneration;
   attempt.error = '';
@@ -601,6 +658,9 @@ async function saveAccountLogin() {
     if (authGeneration === accountState.authGeneration) {
       accountState.busy = '';
       renderAccountManagement();
+      if (focusedId === 'bili-account-login-save') {
+        restoreAccountFocus(accountState.attempt ? focusedId : 'bili-account-add', 'bili-account-login-cancel');
+      }
     }
   }
 }
@@ -614,8 +674,12 @@ function updateRoleButtons() {
     const select = document.getElementById(`bili-account-role-${role.id}`);
     const button = document.getElementById(`bili-account-role-save-${role.id}`);
     if (!select || !button) continue;
-    button.disabled = accountState.loading || Boolean(accountState.busy) || !accountState.authorized || accountState.revision == null
-      || select.value === roleAccountId(role.id);
+    const changed = select.value !== roleAccountId(role.id);
+    button.disabled = accountState.loading || Boolean(accountState.busy) || !accountState.authorized || accountState.revision == null || !changed;
+    button.textContent = accountState.busy === `assign-${role.id}` ? '保存中…' : changed ? '保存' : '已应用';
+    button.classList.toggle('has-changes', changed);
+    const help = document.getElementById(`bili-account-role-help-${role.id}`);
+    if (help) help.hidden = Boolean(select.value);
   }
 }
 
@@ -631,6 +695,7 @@ function changeRoleSelection(event) {
 
 async function assignRole(role) {
   if (accountState.busy || accountState.revision == null || !accountState.authorized) return;
+  const focusedId = document.activeElement?.id;
   const selectedId = selectedRoleValue(role);
   const account = accountForId(selectedId);
   if (selectedId && (!account || !roleCanUse(role, account))) {
@@ -672,6 +737,7 @@ async function assignRole(role) {
     if (authGeneration === accountState.authGeneration) {
       accountState.busy = '';
       renderAccountManagement();
+      restoreAccountFocus(focusedId, `bili-account-role-${role}`);
     }
   }
 }

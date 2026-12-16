@@ -1618,7 +1618,7 @@
                 <svg aria-hidden="true"><use href="#i-bilibili" /></svg>
                 Bilibili 账号
               </h2>
-              <p class="panel__sub">扫码添加一次，再分配给转播、录像投稿或直播间助手。</p>
+              <p class="panel__sub">保存的账号可分配给转播、录像投稿和直播间助手。</p>
             </div>
             <div class="panel__actions">
               <button id="bili-accounts-refresh" class="btn-ghost icon-btn compact-btn" type="button" title="刷新账号列表" aria-label="刷新 Bilibili 账号列表">
@@ -1630,8 +1630,9 @@
             </div>
           </div>
 
+          <p id="bili-accounts-status" class="management-status bili-accounts-status" role="status" aria-live="polite">正在读取账号…</p>
+
           <div class="panel__body bili-accounts-body">
-            <p id="bili-accounts-status" class="management-status" role="status" aria-live="polite">正在读取账号…</p>
 
             <section id="bili-account-login-panel" class="bili-account-login" aria-labelledby="bili-account-login-heading" hidden>
               <div class="bili-account-login-copy">
@@ -1646,22 +1647,24 @@
               </div>
             </section>
 
-            <section class="bili-account-roles-section" aria-labelledby="bili-account-roles-heading">
-              <div class="bili-account-section-heading">
-                <h3 id="bili-account-roles-heading">用途分配</h3>
-                <p>空白用途继续使用该服务当前的默认账号。</p>
-              </div>
-              <div id="bili-account-roles" class="bili-account-role-grid"></div>
-              <p id="bili-account-role-status" class="management-status" role="status" aria-live="polite"></p>
-            </section>
+            <div class="bili-account-workspace">
+              <section class="bili-account-list-section" aria-labelledby="bili-account-list-heading">
+                <div class="bili-account-section-heading">
+                  <h3 id="bili-account-list-heading">已保存账号</h3>
+                  <span id="bili-account-count" class="management-status"></span>
+                </div>
+                <div id="bili-accounts-list" class="bili-account-list" role="list" aria-live="polite"></div>
+              </section>
 
-            <section class="bili-account-list-section" aria-labelledby="bili-account-list-heading">
-              <div class="bili-account-section-heading">
-                <h3 id="bili-account-list-heading">已保存账号</h3>
-                <span id="bili-account-count" class="management-status"></span>
-              </div>
-              <div id="bili-accounts-list" class="bili-account-list" aria-live="polite"></div>
-            </section>
+              <section class="bili-account-roles-section" aria-labelledby="bili-account-roles-heading">
+                <div class="bili-account-section-heading">
+                  <h3 id="bili-account-roles-heading">用途分配</h3>
+                  <p>每项用途独立保存，留空时沿用服务默认账号。</p>
+                </div>
+                <div id="bili-account-roles" class="bili-account-role-grid" role="list"></div>
+                <p id="bili-account-role-status" class="management-status" role="status" aria-live="polite"></p>
+              </section>
+            </div>
           </div>
         </section>
 

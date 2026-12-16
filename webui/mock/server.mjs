@@ -9,6 +9,7 @@ import { createBiliState } from './bili-fixtures.mjs';
 import { createBiliEmoteFixture } from './bili-emote-fixtures.mjs';
 import { createCharacterAssociationFixture } from './character-association-fixtures.mjs';
 import { createSharedFixture } from './shared-fixtures.mjs';
+import { createBilibiliAccountFixture } from './bilibili-account-fixtures.mjs';
 
 const distOverride = process.env.BILISTREAM_MOCK_DIST;
 const root = resolve(distOverride || fileURLToPath(new URL('../dist/', import.meta.url)));
@@ -60,6 +61,7 @@ export function createMockServer({ publicPage = false, uploads = false } = {}) {
   const shared = createSharedFixture(notify, learning, action => writes.push(action));
   const bili = createBiliState();
   const biliEmotes = createBiliEmoteFixture();
+  const bilibiliAccounts = createBilibiliAccountFixture();
   const favorites = Array.from({ length: 160 }, (_, i) => ({ id: 'UC' + String(i).padStart(22, '0'), name: i === 0 ? '示例收藏频道 001' : i === 1 ? '示例收藏频道 002 / Example Channel 002 / サンプルチャンネル 002' : `示例收藏频道 ${String(i + 1).padStart(3, '0')}` }));
   const catalog = [{id:235,name:'其他单机',parent_name:'单机游戏'},{id:329,name:'无畏契约',parent_name:'网游'}, ...Array.from({ length: 300 }, (_, i) => ({ id: 1000 + i, name: i === 0 ? '开放世界探索与多人合作冒险 · Open World and Multiplayer Adventures' : `演示分区 ${i + 1}`, parent_name: `演示分类 ${Math.floor(i / 30) + 1}` }))];
   const config = {
@@ -168,6 +170,17 @@ export function createMockServer({ publicPage = false, uploads = false } = {}) {
         else return send({ success: false, message: 'Unknown stream-action fixture' }, 400);
         return send(ok(null));
       }
+      if (path === '/mock/bilibili-accounts-mode') {
+        const mode = new URL(req.url, 'http://localhost').searchParams.get('mode') || 'populated';
+        return bilibiliAccounts.setMode(mode)
+          ? send(ok(null))
+          : send({ success: false, message: `Unknown Bilibili account fixture: ${mode}` }, 400);
+      }
+      if (path === '/mock/bilibili-accounts-stats') return send(ok(bilibiliAccounts.stats()));
+      if (path === '/mock/bilibili-accounts-login-hold') {
+        bilibiliAccounts.setLoginHold(new URL(req.url, 'http://localhost').searchParams.get('held') === 'true');
+        return send(ok(null));
+      }
       if (path === '/mock/favorites-mode') { favoriteMode = new URL(req.url, 'http://localhost').searchParams.get('mode') || 'ok'; return send(ok(null)); }
       if (path === '/mock/setup-mode') { needsSetup = true; return send(ok(null)); }
       if (path === '/mock/password-mode') {
@@ -212,6 +225,16 @@ export function createMockServer({ publicPage = false, uploads = false } = {}) {
       if (path === '/api/auth/password') passwordAttempts++;
       if (path === '/api/setup/save-config') setupAttempts++;
       if (path.startsWith('/api/') && !['/api/login', '/api/logout'].includes(path) && !authenticated) return send({ success: false, message: '需要登录' }, 401);
+      if (path.startsWith('/api/manage/bilibili-accounts')) {
+        let body = {};
+        if (req.method === 'POST') {
+          let text = '';
+          for await (const chunk of req) text += chunk;
+          body = JSON.parse(text || '{}');
+        }
+        const [status, result] = bilibiliAccounts.route(req.method, path, body);
+        return send(result, status);
+      }
       if (path === '/api/events') {
         res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-store' });
         res.write(': mock connected\n\n'); events.add(res); req.on('close', () => events.delete(res)); return;
