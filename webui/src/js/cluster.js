@@ -211,7 +211,10 @@ function createClusterIcon(iconType) {
 // Membership topology changes only through membership operations. The form
 // re-sends the committed topology unchanged; only a never-clustered server
 // may edit its local label through an ordinary save.
-const TOPOLOGY_FIELDS = ['enabled', 'node_id', 'node_name', 'public_api_url', 'priority', 'peers'];
+const TOPOLOGY_FIELDS = [
+  'enabled', 'node_id', 'node_name', 'public_api_url', 'priority', 'peers',
+  'execution_role', 'uploader_only_nodes',
+];
 const LOCAL_INPUTS = ['config-cluster-node-id', 'config-cluster-node-name', 'config-cluster-api-url', 'config-cluster-priority'];
 let membershipLifecycle = null;
 

@@ -103,7 +103,7 @@ export async function checkClusterMembership({ base, context, command, evaluate,
   await evaluate("document.getElementById('config-interval').value='85'; document.getElementById('config-cluster-heartbeat').value='9'");
   await membershipMode('needs-attention');
   await evaluate(`${card('node-002')}.querySelector('.cluster-member-actions button').click()`);
-  await evaluate(`{ const c = ${card('node-002')}; c.querySelector('input[data-field=priority]').value='5'; c.querySelector('[data-membership-submit=update]').click(); }`);
+  await evaluate(`{ const c = ${card('node-002')}; c.querySelector('input[data-field=priority]').value='5'; c.querySelector('select[data-field=execution_role]').value='uploader_only'; c.querySelector('[data-membership-submit=update]').click(); }`);
   await waitFor("document.querySelector('#cluster-operation-list [data-phase=needs_attention]')?.textContent.includes('node-002')");
   await membershipMode('ok');
   assert.equal(await evaluate("document.getElementById('cluster-add-btn').disabled"), true, 'new operations wait for the pending one');
@@ -112,9 +112,13 @@ export async function checkClusterMembership({ base, context, command, evaluate,
   await capture(join(captureDir, 'membership-retry.png'));
   const retryId = await evaluate("document.querySelector('#cluster-operation-list [data-phase=needs_attention]').dataset.operationId");
   await evaluate("[...document.querySelectorAll('#cluster-operation-list button')].find(b => b.textContent==='重试').click()");
-  await waitFor(`${card('node-002')}?.textContent.includes('优先级 5') && ${noOperation}`);
+  await waitFor(`${card('node-002')}?.textContent.includes('优先级 5') && ${card('node-002')}?.textContent.includes('仅投稿') && ${noOperation}`);
   assert.ok((await writes()).some(row => row.path === `/api/cluster/membership/operations/${retryId}/retry`));
   assert.equal(await drafts(), '85/9', 'operations keep drafts');
+
+  await evaluate(`${card('node-002')}.querySelector('.cluster-member-actions button').click()`);
+  await evaluate(`{ const c=${card('node-002')}; c.querySelector('select[data-field=execution_role]').value='relay'; c.querySelector('[data-membership-submit=update]').click(); }`);
+  await waitFor(`${card('node-002')}?.querySelector('.cluster-member-tags')?.textContent.includes('优先级 5') && !${card('node-002')}?.textContent.includes('仅投稿') && ${noOperation}`);
 
   // The public/index node changes through its own operation.
   await evaluate("document.getElementById('public-status-settings').scrollIntoView({block:'center'}); { const s = document.getElementById('config-public-status-node'); s.value='node-002'; s.dispatchEvent(new Event('change')); }");

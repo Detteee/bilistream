@@ -129,7 +129,7 @@ export function createMockServer({ publicPage = false, uploads = false } = {}) {
       if (membership.public_member_id === change.target_member_id) membership.public_member_id = change.replacement_public_member_id ?? null;
       if (change.target_member_id === membership.local_member_id) { membership.lifecycle = 'left'; membership.local_revision++; }
     } else if (change.kind === 'update_node') {
-      Object.assign(membership.members.find(m => m.member_id === change.target_member_id), { name: change.name, api_url: change.api_url, priority: change.priority });
+      Object.assign(membership.members.find(m => m.member_id === change.target_member_id), { name: change.name, api_url: change.api_url, priority: change.priority, execution_role: change.execution_role || 'relay' });
     } else if (change.kind === 'set_public_node') membership.public_member_id = change.public_member_id;
     membership.revision++;
     membership.digest = `example-digest-${membership.revision}`;

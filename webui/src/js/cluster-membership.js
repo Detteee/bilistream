@@ -526,6 +526,7 @@ function memberCard(member, context) {
   };
   if (member.member_id === context.localMemberId) tag('本机');
   if (member.node_id === context.activeNodeId) tag('活跃', 'is-active');
+  if (member.execution_role === 'uploader_only') tag('仅投稿');
   if (member.member_id === context.publicMemberId) tag('状态页 · 索引');
   tag(`优先级 ${member.priority}`);
   header.append(identity, tags);
@@ -572,20 +573,29 @@ function memberEditor(member) {
   url.dataset.field = 'api_url';
   const priority = Object.assign(document.createElement('input'), { type: 'number', value: String(member.priority ?? 0) });
   priority.dataset.field = 'priority';
+  const executionRole = document.createElement('select');
+  executionRole.dataset.field = 'execution_role';
+  executionRole.append(
+    new Option('转播与投稿', 'relay'),
+    new Option('仅投稿，不参与转播', 'uploader_only'),
+  );
+  executionRole.value = member.execution_role || 'relay';
   const urlField = field('API 地址', url);
   urlField.classList.add('cluster-peer-field-url');
   const priorityField = field('优先级', priority);
   priorityField.classList.add('cluster-peer-field-priority');
-  fields.append(field('名称', name), priorityField, urlField);
+  fields.append(field('名称', name), priorityField, field('节点用途', executionRole), urlField);
   const save = actionButton('保存节点信息', 'btn-primary', () => {
     const body = {
       target_member_id: member.member_id,
       name: name.value.trim() || member.node_id,
       api_url: url.value.trim().replace(/\/+$/, ''),
       priority: Number.parseInt(priority.value, 10) || 0,
+      execution_role: executionRole.value,
     };
     if (!body.api_url) { showNotification('请填写 API 地址', 'error'); return; }
-    if (body.name === member.name && body.api_url === member.api_url && body.priority === member.priority) {
+    if (body.name === member.name && body.api_url === member.api_url && body.priority === member.priority
+        && body.execution_role === (member.execution_role || 'relay')) {
       showNotification('节点信息没有变化', 'error');
       return;
     }
