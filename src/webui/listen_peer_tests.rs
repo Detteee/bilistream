@@ -158,6 +158,7 @@ async fn cancelled_peer_mutation_finishes_before_membership_revokes_its_revision
                 name: "updated".into(),
                 api_url: "https://local.example.test".into(),
                 priority: 1,
+                execution_role: None,
             },
         )
         .unwrap();

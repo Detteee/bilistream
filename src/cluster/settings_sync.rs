@@ -130,6 +130,8 @@ pub(crate) fn fence_cluster_edit(
         && current.node_name == requested.node_name
         && current.public_api_url == requested.public_api_url
         && current.priority == requested.priority
+        && current.execution_role == requested.execution_role
+        && current.uploader_only_nodes == requested.uploader_only_nodes
         && current.public_status.node_id == requested.public_status.node_id
         // A pinned QQ node is a role like the public page: the dedicated
         // endpoint saves and pushes it, an ordinary settings patch cannot.

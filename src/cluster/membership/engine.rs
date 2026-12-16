@@ -3,6 +3,7 @@ use crate::cluster::peer_auth::{
     Domain, NodeIdentity, PeerScope, PublicIdentity, RecognitionProbe, RecognitionVerdict,
     TrustSnapshot,
 };
+use crate::config::ClusterExecutionRole;
 use crate::storage::{Store, Transaction};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -474,6 +475,7 @@ impl Membership {
                 name: req.name,
                 api_url: req.api_url,
                 priority: req.priority,
+                execution_role: ClusterExecutionRole::Relay,
             };
             descriptor.validate()?;
             local.descriptor = Some(descriptor);
@@ -1571,6 +1573,16 @@ fn project_config(
         cluster.insert("node_name".into(), json!(local.name));
         cluster.insert("public_api_url".into(), json!(local.api_url));
         cluster.insert("priority".into(), json!(local.priority));
+        cluster.insert("execution_role".into(), json!(local.execution_role));
+        cluster.insert(
+            "uploader_only_nodes".into(),
+            json!(manifest
+                .members
+                .iter()
+                .filter(|member| { member.execution_role == ClusterExecutionRole::UploaderOnly })
+                .map(|member| member.node_id.as_str())
+                .collect::<Vec<_>>()),
+        );
         cluster.insert("peers".into(),Value::Array(manifest.members.iter().filter(|m|m.member_id!=local_id).map(|m|json!({"node_id":m.node_id,"name":m.name,"api_url":m.api_url,"priority":m.priority})).collect()));
         if !cluster.get("public_status").is_some_and(Value::is_object) {
             cluster.insert("public_status".into(), json!({}));
@@ -1583,6 +1595,8 @@ fn project_config(
             .unwrap_or(""));
     } else {
         cluster.insert("enabled".into(), json!(false));
+        cluster.insert("execution_role".into(), json!(ClusterExecutionRole::Relay));
+        cluster.insert("uploader_only_nodes".into(), json!([]));
         cluster.insert("peers".into(), json!([]));
         if let Some(public) = cluster.get_mut("public_status") {
             public["node_id"] = json!("");

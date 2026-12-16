@@ -113,6 +113,8 @@ pub(crate) fn config(node_id: &str, priority: i32) -> Config {
             public_api_url: format!("http://{}", node_id),
             peers: Vec::new(),
             priority,
+            execution_role: crate::config::ClusterExecutionRole::Relay,
+            uploader_only_nodes: Vec::new(),
             heartbeat_interval_secs: 5,
             failover_timeout_secs: 15,
             lease_ttl_secs: 20,

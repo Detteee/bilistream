@@ -176,6 +176,7 @@ impl Lab {
                 name: node.into(),
                 api_url,
                 priority,
+                execution_role: crate::config::ClusterExecutionRole::Relay,
             };
             faults
                 .lock()

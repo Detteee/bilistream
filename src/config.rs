@@ -255,6 +255,10 @@ pub struct ClusterConfig {
     pub peers: Vec<ClusterPeer>,
     #[serde(default)]
     pub priority: i32,
+    #[serde(default, skip_serializing_if = "ClusterExecutionRole::is_relay")]
+    pub execution_role: ClusterExecutionRole,
+    #[serde(default)]
+    pub uploader_only_nodes: Vec<String>,
     #[serde(default = "default_cluster_heartbeat_interval_secs")]
     pub heartbeat_interval_secs: u64,
     #[serde(default = "default_cluster_failover_timeout_secs")]
@@ -286,6 +290,8 @@ impl Default for ClusterConfig {
             public_api_url: String::new(),
             peers: Vec::new(),
             priority: 0,
+            execution_role: ClusterExecutionRole::Relay,
+            uploader_only_nodes: Vec::new(),
             heartbeat_interval_secs: default_cluster_heartbeat_interval_secs(),
             failover_timeout_secs: default_cluster_failover_timeout_secs(),
             lease_ttl_secs: default_cluster_lease_ttl_secs(),
@@ -306,6 +312,37 @@ pub struct ClusterPeer {
     pub api_url: String,
     #[serde(default)]
     pub priority: i32,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClusterExecutionRole {
+    #[default]
+    Relay,
+    UploaderOnly,
+}
+
+impl ClusterExecutionRole {
+    pub fn is_relay(&self) -> bool {
+        matches!(self, Self::Relay)
+    }
+}
+
+impl ClusterConfig {
+    pub fn execution_role_for(&self, node_id: &str) -> ClusterExecutionRole {
+        if node_id == self.node_id {
+            return self.execution_role;
+        }
+        if self.uploader_only_nodes.iter().any(|node| node == node_id) {
+            ClusterExecutionRole::UploaderOnly
+        } else {
+            ClusterExecutionRole::Relay
+        }
+    }
+
+    pub fn can_restream(&self, node_id: &str) -> bool {
+        self.execution_role_for(node_id) == ClusterExecutionRole::Relay
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]

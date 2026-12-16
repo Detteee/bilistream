@@ -902,3 +902,66 @@ fn agreed_lower_priority_owner_stays_when_no_view_differs() {
     let rounds = settle_owner_views([Some("ny"), Some("ny"), Some("ny")]);
     assert_eq!(rounds.last().unwrap(), &rounds[0]);
 }
+
+#[test]
+fn uploader_only_member_is_excluded_from_forced_owner_and_priority_election() {
+    let now = now_secs();
+    let mut cfg = test_config("ca", 7);
+    cfg.cluster.peers = vec![
+        crate::config::ClusterPeer {
+            node_id: "jp".into(),
+            name: "JP".into(),
+            api_url: "http://jp".into(),
+            priority: 5,
+        },
+        crate::config::ClusterPeer {
+            node_id: "sg".into(),
+            name: "SG".into(),
+            api_url: "http://sg".into(),
+            priority: 100,
+        },
+    ];
+    cfg.cluster.uploader_only_nodes = vec!["sg".into()];
+    let mut state = ClusterState {
+        active_owner: Some("sg".into()),
+        forced_owner: Some("sg".into()),
+        ..ClusterState::default()
+    };
+    for (node_id, priority) in [("ca", 7), ("jp", 5), ("sg", 100)] {
+        let mut node = empty_node(node_id, node_id, "", priority, node_id == "ca", now);
+        node.health = ClusterHealth::healthy();
+        node.last_seen = Some(now);
+        state.nodes.insert(node_id.into(), node);
+    }
+
+    let configured = configured_node_ids(&cfg);
+    clear_invalid_forced_owner(&mut state, &cfg, now, &configured);
+
+    assert!(state.forced_owner.is_none());
+    assert_eq!(choose_owner(&state, &cfg, now).as_deref(), Some("ca"));
+}
+
+#[test]
+fn uploader_only_local_node_can_follow_a_relay_but_cannot_self_elect() {
+    let now = now_secs();
+    let mut cfg = test_config("sg", 0);
+    cfg.cluster.execution_role = crate::config::ClusterExecutionRole::UploaderOnly;
+    cfg.cluster.peers = vec![crate::config::ClusterPeer {
+        node_id: "ca".into(),
+        name: "CA".into(),
+        api_url: "http://ca".into(),
+        priority: 7,
+    }];
+    let mut state = ClusterState {
+        active_owner: Some("sg".into()),
+        ..ClusterState::default()
+    };
+    for (node_id, priority) in [("sg", 0), ("ca", 7)] {
+        let mut node = empty_node(node_id, node_id, "", priority, node_id == "sg", now);
+        node.health = ClusterHealth::healthy();
+        node.last_seen = Some(now);
+        state.nodes.insert(node_id.into(), node);
+    }
+
+    assert_eq!(choose_owner(&state, &cfg, now).as_deref(), Some("ca"));
+}

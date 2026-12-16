@@ -35,6 +35,19 @@ fn stopped_source_can_confirm_its_execution_while_voting_for_a_third_node() {
 }
 
 #[test]
+fn uploader_only_member_rejects_direct_promotion_requests() {
+    let mut cfg = config("sg", 0);
+    cfg.cluster.execution_role = crate::config::ClusterExecutionRole::UploaderOnly;
+    let state = ClusterState::default();
+    let payload = request(&state, &cfg, true);
+
+    assert_eq!(
+        validate_request(&state, &cfg, &payload).unwrap_err(),
+        "本节点仅用于录像投稿，不能启用转播"
+    );
+}
+
+#[test]
 fn previous_execution_or_boot_cannot_demote_a_new_execution() {
     let cfg = config("jp", 100);
     let mut state = ClusterState::default();

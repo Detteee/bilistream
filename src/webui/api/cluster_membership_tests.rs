@@ -569,6 +569,7 @@ async fn coordinator_restart_resumes_before_and_after_its_decision() {
         name: "B".into(),
         api_url: b.url(),
         priority,
+        execution_role: None,
     };
 
     // Preparing journaled, nothing sent, then the coordinator restarts.

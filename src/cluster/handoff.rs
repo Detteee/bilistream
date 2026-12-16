@@ -212,6 +212,9 @@ pub(crate) fn validate_request(
     cfg: &Config,
     payload: &ClusterApplyNodeModeRequest,
 ) -> Result<bool, String> {
+    if payload.active && !cfg.cluster.can_restream(&cfg.cluster.node_id) {
+        return Err("本节点仅用于录像投稿，不能启用转播".into());
+    }
     let fingerprint = fingerprint(payload)?;
     if let Some(receipt) = state.node_mode_receipt.as_ref().filter(|receipt| {
         receipt.precondition == payload.precondition

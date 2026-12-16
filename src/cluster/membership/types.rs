@@ -2,6 +2,7 @@ use super::{denied, encode, invalid};
 use crate::cluster::peer_auth::{
     digest_hex, verify_proof, Domain, NodeIdentity, PeerEndpoint, PublicIdentity, SignedProof,
 };
+use crate::config::ClusterExecutionRole;
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeSet, io};
 
@@ -92,6 +93,8 @@ pub struct Descriptor {
     pub name: String,
     pub api_url: String,
     pub priority: i32,
+    #[serde(default, skip_serializing_if = "ClusterExecutionRole::is_relay")]
+    pub execution_role: ClusterExecutionRole,
 }
 impl Descriptor {
     pub fn identity(&self) -> PublicIdentity {
@@ -216,6 +219,8 @@ pub enum Change {
         name: String,
         api_url: String,
         priority: i32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        execution_role: Option<ClusterExecutionRole>,
     },
     SetPublicNode {
         public_member_id: Option<String>,
@@ -456,6 +461,7 @@ pub(super) fn desired_manifest(
             name,
             api_url,
             priority,
+            execution_role,
         } => {
             let member = members
                 .iter_mut()
@@ -464,6 +470,9 @@ pub(super) fn desired_manifest(
             member.name = name.clone();
             member.api_url = api_url.clone();
             member.priority = *priority;
+            if let Some(role) = execution_role {
+                member.execution_role = *role;
+            }
         }
         Change::SetPublicNode { public_member_id } => public = public_member_id.clone(),
     }

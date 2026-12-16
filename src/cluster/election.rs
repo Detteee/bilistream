@@ -85,7 +85,7 @@ pub(crate) fn choose_owner_with_configured(
         return state
             .active_owner
             .as_ref()
-            .filter(|owner| configured.contains(owner.as_str()))
+            .filter(|owner| configured.contains(owner.as_str()) && cfg.cluster.can_restream(owner))
             .cloned()
             .or_else(|| last_resort_local_owner(state, cfg));
     }
@@ -196,6 +196,7 @@ fn confirmed_owner_by_quorum(
     votes.into_iter().find_map(|(owner, count)| {
         (count > configured.len() / 2
             && configured.contains(owner)
+            && cfg.cluster.can_restream(owner)
             && state.nodes.get(owner).is_some_and(|node| {
                 node.is_serviceable()
                     && !is_stale(node, cfg, now)
@@ -208,6 +209,9 @@ fn confirmed_owner_by_quorum(
 /// When every peer is disabled/unavailable, keep an active local node running,
 /// but never let an all-off standby self-elect.
 pub(crate) fn last_resort_local_owner(state: &ClusterState, cfg: &Config) -> Option<String> {
+    if !cfg.cluster.can_restream(&cfg.cluster.node_id) {
+        return None;
+    }
     if state.active_owner.as_deref() != Some(cfg.cluster.node_id.as_str()) {
         return None;
     }
@@ -229,6 +233,9 @@ pub(crate) fn node_is_eligible(
     now: u64,
     configured: &HashSet<&str>,
 ) -> bool {
+    if !cfg.cluster.can_restream(&node.node_id) {
+        return false;
+    }
     if node.is_serviceable() && !is_stale(node, cfg, now) {
         return true;
     }

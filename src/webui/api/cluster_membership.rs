@@ -61,6 +61,7 @@ pub struct LocalView {
     name: String,
     api_url: String,
     priority: i32,
+    execution_role: crate::config::ClusterExecutionRole,
 }
 
 #[derive(Serialize)]
@@ -70,6 +71,7 @@ pub struct MemberView {
     name: String,
     api_url: String,
     priority: i32,
+    execution_role: crate::config::ClusterExecutionRole,
     fingerprint: String,
 }
 
@@ -120,6 +122,7 @@ fn membership_view(runtime: &Runtime, password_required: bool) -> std::io::Resul
             name: d.name.clone(),
             api_url: d.api_url.clone(),
             priority: d.priority,
+            execution_role: d.execution_role,
         },
         None => {
             let cluster = store
@@ -135,6 +138,8 @@ fn membership_view(runtime: &Runtime, password_required: bool) -> std::io::Resul
                     .unwrap_or_default()
                     .into(),
                 priority: cluster["priority"].as_i64().unwrap_or_default() as i32,
+                execution_role: serde_json::from_value(cluster["execution_role"].clone())
+                    .unwrap_or_default(),
             }
         }
     };
@@ -177,6 +182,7 @@ fn membership_view(runtime: &Runtime, password_required: bool) -> std::io::Resul
                         name: d.name.clone(),
                         api_url: d.api_url.clone(),
                         priority: d.priority,
+                        execution_role: d.execution_role,
                         fingerprint: fingerprint(&d.member_id),
                     })
                     .collect()
@@ -271,6 +277,8 @@ enum OperationBody {
         name: String,
         api_url: String,
         priority: i32,
+        #[serde(default)]
+        execution_role: Option<crate::config::ClusterExecutionRole>,
     },
     SetPublicNode {
         operation_id: String,
@@ -345,6 +353,7 @@ pub(crate) async fn submit_operation(
             name,
             api_url,
             priority,
+            execution_role,
         } => (
             operation_id,
             expected_revision,
@@ -353,6 +362,7 @@ pub(crate) async fn submit_operation(
                 name,
                 api_url,
                 priority,
+                execution_role,
             },
             None,
         ),

@@ -105,6 +105,9 @@ pub(crate) fn ordinary_monitoring_block_reason(cfg: &Config) -> Option<String> {
     if let Some(reason) = super::membership::membership_block_reason() {
         return Some(reason);
     }
+    if !cfg.cluster.can_restream(&cfg.cluster.node_id) {
+        return Some("本节点仅用于录像投稿，已禁用转播".into());
+    }
     if !cfg.cluster.enabled {
         return None;
     }
@@ -126,6 +129,9 @@ pub(crate) fn state_monitoring_block_reason(
     cfg: &Config,
     now: u64,
 ) -> Option<String> {
+    if !cfg.cluster.can_restream(&cfg.cluster.node_id) {
+        return Some("本节点仅用于录像投稿，已禁用转播".into());
+    }
     if state.active_owner.as_deref() != Some(cfg.cluster.node_id.as_str()) {
         return Some(format!(
             "本节点已不是集群活跃节点（当前活跃节点：{}）",

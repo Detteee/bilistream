@@ -1164,6 +1164,7 @@ fn candidate_descriptor(identity: &PublicIdentity, url: &str) -> Descriptor {
         name: String::new(),
         api_url: url.into(),
         priority: 0,
+        execution_role: crate::config::ClusterExecutionRole::Relay,
     }
 }
 

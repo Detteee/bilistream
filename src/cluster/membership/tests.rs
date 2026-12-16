@@ -1,7 +1,9 @@
 use super::*;
+use crate::config::ClusterExecutionRole;
 use crate::{cluster::peer_auth::random_id, storage::Store};
+use serde::Serialize;
 use serde_json::json;
-use std::{io, path::PathBuf};
+use std::{collections::BTreeSet, io, path::PathBuf};
 
 struct Node {
     dir: PathBuf,
@@ -126,6 +128,108 @@ async fn add(coordinator: &Node, candidate: &Node, old: &[&Node]) {
     prepare(coordinator, &nodes, &proposal).await;
     commit(coordinator, &nodes, &proposal);
     finish(coordinator, &nodes, &proposal);
+}
+
+#[derive(Serialize)]
+struct LegacyDescriptor<'a> {
+    member_id: &'a str,
+    public_key: &'a str,
+    node_id: &'a str,
+    name: &'a str,
+    api_url: &'a str,
+    priority: i32,
+}
+
+#[tokio::test]
+async fn relay_role_keeps_legacy_manifest_digest_bytes() {
+    let node = Node::new("legacy", true).await;
+    let manifest = node.engine.manifest().unwrap().unwrap();
+    let legacy_members = manifest
+        .members
+        .iter()
+        .map(|member| LegacyDescriptor {
+            member_id: &member.member_id,
+            public_key: &member.public_key,
+            node_id: &member.node_id,
+            name: &member.name,
+            api_url: &member.api_url,
+            priority: member.priority,
+        })
+        .collect::<Vec<_>>();
+    let legacy_bytes = encode(&(
+        manifest.version,
+        &manifest.cluster_id,
+        manifest.revision,
+        legacy_members,
+        &manifest.public_member_id,
+    ))
+    .unwrap();
+
+    assert_eq!(
+        manifest.digest,
+        crate::cluster::peer_auth::digest_hex(&legacy_bytes)
+    );
+}
+
+#[test]
+fn old_update_node_intent_omits_the_absent_execution_role_when_reserialized() {
+    let legacy = r#"{"kind":"update_node","target_member_id":"member-a","name":"A","api_url":"https://a.example.test","priority":7}"#;
+    let change: Change = serde_json::from_str(legacy).unwrap();
+
+    assert_eq!(serde_json::to_string(&change).unwrap(), legacy);
+}
+
+#[tokio::test]
+async fn uploader_only_role_projects_to_every_member_and_clears_on_leave() {
+    let a = Node::new("a", true).await;
+    let b = Node::new("b", false).await;
+    add(&a, &b, &[&a]).await;
+
+    let descriptor = b
+        .engine
+        .manifest()
+        .unwrap()
+        .unwrap()
+        .member(&b.id())
+        .unwrap()
+        .clone();
+    let operation = begin_change(
+        &a,
+        Change::UpdateNode {
+            target_member_id: b.id(),
+            name: descriptor.name,
+            api_url: descriptor.api_url,
+            priority: descriptor.priority,
+            execution_role: Some(ClusterExecutionRole::UploaderOnly),
+        },
+    );
+    let proposal = a
+        .engine
+        .propose(operation.intent.operation_id, None)
+        .unwrap();
+    prepare(&a, &[&a, &b], &proposal).await;
+    commit(&a, &[&a, &b], &proposal);
+    finish(&a, &[&a, &b], &proposal);
+
+    for (node, local_role) in [(&a, "relay"), (&b, "uploader_only")] {
+        let config = node
+            .engine
+            .store()
+            .read("config.json")
+            .unwrap()
+            .unwrap()
+            .value;
+        assert_eq!(config["cluster"]["execution_role"], local_role);
+        assert_eq!(config["cluster"]["uploader_only_nodes"], json!(["b"]));
+    }
+
+    b.engine
+        .commit_local_departure(BTreeSet::from([a.id()]))
+        .unwrap();
+    let config = b.engine.store().read("config.json").unwrap().unwrap().value;
+    assert_eq!(config["cluster"]["execution_role"], "relay");
+    assert_eq!(config["cluster"]["uploader_only_nodes"], json!([]));
+    assert_eq!(config["cluster"]["enabled"], false);
 }
 
 #[tokio::test]
@@ -549,6 +653,7 @@ async fn invalid_changes_are_rejected_before_admission_or_candidate_reservation(
             name: "bad\nname".into(),
             api_url: "https://a.example.test".into(),
             priority: 0,
+            execution_role: None,
         },
         Change::SetPublicNode {
             public_member_id: Some("missing".into()),

@@ -84,6 +84,9 @@ async fn apply_cluster_node_mode_inner(
     let channel_targets = payload.channel_targets.clone();
     let mut config_changed = monitor_toggles.is_some() || channel_targets.is_some();
     let mut cfg = load_config().await.map_err(|e| e.to_string())?;
+    if active && !cfg.cluster.can_restream(&cfg.cluster.node_id) {
+        return Err("本节点仅用于录像投稿，不能启用转播".into());
+    }
     let already_applied = {
         let state = cluster_state_read();
         super::handoff::validate_request(&state, &cfg, &payload)?
@@ -253,6 +256,9 @@ fn validate_active_operation(
     epoch: u64,
     confirmed_sources: &[String],
 ) -> Result<(), String> {
+    if !cfg.cluster.can_restream(&cfg.cluster.node_id) {
+        return Err("本节点仅用于录像投稿，不能启用转播".into());
+    }
     if state.execution_epoch != epoch
         || !state.local_execution_held
         || state.local_draining

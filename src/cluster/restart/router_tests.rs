@@ -435,6 +435,7 @@ async fn peer_action(root: &Path, membership: &Membership, action: &str) {
                     name: "updated".into(),
                     api_url: local.api_url.clone(),
                     priority: local.priority,
+                    execution_role: None,
                 },
             )
             .unwrap();
