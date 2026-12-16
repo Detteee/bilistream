@@ -23,6 +23,14 @@ test('first heartbeat waiting is distinct from a failed node, including the publ
   assert.equal(formatClusterHealthReason('draining'), '操作员维护，暂停接管');
 });
 
+test('uploader-only standby nodes use the recording badge while faults keep their status', () => {
+  const role = 'uploader_only';
+  assert.equal(formatClusterNodeStatus({ role: 'standby', health: { healthy: true } }, role), '录播');
+  assert.equal(formatClusterNodeStatus({ role: 'active', health: { healthy: true } }, role), '活跃');
+  assert.equal(formatClusterNodeStatus({ role: 'draining', draining: true, health: { healthy: true } }, role), '维护');
+  assert.equal(formatClusterNodeStatus({ role: 'unhealthy', health: { healthy: false } }, role), '故障');
+});
+
 test('stale node heartbeats cannot keep displaying a successful tunnel check', () => {
   const check = { state: 'healthy', latency_ms: 24 };
   assert.equal(selfCheckDisplay(check).state, 'healthy');

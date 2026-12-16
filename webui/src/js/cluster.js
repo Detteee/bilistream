@@ -240,6 +240,7 @@ function loadClusterSettings(cluster = {}) {
   setInputValue('config-cluster-lease-ttl', cluster.lease_ttl_secs || 20);
   loadPublicStatusSettings(cluster);
   syncLocalNodeInputs();
+  if (lastClusterStatus) renderClusterStatusAndSyncDashboard(lastClusterStatus, null);
 }
 
 // Called after a membership change committed elsewhere. Ordinary drafts stay.
@@ -400,9 +401,10 @@ function getClusterLocalStateSignature(cluster) {
 
 function clusterNodeStructure(node, configVersion, nodes) {
   const follow = node?.yt_index?.state === 'follows' ? ytIndexFollowChip(node, nodes)?.text : '';
+  const uploaderOnly = isUploaderOnlyNode(node);
   return JSON.stringify([
     node.node_id, node.name, node.api_url, node.is_local, node.role, node.health,
-    node.draining, node.network_unstable, node.ffmpeg_running, node.active_stream,
+    uploaderOnly, node.draining, node.network_unstable, node.ffmpeg_running, node.active_stream,
     node.config_version, configVersion, !!node.self_check, publicStatusNodeId,
     node.yt_index, node.websub, follow, !!node.restart,
   ]);
@@ -556,13 +558,20 @@ function clusterNodeHasDetail(node) {
   return !node.is_local && node.ffmpeg_running === true && node.health?.stale !== true;
 }
 
+function isUploaderOnlyNode(node) {
+  return (Array.isArray(loadedClusterConfig.uploader_only_nodes)
+      && loadedClusterConfig.uploader_only_nodes.includes(node.node_id))
+    || (node.is_local && loadedClusterConfig.execution_role === 'uploader_only');
+}
+
 function createClusterNodeBadge(node, clusterConfigVersion) {
   const role = node.role || 'unknown';
   const configState = formatNodeConfigSync(node, clusterConfigVersion);
   const badge = document.createElement('span');
   badge.className = `cluster-badge ${clusterNodeBadgeClass(node, role, configState)}`.trim();
   badge.appendChild(createClusterIcon(clusterStatusIcon(node, role, configState)));
-  badge.appendChild(document.createTextNode(formatClusterNodeStatus(node)));
+  const executionRole = isUploaderOnlyNode(node) ? 'uploader_only' : 'relay';
+  badge.appendChild(document.createTextNode(formatClusterNodeStatus(node, executionRole)));
   if (!clusterNodeUsable(node)) {
     const reason = formatClusterHealthReason(node.health?.reason || '-');
     badge.dataset.tooltip = node.draining && node.health?.reason !== 'draining'
