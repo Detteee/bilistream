@@ -65,6 +65,8 @@ export async function checkBilibiliAccounts({ base, context, command, evaluate, 
   await fixtureMode('error');
   await waitFor("document.getElementById('bili-accounts-status').dataset.state==='error'");
   assert.match(await evaluate("document.getElementById('bili-accounts-list').textContent"), /暂时不可用/);
+  assert.equal(await evaluate("[...document.querySelectorAll('.bili-account-role-save')].every(button=>button.disabled && button.textContent==='保存')"), true,
+    'an initial read failure shows disabled save controls before any role assignment is known');
 
   await fixtureMode('populated');
   await waitFor("document.getElementById('bili-accounts-list').querySelectorAll('.bili-account-card').length===3");
@@ -79,6 +81,12 @@ export async function checkBilibiliAccounts({ base, context, command, evaluate, 
   await choose('restream', '');
   await click('bili-accounts-refresh');
   await waitFor("!document.getElementById('bili-accounts-refresh').disabled && !document.getElementById('bili-account-role-upload').disabled");
+  assert.equal(await evaluate(`(()=>{
+    const status=document.getElementById('bili-accounts-status');
+    const style=getComputedStyle(status);
+    return status.dataset.state==='ready' && status.textContent.includes('已刷新')
+      && status.classList.contains('sr-only') && style.display!=='none' && style.visibility==='visible';
+  })()`), true, 'ready success status stays available to assistive technology while visually hidden');
   assert.equal(await evaluate('document.activeElement.id'), 'bili-accounts-refresh', 'refresh retains focus on its activating control');
   assert.equal(await evaluate("document.getElementById('bili-account-role-upload').value"), 'account-20', 'upload draft survives refresh');
   assert.equal(await evaluate("document.getElementById('bili-account-role-restream').value"), '', 'restream draft survives refresh');

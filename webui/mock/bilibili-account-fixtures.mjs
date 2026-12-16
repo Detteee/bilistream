@@ -129,7 +129,9 @@ export function createBilibiliAccountFixture() {
         restream: true, upload: true, bot: true,
       });
       const snapshot = currentSnapshot();
-      snapshot.accounts.push(saved);
+      const existingIndex = snapshot.accounts.findIndex(row => row.uid === saved.uid);
+      if (existingIndex === -1) snapshot.accounts.push(saved);
+      else snapshot.accounts[existingIndex] = saved;
       saves.push({ attempt_id: attempt.id, uid: saved.uid });
       revision++;
       snapshot.revision = revision;

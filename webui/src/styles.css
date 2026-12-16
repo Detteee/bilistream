@@ -760,8 +760,8 @@
   padding: var(--sp-3) var(--sp-5) 0;
 }
 .bili-accounts-status:empty,
-.bili-accounts-status[data-state="ready"],
 #bili-account-role-status:empty { display: none; }
+.bili-accounts-status.sr-only { padding: 0; }
 .bili-accounts-status[data-state="error"],
 #bili-account-role-status[data-state="error"] { color: var(--danger); }
 

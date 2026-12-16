@@ -64,6 +64,7 @@ function setStatus(id, message, state = '') {
   if (!target) return;
   target.textContent = message;
   target.dataset.state = state;
+  target.classList.toggle('sr-only', id === 'bili-accounts-status' && state === 'ready' && Boolean(message));
 }
 
 function setRoleStatus(message, state = '') {
@@ -191,7 +192,8 @@ function renderRoleControls() {
     save.dataset.role = role.id;
     save.setAttribute('aria-label', `保存${role.label}账号用途`);
     const changed = select.value !== currentId;
-    save.textContent = accountState.busy === `assign-${role.id}` ? '保存中…' : changed ? '保存' : '已应用';
+    save.textContent = accountState.busy === `assign-${role.id}` ? '保存中…'
+      : changed || accountState.revision == null ? '保存' : '已应用';
     save.disabled = accountState.loading || Boolean(accountState.busy) || !accountState.authorized || accountState.revision == null || !changed;
     save.classList.toggle('has-changes', changed);
 
@@ -676,7 +678,8 @@ function updateRoleButtons() {
     if (!select || !button) continue;
     const changed = select.value !== roleAccountId(role.id);
     button.disabled = accountState.loading || Boolean(accountState.busy) || !accountState.authorized || accountState.revision == null || !changed;
-    button.textContent = accountState.busy === `assign-${role.id}` ? '保存中…' : changed ? '保存' : '已应用';
+    button.textContent = accountState.busy === `assign-${role.id}` ? '保存中…'
+      : changed || accountState.revision == null ? '保存' : '已应用';
     button.classList.toggle('has-changes', changed);
     const help = document.getElementById(`bili-account-role-help-${role.id}`);
     if (help) help.hidden = Boolean(select.value);

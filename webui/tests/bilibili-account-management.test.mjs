@@ -187,6 +187,10 @@ test('an initial read failure stays visible and can recover on refresh', async (
   assert.match(panel.get('bili-accounts-list').textContent, /暂时不可用/);
   assert.match(panel.get('bili-accounts-status').textContent, /offline/);
   assert.equal(panel.get('bili-account-role-upload').disabled, true);
+  for (const role of ['restream', 'upload', 'bot']) {
+    assert.equal(panel.get(`bili-account-role-save-${role}`).textContent, '保存');
+    assert.equal(panel.get(`bili-account-role-save-${role}`).disabled, true);
+  }
 
   panel.onGet(() => ({ success: true, data: snapshot() }));
   await panel.refresh();
