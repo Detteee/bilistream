@@ -23,12 +23,18 @@ test('first heartbeat waiting is distinct from a failed node, including the publ
   assert.equal(formatClusterHealthReason('draining'), '操作员维护，暂停接管');
 });
 
-test('uploader-only standby nodes use the recording badge while faults keep their status', () => {
-  const role = 'uploader_only';
-  assert.equal(formatClusterNodeStatus({ role: 'standby', health: { healthy: true } }, role), '录播');
-  assert.equal(formatClusterNodeStatus({ role: 'active', health: { healthy: true } }, role), '活跃');
-  assert.equal(formatClusterNodeStatus({ role: 'draining', draining: true, health: { healthy: true } }, role), '维护');
-  assert.equal(formatClusterNodeStatus({ role: 'unhealthy', health: { healthy: false } }, role), '故障');
+test('admin and public recording badges follow the status snapshot and preserve health precedence', () => {
+  for (const node of [
+    { execution_role: 'uploader_only', health: { healthy: true } },
+    { recording_node: true, healthy: true },
+  ]) {
+    assert.equal(formatClusterNodeStatus({ ...node, role: 'standby' }), '录播');
+    assert.equal(formatClusterNodeStatus({ ...node, role: 'active' }), '活跃');
+    assert.equal(formatClusterNodeStatus({ ...node, role: 'draining' }), '维护');
+    assert.equal(formatClusterNodeStatus({ ...node, role: 'unhealthy' }), '故障');
+    assert.equal(formatClusterNodeStatus({ ...node, role: 'unhealthy', waiting_for_heartbeat: true }), '等待');
+  }
+  assert.equal(formatClusterNodeStatus({ name: 'SG', node_id: 'sg', role: 'standby' }), '备用');
 });
 
 test('stale node heartbeats cannot keep displaying a successful tunnel check', () => {

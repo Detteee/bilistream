@@ -9,12 +9,11 @@ export function formatClusterRole(role) {
   return { active: '活跃', standby: '备用', draining: '维护', unhealthy: '故障' }[role] || '未知';
 }
 
-export function formatClusterNodeStatus(node, executionRole = 'relay') {
+export function formatClusterNodeStatus(node) {
   if (node.draining || node.role === 'draining') return '维护';
   if (node.health?.reason === 'waiting_for_heartbeat' || node.waiting_for_heartbeat) return '等待';
   if (!clusterNodeUsable(node)) return '故障';
-  if (node.role === 'active') return formatClusterRole(node.role);
-  if (executionRole === 'uploader_only') return '录播';
+  if (node.role === 'standby' && (node.execution_role === 'uploader_only' || node.recording_node === true)) return '录播';
   return formatClusterRole(node.role);
 }
 

@@ -552,9 +552,9 @@ export function createMockServer({ publicPage = false, uploads = false } = {}) {
       if (path === '/api/cluster/status') {
         if (membership.lifecycle !== 'managed') return send(ok({ enabled: false, nodes: [], local_can_enable_monitor_toggles: true }));
         const local = membership.members.find(m => m.member_id === membership.local_member_id);
-        const active = [...membership.members].sort((a, b) => b.priority - a.priority)[0];
+        const active = membership.members.filter(m => m.execution_role !== 'uploader_only').sort((a, b) => b.priority - a.priority)[0];
         return send(ok({ enabled: true, auto_failover: true, local_node_id: local?.node_id, active_owner: active?.node_id, config_version: 'example', public_status: config.cluster.public_status,
-          nodes: membership.members.map(m => ({ node_id: m.node_id, name: m.name, api_url: m.api_url, is_local: m === local, role: m === active ? 'active' : 'standby', health: { healthy: true, stale: false }, last_seen: Math.floor(Date.now() / 1000), config_version: 'example', ffmpeg_running: false })) }));
+          nodes: membership.members.map(m => ({ node_id: m.node_id, name: m.name, api_url: m.api_url, is_local: m === local, execution_role: m.execution_role, role: m === active ? 'active' : 'standby', health: { healthy: true, stale: false }, last_seen: Math.floor(Date.now() / 1000), config_version: 'example', ffmpeg_running: false })) }));
       }
       if (path === '/api/banned-keywords') return send({ streaming_banned_keywords: [], danmaku_banned_keywords: [] });
       if (path === '/api/areas') return send({ areas: [{ id: 235, name: '其他单机' }, { id: 329, name: '无畏契约' }] });

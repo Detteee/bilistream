@@ -115,10 +115,13 @@ export async function checkClusterMembership({ base, context, command, evaluate,
   await waitFor(`${card('node-002')}?.textContent.includes('优先级 5') && ${card('node-002')}?.textContent.includes('仅投稿') && ${noOperation}`);
   assert.ok((await writes()).some(row => row.path === `/api/cluster/membership/operations/${retryId}/retry`));
   assert.equal(await drafts(), '85/9', 'operations keep drafts');
+  const tile = `document.querySelector('#cluster-node-list [data-node-id="node-002"]')`;
+  await waitFor(`${tile}?.querySelector('.cluster-badge')?.textContent.startsWith('录播') && ${tile}.querySelector('[data-cluster-action=activate]').disabled`);
 
   await evaluate(`${card('node-002')}.querySelector('.cluster-member-actions button').click()`);
   await evaluate(`{ const c=${card('node-002')}; c.querySelector('select[data-field=execution_role]').value='relay'; c.querySelector('[data-membership-submit=update]').click(); }`);
   await waitFor(`${card('node-002')}?.querySelector('.cluster-member-tags')?.textContent.includes('优先级 5') && !${card('node-002')}?.textContent.includes('仅投稿') && ${noOperation}`);
+  await waitFor(`${tile} && !${tile}.querySelector('.cluster-badge').textContent.startsWith('录播') && !${tile}.querySelector('[data-cluster-action=activate]').disabled`);
 
   // The public/index node changes through its own operation.
   await evaluate("document.getElementById('public-status-settings').scrollIntoView({block:'center'}); { const s = document.getElementById('config-public-status-node'); s.value='node-002'; s.dispatchEvent(new Event('change')); }");
