@@ -185,6 +185,7 @@ mod tests {
             last_seen: Some(1),
             is_local,
             role: ClusterNodeRole::Active,
+            execution_role: Default::default(),
             health: if stale {
                 ClusterHealth::unhealthy("stale_heartbeat", true, false)
             } else {

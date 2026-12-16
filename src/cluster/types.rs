@@ -1,6 +1,6 @@
 //! Cluster snapshots, requests, and monitor-toggle / channel-target helpers.
 
-use crate::config::{Config, PriorityChannel, Twitch, Youtube};
+use crate::config::{ClusterExecutionRole, Config, PriorityChannel, Twitch, Youtube};
 use crate::plugins::stream_item::StreamItem;
 use crate::plugins::youtube_data::YtVideo;
 use crate::webui::state::{NetworkStatus, StatusData};
@@ -41,6 +41,9 @@ pub struct ClusterNodeSnapshot {
     pub last_seen: Option<u64>,
     pub is_local: bool,
     pub role: ClusterNodeRole,
+    /// Membership purpose, projected by the node building this status view.
+    #[serde(default, skip_serializing_if = "ClusterExecutionRole::is_relay")]
+    pub execution_role: ClusterExecutionRole,
     pub health: ClusterHealth,
     /// Explicit operator maintenance. Automatic faults never set this flag.
     pub draining: bool,
@@ -190,7 +193,7 @@ impl ClusterStatus {
 pub enum ClusterNodeRole {
     /// Selected owner; may be idle rather than publishing.
     Active,
-    /// Healthy and eligible, but not selected.
+    /// Healthy non-owner. Membership determines eligibility for promotion.
     Standby,
     /// Operator-requested maintenance takes display precedence over faults.
     Draining,

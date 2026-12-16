@@ -471,6 +471,7 @@ mod tests {
             last_seen: Some(1),
             is_local: false,
             role: ClusterNodeRole::Standby,
+            execution_role: Default::default(),
             health: ClusterHealth {
                 healthy: true,
                 reason: "healthy".to_string(),

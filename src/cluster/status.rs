@@ -119,6 +119,7 @@ pub(crate) fn cluster_ui_signature(status: &ClusterStatus) -> u64 {
         node.api_url.hash(&mut hasher);
         node.priority.hash(&mut hasher);
         node.role.hash(&mut hasher);
+        node.execution_role.hash(&mut hasher);
         node.health.hash(&mut hasher);
         node.draining.hash(&mut hasher);
         node.network_unstable.hash(&mut hasher);
@@ -230,6 +231,7 @@ pub(crate) fn build_status_from_state(
     let mut nodes: Vec<_> = state.nodes.values().cloned().collect();
     for node in &mut nodes {
         node.is_local = node.node_id == cfg.cluster.node_id;
+        node.execution_role = cfg.cluster.execution_role_for(&node.node_id);
         node.role = if node.draining {
             ClusterNodeRole::Draining
         } else if node.network_unstable || !node.health.healthy {
@@ -366,6 +368,7 @@ pub(crate) fn empty_node(
         last_seen: if is_local { Some(now) } else { None },
         is_local,
         role: ClusterNodeRole::Unhealthy,
+        execution_role: Default::default(),
         health: ClusterHealth::unhealthy("waiting_for_heartbeat", !is_local, false),
         draining: false,
         network_unstable: false,

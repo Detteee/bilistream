@@ -549,6 +549,7 @@ pub(crate) async fn collect_local_snapshot(
         last_seen: Some(observed_at),
         is_local: true,
         role: ClusterNodeRole::Standby,
+        execution_role: cfg.cluster.execution_role,
         health,
         draining,
         network_unstable: fault_latched,

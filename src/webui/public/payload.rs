@@ -80,6 +80,9 @@ pub struct PublicNiconicoStatus {
 pub struct PublicNode {
     pub name: String,
     pub role: ClusterNodeRole,
+    /// Identifies the recording badge independently of current activity.
+    #[serde(default, skip_serializing_if = "crate::webui::state::is_false")]
+    pub recording_node: bool,
     pub healthy: bool,
     /// No heartbeat has arrived yet; distinct from a detected failure.
     #[serde(default)]
@@ -234,6 +237,8 @@ impl From<&ClusterNodeSnapshot> for PublicNode {
                 node.name.clone()
             },
             role: node.role,
+            recording_node: node.execution_role
+                == crate::config::ClusterExecutionRole::UploaderOnly,
             healthy: node.health.healthy,
             waiting_for_heartbeat: node.health.reason == "waiting_for_heartbeat",
             ffmpeg_running: publishing,
@@ -318,6 +323,7 @@ mod tests {
             last_seen: Some(1_700_000_000),
             is_local: true,
             role: ClusterNodeRole::Standby,
+            execution_role: Default::default(),
             health: ClusterHealth::healthy(),
             draining: false,
             network_unstable: false,
@@ -407,6 +413,10 @@ mod tests {
     fn serialized_keys_are_the_allowlist() {
         let mut cluster = sample_cluster();
         cluster.nodes[0].restart = Some(crate::runtime::restart::status());
+        let mut recording = sample_node();
+        recording.execution_role = crate::config::ClusterExecutionRole::UploaderOnly;
+        recording.ffmpeg_running = false;
+        cluster.nodes.push(recording);
         let payload = PublicStatus::build(Some(&sample_status()), &cluster);
         let value = serde_json::to_value(&payload).unwrap();
         assert!(
@@ -474,6 +484,11 @@ mod tests {
                 "network"
             ])
         );
+        let mut recording_keys = keys(&value["nodes"][0]);
+        recording_keys.push("recording_node".into());
+        recording_keys.sort();
+        assert_eq!(keys(&value["nodes"][1]), recording_keys);
+        assert_eq!(value["nodes"][1]["recording_node"], true);
         assert_eq!(
             keys(&value["nodes"][0]["network"]),
             sorted(&[

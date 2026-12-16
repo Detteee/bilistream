@@ -27,6 +27,38 @@ fn two_nodes() -> crate::config::Config {
 }
 
 #[test]
+fn node_badge_follows_committed_membership_even_with_a_cached_heartbeat() {
+    use crate::config::ClusterExecutionRole;
+
+    let _guard = ClusterStateGuard::new();
+    let mut cfg = two_nodes();
+    let mut state = cluster_state_read().clone();
+    let now = now_secs();
+    let relay = build_status_from_state(&mut state, &cfg, String::new(), now);
+    cfg.cluster.execution_role = ClusterExecutionRole::UploaderOnly;
+    let recording = build_status_from_state(&mut state, &cfg, String::new(), now);
+    assert_eq!(recording.nodes[0].role, ClusterNodeRole::Standby);
+    assert_eq!(
+        recording.nodes[0].execution_role,
+        ClusterExecutionRole::UploaderOnly
+    );
+    assert_ne!(
+        cluster_ui_signature(&relay),
+        cluster_ui_signature(&recording)
+    );
+
+    cfg.cluster.execution_role = ClusterExecutionRole::Relay;
+    cfg.cluster.uploader_only_nodes = vec!["peer".into()];
+    let changed = build_status_from_state(&mut state, &cfg, String::new(), now);
+    assert_eq!(changed.nodes[0].execution_role, ClusterExecutionRole::Relay);
+    assert_eq!(
+        changed.nodes[1].execution_role,
+        ClusterExecutionRole::UploaderOnly
+    );
+    assert_eq!(changed.nodes[1].role, ClusterNodeRole::Standby);
+}
+
+#[test]
 fn maintenance_fault_waiting_and_owner_have_distinct_roles() {
     let cfg = test_config("local", 0);
     for (draining, latched, seen, health, expected, reason) in [
