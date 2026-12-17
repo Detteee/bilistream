@@ -99,8 +99,8 @@ function healthLabel(health) {
   return {
     valid: '已验证',
     invalid: '登录失效',
-    unknown: '登录状态未检查',
-  }[health] || '登录状态未检查';
+    unknown: '未检查',
+  }[health] || '未检查';
 }
 
 function roleLabelsForAccount(accountId) {
@@ -261,7 +261,6 @@ function renderAccountCards() {
 
     const health = element('span', 'bili-account-health', healthLabel(account.health));
     health.dataset.health = ['valid', 'invalid', 'unknown'].includes(account.health) ? account.health : 'unknown';
-    if (health.dataset.health === 'unknown') health.title = '账号登录状态尚未检查；当前转播状态请看总览。';
     header.append(identity, health);
 
     const assignedRoles = roleLabelsForAccount(account.id);

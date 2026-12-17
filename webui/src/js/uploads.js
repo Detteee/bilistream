@@ -298,7 +298,6 @@ function controller(panel) {
       form.elements.storage_path.value = settings.storage_path || '';
       for (const field of ['enabled', 'automatic']) form.elements[field].checked = settings[field];
     }
-    const tool = ok => ok == null ? '检查中' : ok ? '可用' : '不可用';
     const storageStatus = panel.querySelector('#uploads-storage-status');
     const storageUnavailable = mediaAvailable === false;
     storageStatus.hidden = !storageUnavailable;
@@ -308,17 +307,17 @@ function controller(panel) {
     loginButton.querySelector('span').textContent = login ? '重新扫码' : '扫码登录';
     panel.querySelector('#uploads-count').textContent = `${entries.length} 条`;
     panel.querySelector('#uploads-switch').textContent = settings.enabled ? '已启用' : '已暂停';
-    const tools = panel.querySelector('#uploads-health');
-    const failed = health.yt_dlp === false || health.ffmpeg === false || storageUnavailable;
-    tools.textContent = storageUnavailable ? '录像目录不可用' : failed ? '工具不可用' : health.yt_dlp && health.ffmpeg ? '正常' : '检查中';
-    tools.classList.toggle('upload-error', failed);
-    panel.querySelector('#uploads-tools-status').textContent = `yt-dlp ${tool(health.yt_dlp)} · FFmpeg / ffprobe ${tool(health.ffmpeg)}`;
     const lastScan = new Date(health.last_scan * 1000);
     const sameDay = lastScan.toDateString() === new Date().toDateString();
     const scanLabel = sameDay ? formatClock(lastScan) : lastScan.toLocaleDateString('zh-CN');
     status.textContent = health.last_scan ? `上次检查 ${scanLabel}` : '尚未检查';
     status.title = health.last_scan ? time(health.last_scan) : '';
-    errors.textContent = [storageUnavailable ? '录像目录不可用，下载和投稿已暂停' : '', ...Object.values(health.errors)].filter(Boolean).join(' · ');
+    errors.textContent = [
+      storageUnavailable ? '录像目录不可用，下载和投稿已暂停' : '',
+      health.yt_dlp === false ? 'yt-dlp 不可用' : '',
+      health.ffmpeg === false ? 'FFmpeg / ffprobe 不可用' : '',
+      ...Object.values(health.errors),
+    ].filter(Boolean).join(' · ');
     if (!entries.length) {
       list.textContent = settings.enabled ? '暂无录像' : '在投稿设置中启用录像投稿后，录像将显示在这里。';
       return;
