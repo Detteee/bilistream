@@ -99,8 +99,8 @@ function healthLabel(health) {
   return {
     valid: '已验证',
     invalid: '登录失效',
-    unknown: '待验证',
-  }[health] || '待验证';
+    unknown: '登录状态未检查',
+  }[health] || '登录状态未检查';
 }
 
 function roleLabelsForAccount(accountId) {
@@ -186,14 +186,14 @@ function renderRoleControls() {
     select.disabled = accountState.loading || Boolean(accountState.busy) || !accountState.authorized
       || accountState.revision == null;
 
-    const save = element('button', 'btn-secondary bili-account-role-save', '已应用');
+    const save = element('button', 'btn-secondary bili-account-role-save', '已保存');
     save.type = 'button';
     save.id = `bili-account-role-save-${role.id}`;
     save.dataset.role = role.id;
     save.setAttribute('aria-label', `保存${role.label}账号用途`);
     const changed = select.value !== currentId;
     save.textContent = accountState.busy === `assign-${role.id}` ? '保存中…'
-      : changed || accountState.revision == null ? '保存' : '已应用';
+      : changed || accountState.revision == null ? '保存' : '已保存';
     save.disabled = accountState.loading || Boolean(accountState.busy) || !accountState.authorized || accountState.revision == null || !changed;
     save.classList.toggle('has-changes', changed);
 
@@ -261,6 +261,7 @@ function renderAccountCards() {
 
     const health = element('span', 'bili-account-health', healthLabel(account.health));
     health.dataset.health = ['valid', 'invalid', 'unknown'].includes(account.health) ? account.health : 'unknown';
+    if (health.dataset.health === 'unknown') health.title = '账号登录状态尚未检查；当前转播状态请看总览。';
     header.append(identity, health);
 
     const assignedRoles = roleLabelsForAccount(account.id);
@@ -679,7 +680,7 @@ function updateRoleButtons() {
     const changed = select.value !== roleAccountId(role.id);
     button.disabled = accountState.loading || Boolean(accountState.busy) || !accountState.authorized || accountState.revision == null || !changed;
     button.textContent = accountState.busy === `assign-${role.id}` ? '保存中…'
-      : changed || accountState.revision == null ? '保存' : '已应用';
+      : changed || accountState.revision == null ? '保存' : '已保存';
     button.classList.toggle('has-changes', changed);
     const help = document.getElementById(`bili-account-role-help-${role.id}`);
     if (help) help.hidden = Boolean(select.value);

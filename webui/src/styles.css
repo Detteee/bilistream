@@ -766,8 +766,15 @@
 #bili-account-role-status[data-state="error"] { color: var(--danger); }
 
 .bili-accounts-body { display: grid; gap: var(--sp-5); }
-.bili-account-workspace { display: grid; gap: var(--sp-6); }
+.bili-account-workspace { display: grid; gap: var(--sp-5); }
 .bili-account-workspace > section { min-width: 0; }
+.bili-account-list-section,
+.bili-account-roles-section {
+  padding: var(--sp-5);
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+  background: color-mix(in srgb, var(--surface-3) 42%, transparent);
+}
 .bili-account-section-heading {
   display: flex;
   flex-wrap: wrap;
@@ -846,6 +853,7 @@
 .bili-account-health { display: inline-flex; align-items: center; gap: 6px; color: var(--text-mute); font-size: var(--fs-sm); white-space: nowrap; }
 .bili-account-health::before { content: ""; width: 5px; height: 5px; border-radius: 50%; background: currentColor; }
 .bili-account-health[data-health="valid"] { color: var(--ok); }
+.bili-account-health[data-health="unknown"] { color: var(--warn); }
 .bili-account-health[data-health="invalid"] { color: var(--danger); }
 .bili-account-roles-line { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-2); grid-column: 1 / -1; min-width: 0; font-size: var(--fs-sm); }
 .bili-account-assignment-label,
@@ -884,9 +892,13 @@
 .bili-account-login-actions [hidden] { display: none; }
 
 @media (min-width: 960px) {
-  .bili-account-workspace { grid-template-columns: minmax(320px, 0.9fr) minmax(0, 1.1fr); align-items: start; gap: var(--sp-7); }
+  .bili-account-workspace { grid-template-columns: minmax(300px, 0.85fr) minmax(0, 1.15fr); align-items: start; gap: var(--sp-5); }
   .bili-account-list-section { grid-column: 1; grid-row: 1; }
-  .bili-account-roles-section { grid-column: 2; grid-row: 1; padding-inline-start: var(--sp-7); border-inline-start: 1px solid var(--line); }
+  .bili-account-roles-section { grid-column: 2; grid-row: 1; }
+  .bili-account-role { grid-template-columns: minmax(150px, 0.72fr) minmax(220px, 1.2fr) auto; align-items: center; }
+  .bili-account-role-identity { grid-column: 1; }
+  .bili-account-role select { grid-column: 2; }
+  .bili-account-role-actions { grid-column: 3; }
 }
 @media (max-width: 560px) {
   #bili-accounts-panel > .panel__head { flex-wrap: wrap; gap: var(--sp-3); }
