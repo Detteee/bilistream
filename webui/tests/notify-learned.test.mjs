@@ -52,6 +52,7 @@ test('historical chat cannot be accepted or exported as an authoritative summary
   const historical={...fact,evidence:[{...fact.evidence[0],source:{kind:'message'}}]};
   const env=harness({read:async operation=>ok(operation==='learned_item'?{...page(),item:historical}:page([historical]))});
   await env.controller.refresh();await env.controller.open(historical.id);
+  assert.match(env.doc.getElementById('notify-learned-detail').textContent,/历史聊天提案未保存完整原文/);
   assert.equal(env.find('允许引用原文').disabled,true);
   assert.equal(env.find('编辑').disabled,true);
   await env.find('编辑').dispatch('click');
@@ -126,16 +127,38 @@ test('source records retain speaker identity, replies and captured titles outsid
   item.source_review.window.contexts=[{title:'当时的示例标题',observed_at:1795437967,room_id:1}];
   item.source_review.window.messages.push({...first,message_id:'next',speaker:'群友#002',display_name:null,role:'new',reply_to:'message',text:'尚未证实的回复',context:null});
   const view=learnedSourceRecord(doc,item);
+  const disclosure=view.children.find(child=>child.tagName==='DETAILS');
+  assert.equal(disclosure.open,false);
+  assert.match(disclosure.children[0].textContent,/完整聊天原文（2 条）/);
   assert.match(view.textContent,/群友#001/);
   assert.match(view.textContent,/观察昵称/);
   assert.match(view.textContent,/回复第 1 条消息/);
   assert.match(view.textContent,/当时的示例标题/);
-  const quotes=view.children.flatMap(child=>child.children).filter(child=>child.tagName==='BLOCKQUOTE');
+  const descendants=node=>node.children.flatMap(child=>[child,...descendants(child)]);
+  const quotes=descendants(view).filter(child=>child.tagName==='BLOCKQUOTE');
   assert.ok(quotes.length);
   assert.equal(quotes.some(quote=>quote.textContent.includes('当时的示例标题')),false);
   const markdown=learnedMarkdown([item]);
   assert.match(markdown,/群友#001/);assert.match(markdown,/回复第 1 条消息/);
   assert.equal(markdown.split(first.text.split('\n')[0]).length-1,1);
+});
+
+test('chat review shows the model suggestion and cited excerpts before expandable full source',async()=>{
+  const item=quotedFact();
+  item.evidence[0].excerpt='可能还没确认。';
+  const env=harness({read:async operation=>ok(operation==='learned_item'?{...page(),item}:page([item]))});
+  await env.controller.refresh();
+  await env.controller.open(item.id);
+  const detail=env.doc.getElementById('notify-learned-detail');
+  const descendants=node=>node.children.flatMap(child=>[child,...descendants(child)]);
+  const nodes=descendants(detail);
+  const suggestion=nodes.findIndex(node=>node.tagName==='H5'&&node.textContent.includes('模型建议'));
+  const citation=nodes.findIndex(node=>node.className==='notify-learned-sources'&&node.textContent.includes('模型引用的原句'));
+  const source=nodes.findIndex(node=>node.dataset.learnedDisclosure==='source');
+  const action=nodes.findIndex(node=>node.tagName==='BUTTON'&&node.textContent==='允许引用原文');
+  assert.ok(suggestion>=0&&suggestion<citation&&citation<source&&source<action);
+  assert.equal(nodes[source].open,false);
+  assert.match(nodes[source].textContent,/群友#001/);
 });
 
 test('source-backed acceptance reads full provenance and editing submits only suggestion fields',async()=>{

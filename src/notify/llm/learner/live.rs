@@ -230,7 +230,7 @@ fn semantic_window(
 #[test]
 fn semantic_fixtures_have_expected_admission() {
     let cases = semantic_cases::cases();
-    assert_eq!(cases.len(), 12);
+    assert_eq!(cases.len(), 13);
     let mut admitted = 0;
     for case in cases {
         let (temp, config, binding) = semantic_setup();
@@ -293,7 +293,7 @@ fn semantic_fixtures_have_expected_admission() {
             .items
             .is_empty());
     }
-    assert_eq!(admitted, 9);
+    assert_eq!(admitted, 10);
 }
 
 fn write_semantic_report(report: &mut std::fs::File, result: &Value) {
@@ -309,7 +309,7 @@ fn write_semantic_report(report: &mut std::fs::File, result: &Value) {
 }
 
 #[tokio::test]
-#[ignore = "requires an explicit synthetic learner route and new report path; twelve requests maximum"]
+#[ignore = "requires an explicit synthetic learner route and new report path; thirteen requests maximum"]
 async fn learning_refinement_bounded_live() {
     crate::install_crypto_provider();
     let required = |name| std::env::var(name).expect("missing evaluation environment");
@@ -349,9 +349,9 @@ async fn learning_refinement_bounded_live() {
         .build()
         .unwrap();
     let cases = semantic_cases::cases();
-    assert_eq!(cases.len(), 12);
+    assert_eq!(cases.len(), 13);
     let case_ids: Vec<_> = cases.iter().map(|case| case.id).collect();
-    let budget = complete::flow_probe::Batch::new(12);
+    let budget = complete::flow_probe::Batch::new(13);
     let mut result = json!({
         "status": "running",
         "case_group": "learning_refinement",

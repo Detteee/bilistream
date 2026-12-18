@@ -91,17 +91,19 @@ export function createLearnedBrowser({doc=document,prefix='notify-learned',kind=
     const focused=host.contains?.(doc.activeElement)?doc.activeElement:null;
     const selection=focused&&Number.isInteger(focused.selectionStart)?[focused.selectionStart,focused.selectionEnd]:null;
     const historyOpen=host.querySelector?.('[data-learned-disclosure="history"]')?.open===true;
+    const sourceOpen=host.dataset.learnedItemId===item?.id
+      && host.querySelector?.('[data-learned-disclosure="source"]')?.open===true;
     const headingText = draft?.expiryOnly ? '编辑召回截止时间'
       : draft ? draft.id ? '编辑内容' : `添加${LEARNED_KINDS[state.kind]}` : learnedTitle(item);
     const heading=node('h4',headingText);
     heading.id=`${prefix}-detail-heading`;heading.tabIndex=-1;
     host.replaceChildren(heading);
+    host.dataset.learnedItemId=item?.id || '';
     if(item)host.append(node('p',`${LEARNED_STATES[item.state]} · ${learnedAudience(item.audience)}`,'settings-help-text'));
     if(state.detailLoading)host.append(node('p','正在读取完整原文…','settings-help-text'));
     if(state.detailError)host.append(node('p',state.detailError,'settings-help-text is-invalid'));
     if (learnedChatFact(item)) {
       host.append(node('p', '模型建议仅用于审核和搜索；允许引用后使用完整原文。', 'settings-help-text'));
-      if(!item.replaces)host.append(learnedSourceRecord(doc,item));
     }
     if (draft?.expiryOnly) {
       const field = node('label', '召回截止时间（UTC+8，留空表示无截止）', 'control-group');
@@ -149,6 +151,10 @@ export function createLearnedBrowser({doc=document,prefix='notify-learned',kind=
     if(draft?.conflict)host.append(node('p','当前内容已变化。原草稿保留，请核对后重新编辑。','settings-help-text is-invalid'));
     if(item){
       if(item.replaces)host.append(learnedReplacement(doc,item,state.replacement));
+      else if(learnedChatFact(item)){
+        host.append(learnedEvidence(doc,item.evidence,'模型引用的原句'));
+        host.append(learnedSourceRecord(doc,item,sourceOpen));
+      }
       else if(!learnedSourceWindow(item))host.append(learnedEvidence(doc,item.evidence));
       const history=learnedHistory(doc,item);
       if(history){history.open=historyOpen;host.append(history);}

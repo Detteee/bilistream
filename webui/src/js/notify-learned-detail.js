@@ -8,9 +8,9 @@ function node(doc, tag, text, className) {
   return value;
 }
 
-export function learnedSourceRecord(doc, item) {
+export function learnedSourceRecord(doc, item, open = false) {
   const section = node(doc, 'section', null, 'notify-learned-source-record');
-  section.append(node(doc, 'h5', '可引用的原文'));
+  section.append(node(doc, 'h5', '完整聊天原文'));
   const messages = learnedSourceMessages(item);
   if (!messages.length) {
     const text = item.content?.source_record
@@ -34,6 +34,10 @@ export function learnedSourceRecord(doc, item) {
       section.append(node(doc, 'p', '以上按本条目单独引用计算；同一窗口多条修订合并后仍按完整材料计算。', 'settings-help-text'));
     }
   }
+  const disclosure = node(doc, 'details', null, 'disclosure-panel disclosure-panel--detail notify-learned-source-window');
+  disclosure.dataset.learnedDisclosure = 'source';
+  disclosure.open = open;
+  disclosure.append(node(doc, 'summary', '查看完整聊天原文（' + messages.length + ' 条）'));
   for (const message of messages) {
     const row = node(doc, 'article', null, 'notify-learned-source-message');
     row.append(node(doc, 'p', message.label, 'settings-help-text'));
@@ -47,8 +51,9 @@ export function learnedSourceRecord(doc, item) {
       background.append(node(doc, 'p', context.label, 'settings-help-text'),node(doc, 'p', context.title, 'notify-learned-text'));
       row.append(background);
     }
-    section.append(row);
+    disclosure.append(row);
   }
+  section.append(disclosure);
   return section;
 }
 
@@ -90,7 +95,6 @@ function contentSection(doc, item, heading) {
   const section = node(doc, 'section', null, 'notify-learned-revision');
   section.append(node(doc, 'h5', heading), node(doc, 'strong', learnedTitle(item)));
   if (learnedChatFact(item)) {
-    if (item.source_review) section.append(learnedSourceRecord(doc,item));
     section.append(node(doc, 'h5', '模型建议（不作为引用）'));
   }
   section.append(node(doc, 'p', learnedText(item), 'notify-learned-text'));
@@ -99,6 +103,7 @@ function contentSection(doc, item, heading) {
   if (item.kind === 'term' && item.content.aliases.length) {
     section.append(node(doc, 'p', `同义称呼：${item.content.aliases.join('、')}`, 'settings-help-text'));
   }
+  if (learnedChatFact(item) && item.source_review) section.append(learnedSourceRecord(doc,item));
   section.append(learnedEvidence(doc, item.evidence));
   return section;
 }

@@ -12,6 +12,13 @@ export async function checkLearnedSources(tools) {
   assert.match(await evaluate("document.getElementById('notify-learned-detail').textContent"),/模型建议仅用于审核和搜索/);
   assert.match(await evaluate("document.getElementById('notify-learned-detail').textContent"),/尺寸满足单独引用要求/);
   assert.match(await evaluate("document.querySelector('.notify-learned-source-record').textContent"),/回复第 1 条消息/);
+  assert.equal(await evaluate("document.querySelector('[data-learned-disclosure=source]').open"),false);
+  assert.equal(await evaluate("document.querySelector('#notify-learned-detail .notify-content-actions button').textContent"),'允许引用原文');
+  await evaluate("document.querySelector('[data-learned-disclosure=source] > summary').click()");
+  assert.equal(await evaluate("document.querySelector('[data-learned-disclosure=source]').open"),true);
+  assert.match(await evaluate("document.querySelector('[data-learned-disclosure=source]').textContent"),/群友#002/);
+  assert.match(await evaluate("document.querySelector('[data-learned-disclosure=source]').textContent"),/示例频道 001/);
+  await evaluate("document.querySelector('[data-learned-disclosure=source] > summary').click()");
   assert.equal(await evaluate("document.querySelector('.notify-learned-source-record').textContent.includes('本周活动安排在周六晚间。')"),false);
   assert.equal(await evaluate("[...document.querySelectorAll('.notify-learned-source-message blockquote')].some(quote=>quote.textContent.includes('示例频道 001'))"),false);
   for(const theme of ['light','dark']) {
@@ -41,7 +48,8 @@ export async function checkLearnedSources(tools) {
     await capture(join(captureDir,`learned-capacity-${width}.png`));
   }
   await evaluate("document.getElementById('notify-learned-item-fact_historical').click()");
-  await waitFor("document.getElementById('notify-learned-detail').textContent.includes('历史聊天提案')");
+  await waitFor("document.getElementById('notify-learned-detail').textContent.includes('历史提案')");
+  assert.match(await evaluate("document.getElementById('notify-learned-detail').textContent"),/历史聊天提案未保存完整原文/);
   assert.equal(await evaluate("[...document.querySelectorAll('#notify-learned-detail button')].find(button=>button.textContent==='允许引用原文').disabled"),true);
   assert.equal(await evaluate("[...document.querySelectorAll('#notify-learned-detail button')].find(button=>button.textContent==='编辑').disabled"),true);
   await capture(join(captureDir,'learned-historical.png'));

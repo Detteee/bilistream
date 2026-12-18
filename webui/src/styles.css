@@ -9162,6 +9162,9 @@ html.light-theme .analytics {
 #view-notify .notify-learned-detail blockquote { margin: var(--sp-2) 0; border-left: 2px solid var(--line-strong); padding-left: var(--sp-3); color: var(--text-dim); }
 #view-notify .notify-learned-detail blockquote footer { color: var(--text-mute); font-size: var(--fs-xs); margin-top: var(--sp-2); }
 #view-notify .notify-learned-source-record { display: grid; gap: var(--sp-3); min-width: 0; }
+#view-notify .notify-learned-source-window { padding-inline: var(--sp-3); border: 1px solid var(--line); border-radius: var(--r-sm); background: var(--surface-1); }
+#view-notify .notify-learned-source-window > summary { width: 100%; justify-self: stretch; color: var(--brand-hi); }
+#view-notify .notify-learned-source-window[open] { padding-bottom: var(--sp-3); }
 #view-notify .notify-learned-source-message { display: grid; gap: var(--sp-2); min-width: 0; padding: var(--sp-3); border: 1px solid var(--line); border-radius: var(--r-sm); background: var(--surface-1); }
 #view-notify .notify-learned-source-message blockquote { margin: 0; color: var(--text); }
 #view-notify .notify-learned-source-citation { color: var(--text-dim); font-size: var(--fs-xs); }
