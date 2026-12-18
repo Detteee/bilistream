@@ -149,7 +149,7 @@ export async function checkUploads({ context, command, evaluate, waitFor, captur
   await evaluate(`window.queueFixture.preview = true`);
   await change({ phase: 'review', cover: true });
   assert.equal(await evaluate(`document.querySelector('.upload-cover img') === null`), true);
-  assert.equal(await evaluate(`document.querySelector('.upload-state').textContent`), '样片已就绪');
+  assert.equal(await evaluate(`document.querySelector('.upload-state').textContent`), '样片');
   assert.equal(await evaluate(`!document.querySelector('[data-operation="confirm"]') && document.querySelector('#uploads-settings [name=automatic]').disabled`), true);
   await evaluate(`document.getElementById('uploads-network').open = true;
     document.querySelector('#upload-speed-test').click()`);

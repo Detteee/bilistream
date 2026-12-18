@@ -15,8 +15,8 @@ const roleDefinitions = [
     label: '录像投稿',
     icon: 'i-upload',
     description: '录像稿件与封面',
-    defaultLabel: '保留投稿队列当前登录',
-    defaultDescription: '使用投稿队列已保存的登录信息。',
+    defaultLabel: '使用当前投稿账号',
+    defaultDescription: '使用投稿设置中的账号。',
   },
   {
     id: 'bot',
@@ -97,10 +97,10 @@ function accountLabel(account) {
 
 function healthLabel(health) {
   return {
-    valid: '已验证',
-    invalid: '登录失效',
-    unknown: '未检查',
-  }[health] || '未检查';
+    valid: '有效',
+    invalid: '失效',
+    unknown: '待验证',
+  }[health] || '待验证';
 }
 
 function roleLabelsForAccount(accountId) {
@@ -267,21 +267,20 @@ function renderAccountCards() {
     const assigned = element('div', 'bili-account-roles-line');
     assigned.setAttribute('aria-label', assignedRoles.length ? `当前用途：${assignedRoles.join('、')}` : '尚未分配用途');
     if (assignedRoles.length) {
-      assigned.append(element('span', 'bili-account-assignment-label', '已分配'));
       assigned.append(...assignedRoles.map(role => element('span', 'bili-account-role-chip', role)));
     } else {
-      assigned.append(element('span', 'bili-account-unassigned', '尚未分配用途'));
+      assigned.append(element('span', 'bili-account-unassigned', '未分配'));
     }
 
     const capabilityLabels = roleDefinitions
       .filter(role => account.capabilities?.[role.id] === true)
       .map(role => role.label);
     const capabilities = element('div', 'bili-account-capabilities');
-    capabilities.append(element('span', 'bili-account-capability-label', '可用于'));
+    capabilities.append(element('span', 'bili-account-capability-label', '支持'));
     if (capabilityLabels.length) {
       capabilities.append(...capabilityLabels.map(label => element('span', 'bili-account-capability', label)));
     } else {
-      capabilities.append(element('span', 'bili-account-note', '暂不可用于已知用途'));
+      capabilities.append(element('span', 'bili-account-note', '暂无'));
     }
 
     const actions = element('div', 'bili-account-card-actions');

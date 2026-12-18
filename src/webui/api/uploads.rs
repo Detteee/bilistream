@@ -45,6 +45,12 @@ fn error(message: &str) -> Response {
         .into_response()
 }
 
+fn pending_jobs(mut jobs: Vec<crate::uploads::Job>) -> Vec<crate::uploads::Job> {
+    jobs.retain(|job| job.phase != Phase::Submitted);
+    jobs.reverse();
+    jobs
+}
+
 pub(crate) async fn list(State(state): State<AppState>) -> Response {
     if sg_config().is_none() {
         return success(json!({"available":false}));
@@ -53,13 +59,16 @@ pub(crate) async fn list(State(state): State<AppState>) -> Response {
     let Ok(queue) = service.queue().await else {
         return error(UNAVAILABLE);
     };
-    let Ok((settings, mut jobs, login)) = queue.snapshot(true).await else {
+    let Ok((settings, jobs, login)) = queue.snapshot(true).await else {
         return error(UNAVAILABLE);
     };
     let Ok(network) = queue.network().await else {
         return error(UNAVAILABLE);
     };
-    jobs.reverse();
+    // Submitted jobs remain in the database for the seven-day media
+    // retention window, but they are history rather than queue work. Keep
+    // them out of the queue endpoint so the panel count matches pending work.
+    let jobs = pending_jobs(jobs);
     let entries = jobs
         .iter()
         .map(|job| json!({"job":job, "submission":job.submission("",Vec::new())}))
@@ -70,6 +79,38 @@ pub(crate) async fn list(State(state): State<AppState>) -> Response {
         "login":login, "media_path_available":queue.media_path_available(),
         "status":&*service.status.read().await
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::pending_jobs;
+    use crate::uploads::{Job, Phase, Platform};
+    use chrono::Local;
+
+    #[test]
+    fn submitted_jobs_are_hidden_from_the_pending_list() {
+        let pending = Job::new(
+            Platform::YouTube,
+            "channel",
+            "abcdefghijk",
+            "pending",
+            Local::now(),
+        )
+        .expect("valid pending job");
+        let mut submitted = Job::new(
+            Platform::YouTube,
+            "channel",
+            "lmnopqrstuv",
+            "submitted",
+            Local::now(),
+        )
+        .expect("valid submitted job");
+        submitted.accepted();
+
+        let visible = pending_jobs(vec![pending, submitted]);
+        assert_eq!(visible.len(), 1);
+        assert_eq!(visible[0].phase, Phase::Waiting);
+    }
 }
 
 pub(crate) async fn cover(State(state): State<AppState>, Path(key): Path<String>) -> Response {

@@ -6,7 +6,7 @@ import { uploadNetwork } from './upload-network.js';
 import { cancelNumberAnimation, markDone, setBusy, smoothNumber } from './ui-feedback.js';
 
 const labels = {
-  sample: '样片已就绪', ready: '等待下载', downloading: '下载中', review: '待确认', queued: '等待投稿',
+  sample: '样片', ready: '待下载', downloading: '下载中', review: '待确认', queued: '待投稿',
   uploading: '投稿中', submitting: '投稿中', submitted: '已投稿', failed: '失败', uncertain: '待核对',
 };
 
@@ -81,9 +81,9 @@ function metadata(job, preview) {
     const size = job.parts.every(part => part.size > 0)
       ? job.parts.reduce((total, part) => total + part.size, 0) : null;
     fields.push(`${job.parts.length} P`, sizeLabel(size));
-    if (job.platform === 'Twitch') fields.push('无封面 · B 站自动选帧');
+    if (job.platform === 'Twitch') fields.push('无封面 · 自动选帧');
   }
-  if (job.upload_line) fields.push(`${job.upload_line} · 并发上限 ${job.chunk_limit}`);
+  if (job.upload_line) fields.push(`${job.upload_line} · 并发 ${job.chunk_limit}`);
   return fields.map(field => element('span', '', field));
 }
 
@@ -106,7 +106,7 @@ function detail(name, ...content) {
 
 const uploadStages = [
   ['discover', '发现'],
-  ['wait', '等待'],
+  ['wait', '待下载'],
   ['download', '下载'],
   ['review', '待确认'],
   ['submit', '投稿'],
@@ -200,7 +200,7 @@ function renderDetails(row, job, submission, preview) {
   const actions = element('div', `upload-controls${decision ? ' upload-decision-strip' : ''}`);
   if (decision) {
     actions.dataset.decision = decision;
-    actions.append(element('span', 'upload-decision-label', decision === 'review' ? '确认投稿信息' : '请核对投稿结果'));
+    actions.append(element('span', 'upload-decision-label', decision === 'review' ? '确认信息' : '核对结果'));
   }
   function action(operation, caption, style = 'btn-secondary') {
     const button = element('button', style, caption);
@@ -211,16 +211,16 @@ function renderDetails(row, job, submission, preview) {
   info.replaceChildren();
   if (review) {
     info.append(titleEditor(job.title));
-    if (autoFrame) actions.append(element('span', 'upload-cover-note', '确认后由 B 站自动选帧'));
+    if (autoFrame) actions.append(element('span', 'upload-cover-note', '自动选帧'));
     action('confirm', '确认投稿', 'btn-primary');
   }
-  info.append(stageTrace(), detail('转载来源', source), detail('投稿信息', `分区 ${submission.tid} · 标签 ${submission.tag}`),
-    detail('投稿简介', description(submission.desc)), parts);
+  info.append(stageTrace(), detail('来源', source), detail('分区', `${submission.tid} · 标签 ${submission.tag}`),
+    detail('简介', description(submission.desc)), parts);
   if (job.phase === 'waiting') action('check', '现在检查');
   if (job.phase === 'failed') action('retry', '重试');
   if (job.phase === 'uncertain') {
-    action('verified', '已核实 B 站已接收');
-    action('missing', '已核实未投稿，返回待确认');
+    action('verified', '确认已投稿');
+    action('missing', '确认未投稿');
   }
   if (actions.childElementCount) info.append(actions);
 }
@@ -487,15 +487,15 @@ function controller(panel) {
     const storageUnavailable = mediaAvailable === false;
     storageStatus.hidden = !storageUnavailable;
     storageStatus.textContent = storageUnavailable ? '录像目录不可用，下载和投稿已暂停。请检查本节点挂载目录后重新保存设置。' : '';
-    const account = { true: '投稿已登录', false: '登录已失效' }[health.login_valid] || '登录待验证';
-    panel.querySelector('#uploads-account').textContent = login ? account : '投稿未登录';
+    const account = { true: '已登录', false: '登录失效' }[health.login_valid] || '待验证';
+    panel.querySelector('#uploads-account').textContent = login ? account : '未登录';
     loginButton.querySelector('span').textContent = login ? '重新扫码' : '扫码登录';
     panel.querySelector('#uploads-count').textContent = `${entries.length} 条`;
-    panel.querySelector('#uploads-switch').textContent = settings.enabled ? '已启用' : '已暂停';
+    panel.querySelector('#uploads-switch').textContent = settings.enabled ? '启用' : '暂停';
     const lastScan = new Date(health.last_scan * 1000);
     const sameDay = lastScan.toDateString() === new Date().toDateString();
     const scanLabel = sameDay ? formatClock(lastScan) : lastScan.toLocaleDateString('zh-CN');
-    status.textContent = health.last_scan ? `上次检查 ${scanLabel}` : '尚未检查';
+    status.textContent = health.last_scan ? `检查 ${scanLabel}` : '未检查';
     status.title = health.last_scan ? time(health.last_scan) : '';
     errors.textContent = [
       storageUnavailable ? '录像目录不可用，下载和投稿已暂停' : '',
@@ -504,7 +504,7 @@ function controller(panel) {
       ...Object.values(health.errors),
     ].filter(Boolean).join(' · ');
     if (!entries.length) {
-      list.textContent = settings.enabled ? '暂无录像' : '在投稿设置中启用录像投稿后，录像将显示在这里。';
+      list.textContent = settings.enabled ? '暂无待处理录像' : '开启投稿后显示待处理录像。';
       return;
     }
     const existing = new Map(Array.from(list.children, row => [row.dataset.key, row]));
@@ -580,7 +580,7 @@ function controller(panel) {
         ...Object.fromEntries(sources.map(source => [source.platform, sourceValue(source)])),
       };
       const describe = settings => [
-        `投稿队列：${settings.enabled ? '启用' : '暂停'}`,
+        `录像投稿：${settings.enabled ? '启用' : '暂停'}`,
         `自动投稿：${settings.automatic ? '启用' : '关闭'}`,
         `YouTube：${settings.youtube || '未设置'}`,
         `Twitch：${settings.twitch || '未设置'}`,
