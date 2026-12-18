@@ -1,4 +1,5 @@
 import { postJson } from './api.js';
+import { markDone, setBusy } from './ui-feedback.js';
 
 function resultRow(result, sampleBytes, fastest) {
   const row = document.createElement('div');
@@ -113,22 +114,25 @@ export function uploadNetwork(panel) {
   run.addEventListener('click', async () => {
     testing = true;
     save.disabled = true;
-    run.disabled = true;
+    setBusy(run, true);
     run.querySelector('span').textContent = '测速中…';
     feedback('SG 正在逐条测试 B 站上传线路');
+    let succeeded = false;
     try {
       const { data } = await postJson('/api/uploads', { action: 'speed_test' }, { replayAfterLogin: false, timeoutMs: 65000 });
       const fastest = displayReport(data);
       if (!fastest) feedback('所有线路测速失败，请稍后重试', true);
       else if (line.value === fastest.line && !dirty) feedback(`当前线路 ${fastest.line} 本次最快`);
       else feedback(`本次最快 ${fastest.line}，选用后请保存`);
+      succeeded = Boolean(fastest);
     } catch (error) {
       feedback(error.message, true);
     } finally {
       testing = false;
-      run.disabled = false;
+      setBusy(run, false);
       run.querySelector('span').textContent = '从 SG 测速';
       updateChoice();
+      if (succeeded) markDone(run);
     }
   });
 
@@ -136,19 +140,22 @@ export function uploadNetwork(panel) {
     event.preventDefault();
     if (!dirty || save.disabled) return;
     const patch = { action: 'network', revision: saved.revision, line: line.value, limit: limit.valueAsNumber };
-    line.disabled = limit.disabled = save.disabled = true;
+    line.disabled = limit.disabled = true;
+    setBusy(save, true);
     run.disabled = true;
     results.inert = true;
     try {
       const { data } = await postJson('/api/uploads', patch, { replayAfterLogin: false });
       renderSaved({ ...patch, revision: data.revision });
       feedback('上传网络已保存，从下一条录像生效');
+      markDone(save);
     } catch (error) {
       if (error.status === 409) dirty = false;
       feedback(error.message, true);
     } finally {
       results.inert = false;
       line.disabled = limit.disabled = false;
+      setBusy(save, false);
       run.disabled = false;
       updateChoice();
     }

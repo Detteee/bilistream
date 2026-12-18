@@ -37,7 +37,7 @@
   font-weight: 600;
   white-space: nowrap;
   cursor: pointer;
-  transition: color var(--dur) var(--ease), background var(--dur) var(--ease);
+  transition: none;
 }
 
 .tab svg {
@@ -56,7 +56,7 @@
   border-radius: 2px 2px 0 0;
   background: var(--accent-3);
   transform: scaleX(0);
-  transition: transform var(--dur-slow) var(--ease);
+  transition: none;
 }
 
 .tab:hover {
@@ -74,6 +74,16 @@
 
 .tab.is-active::after {
   transform: scaleX(1);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .tab {
+    transition: color var(--motion-fast) var(--motion-ease), background var(--motion-fast) var(--motion-ease);
+  }
+
+  .tab::after {
+    transition: transform var(--motion-base) var(--motion-ease);
+  }
 }
 
 /* -- Views --------------------------------------------------------------- */

@@ -55,7 +55,7 @@ export function validateRuntimeImports(destination, outputs) {
 }
 
 export function validateAdminModules(outputs) {
-  const shared = ['src/js/api.js', 'src/js/dialog.js', 'src/js/dom.js', 'src/js/state.js'];
+  const shared = ['src/js/api.js', 'src/js/dialog.js', 'src/js/dom.js', 'src/js/state.js', 'src/js/ui-feedback.js'];
   const actual = Object.keys(outputs['dist/js/shared.js'].inputs).sort();
   if (JSON.stringify(actual) !== JSON.stringify(shared)) {
     throw new Error(`Unexpected shared admin modules: ${actual.join(', ')}`);

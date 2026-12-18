@@ -3,6 +3,7 @@ import { createStreamThumbnail, reconcileChildren, showNotification } from './do
 import { formatClock } from './format.js';
 import { state } from './state.js';
 import { uploadNetwork } from './upload-network.js';
+import { cancelNumberAnimation, markDone, setBusy, smoothNumber } from './ui-feedback.js';
 
 const labels = {
   sample: '样片已就绪', ready: '等待下载', downloading: '下载中', review: '待确认', queued: '等待投稿',
@@ -47,6 +48,23 @@ function bar(name, percent, failed) {
   return progress;
 }
 
+function updateProgress(progress, percent, failed) {
+  if (!progress) return;
+  progress.classList.toggle('is-failed', failed);
+  if (percent == null) {
+    progress.removeAttribute('value');
+    progress.removeAttribute('aria-valuenow');
+    progress.removeAttribute('aria-valuemin');
+    progress.removeAttribute('aria-valuemax');
+    return;
+  }
+  progress.max = 100;
+  progress.value = percent;
+  progress.setAttribute('aria-valuenow', String(percent));
+  progress.setAttribute('aria-valuemin', '0');
+  progress.setAttribute('aria-valuemax', '100');
+}
+
 function time(seconds) {
   return new Date(seconds * 1000).toLocaleString('zh-CN', { hour12: false });
 }
@@ -84,6 +102,51 @@ function detail(name, ...content) {
   value.append(...content);
   line.append(element('span', 'upload-note', name), value);
   return line;
+}
+
+const uploadStages = [
+  ['discover', '发现'],
+  ['wait', '等待'],
+  ['download', '下载'],
+  ['review', '待确认'],
+  ['submit', '投稿'],
+];
+
+function stageIndex(phase, job = {}) {
+  if (phase === 'sample') return 0;
+  if (['ready', 'waiting'].includes(phase)) return 1;
+  if (phase === 'downloading') return 2;
+  if (phase === 'review') return 3;
+  if (phase === 'failed') return job.parts?.length && job.current > 0 ? 4 : 2;
+  if (phase === 'submitted') return 5;
+  return 4;
+}
+
+function stageTrace() {
+  const trace = element('ol', 'upload-stage-trace');
+  trace.setAttribute('aria-label', '投稿阶段');
+  for (const [key, label] of uploadStages) {
+    const item = element('li', 'upload-stage', label);
+    item.dataset.stage = key;
+    item.dataset.state = 'pending';
+    trace.append(item);
+  }
+  return trace;
+}
+
+function updateStageTrace(row, phase, job = {}) {
+  const active = stageIndex(phase, job);
+  const uncertain = phase === 'uncertain';
+  for (const [index, item] of [...row.querySelectorAll('.upload-stage')].entries()) {
+    const state = phase === 'failed' && index === active
+      ? 'error'
+      : uncertain && index === active
+        ? 'unknown'
+        : index < active ? 'done' : index === active ? 'current' : 'pending';
+    item.dataset.state = state;
+    if (state === 'current' || state === 'unknown' || state === 'error') item.setAttribute('aria-current', 'step');
+    else item.removeAttribute('aria-current');
+  }
 }
 
 function description(text) {
@@ -133,7 +196,12 @@ function renderDetails(row, job, submission, preview) {
   const review = job.phase === 'review' && !preview;
   const source = externalLink(submission.source, submission.source.replace(/^https:\/\/(www\.)?/, ''));
   const parts = element('div', 'upload-parts');
-  const actions = element('div', 'upload-controls');
+  const decision = review ? 'review' : job.phase === 'uncertain' ? 'uncertain' : '';
+  const actions = element('div', `upload-controls${decision ? ' upload-decision-strip' : ''}`);
+  if (decision) {
+    actions.dataset.decision = decision;
+    actions.append(element('span', 'upload-decision-label', decision === 'review' ? '确认投稿信息' : '请核对投稿结果'));
+  }
   function action(operation, caption, style = 'btn-secondary') {
     const button = element('button', style, caption);
     button.type = 'button';
@@ -146,7 +214,7 @@ function renderDetails(row, job, submission, preview) {
     if (autoFrame) actions.append(element('span', 'upload-cover-note', '确认后由 B 站自动选帧'));
     action('confirm', '确认投稿', 'btn-primary');
   }
-  info.append(detail('转载来源', source), detail('投稿信息', `分区 ${submission.tid} · 标签 ${submission.tag}`),
+  info.append(stageTrace(), detail('转载来源', source), detail('投稿信息', `分区 ${submission.tid} · 标签 ${submission.tag}`),
     detail('投稿简介', description(submission.desc)), parts);
   if (job.phase === 'waiting') action('check', '现在检查');
   if (job.phase === 'failed') action('retry', '重试');
@@ -157,7 +225,143 @@ function renderDetails(row, job, submission, preview) {
   if (actions.childElementCount) info.append(actions);
 }
 
-function renderRow(row, { job, submission }, preview) {
+function patchStatus(status, job, phase) {
+  const failed = phase === 'failed' || phase === 'uncertain';
+  const showBars = job.current > 0 && (failed || ['uploading', 'submitting'].includes(phase));
+  let badge = status.querySelector('.upload-badge');
+  if (!badge) {
+    badge = element('span', 'upload-badge');
+    status.prepend(badge);
+  }
+  badge.textContent = labels[phase] || (job.platform === 'YouTube' ? '等待回放' : '等待处理');
+
+  let progress = status.querySelector('.upload-progress');
+  let label = status.querySelector('.upload-status-label');
+  if (showBars) {
+    const { percent, label: progressLabel } = uploadProgress(job);
+    if (!progress) {
+      progress = bar('总上传进度', percent, failed);
+      status.append(progress);
+    }
+    updateProgress(progress, percent, failed);
+    if (!label) {
+      label = element('span', 'upload-note num upload-status-label');
+      status.append(label);
+    }
+    patchStatusLabel(label, job, phase, percent, progressLabel);
+  } else {
+    progress?.remove();
+    label?.remove();
+  }
+
+  let reason = status.querySelector('.upload-reason');
+  if (job.reason) {
+    if (!reason) {
+      reason = element('span', failed ? 'upload-error upload-reason' : 'upload-note upload-reason');
+      status.append(reason);
+    }
+    reason.className = failed ? 'upload-error upload-reason' : 'upload-note upload-reason';
+    reason.textContent = job.reason;
+  } else {
+    reason?.remove();
+  }
+
+  let nextCheck = status.querySelector('.upload-next-check');
+  if (phase === 'waiting' && job.next_check_at) {
+    if (!nextCheck) {
+      nextCheck = element('span', 'upload-note num upload-next-check');
+      status.append(nextCheck);
+    }
+    nextCheck.textContent = `下次检查 ${time(job.next_check_at)}`;
+  } else {
+    nextCheck?.remove();
+  }
+}
+
+function patchStatusLabel(label, job, phase, percent, fallback) {
+  if (phase === 'submitting') {
+    if (label.dataset.mode !== 'submitting') {
+      for (const number of label.querySelectorAll('.upload-live-number')) cancelNumberAnimation(number);
+      label.dataset.mode = 'submitting';
+      label.textContent = fallback;
+    }
+    return;
+  }
+  const hasPercent = percent != null;
+  const uploading = phase === 'uploading';
+  const mode = `${uploading ? 'uploading' : 'status'}-${hasPercent ? 'percent' : 'plain'}`;
+  let rebuilt = false;
+  if (label.dataset.mode !== mode) {
+    for (const number of label.querySelectorAll('.upload-live-number')) cancelNumberAnimation(number);
+    label.dataset.mode = mode;
+    label.replaceChildren();
+    rebuilt = true;
+    label.append(uploading ? '正在上传第 ' : '第 ');
+    const current = element('span', 'upload-live-number');
+    const total = element('span', 'upload-live-number');
+    label.append(current, ' / ', total, ' P');
+    if (hasPercent) label.append(' · ', element('span', 'upload-live-number upload-total-percent'));
+  }
+  const numbers = label.querySelectorAll('.upload-live-number');
+  const values = [job.current, job.parts.length, ...(hasPercent ? [percent] : [])];
+  values.forEach((value, index) => {
+    if (rebuilt) {
+      numbers[index].textContent = index === 2 ? `${value}%` : String(value);
+      numbers[index].dataset.feedbackNumber = String(value);
+      return;
+    }
+    smoothNumber(numbers[index], value, { formatter: index === 2 ? number => `${Math.round(number)}%` : undefined });
+  });
+}
+
+function patchPartItem(item, part, index, phase, failed, current) {
+  const percent = phase === 'submitting' ? 100 : percentage([part]);
+  const label = `第 ${index + 1} P`;
+  const spans = item.querySelectorAll(':scope > span');
+  spans[0].textContent = label;
+  spans[1].textContent = sizeLabel(part.size);
+  const progress = item.querySelector('.upload-progress');
+  const percentLabel = item.querySelector('.upload-part-percent');
+  const showBars = failed || ['uploading', 'submitting'].includes(phase);
+  if (!showBars) {
+    if (percentLabel) cancelNumberAnimation(percentLabel);
+    progress?.remove();
+    percentLabel?.remove();
+    return;
+  }
+  const isFailedPart = failed && index + 1 === current;
+  const nextProgress = progress || item.appendChild(bar(`${label} 上传进度`, percent, isFailedPart));
+  updateProgress(nextProgress, percent, isFailedPart);
+  const nextLabel = percentLabel || item.appendChild(element('span', 'upload-part-percent'));
+  if (percent == null) {
+    cancelNumberAnimation(nextLabel);
+    nextLabel.textContent = '';
+    delete nextLabel.dataset.feedbackNumber;
+  } else {
+    if (!percentLabel) {
+      nextLabel.textContent = `${percent}%`;
+      nextLabel.dataset.feedbackNumber = String(percent);
+    } else {
+      smoothNumber(nextLabel, percent, { formatter: value => `${Math.round(value)}%` });
+    }
+  }
+}
+
+export function patchUploadParts(container, job, phase = job.phase, failed = false) {
+  while (container.children.length > job.parts.length) container.lastElementChild.remove();
+  while (container.children.length < job.parts.length) {
+    const index = container.children.length;
+    const item = element('div', 'upload-part num');
+    item.append(element('span', '', `第 ${index + 1} P`), element('span', 'upload-note', sizeLabel(job.parts[index].size)));
+    container.append(item);
+  }
+  for (const [index, part] of job.parts.entries()) {
+    patchPartItem(container.children[index], part, index, phase, failed, job.current);
+  }
+  container.dataset.partCount = String(job.parts.length);
+}
+
+export function renderRow(row, { job, submission }, preview) {
   const phase = preview && job.phase === 'review' ? 'sample' : job.phase;
   if (row.dataset.phase === phase && row.dataset.revision === String(job.revision)) return;
   if (row.dataset.phase !== phase) {
@@ -171,30 +375,9 @@ function renderRow(row, { job, submission }, preview) {
   row.querySelector('.upload-meta').replaceChildren(...metadata(job, preview));
   const status = row.querySelector('.upload-state');
   const failed = phase === 'failed' || phase === 'uncertain';
-  const showBars = job.current > 0 && (failed || ['uploading', 'submitting'].includes(phase));
-  const waiting = job.platform === 'YouTube' ? '等待回放' : '等待处理';
-  status.replaceChildren(element('span', 'upload-badge', labels[phase] || waiting));
-  if (showBars) {
-    const { percent, label } = uploadProgress(job);
-    status.append(bar('总上传进度', percent, failed), element('span', 'upload-note num', label));
-  }
-  if (job.reason) status.append(element('span', failed ? 'upload-error' : 'upload-note', job.reason));
-  if (phase === 'waiting' && job.next_check_at) {
-    status.append(element('span', 'upload-note num', `下次检查 ${time(job.next_check_at)}`));
-  }
-  const parts = row.querySelector('.upload-parts');
-  parts.replaceChildren();
-  for (const [index, part] of job.parts.entries()) {
-    const percent = phase === 'submitting' ? 100 : percentage([part]);
-    const label = `第 ${index + 1} P`;
-    const item = element('div', 'upload-part num');
-    item.append(element('span', '', label), element('span', 'upload-note', sizeLabel(part.size)));
-    if (showBars) {
-      item.append(bar(`${label} 上传进度`, percent, failed && index + 1 === job.current));
-      if (percent != null) item.append(element('span', 'upload-part-percent', `${percent}%`));
-    }
-    parts.append(item);
-  }
+  patchStatus(status, job, phase);
+  updateStageTrace(row, phase, job);
+  patchUploadParts(row.querySelector('.upload-parts'), job, phase, failed);
 }
 
 function controller(panel) {
@@ -206,6 +389,7 @@ function controller(panel) {
   const qr = panel.querySelector('#uploads-qr');
   const loginPanel = panel.querySelector('#uploads-login-panel');
   const loginButton = panel.querySelector('#uploads-login');
+  const refreshButton = panel.querySelector('#uploads-refresh');
   const template = panel.querySelector('#upload-row-template');
   const customSource = '__upload_custom_source__';
   const sources = ['youtube', 'twitch'].map(platform => ({
@@ -224,6 +408,7 @@ function controller(panel) {
   let active = false;
   let version = 0;
   let refreshTimer;
+  let manualBusyRequest = 0;
   let loginTimer;
   let loginAttempt = 0;
 
@@ -341,11 +526,16 @@ function controller(panel) {
     reconcileChildren(list, rows);
   }
 
-  async function refresh() {
+  async function refresh({ manual = false } = {}) {
     clearTimeout(refreshTimer);
     if (!active) return;
     const request = ++version;
+    if (manual) {
+      manualBusyRequest = request;
+      setBusy(refreshButton, true);
+    }
     let delay = 10000;
+    let completed = false;
     try {
       const { data } = await getJson('/api/uploads');
       if (request !== version) return;
@@ -357,13 +547,22 @@ function controller(panel) {
       }
       render(data);
       renderNetwork(data);
+      completed = true;
       if (data.entries.some(({ job }) => ['uploading', 'submitting', 'queued'].includes(job.phase))) delay = 1000;
     } catch (error) {
       if (request !== version) return;
       errors.textContent = error.message;
       if (revision == null) list.textContent = '读取队列失败，请刷新重试。';
+    } finally {
+      if (request === version) {
+        if (manualBusyRequest) {
+          manualBusyRequest = 0;
+          setBusy(refreshButton, false);
+          if (completed) markDone(refreshButton);
+        }
+        refreshTimer = setTimeout(refresh, delay);
+      }
     }
-    refreshTimer = setTimeout(refresh, delay);
   }
 
   async function recoverSettingsConflict() {
@@ -412,9 +611,11 @@ function controller(panel) {
 
   async function change(button, payload) {
     const submittedEdit = editVersion;
-    button.disabled = true;
+    setBusy(button, true);
+    let changed = false;
     try {
       await postJson('/api/uploads', payload, { replayAfterLogin: false });
+      changed = true;
       if (payload.action === 'settings') {
         dirty = submittedEdit !== editVersion;
         if (dirty) revision = payload.settings.revision + 1;
@@ -427,7 +628,8 @@ function controller(panel) {
         showNotification(error.message, 'error');
       }
     } finally {
-      button.disabled = false;
+      setBusy(button, false);
+      if (changed) markDone(button);
       refresh();
     }
   }
@@ -437,6 +639,7 @@ function controller(panel) {
     loginPanel.hidden = true;
     loginButton.setAttribute('aria-expanded', 'false');
     qr.removeAttribute('src');
+    setBusy(loginButton, false);
   }
 
   async function login(action, attempt) {
@@ -468,10 +671,11 @@ function controller(panel) {
   });
   loginButton.addEventListener('click', () => {
     clearLogin();
+    setBusy(loginButton, true);
     login('login', ++loginAttempt);
   });
-  panel.querySelector('#uploads-refresh').addEventListener('click', () => {
-    refresh();
+  refreshButton.addEventListener('click', () => {
+    refresh({ manual: true });
     refreshSources();
   });
   function editSettings() {
@@ -517,6 +721,8 @@ function controller(panel) {
     else {
       loginAttempt++;
       clearLogin();
+      manualBusyRequest = 0;
+      setBusy(refreshButton, false);
     }
   };
 }

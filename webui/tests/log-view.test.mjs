@@ -126,4 +126,6 @@ test('row selection and a drag do not copy, ordinary row and visible-copy preser
   await row.dispatch('click', { clientX: 10, clientY: 10 });
   await view.copy();
   assert.deepEqual(copies, [raw, raw]);
+  assert.equal(element('status').textContent, '日志已复制到剪贴板');
+  assert.equal(element('status').dataset.state, 'copied');
 });

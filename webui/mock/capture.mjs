@@ -41,6 +41,9 @@ async function main() {
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   const base = `http://127.0.0.1:${server.address().port}`;
   const profile = await mkdtemp(join(tmpdir(), 'bilistream-mock-'));
+  if (process.env.MOCK_REDUCED_MOTION === '1') {
+    await writeFile(join(profile, 'user.js'), 'user_pref("ui.prefersReducedMotion", 1);\n');
+  }
   const browser = spawn(process.env.FIREFOX || 'firefox', ['--headless', '--no-remote', '--profile', profile, '--remote-debugging-port', '0']);
   const root = fileURLToPath(new URL('../../', import.meta.url));
   const captureDir = process.argv[2] || join(root, 'docs/images');
@@ -78,12 +81,20 @@ async function main() {
       for (let i = 0; i < Math.ceil(timeoutMs / 100); i++) { if (await evaluate(`document.readyState === 'complete' && (${expression})`)) return; await new Promise(resolve => setTimeout(resolve, 100)); }
       throw new Error(`UI condition timed out: ${expression}`);
     };
+    const capture = async path => {
+      await new Promise(resolve => setTimeout(resolve, 650));
+      const { data } = await command('browsingContext.captureScreenshot', { context, origin: 'viewport' });
+      await writeFile(path, Buffer.from(data, 'base64'));
+    };
     await command('browsingContext.setViewport', { context, viewport: { width: 1440, height: 1320 }, devicePixelRatio: 1 });
     await command('browsingContext.navigate', { context, url: base, wait: 'complete' });
     await waitFor("document.documentElement.classList.contains('app-ready') && document.getElementById('yt-title').textContent.includes('示例')");
+    if (process.env.MOCK_REDUCED_MOTION === '1') {
+      assert.equal(await evaluate(`matchMedia('(prefers-reduced-motion: reduce)').matches`), true);
+    }
     if (process.env.MOCK_CHECKS === 'uploads') {
       const { checkUploads } = await import('./upload-checks.mjs');
-      await checkUploads({ context, command, evaluate, waitFor });
+      await checkUploads({ context, command, evaluate, waitFor, capture, captureDir, reducedMotion: process.env.MOCK_REDUCED_MOTION === '1' });
       await command('session.end', {});
       return;
     }
@@ -95,12 +106,6 @@ async function main() {
     await evaluate("document.getElementById('theme-toggle').click(); document.fonts.ready");
     await new Promise(resolve => setTimeout(resolve, 900));
     await waitFor("document.querySelectorAll('.stream-card').length > 0");
-    const capture = async path => {
-      // Let view transitions and layout animations finish before documenting UI.
-      await new Promise(resolve => setTimeout(resolve, 650));
-      const { data } = await command('browsingContext.captureScreenshot', { context, origin: 'viewport' });
-      await writeFile(path, Buffer.from(data, 'base64'));
-    };
     if (process.env.MOCK_CHECKS === 'accounts') {
       await evaluate("document.getElementById('tab-manage').click()");
       await waitFor("document.getElementById('bili-accounts-list').dataset.loaded==='true'");

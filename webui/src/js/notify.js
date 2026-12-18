@@ -10,6 +10,7 @@ import { notifyLlmUpdate, notifyLlmStatus } from './notify-llm.js';
 import { sharedRead } from './notify-shared.js';
 import { revealNotifyTarget } from './notify-navigation.js';
 import { publishNotifyScope } from './notify-scope-status.js';
+import { markDone } from './ui-feedback.js';
 import { renderNotifyNode, notifyNodeSignature } from './notify-node.js';
 import { LIVE_EVENTS_TICK_MS, STATUS_STALE_MS, activePushValueInto, renderLiveEventsInto } from './live-events-view.js';
 import {
@@ -221,7 +222,7 @@ function row(label, value, { dot = '', title = '', badge = '', valueClass = '', 
     btn.className = `notify-copy ${valueClass}`.trim();
     btn.textContent = value;
     btn.setAttribute('aria-label', `${label} ${copy}，点击复制`);
-    btn.addEventListener('click', () => copyText(copy, `已复制 ${label}`));
+    btn.addEventListener('click', () => copyText(copy, `已复制 ${label}`, btn));
     v.append(btn);
   } else {
     if (valueClass) v.classList.add(...valueClass.split(' '));
@@ -827,9 +828,10 @@ function traceRow(id) {
   return row('Trace ID', middleTruncate(id, 16), { title: id, valueClass: 'notify-trace', copy: id });
 }
 
-async function copyText(text, done) {
+async function copyText(text, done, control = null) {
   try {
     await navigator.clipboard.writeText(text);
+    markDone(control);
     showNotification(done, 'success');
   } catch {
     showNotification('复制失败，请手动选择', 'error');

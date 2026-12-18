@@ -58,6 +58,7 @@ function disclosureMetrics(selector) {
     summaryBackgroundAlpha: color(style.backgroundColor)[3],
     textDecoration: style.textDecorationLine,
     indicator: indicator.content,
+    indicatorTransition: indicator.transitionDuration,
     indicatorVisible: indicator.display !== 'none' && Number(indicator.opacity) > 0 && (textCue || graphicCue),
     indicatorTransform: indicator.transform,
     indicatorWidth: parseFloat(indicator.width),
@@ -85,6 +86,7 @@ export async function checkDisclosures({ base, context, command, evaluate, waitF
     actions: [{ type: 'keyDown', value }, { type: 'keyUp', value }] }] });
   const page = name => openNotifyPage({ evaluate, waitFor }, name);
   const idle = () => evaluate('new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)))');
+  const settleMotion = () => evaluate('new Promise(resolve=>setTimeout(resolve,250))');
   const metrics = async selector => JSON.parse(await evaluate(`JSON.stringify((${disclosureMetrics})(${JSON.stringify(selector)}))`));
   const evidence = [];
   const localWrites = async () => (await (await fetch(`${base}/mock/writes`)).json()).length;
@@ -116,12 +118,15 @@ export async function checkDisclosures({ base, context, command, evaluate, waitF
       await evaluate(`${select(selector)}.querySelector(':scope > summary').focus()`);
       await key('\uE007');
       await waitFor(`${select(selector)}.open`);
+      await settleMotion();
       const opened = await metrics(selector);
+      assert.ok(opened.indicatorTransition.split(', ').some(duration => duration === '0.22s'), `${name} disclosure cue uses the shared motion token`);
       assert.equal(opened.focusVisible, true, `${name} keyboard focus remains visible`);
       assert.equal(opened.indicatorVisible, true, `${name} has a visible open-state cue`);
       assert.notEqual(`${opened.indicator}|${opened.indicatorTransform}`, `${closedBefore.indicator}|${closedBefore.indicatorTransform}`, `${name} cue changes with native expanded state`);
       await key(' ');
       await waitFor(`!${select(selector)}.open`);
+      await settleMotion();
       const closed = await metrics(selector);
       assert.equal(closed.indicatorVisible, true, `${name} has a visible closed-state cue`);
       assert.equal(`${closed.indicator}|${closed.indicatorTransform}`, `${closedBefore.indicator}|${closedBefore.indicatorTransform}`, `${name} cue returns to its closed state`);

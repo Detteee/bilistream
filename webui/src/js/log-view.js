@@ -8,6 +8,7 @@
 import { isDashboardVisible, reconcileChildren } from './dom.js';
 import { isViewActive } from './state.js';
 import { getJson } from './api.js';
+import { markDone } from './ui-feedback.js';
 
 const LEVELS = /^(ERROR|WARN|INFO|DEBUG|TRACE)\b/;
 const TIMESTAMP = /^(\d{4}-\d{2}-\d{2}[ T])?(\d{2}:\d{2}:\d{2})(\.\d+)?(Z|[+-]\d{2}:?\d{2})?\s+/;
@@ -146,7 +147,7 @@ export function createLogView({
   }
 
   async function copy() {
-    await copyText(visibleLines().join('\n'), el(ids.copy));
+    await copyText(visibleLines().join('\n'), el(ids.copy), message => status(message, 'copied'));
   }
 
   function bind() {
@@ -371,11 +372,12 @@ export function logLineLevel(line) {
 }
 
 /** Copies the untouched record, never the shortened table cells. */
-async function copyText(text, feedback) {
+async function copyText(text, feedback, announce = null) {
   if (!text) return;
   try {
     await navigator.clipboard.writeText(text);
     flash(feedback, '已复制');
+    announce?.('日志已复制到剪贴板');
   } catch (error) {
     console.debug('Clipboard unavailable:', error);
   }
@@ -386,6 +388,10 @@ function flash(element, label) {
   if (element.classList?.contains('log-row')) {
     element.classList.add('log-row--copied');
     setTimeout(() => element.classList.remove('log-row--copied'), 600);
+    return;
+  }
+  if (element.tagName === 'BUTTON') {
+    markDone(element);
     return;
   }
   const previous = element.textContent;
