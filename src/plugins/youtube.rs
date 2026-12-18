@@ -1,4 +1,5 @@
 mod extract;
+mod monitor;
 mod target;
 pub use super::holodex::{
     get_holodex_streams, holodex_jwt_is_expired, holodex_unix_now, refresh_holodex_jwt,
@@ -11,14 +12,22 @@ use crate::plugins::source_status::SourceStatus;
 use chrono::{DateTime, Local};
 pub(crate) use extract::{playback_command, playback_status};
 use regex::Regex;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::error::Error;
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 pub use target::YoutubeTarget;
-use tokio::sync::Notify;
+
+pub use monitor::{
+    clear_skipped_live, mark_skipped_live, monitor_mode, take_monitor_wake, MonitorMode,
+};
+use monitor::{
+    holodex_rows, index_status, observe_youtube_status, with_probe_turns, IndexView, Probe,
+};
+pub(crate) use monitor::{
+    monitored_channels, note_index_live, take_index_live, wait_index_live, wake_monitor,
+};
 
 // Helper function to get yt-dlp command path
 fn get_yt_dlp_command() -> String {
@@ -329,386 +338,6 @@ pub fn select_holodex_channel_status(
     select_holodex_channel_status_at(channel_id, streams, chrono::Utc::now())
 }
 
-/// How the monitor decides whether a YouTube channel is live.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MonitorMode {
-    /// yt-dlp 兜底: yt-dlp every tick, whatever the other sources say.
-    Rescue,
-    /// Stream items plus discovered items, corrected by `videos.list`. yt-dlp
-    /// confirms live streams and runs as a throttled safety probe.
-    Index,
-}
-
-/// The 基础设置 switch is stored as `holodex_monitor_gate`, where `false`
-/// means rescue. Without any Holodex or YouTube key there is no index to
-/// consult, so that also means rescue.
-pub fn monitor_mode(cfg: &crate::config::Config) -> MonitorMode {
-    let has_key = |key: &Option<String>| key.as_deref().is_some_and(|key| !key.trim().is_empty());
-    monitor_mode_for(
-        cfg.holodex_monitor_gate,
-        has_key(&cfg.holodex_api_key),
-        super::youtube_data::youtube_configured(cfg),
-    )
-}
-
-fn monitor_mode_for(gate: bool, has_holodex_key: bool, has_youtube_key: bool) -> MonitorMode {
-    if gate && (has_holodex_key || has_youtube_key) {
-        MonitorMode::Index
-    } else {
-        MonitorMode::Rescue
-    }
-}
-
-/// Whether a caller may skip yt-dlp between safety probes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Probe {
-    /// One-off checks (danmaku 转播, switch preflight): with no index answer,
-    /// ask yt-dlp now.
-    Now,
-    /// The monitor loop: when the index says not live, run yt-dlp at most
-    /// once per `SAFETY_PROBE_INTERVAL`.
-    Throttled,
-    /// The priority-channel probe during another restream: yt-dlp every
-    /// time, whatever the index says. An unscheduled go-live has no video ID
-    /// until it starts, so the index cannot be trusted to know it.
-    Always,
-    /// The push loop's m3u8 refetch: like `Always`, and yt-dlp errors that
-    /// are not a positive offline/scheduled statement become errors.
-    Refetch,
-}
-
-const SAFETY_PROBE_INTERVAL: Duration = Duration::from_secs(300);
-/// One-off checks trust an "upcoming" answer without yt-dlp, so they re-fetch
-/// any answer older than this.
-const ONE_OFF_MAX_AGE: Duration = Duration::from_secs(15);
-
-/// How old a `videos.list` answer a caller accepts. The monitor loop takes the
-/// store's tiers; 检测间隔 paces only its Holodex check and yt-dlp on live.
-fn overlay_max_age(probe: Probe) -> Option<Duration> {
-    match probe {
-        Probe::Now => Some(ONE_OFF_MAX_AGE),
-        Probe::Throttled | Probe::Always | Probe::Refetch => None,
-    }
-}
-
-/// Channels whose monitor acts on a go-live: late steps in the store's
-/// re-checks, and a wake when YouTube answers live.
-pub(crate) fn monitored_channels(cfg: &crate::config::Config) -> HashSet<String> {
-    let mut channels = HashSet::new();
-    if cfg.youtube.enable_monitor && !cfg.youtube.channel_id.is_empty() {
-        channels.insert(cfg.youtube.channel_id.clone());
-    }
-    // The priority probe waits on its own wake while another channel restreams.
-    let priority = &cfg.priority_channel;
-    if priority.enabled && priority.auto_restart && !priority.youtube_channel_id.is_empty() {
-        channels.insert(priority.youtube_channel_id.clone());
-    }
-    channels
-}
-
-/// Channels whose go-live YouTube answered and no monitor pass picked up yet.
-static MONITOR_WAKES: Mutex<Option<HashSet<String>>> = Mutex::new(None);
-/// A `videos.list` answer just turned some video live (any channel).
-static INDEX_LIVE: Notify = Notify::const_new();
-static INDEX_LIVE_PENDING: AtomicBool = AtomicBool::new(false);
-
-/// Ends the channel's monitor wait early: YouTube answered live.
-pub(crate) fn wake_monitor(channel_id: &str) {
-    let mut guard = MONITOR_WAKES.lock().unwrap_or_else(|e| e.into_inner());
-    guard
-        .get_or_insert_with(HashSet::new)
-        .insert(channel_id.to_string());
-}
-
-/// The YouTube index recorded a go-live. Coalescing; does not wait.
-pub(crate) fn note_index_live() {
-    INDEX_LIVE_PENDING.store(true, Ordering::SeqCst);
-    INDEX_LIVE.notify_one();
-}
-
-/// Whether a go-live is waiting; taking it clears it.
-pub(crate) fn take_index_live() -> bool {
-    INDEX_LIVE_PENDING.swap(false, Ordering::SeqCst)
-}
-
-/// Sleeps until [`note_index_live`]. A permit stored while nobody waited is
-/// delivered on the next call.
-pub(crate) async fn wait_index_live() {
-    INDEX_LIVE.notified().await;
-}
-
-/// Whether the channel has a wake waiting; taking it clears it.
-pub fn take_monitor_wake(channel_id: &str) -> bool {
-    let mut guard = MONITOR_WAKES.lock().unwrap_or_else(|e| e.into_inner());
-    guard.as_mut().is_some_and(|wakes| wakes.remove(channel_id))
-}
-
-/// Live video IDs the monitor is skipping (warning/cut-off or banned keyword).
-/// Later ticks reuse the index answer instead of running yt-dlp for the m3u8.
-static SKIPPED_LIVE: Mutex<Option<HashMap<String, String>>> = Mutex::new(None);
-
-fn with_skipped_live<T>(f: impl FnOnce(&mut HashMap<String, String>) -> T) -> T {
-    let mut guard = SKIPPED_LIVE.lock().unwrap_or_else(|e| e.into_inner());
-    f(guard.get_or_insert_with(HashMap::new))
-}
-
-/// Remember that this channel's live video is being skipped.
-pub fn mark_skipped_live(channel_id: &str, video_id: &str) {
-    if channel_id.is_empty() || video_id.is_empty() {
-        return;
-    }
-    with_skipped_live(|skipped| {
-        skipped.insert(channel_id.to_string(), video_id.to_string());
-    });
-}
-
-/// Drop the skip mark for this channel. `true` if it had one.
-pub fn clear_skipped_live(channel_id: &str) -> bool {
-    with_skipped_live(|skipped| skipped.remove(channel_id).is_some())
-}
-
-fn skipped_video(channel_id: &str) -> Option<String> {
-    with_skipped_live(|skipped| skipped.get(channel_id).cloned())
-}
-
-/// What the index says about one channel.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum IndexView {
-    /// Rescue mode, or the index could not be read.
-    Unavailable,
-    Live,
-    /// Not live, and Holodex itself sent an item for the channel.
-    Upcoming,
-    /// Nothing but discovered waiting rooms, or nothing at all.
-    NoAnswer,
-    Offline,
-}
-
-/// Reuse the index's live answer instead of running yt-dlp for the same video.
-fn skip_reuse(
-    view: IndexView,
-    probe: Probe,
-    marked_video_id: Option<&str>,
-    video_id: Option<&str>,
-) -> bool {
-    probe == Probe::Throttled
-        && view == IndexView::Live
-        && marked_video_id.is_some()
-        && marked_video_id == video_id
-}
-
-fn drop_skipped_live_if_stale(channel_id: &str, view: IndexView, video_id: Option<&str>) {
-    let marked = skipped_video(channel_id);
-    if marked.is_some() && (view != IndexView::Live || marked.as_deref() != video_id) {
-        clear_skipped_live(channel_id);
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum MonitorAction {
-    YtDlp,
-    ConfirmLive,
-    IndexAnswer,
-}
-
-fn decide_monitor_action(
-    view: IndexView,
-    probe: Probe,
-    since_last_probe: Option<Duration>,
-) -> MonitorAction {
-    match view {
-        IndexView::Offline => MonitorAction::IndexAnswer,
-        IndexView::Unavailable => MonitorAction::YtDlp,
-        IndexView::Live => MonitorAction::ConfirmLive,
-        _ if matches!(probe, Probe::Always | Probe::Refetch) => MonitorAction::YtDlp,
-        IndexView::Upcoming | IndexView::NoAnswer if probe == Probe::Throttled => {
-            match since_last_probe {
-                Some(age) if age < SAFETY_PROBE_INTERVAL => MonitorAction::IndexAnswer,
-                _ => MonitorAction::YtDlp,
-            }
-        }
-        IndexView::Upcoming => MonitorAction::IndexAnswer,
-        IndexView::NoAnswer => MonitorAction::YtDlp,
-    }
-}
-
-/// Last safety probe per channel, with its not-live answer so ticks between
-/// probes keep yt-dlp's title and schedule. A probe that finds live removes
-/// the entry, so the next tick probes again instead of reusing a stale URL.
-type SafetyProbes = HashMap<YoutubeTarget, (Instant, Option<SourceStatus>)>;
-static SAFETY_PROBES: Mutex<Option<SafetyProbes>> = Mutex::new(None);
-
-/// Probes for different channels (the target and the priority channel) stay
-/// at least this far apart, so yt-dlp never hits YouTube for both at once.
-const PROBE_GAP: Duration = Duration::from_secs(120);
-
-/// A turn nobody claimed within this long lapses, so a channel that stopped
-/// probing (priority switched off) cannot hold the other back.
-const TURN_EXPIRES: Duration = Duration::from_secs(300);
-
-/// Probe spacing across channels. A channel held back by the gap gets the
-/// next turn, so a channel probing every tick (rescue mode) cannot starve the
-/// other.
-#[derive(Default)]
-struct ProbeTurns {
-    last: Option<(Instant, String)>,
-    waiting: Option<(Instant, String)>,
-}
-
-impl ProbeTurns {
-    /// Whether `channel_id` may run yt-dlp now; records the probe when it may.
-    fn claim(&mut self, channel_id: &str, now: Instant) -> bool {
-        if self
-            .waiting
-            .as_ref()
-            .is_some_and(|(since, _)| now.saturating_duration_since(*since) >= TURN_EXPIRES)
-        {
-            self.waiting = None;
-        }
-        let recent_other = self.last.as_ref().is_some_and(|(at, id)| {
-            id != channel_id && now.saturating_duration_since(*at) < PROBE_GAP
-        });
-        let other_waiting = self
-            .waiting
-            .as_ref()
-            .is_some_and(|(_, id)| id != channel_id);
-        if recent_other || other_waiting {
-            if self.waiting.is_none() {
-                self.waiting = Some((now, channel_id.to_string()));
-            }
-            return false;
-        }
-        if self
-            .waiting
-            .as_ref()
-            .is_some_and(|(_, id)| id == channel_id)
-        {
-            self.waiting = None;
-        }
-        self.last = Some((now, channel_id.to_string()));
-        true
-    }
-
-    /// A probe that runs regardless (the priority probe during a restream)
-    /// still counts against the other channel's gap.
-    fn note(&mut self, channel_id: &str, now: Instant) {
-        self.last = Some((now, channel_id.to_string()));
-    }
-}
-
-static PROBE_TURNS: Mutex<Option<ProbeTurns>> = Mutex::new(None);
-
-fn with_probe_turns<T>(f: impl FnOnce(&mut ProbeTurns) -> T) -> T {
-    let mut guard = PROBE_TURNS.lock().unwrap_or_else(|e| e.into_inner());
-    f(guard.get_or_insert_with(ProbeTurns::default))
-}
-
-fn last_safety_probe(target: &YoutubeTarget) -> Option<(Duration, Option<SourceStatus>)> {
-    let guard = SAFETY_PROBES.lock().unwrap_or_else(|e| e.into_inner());
-    let (at, status) = guard.as_ref()?.get(target)?;
-    Some((at.elapsed(), status.clone()))
-}
-
-fn record_safety_probe(target: &YoutubeTarget, status: Option<SourceStatus>) {
-    let mut guard = SAFETY_PROBES.lock().unwrap_or_else(|e| e.into_inner());
-    let probes = guard.get_or_insert_with(HashMap::new);
-    if status.as_ref().is_some_and(|status| status.is_live) {
-        probes.remove(target);
-    } else {
-        probes.retain(|previous, (at, _)| {
-            at.elapsed() < SAFETY_PROBE_INTERVAL
-                && (previous.channel_id() != target.channel_id() || previous == target)
-        });
-        probes.insert(target.clone(), (Instant::now(), status));
-    }
-}
-
-/// Backstop items (when a Holodex key is set) plus this channel's discovered
-/// items, corrected by YouTube, and the IDs Holodex itself sent.
-async fn index_rows(
-    cfg: &crate::config::Config,
-    channel_id: &str,
-    max_age: Option<Duration>,
-) -> Result<(Vec<StreamItem>, HashSet<String>), String> {
-    let has_holodex_key = cfg
-        .holodex_api_key
-        .as_deref()
-        .is_some_and(|key| !key.trim().is_empty());
-    let holodex = if has_holodex_key {
-        get_holodex_streams(vec![channel_id.to_string()], false)
-            .await
-            .map_err(|e| e.to_string())?
-    } else {
-        Vec::new()
-    };
-    let holodex_ids = holodex.iter().map(|s| s.id.clone()).collect();
-    let streams = with_discovered_rows(channel_id, holodex);
-    let streams = super::youtube_data::apply_youtube_overlay_within(streams, max_age).await;
-    Ok((streams, holodex_ids))
-}
-
-async fn index_status(
-    cfg: &crate::config::Config,
-    target: &YoutubeTarget,
-    max_age: Option<Duration>,
-) -> Result<(IndexView, YoutubeChannelStatus), String> {
-    if let Some(video_id) = target.video_id() {
-        let videos = super::youtube_data::videos_within(
-            &cfg.youtube_api_keys(),
-            cfg.youtube.proxy.as_deref(),
-            vec![video_id.into()],
-            max_age,
-        )
-        .await
-        .map_err(|error| error.to_string())?;
-        let Some(video) = videos.get(video_id) else {
-            return Ok((IndexView::NoAnswer, YoutubeChannelStatus::default()));
-        };
-        target.validate_video(&video.snippet.channel_id, &video.id)?;
-        let status = match super::youtube_data::classify(video) {
-            super::youtube_data::YtLiveState::Live { .. } => YoutubeChannelStatus {
-                is_live: true,
-                title: Some(video.snippet.title.clone()),
-                video_id: Some(video.id.clone()),
-                ..Default::default()
-            },
-            super::youtube_data::YtLiveState::Upcoming { scheduled, .. } => YoutubeChannelStatus {
-                title: Some(video.snippet.title.clone()),
-                video_id: Some(video.id.clone()),
-                scheduled_start: scheduled
-                    .as_deref()
-                    .and_then(|value| DateTime::parse_from_rfc3339(value).ok())
-                    .map(|value| value.with_timezone(&Local)),
-                ..Default::default()
-            },
-            super::youtube_data::YtLiveState::Ended | super::youtube_data::YtLiveState::Vod => {
-                return Ok((IndexView::Offline, YoutubeChannelStatus::default()));
-            }
-        };
-        return Ok((
-            if status.is_live {
-                IndexView::Live
-            } else {
-                IndexView::Upcoming
-            },
-            status,
-        ));
-    }
-    let (streams, holodex_ids) = index_rows(cfg, target.channel_id(), max_age).await?;
-    let status = select_holodex_channel_status(target.channel_id(), &streams);
-    let answered = streams
-        .iter()
-        .any(|stream| stream.channel.id == target.channel_id() && holodex_ids.contains(&stream.id));
-    let view = if status.is_live {
-        IndexView::Live
-    } else if answered {
-        IndexView::Upcoming
-    } else {
-        IndexView::NoAnswer
-    };
-    Ok((view, status))
-}
-
 fn youtube_channel_status_from_probe(
     is_live: bool,
     topic: Option<String>,
@@ -774,17 +403,45 @@ pub async fn watch_live_rows(channel_ids: &[String]) -> Result<Vec<StreamItem>, 
     if !has_holodex_key && !super::youtube_data::youtube_configured(&cfg) {
         return Err("没有可用的开播数据源".to_string());
     }
-    let streams = if has_holodex_key {
-        get_holodex_streams(wanted.clone(), false)
-            .await
-            .map_err(|e| e.to_string())?
-    } else {
-        Vec::new()
+    let (streams, holodex_error) = match holodex_rows(&wanted, has_holodex_key).await {
+        Ok(streams) => (streams, None),
+        Err(error) => (Vec::new(), Some(error)),
     };
     let streams = super::youtube_discovery::merge_discovered(streams);
     let streams =
         super::youtube_data::apply_youtube_overlay_within(streams, Some(WATCH_FRESH_FOR)).await;
-    Ok(keep_watch_live(streams, &wanted))
+    let rows = keep_watch_live(streams, &wanted);
+    let indexed = if holodex_error.is_some() || !has_holodex_key {
+        watch_live_from_index(&wanted)
+    } else {
+        Vec::new()
+    };
+    finish_watch_live_rows(rows, indexed, holodex_error)
+}
+
+fn finish_watch_live_rows(
+    mut rows: Vec<StreamItem>,
+    indexed: Vec<StreamItem>,
+    holodex_error: Option<String>,
+) -> Result<Vec<StreamItem>, String> {
+    let mut ids: HashSet<String> = rows.iter().map(|stream| stream.id.clone()).collect();
+    rows.extend(
+        indexed
+            .into_iter()
+            .filter(|stream| ids.insert(stream.id.clone())),
+    );
+    if let Some(error) = holodex_error {
+        if rows.is_empty() {
+            // Silence from the index is not an offline answer; preserve the
+            // watcher's last rows until a source can answer positively.
+            return Err(error);
+        }
+        tracing::warn!(
+            "Holodex 开播查询失败，改用 YouTube 索引结果：{}",
+            crate::logging::safe_diagnostic(&error)
+        );
+    }
+    Ok(rows)
 }
 
 /// Live items already confirmed in the YouTube index, with no Holodex call.
@@ -927,160 +584,6 @@ pub async fn get_youtube_status(channel_id: &str) -> Result<SourceStatus, Box<dy
     Youtube::new(target, cfg).status(Probe::Now).await
 }
 
-async fn observe_youtube_status(
-    cfg: &crate::config::Config,
-    target: &YoutubeTarget,
-    probe: Probe,
-    defer_confirmation: bool,
-) -> Result<(SourceStatus, bool), Box<dyn Error>> {
-    let channel_id = target.channel_id();
-
-    // The error is reduced to a String inside `index_rows`: Box<dyn Error> is
-    // not Send, and held across the awaits below it would make this whole
-    // future unspawnable.
-    let (view, status) = match monitor_mode(cfg) {
-        MonitorMode::Rescue => {
-            tracing::debug!("yt-dlp 兜底模式，直接查询 {}", channel_id);
-            (IndexView::Unavailable, YoutubeChannelStatus::default())
-        }
-        MonitorMode::Index => match index_status(cfg, target, overlay_max_age(probe)).await {
-            Ok(observed) => observed,
-            Err(e) => {
-                tracing::error!("Holodex 接口失败，改用 yt-dlp：{e}");
-                (IndexView::Unavailable, YoutubeChannelStatus::default())
-            }
-        },
-    };
-
-    if view == IndexView::Offline {
-        drop_skipped_live_if_stale(channel_id, view, None);
-        return Ok((SourceStatus::OFFLINE, false));
-    }
-
-    let last_probe = match probe {
-        Probe::Throttled => last_safety_probe(target),
-        Probe::Now | Probe::Always | Probe::Refetch => None,
-    };
-    let index_answer = |status: YoutubeChannelStatus| SourceStatus {
-        is_live: false,
-        topic: status.topic,
-        title: status.title,
-        m3u8_url: None,
-        start_time: status.scheduled_start,
-        video_id: status.video_id,
-    };
-
-    if skip_reuse(
-        view,
-        probe,
-        skipped_video(channel_id).as_deref(),
-        status.video_id.as_deref(),
-    ) {
-        return Ok((
-            SourceStatus {
-                is_live: true,
-                topic: status.topic,
-                title: status.title,
-                m3u8_url: None,
-                start_time: None,
-                video_id: status.video_id,
-            },
-            defer_confirmation,
-        ));
-    }
-    drop_skipped_live_if_stale(channel_id, view, status.video_id.as_deref());
-
-    let mut action = decide_monitor_action(view, probe, last_probe.as_ref().map(|(age, _)| *age));
-    if action == MonitorAction::YtDlp {
-        let now = Instant::now();
-        if probe == Probe::Throttled {
-            if !with_probe_turns(|turns| turns.claim(channel_id, now)) {
-                // Another channel was probed within 2 min: answer from the
-                // index or the last probe, and probe on a later tick.
-                tracing::debug!("yt-dlp 探测 {} 延后：另一频道 2 分钟内刚探测过", channel_id);
-                action = MonitorAction::IndexAnswer;
-            }
-        } else {
-            with_probe_turns(|turns| turns.note(channel_id, now));
-        }
-    }
-    match action {
-        MonitorAction::ConfirmLive if defer_confirmation => {
-            return Ok((
-                SourceStatus {
-                    is_live: true,
-                    topic: status.topic,
-                    title: status.title,
-                    m3u8_url: None,
-                    start_time: None,
-                    video_id: status.video_id,
-                },
-                true,
-            ));
-        }
-        MonitorAction::ConfirmLive => {
-            // The index knows the stream; yt-dlp resolves the playable URL and
-            // has the final say on whether it is actually live.
-            let playback_target = target.for_video(status.video_id.as_deref())?;
-            let confirmed = get_status_with_yt_dlp(&playback_target, cfg).await?;
-            Ok(confirmed_index_status(status, confirmed))
-        }
-        MonitorAction::IndexAnswer => match view {
-            IndexView::Upcoming => Ok(index_answer(status)),
-            // Between safety probes with nothing listed, repeat the last
-            // probe's answer.
-            _ => Ok(last_probe
-                .and_then(|(_, status)| status)
-                .unwrap_or(SourceStatus {
-                    is_live: false,
-                    topic: None,
-                    title: None,
-                    m3u8_url: None,
-                    start_time: None,
-                    video_id: None,
-                })),
-        },
-        MonitorAction::YtDlp => {
-            if view != IndexView::Unavailable {
-                tracing::debug!("yt-dlp 安全探测 {} ({:?})", channel_id, view);
-            }
-            // Recorded before running, so a failing yt-dlp is not retried
-            // every tick.
-            if probe == Probe::Throttled {
-                record_safety_probe(target, None);
-            }
-            let probed = get_status_with_yt_dlp(target, cfg).await?;
-            let SourceStatus {
-                is_live,
-                title,
-                m3u8_url,
-                start_time,
-                video_id,
-                ..
-            } = probed;
-            let result = if !is_live && view == IndexView::Upcoming {
-                // YouTube's schedule for the listed stream beats yt-dlp's
-                // rounded "begins in N hours".
-                index_answer(status)
-            } else {
-                SourceStatus {
-                    is_live,
-                    topic: None,
-                    title,
-                    m3u8_url,
-                    start_time,
-                    video_id,
-                }
-            };
-            if probe == Probe::Throttled {
-                record_safety_probe(target, Some(result.clone()));
-            }
-            Ok(result)
-        }
-    }
-    .map(|status| (status, false))
-}
-
 /// yt-dlp's own words for a channel that is offline or whose stream has
 /// ended or not started. Scheduled starts are matched earlier by the
 /// begin-in regexes.
@@ -1127,6 +630,11 @@ async fn get_status_with_yt_dlp(
 
 #[cfg(test)]
 mod tests {
+    use super::monitor::{
+        decide_monitor_action, drop_skipped_live_if_stale, index_rows_from, index_status_from_rows,
+        last_safety_probe, monitor_mode_for, overlay_max_age, record_safety_probe, skip_reuse,
+        skipped_video, IndexView, MonitorAction, ProbeTurns, SAFETY_PROBE_INTERVAL,
+    };
     use super::*;
 
     #[cfg(target_os = "linux")]
@@ -1761,6 +1269,27 @@ mod tests {
     }
 
     #[test]
+    fn holodex_watch_failure_uses_index_live_rows_but_keeps_silence_as_unknown() {
+        let indexed = holodex_stream("indexed-live", "live", None);
+        let rows = finish_watch_live_rows(
+            Vec::new(),
+            vec![indexed],
+            Some("Holodex request failed".into()),
+        )
+        .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, "indexed-live");
+
+        let error = finish_watch_live_rows(
+            Vec::new(),
+            Vec::new(),
+            Some("Holodex request failed".into()),
+        )
+        .unwrap_err();
+        assert_eq!(error, "Holodex request failed");
+    }
+
+    #[test]
     fn a_skipped_live_id_is_reused_until_it_changes() {
         use IndexView::*;
         let cases = [
@@ -1860,6 +1389,48 @@ mod tests {
             yt_confirmed: false,
             is_premiere: false,
         }
+    }
+
+    #[tokio::test]
+    async fn peer_index_answers_from_discovered_rows_without_holodex() {
+        use super::super::youtube_data::{YtLiveDetails, YtSnippet, YtVideo};
+
+        let id = "discovered-upcoming";
+        let index = crate::cluster::YtIndexPayload {
+            version: "test".into(),
+            videos: [(
+                id.into(),
+                Some(YtVideo {
+                    id: id.into(),
+                    snippet: YtSnippet {
+                        channel_id: "channel-id".into(),
+                        title: "YouTube title".into(),
+                    },
+                    live_streaming_details: Some(YtLiveDetails::default()),
+                    content_details: None,
+                }),
+            )]
+            .into(),
+            discovered: vec![holodex_stream(id, "upcoming", None)],
+        };
+
+        crate::cluster::with_yt_index_role(
+            crate::cluster::YtIndexRole::Peer(Arc::new(index)),
+            async {
+                // An empty Holodex result models the outage path. The peer's
+                // discovery and videos.list answer still form a usable index.
+                let (streams, holodex_ids) = index_rows_from("channel-id", Vec::new(), None).await;
+                assert!(holodex_ids.is_empty());
+                assert_eq!(streams.len(), 1);
+                assert!(streams[0].yt_confirmed);
+                assert_eq!(streams[0].title, "YouTube title");
+
+                let (view, status) = index_status_from_rows("channel-id", &streams, &holodex_ids);
+                assert_eq!(view, IndexView::Upcoming);
+                assert_eq!(status.video_id.as_deref(), Some(id));
+            },
+        )
+        .await;
     }
 
     #[test]
