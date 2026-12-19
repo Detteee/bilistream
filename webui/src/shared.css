@@ -2996,6 +2996,7 @@ a.cluster-node-name-link {
 
 .stream-thumb {
   position: relative;
+  overflow: hidden;
   line-height: 0;
   background: #0b0b12;
 }
@@ -3009,6 +3010,7 @@ a.cluster-node-name-link {
   height: auto;
   aspect-ratio: 16 / 9;
   object-fit: cover;
+  transform: scale(1.14);
 }
 
 .stream-thumb-placeholder {
@@ -3338,10 +3340,6 @@ a.cluster-node-name-link {
   min-height: 0;
   aspect-ratio: 16 / 9;
   object-fit: cover;
-}
-
-.streams-grid[data-stream-layout="rows"] .stream-thumb img {
-  transform: scale(1.14);
 }
 
 .streams-grid[data-stream-layout="rows"] .stream-body {

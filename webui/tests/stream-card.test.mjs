@@ -133,10 +133,14 @@ test('upcoming Premiere cover pill is dark, not --live', async () => {
     'upcoming Premiere background must not use --live');
 });
 
-test('thumbnail rows use a cropped 16:9 frame and keep the public switcher right-aligned', async () => {
+test('stream thumbnails crop letterboxing in every layout and keep the public switcher right-aligned', async () => {
   const { readFileSync } = await import('node:fs');
   const shared = readFileSync(new URL('../src/shared.css', import.meta.url), 'utf8');
   const publicCss = readFileSync(new URL('../public-src/public.css', import.meta.url), 'utf8');
+  const frameBase = cssBlock(shared, '.stream-thumb');
+  assert.match(frameBase, /overflow:\s*hidden;/);
+  const imageBase = cssBlock(shared, '.stream-thumb img');
+  assert.match(imageBase, /transform:\s*scale\(1\.14\);/);
   const frame = cssBlock(shared, '.streams-grid[data-stream-layout="rows"] .stream-thumb');
   assert.match(frame, /aspect-ratio:\s*16\s*\/\s*9;/);
   assert.match(frame, /overflow:\s*hidden;/);
@@ -146,10 +150,6 @@ test('thumbnail rows use a cropped 16:9 frame and keep the public switcher right
   );
   assert.match(image, /aspect-ratio:\s*16\s*\/\s*9;/);
   assert.match(image, /object-fit:\s*cover;/);
-  assert.match(
-    shared,
-    /\.streams-grid\[data-stream-layout="rows"\] .stream-thumb img\s*\{[^}]*transform: scale\(1\.14\);/,
-  );
   assert.match(
     shared,
     /@media \(max-width: 560px\) \{[\s\S]*?.streams-grid\[data-stream-layout="rows"\] .stream-card \{[^}]*flex-direction: column;/,
