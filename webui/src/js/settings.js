@@ -389,6 +389,11 @@ async function loadSystemConfig() {
     setInputValue('config-yt-cookies-browser', (config.youtube && config.youtube.cookies_from_browser) || '');
     setInputValue('config-yt-cookies-file', (config.youtube && config.youtube.cookies_file) || '');
     setInputValue('config-yt-deno-path', (config.youtube && config.youtube.deno_path) || '');
+    const youtubeIpFamily = ['ipv4', 'ipv6'].includes(config.youtube?.ip_family)
+      ? config.youtube.ip_family : 'default';
+    for (const family of ['default', 'ipv4', 'ipv6']) {
+      document.getElementById('config-yt-ip-family-' + family).checked = family === youtubeIpFamily;
+    }
 
     // Load proxy settings
     setInputValue('config-yt-proxy', config.youtube?.proxy || '');
@@ -813,6 +818,8 @@ function syncAutoStopControls() {
   if (hours) hours.disabled = !enabled;
 }
 function getCurrentConfig() {
+  const youtubeIpFamily = ['ipv4', 'ipv6'].find(family =>
+    document.getElementById('config-yt-ip-family-' + family).checked) || 'default';
   return {
     interval: readIntegerInput('config-interval', 30),
     auto_stop_after_source_end: document.getElementById('config-auto-stop-checkbox').checked,
@@ -839,6 +846,7 @@ function getCurrentConfig() {
     youtube_cookies_from_browser: document.getElementById('config-yt-cookies-browser').value.trim(),
     youtube_cookies_file: document.getElementById('config-yt-cookies-file').value.trim(),
     youtube_deno_path: document.getElementById('config-yt-deno-path').value.trim(),
+    youtube_ip_family: youtubeIpFamily,
     niconico_user_session: document.getElementById('config-nc-user-session').value.trim(),
     niconico_session_check_enabled: document.getElementById('config-nc-session-check').checked,
     niconico_proxy: document.getElementById('config-nc-proxy').value.trim(),

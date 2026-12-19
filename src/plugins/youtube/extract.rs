@@ -14,6 +14,15 @@ pub(crate) fn playback_command(
     target: &YoutubeTarget,
     settings: &crate::config::Youtube,
 ) -> Command {
+    playback_command_for_family(executable, target, settings, settings.ip_family)
+}
+
+pub(crate) fn playback_command_for_family(
+    executable: &str,
+    target: &YoutubeTarget,
+    settings: &crate::config::Youtube,
+    family: crate::config::YoutubeIpFamily,
+) -> Command {
     let mut command = Command::new(executable);
     crate::plugins::subprocess::configure_no_window(&mut command);
     apply_deno_js_runtime(&mut command, &settings.deno_path);
@@ -21,6 +30,7 @@ pub(crate) fn playback_command(
         command.arg("--proxy").arg(proxy);
     }
     add_youtube_extractor_args(&mut command);
+    super::add_ip_family_arg(&mut command, family);
     command
         .arg("--quiet")
         .arg("--verbose")
@@ -215,6 +225,30 @@ mod tests {
             &target
         )
         .is_err());
+    }
+
+    #[test]
+    fn playback_command_honors_ip_family_without_forcing_default() {
+        let target = YoutubeTarget::new("UCexample", Some("SM4HBbF7kBY")).unwrap();
+        let mut settings = crate::test_support::config("test", 0).youtube;
+        for (family, expected) in [
+            (crate::config::YoutubeIpFamily::Default, None),
+            (crate::config::YoutubeIpFamily::Ipv4, Some("--force-ipv4")),
+            (crate::config::YoutubeIpFamily::Ipv6, Some("--force-ipv6")),
+        ] {
+            settings.ip_family = family;
+            let command = playback_command("yt-dlp", &target, &settings);
+            let args: Vec<_> = command
+                .get_args()
+                .map(|arg| arg.to_string_lossy().into_owned())
+                .collect();
+            assert_eq!(
+                args.iter()
+                    .find(|arg| arg.starts_with("--force-ip"))
+                    .map(String::as_str),
+                expected
+            );
+        }
     }
 
     #[test]

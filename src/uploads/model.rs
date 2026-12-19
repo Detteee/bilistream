@@ -130,6 +130,12 @@ pub(crate) struct Job {
     pub next_check_at: u64,
     pub parts: Vec<Part>,
     pub current: usize,
+    /// yt-dlp's current single-file transfer. These fields remain empty
+    /// outside the Downloading phase so a retry never shows stale progress.
+    #[serde(default)]
+    pub downloaded_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub download_total_bytes: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub upload_line: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -181,6 +187,8 @@ impl Job {
             next_check_at: 0,
             parts: Vec::new(),
             current: 0,
+            downloaded_bytes: 0,
+            download_total_bytes: None,
             upload_line: None,
             chunk_limit: None,
             submitted_at: None,
@@ -209,6 +217,12 @@ impl Job {
         self.reason = reason.to_owned();
         self.next_check_at = now + backoff(self.attempts);
         self.attempts = self.attempts.saturating_add(1);
+        self.clear_download_progress();
+    }
+
+    pub fn clear_download_progress(&mut self) {
+        self.downloaded_bytes = 0;
+        self.download_total_bytes = None;
     }
 
     pub fn fail(&mut self, reason: impl Into<String>) {
@@ -233,7 +247,10 @@ impl Job {
 
     pub fn recover(&mut self) {
         match self.phase {
-            Phase::Downloading => self.phase = Phase::Ready,
+            Phase::Downloading => {
+                self.phase = Phase::Ready;
+                self.clear_download_progress();
+            }
             Phase::Uploading => self.fail("上传中断，可重试"),
             Phase::Submitting => self.uncertain(),
             _ => {}
@@ -258,7 +275,7 @@ pub(super) fn backoff(attempt: u8) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::Settings;
+    use super::{Job, Phase, Platform, Settings};
 
     #[test]
     fn storage_path_is_empty_or_an_absolute_non_root_directory() {
@@ -281,5 +298,26 @@ mod tests {
             ..Default::default()
         };
         assert!(absolute.validate().is_ok());
+    }
+
+    #[test]
+    fn recovered_downloads_restart_from_zero_without_stale_progress() {
+        let mut job = Job::new(
+            Platform::YouTube,
+            "UCexample",
+            "SM4HBbF7kBY",
+            "replay",
+            chrono::Local::now(),
+        )
+        .unwrap();
+        job.phase = Phase::Downloading;
+        job.downloaded_bytes = 512;
+        job.download_total_bytes = Some(1024);
+
+        job.recover();
+
+        assert_eq!(job.phase, Phase::Ready);
+        assert_eq!(job.downloaded_bytes, 0);
+        assert_eq!(job.download_total_bytes, None);
     }
 }

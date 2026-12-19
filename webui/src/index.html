@@ -1524,6 +1524,13 @@
               </details>
             </template>
           </section>
+          <section class="panel" aria-labelledby="uploads-history-heading">
+            <div class="panel__head">
+              <h2 class="panel__title" id="uploads-history-heading">最近已投稿</h2>
+              <span id="uploads-history-count" class="upload-note"></span>
+            </div>
+            <div id="uploads-history" aria-live="polite">正在读取投稿记录…</div>
+          </section>
           <div class="panel upload-preferences">
             <details class="disclosure-panel disclosure-panel--editor" id="uploads-network" hidden>
               <summary>
@@ -1929,6 +1936,24 @@
           </div>
           <div class="panel__body">
             <div class="settings-grid">
+              <div class="control-group settings-half-width youtube-ip-family">
+                <span id="config-yt-ip-family-label" class="youtube-ip-family__label">YouTube IP 协议</span>
+                <div class="youtube-ip-family__choices" role="radiogroup" aria-labelledby="config-yt-ip-family-label">
+                  <label class="youtube-ip-family__choice">
+                    <input type="radio" name="youtube-ip-family" id="config-yt-ip-family-default" value="default" checked>
+                    <span class="youtube-ip-family__tile"><strong>默认</strong><small>403 后重试 IPv4</small></span>
+                  </label>
+                  <label class="youtube-ip-family__choice">
+                    <input type="radio" name="youtube-ip-family" id="config-yt-ip-family-ipv4" value="ipv4">
+                    <span class="youtube-ip-family__tile"><strong>IPv4</strong><small>固定使用 IPv4</small></span>
+                  </label>
+                  <label class="youtube-ip-family__choice">
+                    <input type="radio" name="youtube-ip-family" id="config-yt-ip-family-ipv6" value="ipv6">
+                    <span class="youtube-ip-family__tile"><strong>IPv6</strong><small>固定使用 IPv6</small></span>
+                  </label>
+                </div>
+                <small class="settings-help-text">默认先使用系统网络；遇到 HTTP 403 时自动用 IPv4 重试。固定协议不会自动切换。</small>
+              </div>
               <div class="control-group">
                 <label for="config-yt-cookies-browser">服务器浏览器（可选）</label>
                 <select id="config-yt-cookies-browser">

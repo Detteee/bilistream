@@ -39,6 +39,32 @@
   color: var(--text-mute);
   padding: var(--sp-8) var(--queue-pad);
 }
+#uploads-history:not(:has(.upload-history-row)) {
+  padding: var(--sp-5) var(--queue-pad);
+  color: var(--text-mute);
+  text-align: center;
+}
+.upload-history-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--sp-4);
+  padding: var(--sp-3) var(--queue-pad);
+}
+.upload-history-row + .upload-history-row { border-top: 1px solid var(--line); }
+.upload-history-title {
+  min-width: 0;
+  color: var(--text);
+  font-size: var(--fs-sm);
+  font-weight: 580;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+  text-decoration: underline;
+  text-decoration-color: var(--line-strong);
+  text-underline-offset: 3px;
+}
+.upload-history-title:hover { text-decoration-color: currentColor; }
+.upload-history-row time { flex: 0 0 auto; text-align: end; }
 .upload-row + .upload-row { border-top: 1px solid var(--line); }
 .upload-summary {
   display: grid;
@@ -101,63 +127,76 @@
 .upload-stage-trace {
   display: grid;
   grid-template-columns: repeat(5, minmax(0, 1fr));
-  gap: 0;
-  padding: var(--sp-3) 0 var(--sp-1);
+  gap: clamp(5px, 1vw, 10px);
+  grid-column: 1 / -1;
+  width: 100%;
+  padding: var(--sp-3);
+  border: 1px solid var(--line);
+  border-radius: var(--r-lg);
+  background: var(--surface-2);
   list-style: none;
   color: var(--text-mute);
   font-size: var(--fs-xs);
+  counter-reset: upload-stage;
 }
 .upload-stage {
-  position: relative;
   display: grid;
+  align-content: start;
   justify-items: center;
-  gap: var(--sp-1);
+  gap: 6px;
   min-width: 0;
-  padding-inline: var(--sp-1);
+  padding: 8px 3px;
+  border: 1px solid transparent;
+  border-radius: var(--r-md);
   text-align: center;
+  line-height: 1.25;
+  counter-increment: upload-stage;
 }
 .upload-stage::before {
-  content: '';
-  z-index: 1;
-  width: 9px;
-  height: 9px;
-  border: 2px solid var(--line-strong);
-  border-radius: 50%;
-  background: var(--surface-1);
-}
-.upload-stage:not(:last-child)::after {
-  content: '';
-  position: absolute;
-  inset-inline: 50% 0;
-  top: 4px;
-  height: 1px;
-  background: var(--line);
-}
-.upload-stage[data-state=done] { color: var(--ok); }
-.upload-stage[data-state=current] { color: var(--brand-hi); font-weight: 650; }
-.upload-stage[data-state=unknown] { color: var(--warn); font-weight: 650; }
-.upload-stage[data-state=error] { color: var(--danger); font-weight: 650; }
-.upload-stage[data-state=done]::before,
-.upload-stage[data-state=current]::before,
-.upload-stage[data-state=unknown]::before,
-.upload-stage[data-state=error]::before {
-  border-color: currentColor;
-  background: currentColor;
-  box-shadow: 0 0 0 3px color-mix(in srgb, currentColor 18%, transparent);
-}
-.upload-stage[data-state=done]::before {
-  content: '✓';
+  content: counter(upload-stage);
   display: grid;
   place-items: center;
+  width: 22px;
+  height: 22px;
+  border: 1px solid var(--line-strong);
+  border-radius: 50%;
+  background: var(--surface-1);
+  color: var(--text-mute);
+  font-size: 11px;
+  font-weight: 650;
+}
+.upload-stage[data-state=done] { color: var(--ok); }
+.upload-stage[data-state=current] {
+  border-color: color-mix(in srgb, var(--brand-hi) 34%, var(--line));
+  background: color-mix(in srgb, var(--brand-hi) 8%, var(--surface-1));
+  color: var(--brand-hi);
+  font-weight: 650;
+}
+.upload-stage[data-state=unknown] { color: var(--warn); font-weight: 650; }
+.upload-stage[data-state=error] { color: var(--danger); font-weight: 650; }
+.upload-stage[data-state=done]::before {
+  content: '✓';
+  border-color: var(--ok);
+  background: var(--ok);
   color: var(--surface-1);
-  font-size: 8px;
+  font-size: 12px;
   line-height: 1;
 }
 .upload-stage[data-state=current]::before {
-  background: var(--surface-1);
-  box-shadow: 0 0 0 3px color-mix(in srgb, currentColor 18%, transparent);
+  border-color: currentColor;
+  background: var(--brand-hi);
+  color: var(--surface-1);
 }
-.upload-stage[data-state=done]:not(:last-child)::after { background: var(--ok); }
+.upload-stage[data-state=unknown]::before {
+  content: '?';
+  border-color: currentColor;
+  color: currentColor;
+}
+.upload-stage[data-state=error]::before {
+  content: '!';
+  border-color: currentColor;
+  color: currentColor;
+}
 
 .upload-decision-strip {
   align-items: center;
@@ -215,7 +254,7 @@
 }
 .upload-cover img { width: 100%; height: auto; object-fit: contain; }
 .upload-cover svg { width: 30px; height: 30px; fill: var(--bilibili); }
-.upload-cover[hidden] + .upload-info { grid-column: 1 / -1; }
+.upload-cover[hidden] ~ .upload-info { grid-column: 1 / -1; }
 .upload-info { display: grid; gap: var(--sp-2); min-width: 0; overflow-wrap: anywhere; }
 .upload-field { display: grid; grid-template-columns: 4.4em minmax(0, 1fr); gap: var(--sp-2); }
 .upload-value { line-height: 1.6; }
@@ -249,6 +288,7 @@
   background: var(--surface-3);
 }
 .upload-progress.is-failed { --upload-fill: var(--danger); }
+.upload-progress[data-kind=download] { --upload-fill: var(--brand-hi); }
 .upload-progress::-webkit-progress-bar { background: var(--surface-3); }
 .upload-progress::-webkit-progress-value { background: var(--upload-fill); }
 .upload-progress::-moz-progress-bar { background: var(--upload-fill); }
@@ -305,6 +345,8 @@
 @media (max-width: 610px) {
   .upload-network-fields { grid-template-columns: minmax(0, 1fr) minmax(6em, 30%); }
   .upload-network-fields button { grid-column: 1 / -1; }
+  .upload-history-row { align-items: start; flex-direction: column; gap: var(--sp-1); }
+  .upload-history-row time { text-align: start; }
   #upload-test-report { padding-inline: var(--sp-2); }
   .upload-line-result { grid-template-columns: 1fr auto; gap: 2px var(--sp-2); }
   .upload-line-result button { grid-area: 1 / 2 / 4; }
@@ -331,7 +373,9 @@
   .upload-cover { max-width: 440px; width: 100%; justify-self: center; }
   .upload-cover:has(svg) { aspect-ratio: auto; display: flex; align-items: center; justify-content: center; padding: var(--sp-3); }
   .upload-cover svg { width: 20px; height: 20px; }
-  .upload-stage-trace { font-size: 10px; }
+  .upload-stage-trace { gap: 4px; padding: var(--sp-2); font-size: 10px; }
+  .upload-stage { gap: 5px; padding: 7px 1px; }
+  .upload-stage::before { width: 20px; height: 20px; font-size: 10px; }
 }
 @media (max-width: 560px) {
   #recording-uploads { --queue-pad: var(--sp-3); gap: var(--sp-3); }

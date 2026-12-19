@@ -1,5 +1,8 @@
-use super::model::{Job, Part, Platform};
-use crate::plugins::{subprocess, youtube, youtube_cookies};
+use super::{
+    model::{Job, Part, Platform},
+    queue::Queue,
+};
+use crate::plugins::{subprocess, youtube};
 use crate::Config;
 use serde_json::Value;
 use std::path::Path;
@@ -10,6 +13,12 @@ use tokio::fs;
 const MAX_SECONDS: u64 = 35998;
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(24 * 3600);
 const YT_WAIT: &str = "YouTube 回放尚未就绪";
+const YT_PROCESSING: &str = "YouTube 正在处理直播回放";
+const YT_HTTP_403: &str = "YouTube 请求被拒绝（HTTP 403），将自动重试";
+const YT_BOT_CHECK: &str = "YouTube 要求登录或验证访问，将自动重试";
+const YT_NETWORK: &str = "YouTube 网络请求失败，将自动重试";
+const YT_NO_FORMATS: &str = "YouTube 暂无可下载格式，将自动重试";
+const YT_RETRY: &str = "YouTube 回放检查失败，将自动重试";
 const TW_WAIT: &str = "Twitch 仅提供低质量录像，等待重下";
 
 fn tool(name: &str) -> Command {
@@ -18,18 +27,24 @@ fn tool(name: &str) -> Command {
     cmd
 }
 
-fn extractor(job: &Job, config: &Config) -> Command {
+fn extractor(job: &Job, config: &Config, family: crate::config::YoutubeIpFamily) -> Command {
     let mut cmd = tool("yt-dlp");
     cmd.args([
         "--ignore-config",
         "--no-playlist",
         "--quiet",
-        "--no-progress",
+        "--progress",
+        "--newline",
+        "--progress-delta",
+        "5",
+        "--progress-template",
+        "download:BILISTREAM_PROGRESS %(progress.downloaded_bytes)s %(progress.total_bytes)s %(progress.total_bytes_estimate)s",
         "--no-live-from-start",
     ]);
     match job.platform {
         Platform::YouTube => {
             youtube::add_youtube_extractor_args(&mut cmd);
+            youtube::add_ip_family_arg(&mut cmd, family);
             youtube::apply_deno_js_runtime(&mut cmd, &config.youtube.deno_path);
             if let Some(proxy) = &config.youtube.proxy {
                 cmd.arg("--proxy").arg(proxy);
@@ -47,29 +62,40 @@ fn extractor(job: &Job, config: &Config) -> Command {
 }
 
 pub(super) async fn youtube_ready(job: &mut Job, config: &Config) -> Result<(), &'static str> {
-    let mut cmd = extractor(job, config);
-    cmd.args([
-        "--skip-download",
-        "--print",
-        "%(.{id,title,channel_id,live_status,release_timestamp,timestamp})j",
-    ]);
-    let output = youtube_cookies::run(
-        cmd,
+    let output = youtube::run_with_ip_fallback(
+        config.youtube.ip_family,
         config.youtube.cookies_from_browser.clone(),
         Duration::from_secs(45),
+        false,
+        |family| {
+            let mut cmd = extractor(job, config, family);
+            cmd.args([
+                "--skip-download",
+                "--print",
+                "%(.{id,title,channel_id,live_status,release_timestamp,timestamp})j",
+            ]);
+            cmd
+        },
     )
     .await
     .map_err(|_| "yt-dlp 回放检查失败")?;
     if !output.status.success() {
-        return Err(YT_WAIT);
+        tracing::warn!(
+            diagnostic = %String::from_utf8_lossy(&output.stderr),
+            "SG YouTube 回放元数据检查失败"
+        );
+        return Err(youtube_failure_reason(&output.stderr));
     }
     let info: Value =
         serde_json::from_slice(&output.stdout).map_err(|_| "无法解析 YouTube 回放信息")?;
     if info["id"] != job.video || info["channel_id"] != job.channel {
         return Err("YouTube 频道或录像 ID 不匹配");
     }
-    if !matches!(info["live_status"].as_str(), Some("was_live" | "not_live")) {
-        return Err(YT_WAIT);
+    match info["live_status"].as_str() {
+        Some("was_live" | "not_live") => {}
+        Some("post_live") => return Err(YT_PROCESSING),
+        Some("is_live" | "is_upcoming") => return Err(YT_WAIT),
+        _ => return Err(YT_RETRY),
     }
     if job.from_event {
         let date = super::discovery::event_date(job)
@@ -95,7 +121,42 @@ pub(super) async fn youtube_ready(job: &mut Job, config: &Config) -> Result<(), 
 }
 
 pub(super) fn retry_later(reason: &str) -> bool {
-    matches!(reason, YT_WAIT | TW_WAIT)
+    matches!(
+        reason,
+        YT_WAIT
+            | YT_PROCESSING
+            | YT_HTTP_403
+            | YT_BOT_CHECK
+            | YT_NETWORK
+            | YT_NO_FORMATS
+            | YT_RETRY
+            | TW_WAIT
+    )
+}
+
+fn youtube_failure_reason(stderr: &[u8]) -> &'static str {
+    let diagnostic = String::from_utf8_lossy(stderr);
+    if diagnostic.contains("This live event has ended")
+        || diagnostic.contains("This live event will begin")
+    {
+        return YT_WAIT;
+    }
+    if diagnostic.contains("http_403") {
+        return YT_HTTP_403;
+    }
+    if diagnostic.contains("signin_or_bot_check") {
+        return YT_BOT_CHECK;
+    }
+    if diagnostic.contains("network_error")
+        || diagnostic.contains("http_429")
+        || diagnostic.contains("http_5xx")
+    {
+        return YT_NETWORK;
+    }
+    if diagnostic.contains("no_playable_formats") {
+        return YT_NO_FORMATS;
+    }
+    YT_RETRY
 }
 
 pub(super) async fn prepare(
@@ -103,19 +164,9 @@ pub(super) async fn prepare(
     config: &Config,
     dir: &Path,
     preview: bool,
+    queue: &Queue,
 ) -> Result<(), &'static str> {
     crate::storage::paths::private_dir(dir).map_err(|_| "无法创建录像目录")?;
-    let mut cmd = extractor(job, config);
-    if preview {
-        cmd.args(["--download-sections", "*0-30", "--socket-timeout", "20"]);
-    }
-    cmd.current_dir(dir).args([
-        "-o",
-        "source.%(ext)s",
-        "--print",
-        "after_move:%(ext)s",
-        "--no-simulate",
-    ]);
     let timeout = if preview {
         Duration::from_secs(180)
     } else {
@@ -123,27 +174,44 @@ pub(super) async fn prepare(
     };
     let output = match job.platform {
         Platform::YouTube => {
-            cmd.args([
-                "-f",
-                "bestvideo*+bestaudio/best",
-                "--write-thumbnail",
-                "--convert-thumbnails",
-                "jpg",
-            ]);
-            youtube_cookies::download(cmd, config.youtube.cookies_from_browser.clone(), timeout)
-                .await
+            let (progress_tx, mut progress_rx) = tokio::sync::mpsc::channel(1);
+            let command_job = job.clone();
+            let mut operation = Box::pin(youtube::run_with_ip_fallback_and_progress(
+                config.youtube.ip_family,
+                config.youtube.cookies_from_browser.clone(),
+                timeout,
+                |family| download_command(&command_job, config, dir, preview, family),
+                progress_tx,
+            ));
+            drive_download_progress(&mut operation, &mut progress_rx, job, queue).await
         }
         Platform::Twitch => {
+            let mut cmd = download_command(
+                job,
+                config,
+                dir,
+                preview,
+                crate::config::YoutubeIpFamily::Default,
+            );
             cmd.arg("--no-write-thumbnail");
-            subprocess::command_output_with_timeout(cmd, timeout, "yt-dlp").await
+            let (progress_tx, mut progress_rx) = tokio::sync::mpsc::channel(1);
+            let mut operation = Box::pin(subprocess::command_output_with_timeout_and_progress(
+                cmd,
+                timeout,
+                "yt-dlp",
+                progress_tx,
+            ));
+            drive_download_progress(&mut operation, &mut progress_rx, job, queue).await
         }
     }
     .map_err(|_| "yt-dlp 下载超时或启动失败")?;
     if !output.status.success() {
-        if job.platform == Platform::YouTube
-            && String::from_utf8_lossy(&output.stderr).contains("This live event has ended")
-        {
-            return Err(YT_WAIT);
+        if job.platform == Platform::YouTube {
+            tracing::warn!(
+                diagnostic = %String::from_utf8_lossy(&output.stderr),
+                "SG YouTube 回放下载失败"
+            );
+            return Err(youtube_failure_reason(&output.stderr));
         }
         return Err("yt-dlp 下载失败，请检查来源和下载权限");
     }
@@ -170,10 +238,80 @@ pub(super) async fn prepare(
     }
     job.cover = job.platform == Platform::YouTube;
     job.parts = split(dir, &format!("source.{ext}"), MAX_SECONDS).await?;
+    job.clear_download_progress();
     if job.platform == Platform::Twitch {
         job.desc = Job::description(chrono::Local::now().date_naive());
     }
     Ok(())
+}
+
+async fn drive_download_progress<F>(
+    operation: &mut std::pin::Pin<Box<F>>,
+    progress: &mut tokio::sync::mpsc::Receiver<subprocess::ProcessProgress>,
+    job: &mut Job,
+    queue: &Queue,
+) -> std::io::Result<std::process::Output>
+where
+    F: std::future::Future<Output = std::io::Result<std::process::Output>>,
+{
+    let mut last_saved = None;
+    let mut progress_open = true;
+    loop {
+        tokio::select! {
+            output = operation.as_mut() => return output,
+            update = progress.recv(), if progress_open => {
+                let Some(update) = update else {
+                    progress_open = false;
+                    continue;
+                };
+                let total = update.total_bytes.filter(|bytes| *bytes > 0);
+                let changed_total = total != job.download_total_bytes;
+                let due = last_saved.is_none_or(|at: tokio::time::Instant| at.elapsed() >= Duration::from_secs(5));
+                if changed_total || due {
+                    job.downloaded_bytes = update.downloaded_bytes;
+                    job.download_total_bytes = total;
+                    if queue.save(job).await.is_ok() {
+                        last_saved = Some(tokio::time::Instant::now());
+                    }
+                } else {
+                    // Keep the latest sample in memory even when durable writes
+                    // are throttled; the final job save records the terminal state.
+                    job.downloaded_bytes = update.downloaded_bytes;
+                    job.download_total_bytes = total;
+                }
+            }
+        }
+    }
+}
+
+fn download_command(
+    job: &Job,
+    config: &Config,
+    dir: &Path,
+    preview: bool,
+    family: crate::config::YoutubeIpFamily,
+) -> Command {
+    let mut cmd = extractor(job, config, family);
+    if preview {
+        cmd.args(["--download-sections", "*0-30", "--socket-timeout", "20"]);
+    }
+    cmd.current_dir(dir).args([
+        "-o",
+        "source.%(ext)s",
+        "--print",
+        "after_move:%(ext)s",
+        "--no-simulate",
+    ]);
+    if job.platform == Platform::YouTube {
+        cmd.args([
+            "-f",
+            "bestvideo*+bestaudio/best",
+            "--write-thumbnail",
+            "--convert-thumbnails",
+            "jpg",
+        ]);
+    }
+    cmd
 }
 
 async fn duration(path: &Path) -> Result<f64, &'static str> {
@@ -266,4 +404,98 @@ pub(super) async fn split(dir: &Path, input: &str, limit: u64) -> Result<Vec<Par
         });
     }
     Ok(parts)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::YoutubeIpFamily;
+
+    fn youtube_job() -> Job {
+        Job::new(
+            Platform::YouTube,
+            "UCexample",
+            "SM4HBbF7kBY",
+            "test replay",
+            chrono::Local::now(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn uploader_youtube_commands_honor_the_selected_ip_family() {
+        let mut config = crate::test_support::config("sg", 0);
+        let job = youtube_job();
+        for (family, expected) in [
+            (YoutubeIpFamily::Default, None),
+            (YoutubeIpFamily::Ipv4, Some("--force-ipv4")),
+            (YoutubeIpFamily::Ipv6, Some("--force-ipv6")),
+        ] {
+            let command = extractor(&job, &config, family);
+            let args: Vec<_> = command
+                .get_args()
+                .map(|arg| arg.to_string_lossy().into_owned())
+                .collect();
+            assert_eq!(
+                args.iter()
+                    .find(|arg| arg.starts_with("--force-ip"))
+                    .map(String::as_str),
+                expected
+            );
+        }
+        config.youtube.ip_family = YoutubeIpFamily::Ipv4;
+        let command = extractor(&job, &config, config.youtube.ip_family);
+        assert!(command.get_args().any(|arg| arg == "--force-ipv4"));
+    }
+
+    #[test]
+    fn yt_dlp_downloads_emit_bounded_machine_readable_progress() {
+        let config = crate::test_support::config("sg", 0);
+        let command = download_command(
+            &youtube_job(),
+            &config,
+            Path::new("/tmp/upload-job"),
+            false,
+            YoutubeIpFamily::Default,
+        );
+        let args: Vec<_> = command
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert!(args.iter().any(|arg| arg == "--progress"));
+        assert!(args.iter().any(|arg| arg == "--newline"));
+        assert!(!args.iter().any(|arg| arg == "--no-progress"));
+        assert_eq!(
+            args.windows(2)
+                .find(|pair| pair[0] == "--progress-delta")
+                .map(|pair| pair[1].as_str()),
+            Some("5")
+        );
+        assert!(args.iter().any(|arg| arg.contains("BILISTREAM_PROGRESS")));
+    }
+
+    #[test]
+    fn yt_dlp_failures_keep_actionable_categories_and_retry_transient_states() {
+        for (diagnostic, expected) in [
+            ("错误类别:http_403", YT_HTTP_403),
+            ("错误类别:signin_or_bot_check", YT_BOT_CHECK),
+            ("错误类别:network_error", YT_NETWORK),
+            ("错误类别:no_playable_formats", YT_NO_FORMATS),
+            ("stream unavailable", YT_RETRY),
+            ("This live event has ended", YT_WAIT),
+        ] {
+            assert_eq!(youtube_failure_reason(diagnostic.as_bytes()), expected);
+            assert!(retry_later(expected));
+        }
+        assert_eq!(
+            youtube_failure_reason(b"ERROR: private URL?token=secret"),
+            YT_RETRY
+        );
+    }
+
+    #[test]
+    fn post_live_is_reported_as_processing_instead_of_generic_not_ready() {
+        assert!(retry_later(YT_PROCESSING));
+        assert_eq!(YT_PROCESSING, "YouTube 正在处理直播回放");
+    }
 }

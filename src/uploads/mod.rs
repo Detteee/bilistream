@@ -350,11 +350,15 @@ impl Service {
             if phase == Phase::Ready {
                 let dir = queue.job_directory(&job.key)?;
                 job.phase = Phase::Downloading;
+                job.clear_download_progress();
                 queue.save(&mut job).await?;
-                match media::prepare(&mut job, &config, &dir, self.preview()).await {
+                match media::prepare(&mut job, &config, &dir, self.preview(), queue).await {
                     Ok(()) => job.prepared(!self.preview() && settings.automatic),
                     Err(reason) if media::retry_later(reason) => job.wait(now(), reason),
-                    Err(reason) => job.fail(reason),
+                    Err(reason) => {
+                        job.clear_download_progress();
+                        job.fail(reason);
+                    }
                 }
                 queue.save(&mut job).await?;
                 self.check.notify_one();

@@ -1,9 +1,10 @@
 use super::model::{Job, Platform, WEEK};
 use super::queue::Queue;
-use crate::plugins::{holodex, http, subprocess, twitch};
+use crate::cluster::{YtIndexPayload, YtIndexRole};
+use crate::plugins::{holodex, http, subprocess, twitch, youtube_data};
 use chrono::{DateTime, Local};
 use serde_json::{json, Value};
-use std::time::Duration;
+use std::{collections::HashSet, time::Duration};
 
 fn timestamp(row: &Value) -> Option<DateTime<Local>> {
     ["start_actual", "available_at", "published_at", "createdAt"]
@@ -62,9 +63,32 @@ pub(super) async fn event_date(job: &Job) -> Option<DateTime<Local>> {
 }
 
 async fn youtube(channel: &str) -> Result<Vec<Job>, &'static str> {
-    let Ok(key) = holodex::holodex_api_key().await else {
-        return public_streams(channel).await;
+    let index = match crate::cluster::yt_index_role() {
+        YtIndexRole::Peer(index) => Some(index),
+        _ => crate::plugins::youtube_index::published(),
     };
+    let index_jobs = indexed_youtube_jobs(index.as_deref(), channel, Local::now());
+    let primary = match holodex::holodex_api_key().await {
+        Ok(key) => holodex_youtube(channel, &key).await,
+        Err(_) => public_streams(channel).await,
+    };
+    match primary {
+        Ok(jobs) => Ok(merge_youtube_jobs(jobs, index_jobs)),
+        Err(error) => match index_fallback(error, index_jobs) {
+            Ok(jobs) => {
+                tracing::warn!(
+                    reason = error,
+                    "SG 投稿录像发现源失败，改用 YouTube 索引结果"
+                );
+                Ok(jobs)
+            }
+            Err(error) => Err(error),
+        },
+    }
+}
+
+async fn holodex_youtube(channel: &str, key: &str) -> Result<Vec<Job>, &'static str> {
+    // The caller owns the API key and supplies it only for this request.
     let client = http::pooled_client(None).map_err(|_| "Holodex 连接失败")?;
     let since = Local::now() - chrono::Duration::seconds(WEEK as i64);
     let mut jobs = Vec::new();
@@ -72,7 +96,7 @@ async fn youtube(channel: &str) -> Result<Vec<Job>, &'static str> {
     let mut previous = None;
     loop {
         let url = format!("https://holodex.net/api/v2/videos?channel_id={channel}&type=stream&status=past&sort=available_at&order=desc&limit=50&offset={offset}");
-        let body = holodex::holodex_body(&client, &url, &key)
+        let body = holodex::holodex_body(&client, &url, key)
             .await
             .map_err(|_| "Holodex 回放列表查询失败")?;
         let items = holodex::videos(&body);
@@ -113,6 +137,66 @@ async fn youtube(channel: &str) -> Result<Vec<Job>, &'static str> {
         }
     }
     Ok(jobs)
+}
+
+fn indexed_youtube_jobs(
+    index: Option<&YtIndexPayload>,
+    channel: &str,
+    now: DateTime<Local>,
+) -> Vec<Job> {
+    let Some(index) = index else {
+        return Vec::new();
+    };
+    let since = now - chrono::Duration::seconds(WEEK as i64);
+    let mut seen = HashSet::new();
+    index
+        .videos
+        .values()
+        .filter_map(Option::as_ref)
+        .filter_map(|video| {
+            if video.snippet.channel_id.trim() != channel
+                || youtube_data::classify(video) != youtube_data::YtLiveState::Ended
+            {
+                return None;
+            }
+            let details = video.live_streaming_details.as_ref()?;
+            let start = DateTime::parse_from_rfc3339(details.actual_start_time.as_deref()?.trim())
+                .ok()?
+                .with_timezone(&Local);
+            let end = DateTime::parse_from_rfc3339(details.actual_end_time.as_deref()?.trim())
+                .ok()?
+                .with_timezone(&Local);
+            if end < since || end > now || start > end || !seen.insert(video.id.as_str()) {
+                return None;
+            }
+            let title = video.snippet.title.trim();
+            if title.is_empty() {
+                return None;
+            }
+            let mut job = Job::new(Platform::YouTube, channel, &video.id, title, start)?;
+            // Refresh title/date from yt-dlp before preparing the recording.
+            job.from_event = true;
+            Some(job)
+        })
+        .collect()
+}
+
+fn merge_youtube_jobs(mut primary: Vec<Job>, fallback: Vec<Job>) -> Vec<Job> {
+    let mut seen: HashSet<String> = primary.iter().map(|job| job.key.clone()).collect();
+    primary.extend(
+        fallback
+            .into_iter()
+            .filter(|job| seen.insert(job.key.clone())),
+    );
+    primary
+}
+
+fn index_fallback(error: &'static str, jobs: Vec<Job>) -> Result<Vec<Job>, &'static str> {
+    if jobs.is_empty() {
+        Err(error)
+    } else {
+        Ok(jobs)
+    }
 }
 
 // Enumerate public replays when no Holodex key is configured. The individual
@@ -303,6 +387,42 @@ pub(super) async fn twitch_ready(job: &Job) -> Result<(), &'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::plugins::youtube_data::{YtLiveDetails, YtSnippet, YtVideo};
+    use std::collections::BTreeMap;
+
+    fn video(
+        id: &str,
+        channel: &str,
+        title: &str,
+        start: Option<&str>,
+        end: Option<&str>,
+    ) -> YtVideo {
+        YtVideo {
+            id: id.to_owned(),
+            snippet: YtSnippet {
+                title: title.to_owned(),
+                channel_id: channel.to_owned(),
+            },
+            live_streaming_details: start.map(|actual_start_time| YtLiveDetails {
+                actual_start_time: Some(actual_start_time.to_owned()),
+                actual_end_time: end.map(str::to_owned),
+                ..Default::default()
+            }),
+            content_details: None,
+        }
+    }
+
+    fn payload(videos: impl IntoIterator<Item = YtVideo>) -> YtIndexPayload {
+        YtIndexPayload {
+            version: "test".into(),
+            videos: videos
+                .into_iter()
+                .enumerate()
+                .map(|(index, video)| (format!("{index}"), Some(video)))
+                .collect::<BTreeMap<_, _>>(),
+            discovered: Vec::new(),
+        }
+    }
 
     #[test]
     fn twitch_filename_date_and_processing_day_can_differ() {
@@ -314,6 +434,102 @@ mod tests {
         );
         assert!(
             Job::description(processed).starts_with(" 直播日期：2026年12月07日 Kamito YouTube ➡ ")
+        );
+    }
+
+    #[test]
+    fn youtube_index_adds_only_recent_ended_broadcasts_for_the_configured_channel() {
+        let now = DateTime::parse_from_rfc3339("2026-12-19T12:00:00+08:00")
+            .unwrap()
+            .with_timezone(&Local);
+        let index = payload([
+            video(
+                "abcdefghijk",
+                "UCtarget",
+                "ended broadcast",
+                Some("2026-12-18T03:00:00Z"),
+                Some("2026-12-18T06:00:00Z"),
+            ),
+            video(
+                "lmnopqrstuv",
+                "UCother",
+                "other channel",
+                Some("2026-12-18T03:00:00Z"),
+                Some("2026-12-18T06:00:00Z"),
+            ),
+            video("12345678901", "UCtarget", "ordinary vod", None, None),
+            video(
+                "23456789012",
+                "UCtarget",
+                "still live",
+                Some("2026-12-19T09:00:00Z"),
+                None,
+            ),
+            video(
+                "34567890123",
+                "UCtarget",
+                "old broadcast",
+                Some("2026-12-10T03:00:00Z"),
+                Some("2026-12-10T06:00:00Z"),
+            ),
+            video(
+                "45678901234",
+                "UCtarget",
+                "future end",
+                Some("2026-12-19T13:00:00Z"),
+                Some("2026-12-19T14:00:00Z"),
+            ),
+        ]);
+
+        let jobs = indexed_youtube_jobs(Some(&index), "UCtarget", now);
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].video, "abcdefghijk");
+        assert!(jobs[0].from_event);
+        assert!(jobs[0].title.ends_with("ended broadcast"));
+    }
+
+    #[test]
+    fn youtube_index_is_used_after_primary_failure_and_deduped_after_primary_success() {
+        let date = Local::now();
+        let indexed = Job::new(
+            Platform::YouTube,
+            "UCtarget",
+            "abcdefghijk",
+            "indexed",
+            date,
+        )
+        .unwrap();
+        let primary_duplicate = Job::new(
+            Platform::YouTube,
+            "UCtarget",
+            "abcdefghijk",
+            "primary",
+            date,
+        )
+        .unwrap();
+        let primary_other = Job::new(
+            Platform::YouTube,
+            "UCtarget",
+            "lmnopqrstuv",
+            "primary other",
+            date,
+        )
+        .unwrap();
+
+        let fallback = index_fallback("Holodex failure", vec![indexed.clone()]).unwrap();
+        assert_eq!(fallback.len(), 1);
+        assert_eq!(fallback[0].key, indexed.key);
+        assert!(matches!(
+            index_fallback("Holodex failure", Vec::new()),
+            Err("Holodex failure")
+        ));
+
+        let merged = merge_youtube_jobs(vec![primary_duplicate, primary_other], vec![indexed]);
+        assert_eq!(merged.len(), 2);
+        assert_eq!(merged[0].video, "abcdefghijk");
+        assert_eq!(
+            merged[0].title,
+            Job::dated_title("primary", date.date_naive())
         );
     }
 }

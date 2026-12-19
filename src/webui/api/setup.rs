@@ -331,6 +331,7 @@ pub(crate) fn initial_config() -> crate::config::Config {
             video_id: None,
             area_v2: 235,
             quality: "best".to_string(),
+            ip_family: crate::config::YoutubeIpFamily::default(),
             cookies_file: None,
             cookies_from_browser: None,
             proxy: None,

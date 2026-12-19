@@ -18,6 +18,7 @@ use tokio::time::{Duration, Instant};
 const UNAVAILABLE: &str = "录像队列暂时不可用";
 const CHANGED: &str = "录像状态已变化，请刷新后重试";
 const NETWORK_CHANGED: &str = "上传网络设置已更新，请重新核对后保存";
+const HISTORY_LIMIT: usize = 50;
 
 fn success(value: Value) -> Response {
     ApiResponse {
@@ -51,6 +52,24 @@ fn pending_jobs(mut jobs: Vec<crate::uploads::Job>) -> Vec<crate::uploads::Job> 
     jobs
 }
 
+fn recent_submissions(jobs: &[crate::uploads::Job]) -> Vec<Value> {
+    let mut submitted: Vec<_> = jobs
+        .iter()
+        .filter(|job| job.phase == Phase::Submitted && job.submitted_at.is_some())
+        .collect();
+    submitted.sort_by_key(|job| std::cmp::Reverse(job.submitted_at));
+    submitted.truncate(HISTORY_LIMIT);
+    submitted
+        .into_iter()
+        .filter_map(|job| {
+            Some(json!({
+                "key":job.key, "platform":job.platform, "video":job.video,
+                "title":job.title, "submitted_at":job.submitted_at?
+            }))
+        })
+        .collect()
+}
+
 pub(crate) async fn list(State(state): State<AppState>) -> Response {
     if sg_config().is_none() {
         return success(json!({"available":false}));
@@ -68,6 +87,7 @@ pub(crate) async fn list(State(state): State<AppState>) -> Response {
     // Submitted jobs remain in the database for the seven-day media
     // retention window, but they are history rather than queue work. Keep
     // them out of the queue endpoint so the panel count matches pending work.
+    let history = recent_submissions(&jobs);
     let jobs = pending_jobs(jobs);
     let entries = jobs
         .iter()
@@ -75,7 +95,7 @@ pub(crate) async fn list(State(state): State<AppState>) -> Response {
         .collect::<Vec<_>>();
     success(json!({
         "available":true, "preview":service.preview(), "settings":settings,
-        "network":network, "max_chunks":MAX_CHUNKS, "entries":entries,
+        "network":network, "max_chunks":MAX_CHUNKS, "entries":entries, "history":history,
         "login":login, "media_path_available":queue.media_path_available(),
         "status":&*service.status.read().await
     }))
@@ -83,7 +103,7 @@ pub(crate) async fn list(State(state): State<AppState>) -> Response {
 
 #[cfg(test)]
 mod tests {
-    use super::pending_jobs;
+    use super::{pending_jobs, recent_submissions, HISTORY_LIMIT};
     use crate::uploads::{Job, Phase, Platform};
     use chrono::Local;
 
@@ -110,6 +130,44 @@ mod tests {
         let visible = pending_jobs(vec![pending, submitted]);
         assert_eq!(visible.len(), 1);
         assert_eq!(visible[0].phase, Phase::Waiting);
+    }
+
+    #[test]
+    fn recent_submissions_are_separate_bounded_and_safe_for_display() {
+        let mut jobs = Vec::new();
+        for index in 0..HISTORY_LIMIT + 2 {
+            let id = format!("{:011}", index + 10);
+            let mut job = Job::new(
+                Platform::YouTube,
+                "channel",
+                &id,
+                &format!("submitted {index}"),
+                Local::now(),
+            )
+            .expect("valid YouTube video ID");
+            job.accepted();
+            job.submitted_at = Some(index as u64 + 1);
+            job.upload_line = Some("private-route-name".into());
+            jobs.push(job);
+        }
+        let pending = Job::new(
+            Platform::YouTube,
+            "channel",
+            "abcdefghijk",
+            "pending",
+            Local::now(),
+        )
+        .expect("valid pending job");
+        jobs.push(pending);
+
+        let history = recent_submissions(&jobs);
+        assert_eq!(history.len(), HISTORY_LIMIT);
+        assert_eq!(history[0]["submitted_at"], HISTORY_LIMIT as u64 + 2);
+        assert!(history.iter().all(|entry| entry["title"].is_string()));
+        assert!(history
+            .iter()
+            .all(|entry| entry.get("upload_line").is_none()));
+        assert_eq!(pending_jobs(jobs).len(), 1);
     }
 }
 

@@ -60,13 +60,24 @@ const previousDocument = globalThis.document;
 const previousWindow = globalThis.window;
 globalThis.document = createDocument();
 globalThis.window = { document: globalThis.document };
-const { patchUploadParts } = await import('../src/js/uploads.js');
+const { patchUploadParts, renderHistory, downloadProgress } = await import('../src/js/uploads.js');
 globalThis.document = previousDocument;
 globalThis.window = previousWindow;
 
 function job(parts, phase = 'uploading') {
   return { phase, current: 2, parts };
 }
+
+test('download progress reports real bytes and stays indeterminate until yt-dlp has a total', () => {
+  assert.deepEqual(downloadProgress({ downloaded_bytes: 1_048_576, download_total_bytes: 4_194_304 }), {
+    percent: 25,
+    label: '已下载 1.0 MiB / 4.0 MiB',
+  });
+  assert.deepEqual(downloadProgress({ downloaded_bytes: 1_048_576, download_total_bytes: null }), {
+    percent: null,
+    label: '已下载 1.0 MiB',
+  });
+});
 
 test('upload part revisions patch stable nodes, progress ARIA, and focus without rebuilding equal counts', () => {
   const previousDocument = globalThis.document;
@@ -123,6 +134,34 @@ test('submitted phase removes progress controls while retaining part rows', () =
     assert.equal(parts.children[0], row);
     assert.equal(parts.children[0].querySelector('.upload-progress'), null);
     assert.equal(parts.children[0].querySelector('.upload-part-percent'), null);
+  } finally {
+    globalThis.document = previousDocument;
+  }
+});
+
+test('recent submission history is separate, bounded by the API, and links to the source video', () => {
+  const previousDocument = globalThis.document;
+  const document = createDocument();
+  globalThis.document = document;
+  try {
+    const list = document.createElement('div');
+    const count = document.createElement('span');
+    renderHistory(list, count, [{
+      platform: 'YouTube', video: 'abcdefghijk', title: 'Finished stream', submitted_at: 1797667200,
+    }]);
+    assert.equal(count.textContent, '近 7 天 · 1 条');
+    assert.equal(list.children.length, 1);
+    const [link, submitted] = list.children[0].children;
+    assert.equal(link.textContent, 'Finished stream');
+    assert.equal(link.href, 'https://www.youtube.com/watch?v=abcdefghijk');
+    assert.equal(link.target, '_blank');
+    assert.equal(link.rel, 'noopener noreferrer');
+    assert.equal(submitted.dateTime, new Date(1797667200 * 1000).toISOString());
+
+    renderHistory(list, count, []);
+    assert.equal(count.textContent, '近 7 天 · 0 条');
+    assert.equal(list.children.length, 0);
+    assert.equal(list.textContent, '近 7 天没有投稿记录');
   } finally {
     globalThis.document = previousDocument;
   }

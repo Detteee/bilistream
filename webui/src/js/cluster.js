@@ -19,6 +19,10 @@ let clusterRequestGeneration = 0;
 let clusterMutationInFlight = false;
 let clusterConnected = false;
 let confirmedAutoFailover = true;
+let dashboardSyncGeneration = 0;
+let dashboardSyncQueue = Promise.resolve();
+let localMonitorConfigSyncPending = false;
+let localMonitorConfigRetryTimer = null;
 
 let lastClusterFetchMs = 0;
 
@@ -354,6 +358,7 @@ function renderClusterStatusAndSyncDashboard(cluster, errorMessage, options = {}
 
   if (!cluster || !cluster.enabled) {
     lastClusterLocalStateSignature = null;
+    dashboardSyncGeneration += 1;
     return;
   }
 
@@ -363,10 +368,78 @@ function renderClusterStatusAndSyncDashboard(cluster, errorMessage, options = {}
   lastClusterLocalStateSignature = signature;
 
   if (options.forceDashboardSync || changed) {
-    (state.hooks.refreshStatus?.() || Promise.resolve()).catch((error) => {
-      console.debug('Failed to refresh dashboard after cluster state change:', error);
-    });
+    void synchronizeDashboardForClusterState(cluster);
   }
+}
+
+function isConfirmedLocalMonitorOwner(cluster) {
+  if (!cluster?.local_node_id || cluster.active_owner !== cluster.local_node_id) return false;
+
+  const localNode = getLocalClusterNode(cluster);
+  if (!localNode || localNode.node_id !== cluster.local_node_id) return false;
+  const execution = localNode.execution;
+
+  // Older peers did not publish execution snapshots. Their active role is the
+  // strongest available signal; current peers must prove the completed mode.
+  if (!execution) return localNode.role === 'active';
+
+  const stamp = execution.stamp;
+  if (execution.held !== false
+    || stamp?.node_id !== localNode.node_id
+    || stamp?.owner !== localNode.node_id) return false;
+
+  const completedActiveReceipt = execution.receipt?.active === true
+    && execution.receipt.completed === true
+    && execution.receipt.completed_epoch === stamp.epoch;
+  return localNode.ffmpeg_running === true || completedActiveReceipt;
+}
+
+function synchronizeDashboardForClusterState(cluster) {
+  const generation = ++dashboardSyncGeneration;
+  const reloadConfig = isConfirmedLocalMonitorOwner(cluster);
+
+  const synchronize = async () => {
+    if (generation !== dashboardSyncGeneration) return;
+
+    if (reloadConfig) {
+      localMonitorConfigSyncPending = true;
+      updateLocalMonitorControlState(cluster);
+      let reloaded = false;
+      try {
+        reloaded = Boolean(await state.hooks.reloadServerConfig?.());
+      } catch (error) {
+        console.debug('Failed to reload config after cluster state change:', error);
+      }
+      if (generation !== dashboardSyncGeneration) return;
+      if (reloaded) {
+        clearTimeout(localMonitorConfigRetryTimer);
+        localMonitorConfigRetryTimer = null;
+        localMonitorConfigSyncPending = false;
+        updateLocalMonitorControlState(cluster);
+      } else {
+        scheduleLocalMonitorConfigRetry(cluster, generation);
+      }
+    }
+
+    try {
+      await state.hooks.refreshStatus?.();
+    } catch (error) {
+      console.debug('Failed to refresh dashboard after cluster state change:', error);
+    }
+  };
+
+  dashboardSyncQueue = dashboardSyncQueue.catch(() => {}).then(synchronize);
+  return dashboardSyncQueue;
+}
+
+function scheduleLocalMonitorConfigRetry(cluster, generation) {
+  clearTimeout(localMonitorConfigRetryTimer);
+  localMonitorConfigRetryTimer = setTimeout(() => {
+    localMonitorConfigRetryTimer = null;
+    if (generation === dashboardSyncGeneration && isConfirmedLocalMonitorOwner(cluster)) {
+      void synchronizeDashboardForClusterState(cluster);
+    }
+  }, 5000);
 }
 
 function getLocalClusterNode(cluster) {
@@ -387,6 +460,7 @@ function getClusterLocalStateSignature(cluster) {
     draining: !!localNode?.draining,
     network_unstable: !!localNode?.network_unstable,
     ffmpeg_running: !!localNode?.ffmpeg_running,
+    confirmed_active_owner: isConfirmedLocalMonitorOwner(cluster),
     enable_danmaku_command: !!toggles.enable_danmaku_command,
     enable_youtube_monitor: !!toggles.enable_youtube_monitor,
     enable_twitch_monitor: !!toggles.enable_twitch_monitor,
@@ -396,6 +470,75 @@ function getClusterLocalStateSignature(cluster) {
     priority_channel_enabled: !!toggles.priority_channel_enabled,
     priority_channel_auto_restart: !!toggles.priority_channel_auto_restart
   });
+}
+
+const localMonitorToggleControls = [
+  ['youtube-monitor-toggle', '启用 YouTube 监控'],
+  ['twitch-monitor-toggle', '启用 Twitch 监控'],
+  ['niconico-monitor-toggle', '启用 Niconico 监控'],
+  ['bili-danmaku-command-toggle', '启用弹幕命令'],
+  ['priority-toggle', '启用优先频道监控'],
+];
+
+function updateLocalMonitorControlState(cluster) {
+  const clusterEnabled = cluster?.enabled === true;
+  const localOwnerSelected = clusterEnabled
+    && cluster.active_owner === cluster.local_node_id;
+  const confirmedOwner = isConfirmedLocalMonitorOwner(cluster);
+  if (!confirmedOwner) {
+    clearTimeout(localMonitorConfigRetryTimer);
+    localMonitorConfigRetryTimer = null;
+  }
+
+  if (clusterEnabled && localOwnerSelected && !confirmedOwner) {
+    localMonitorConfigSyncPending = true;
+  } else if (clusterEnabled && !localOwnerSelected) {
+    localMonitorConfigSyncPending = false;
+  } else if (cluster && !clusterEnabled) {
+    localMonitorConfigSyncPending = false;
+  }
+
+  const pending = clusterEnabled && localOwnerSelected && localMonitorConfigSyncPending;
+  const canEnable = !!cluster && (!cluster.enabled || (confirmedOwner && !pending));
+  const roleChanged = state.localNodeCanEnableMonitorToggles !== canEnable;
+  state.localNodeCanEnableMonitorToggles = canEnable;
+  if (roleChanged) syncMonitorTogglesWithClusterRole();
+  state.hooks.updatePriorityToggleAvailability?.();
+  applyLocalMonitorToggleAvailability(cluster, canEnable, pending);
+  return canEnable;
+}
+
+function applyLocalMonitorToggleAvailability(cluster, canEnable, pending) {
+  const enabledClusterStandby = cluster?.enabled === true && !canEnable && !pending;
+  const unknown = !cluster;
+  const status = pending ? 'pending' : unknown ? 'unknown' : enabledClusterStandby ? 'standby' : 'active';
+  const message = pending
+    ? '正在接管，等待监控设置同步'
+    : unknown
+      ? '集群状态暂不可确认，监控开关已暂停'
+      : enabledClusterStandby
+        ? '本节点处于备用状态，监控开关不可编辑'
+        : '';
+
+  for (const [id, activeTitle] of localMonitorToggleControls) {
+    const toggle = document.getElementById(id);
+    if (!toggle) continue;
+    const label = toggle.closest('.toggle-label');
+    const disabled = status !== 'active';
+    const mixed = status === 'pending' || status === 'unknown';
+    toggle.disabled = disabled;
+    toggle.indeterminate = mixed;
+    toggle.title = message || activeTitle;
+    if (mixed || status === 'standby') {
+      toggle.dataset.clusterMonitorState = status;
+      if (mixed) toggle.setAttribute('aria-checked', 'mixed');
+      else toggle.removeAttribute('aria-checked');
+    } else {
+      delete toggle.dataset.clusterMonitorState;
+      toggle.removeAttribute('aria-checked');
+    }
+    if (label) label.title = message || activeTitle;
+  }
 }
 
 function clusterNodeStructure(node, configVersion, nodes) {
@@ -450,14 +593,7 @@ function renderClusterStatus(cluster, errorMessage) {
   // tracks ownership changes on renders that draw nothing new.
   clusterConnected = !!cluster;
   if (cluster) lastClusterStatus = cluster;
-  const canEnable = !!cluster && (!cluster.enabled
-    || (!!cluster.active_owner && cluster.active_owner === cluster.local_node_id));
-  const roleChanged = state.localNodeCanEnableMonitorToggles !== canEnable;
-  state.localNodeCanEnableMonitorToggles = canEnable;
-  if (roleChanged) {
-    syncMonitorTogglesWithClusterRole();
-  }
-  state.hooks.updatePriorityToggleAvailability?.();
+  updateLocalMonitorControlState(cluster);
   syncStreamListOnAir(cluster);
 
   if (!indicator || !nodeList) {
@@ -1311,6 +1447,10 @@ export {
   getClusterConfigBaseline,
   acceptClusterConfigBaseline,
   refreshClusterStatus,
+  isConfirmedLocalMonitorOwner,
+  synchronizeDashboardForClusterState,
+  updateLocalMonitorControlState,
+  applyLocalMonitorToggleAvailability,
   initClusterControls,
   startClusterRefresh,
 };

@@ -13,10 +13,17 @@ use std::io;
 use std::process::{Command, Output, Stdio};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt};
-use tokio::sync::Semaphore;
+use tokio::sync::{mpsc, Semaphore};
 
 const MAX_OUTPUT_BYTES: u64 = 8 * 1024 * 1024;
 static PROCESS_SLOTS: Semaphore = Semaphore::const_new(4);
+const PROGRESS_MARKER: &[u8] = b"BILISTREAM_PROGRESS ";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ProcessProgress {
+    pub downloaded_bytes: u64,
+    pub total_bytes: Option<u64>,
+}
 
 #[cfg(target_os = "windows")]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -72,6 +79,70 @@ async fn read_limited(reader: impl AsyncRead + Unpin) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
+fn progress_from_line(line: &[u8]) -> Option<ProcessProgress> {
+    let marker = line
+        .windows(PROGRESS_MARKER.len())
+        .position(|window| window == PROGRESS_MARKER)?;
+    let values = std::str::from_utf8(&line[marker + PROGRESS_MARKER.len()..]).ok()?;
+    let mut fields = values.split_ascii_whitespace();
+    let downloaded_bytes = fields.next()?.parse().ok()?;
+    let total_bytes = fields
+        .next()
+        .and_then(|value| value.parse().ok())
+        .or_else(|| fields.next().and_then(|value| value.parse().ok()));
+    Some(ProcessProgress {
+        downloaded_bytes,
+        total_bytes,
+    })
+}
+
+async fn read_limited_with_progress(
+    mut reader: impl AsyncRead + Unpin,
+    progress: mpsc::Sender<ProcessProgress>,
+) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    let mut chunk = [0; 8192];
+    let mut line = Vec::with_capacity(256);
+    let mut oversized_line = false;
+    loop {
+        let read = reader.read(&mut chunk).await?;
+        if read == 0 {
+            if !oversized_line {
+                if let Some(update) = progress_from_line(&line) {
+                    let _ = progress.try_send(update);
+                }
+            }
+            break;
+        }
+        if bytes.len().saturating_add(read) as u64 > MAX_OUTPUT_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "subprocess output limit exceeded",
+            ));
+        }
+        for byte in &chunk[..read] {
+            if *byte == b'\n' {
+                if !oversized_line {
+                    if let Some(update) = progress_from_line(&line) {
+                        let _ = progress.try_send(update);
+                    }
+                }
+                line.clear();
+                oversized_line = false;
+            } else if !oversized_line {
+                if line.len() < 4096 {
+                    line.push(*byte);
+                } else {
+                    line.clear();
+                    oversized_line = true;
+                }
+            }
+        }
+        bytes.extend_from_slice(&chunk[..read]);
+    }
+    Ok(bytes)
+}
+
 /// Drain both pipes concurrently with exit, including queueing in the deadline.
 /// A detached supervisor reaps the child even if the caller drops its future.
 pub async fn command_output_with_timeout(
@@ -92,6 +163,35 @@ pub async fn command_output_with_timeout(
         .map_err(|_| io::Error::other("subprocess supervisor stopped"))?
 }
 
+/// Run a command while forwarding bounded, parsed transfer updates from its
+/// stderr. The channel uses `try_send`, so a slow observer never blocks pipe
+/// draining or lets progress output fill the subprocess buffer.
+pub(crate) async fn command_output_with_timeout_and_progress(
+    command: Command,
+    limit: Duration,
+    label: &str,
+    progress: mpsc::Sender<ProcessProgress>,
+) -> io::Result<Output> {
+    let deadline = tokio::time::Instant::now() + limit;
+    let label = label.to_owned();
+    let (mut sender, receiver) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        let result = command_output_cancellable_inner(
+            command,
+            deadline,
+            &label,
+            sender.closed(),
+            None,
+            Some(progress),
+        )
+        .await;
+        let _ = sender.send(result);
+    });
+    receiver
+        .await
+        .map_err(|_| io::Error::other("subprocess supervisor stopped"))?
+}
+
 /// Caller owns temporary resources and must await this before removing them.
 /// Cancellation is a signal, not dropping the owning supervisor future.
 pub(crate) async fn command_output_cancellable(
@@ -100,6 +200,36 @@ pub(crate) async fn command_output_cancellable(
     label: &str,
     cancelled: impl Future<Output = ()>,
     pid_file: Option<&std::path::Path>,
+) -> io::Result<Output> {
+    command_output_cancellable_inner(command, deadline, label, cancelled, pid_file, None).await
+}
+
+pub(crate) async fn command_output_cancellable_with_progress(
+    command: Command,
+    deadline: tokio::time::Instant,
+    label: &str,
+    cancelled: impl Future<Output = ()>,
+    pid_file: Option<&std::path::Path>,
+    progress: mpsc::Sender<ProcessProgress>,
+) -> io::Result<Output> {
+    command_output_cancellable_inner(
+        command,
+        deadline,
+        label,
+        cancelled,
+        pid_file,
+        Some(progress),
+    )
+    .await
+}
+
+async fn command_output_cancellable_inner(
+    command: Command,
+    deadline: tokio::time::Instant,
+    label: &str,
+    cancelled: impl Future<Output = ()>,
+    pid_file: Option<&std::path::Path>,
+    progress: Option<mpsc::Sender<ProcessProgress>>,
 ) -> io::Result<Output> {
     let timed_out = || io::Error::new(io::ErrorKind::TimedOut, format!("{label} timed out"));
     let interrupted = || io::Error::new(io::ErrorKind::Interrupted, "subprocess cancelled");
@@ -141,8 +271,15 @@ pub(crate) async fn command_output_cancellable(
         biased;
         _ = &mut cancelled => Err(interrupted()),
         result = tokio::time::timeout_at(deadline, async {
+        let stderr = async {
+            if let Some(progress) = progress {
+                read_limited_with_progress(stderr, progress).await
+            } else {
+                read_limited(stderr).await
+            }
+        };
         let (status, stdout, stderr) =
-            tokio::try_join!(child.wait(), read_limited(stdout), read_limited(stderr))?;
+            tokio::try_join!(child.wait(), read_limited(stdout), stderr)?;
         Ok::<_, io::Error>(Output {
             status,
             stdout,
@@ -197,6 +334,58 @@ async fn kill_and_reap(child: &mut tokio::process::Child, pid: Option<u32>) {
 #[cfg(test)]
 mod process_tests {
     use super::*;
+
+    #[test]
+    fn parses_only_explicit_download_progress_and_uses_estimated_size_when_needed() {
+        assert_eq!(
+            progress_from_line(b"[download] BILISTREAM_PROGRESS 1048576 NA 4194304\r"),
+            Some(ProcessProgress {
+                downloaded_bytes: 1_048_576,
+                total_bytes: Some(4_194_304),
+            })
+        );
+        assert_eq!(
+            progress_from_line(b"BILISTREAM_PROGRESS 42 100 120\n"),
+            Some(ProcessProgress {
+                downloaded_bytes: 42,
+                total_bytes: Some(100),
+            })
+        );
+        assert_eq!(progress_from_line(b"[download] token=do-not-parse\n"), None);
+        assert_eq!(
+            progress_from_line(b"BILISTREAM_PROGRESS unknown NA NA"),
+            None
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn progress_is_forwarded_while_stdout_and_stderr_are_drained() {
+        let mut command = Command::new("sh");
+        command.args([
+            "-c",
+            "printf 'BILISTREAM_PROGRESS 12 24 30\\n' >&2; printf ok",
+        ]);
+        let (progress_tx, mut progress_rx) = mpsc::channel(1);
+        let output = command_output_with_timeout_and_progress(
+            command,
+            Duration::from_secs(5),
+            "progress fixture",
+            progress_tx,
+        )
+        .await
+        .unwrap();
+
+        assert!(output.status.success());
+        assert_eq!(output.stdout, b"ok");
+        assert_eq!(
+            progress_rx.recv().await,
+            Some(ProcessProgress {
+                downloaded_bytes: 12,
+                total_bytes: Some(24),
+            })
+        );
+    }
 
     #[cfg(unix)]
     struct Marker(std::path::PathBuf);

@@ -646,6 +646,16 @@ pub struct Twitch {
     pub ffmpeg_cache: FfmpegCache,
 }
 
+/// IP address family used by yt-dlp for YouTube requests.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum YoutubeIpFamily {
+    #[default]
+    Default,
+    Ipv4,
+    Ipv6,
+}
+
 /// Struct representing YouTube configuration. `Debug` is manual.
 #[derive(Serialize, Deserialize, Clone)]
 pub struct Youtube {
@@ -661,6 +671,8 @@ pub struct Youtube {
     pub area_v2: u64,
     #[serde(default = "default_quality")]
     pub quality: String,
+    #[serde(default)]
+    pub ip_family: YoutubeIpFamily,
     #[serde(default)]
     pub cookies_file: Option<String>,
     #[serde(default)]
@@ -700,6 +712,7 @@ impl std::fmt::Debug for Youtube {
             .field("video_id", &self.video_id)
             .field("area_v2", &self.area_v2)
             .field("quality", &self.quality)
+            .field("ip_family", &self.ip_family)
             .field("cookies_file", &self.cookies_file)
             .field("cookies_from_browser", &self.cookies_from_browser)
             .field("proxy", &mask_proxy_opt(&self.proxy))

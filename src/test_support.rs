@@ -75,6 +75,7 @@ pub(crate) fn config(node_id: &str, priority: i32) -> Config {
             video_id: None,
             area_v2: 235,
             quality: "best".to_string(),
+            ip_family: crate::config::YoutubeIpFamily::default(),
             cookies_file: None,
             cookies_from_browser: None,
             proxy: None,

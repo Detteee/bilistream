@@ -472,14 +472,16 @@ pub(super) async fn observe_youtube_status(
         last_probe.as_ref().map(|(age, _)| *age),
     );
     execute_action(
-        cfg,
-        target,
-        view,
-        status,
         action,
-        probe,
-        last_probe,
-        defer_confirmation,
+        ActionContext {
+            cfg,
+            target,
+            view,
+            status,
+            probe,
+            last_probe,
+            defer_confirmation,
+        },
     )
     .await
 }
@@ -557,16 +559,29 @@ fn schedule_action(
     }
 }
 
-async fn execute_action(
-    cfg: &crate::config::Config,
-    target: &YoutubeTarget,
+struct ActionContext<'a> {
+    cfg: &'a crate::config::Config,
+    target: &'a YoutubeTarget,
     view: IndexView,
     status: YoutubeChannelStatus,
-    action: MonitorAction,
     probe: Probe,
     last_probe: Option<(Duration, Option<SourceStatus>)>,
     defer_confirmation: bool,
+}
+
+async fn execute_action(
+    action: MonitorAction,
+    context: ActionContext<'_>,
 ) -> Result<(SourceStatus, bool), Box<dyn Error>> {
+    let ActionContext {
+        cfg,
+        target,
+        view,
+        status,
+        probe,
+        last_probe,
+        defer_confirmation,
+    } = context;
     match action {
         MonitorAction::ConfirmLive if defer_confirmation => Ok((
             SourceStatus {

@@ -248,6 +248,33 @@ pub(crate) async fn download(
             tokio::time::Instant::now() + limit,
             sender.closed(),
             false,
+            None,
+        )
+        .await;
+        let _ = sender.send(result);
+    });
+    receiver
+        .await
+        .map_err(|_| io::Error::other("录像下载已停止"))?
+}
+
+pub(crate) async fn download_with_progress(
+    command: Command,
+    browser: Option<String>,
+    limit: Duration,
+    progress: tokio::sync::mpsc::Sender<super::subprocess::ProcessProgress>,
+) -> io::Result<Output> {
+    let store = storage::global()?;
+    let (mut sender, receiver) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        let result = run_owned(
+            store,
+            command,
+            browser,
+            tokio::time::Instant::now() + limit,
+            sender.closed(),
+            false,
+            Some(progress),
         )
         .await;
         let _ = sender.send(result);
@@ -266,7 +293,16 @@ async fn run_with_store(
     let deadline = tokio::time::Instant::now() + limit;
     let (mut sender, receiver) = tokio::sync::oneshot::channel();
     tokio::spawn(async move {
-        let result = run_owned(store, command, browser, deadline, sender.closed(), true).await;
+        let result = run_owned(
+            store,
+            command,
+            browser,
+            deadline,
+            sender.closed(),
+            true,
+            None,
+        )
+        .await;
         let _ = sender.send(result);
     });
     receiver
@@ -289,6 +325,7 @@ pub(crate) async fn run_cancellable(
         deadline,
         cancelled,
         true,
+        None,
     )
     .await
 }
@@ -300,6 +337,7 @@ async fn run_owned(
     deadline: tokio::time::Instant,
     cancelled: impl std::future::Future<Output = ()>,
     write_back: bool,
+    progress: Option<tokio::sync::mpsc::Sender<super::subprocess::ProcessProgress>>,
 ) -> io::Result<Output> {
     tokio::pin!(cancelled);
     let queue = queue(&store);
@@ -331,16 +369,27 @@ async fn run_owned(
             jar = Some(temporary);
         }
     }
-    let mut output = super::subprocess::command_output_cancellable(
-        command,
-        deadline,
-        "yt-dlp",
-        &mut cancelled,
-        jar.as_ref()
-            .map(|jar| jar.directory.join("child.pid"))
-            .as_deref(),
-    )
-    .await?;
+    let pid_file = jar.as_ref().map(|jar| jar.directory.join("child.pid"));
+    let mut output = if let Some(progress) = progress {
+        super::subprocess::command_output_cancellable_with_progress(
+            command,
+            deadline,
+            "yt-dlp",
+            &mut cancelled,
+            pid_file.as_deref(),
+            progress,
+        )
+        .await?
+    } else {
+        super::subprocess::command_output_cancellable(
+            command,
+            deadline,
+            "yt-dlp",
+            &mut cancelled,
+            pid_file.as_deref(),
+        )
+        .await?
+    };
     if let Some(jar) = jar.filter(|_| write_back) {
         let current = store.read(NAME)?.map(|d| d.revision).unwrap_or(0);
         if current != expected {
@@ -408,6 +457,11 @@ fn kept_sentence<'a>(text: &str, sentences: &'a [(&str, &str)]) -> Option<&'a st
 
 pub(crate) fn safe_stderr(bytes: &[u8]) -> Vec<u8> {
     let text = String::from_utf8_lossy(bytes);
+    let lower = text.to_ascii_lowercase();
+    if has_http_403(&lower) {
+        let phase = extraction_phase(&lower);
+        return format!("ERROR: [youtube] 提取阶段：{phase}；错误类别：http_403").into_bytes();
+    }
     let Some(failure) = text
         .lines()
         .map(str::trim_start)
@@ -440,6 +494,18 @@ pub(crate) fn safe_stderr(bytes: &[u8]) -> Vec<u8> {
         return b"ERROR: [youtube] stream unavailable".to_vec();
     }
     format!("ERROR: [youtube] 提取阶段：{phase}；错误类别：{error_class}").into_bytes()
+}
+
+pub(crate) fn is_http_403_diagnostic(stderr: &[u8]) -> bool {
+    stderr.ends_with("错误类别：http_403".as_bytes())
+}
+
+fn has_http_403(text: &str) -> bool {
+    http_status_pattern().captures_iter(text).any(|capture| {
+        capture
+            .get(1)
+            .is_some_and(|status| status.as_str() == "403")
+    })
 }
 
 fn extraction_phase(lower: &str) -> &'static str {
@@ -498,12 +564,9 @@ fn extraction_error_class(lower: &str) -> &'static str {
 }
 
 fn http_error_class(text: &str) -> Option<&'static str> {
-    static STATUS: OnceLock<regex::Regex> = OnceLock::new();
-    let pattern = STATUS.get_or_init(|| {
-        regex::Regex::new(r"\b(?:http (?:error|status)|status code)[\t :]*([45][0-9]{2})\b")
-            .expect("valid HTTP failure status")
-    });
-    let status = pattern.captures_iter(text).last()?[1].parse::<u16>().ok()?;
+    let status = http_status_pattern().captures_iter(text).last()?[1]
+        .parse::<u16>()
+        .ok()?;
     match status {
         401 => Some("http_401"),
         403 => Some("http_403"),
@@ -512,6 +575,14 @@ fn http_error_class(text: &str) -> Option<&'static str> {
         500..=599 => Some("http_5xx"),
         _ => None,
     }
+}
+
+fn http_status_pattern() -> &'static regex::Regex {
+    static STATUS: OnceLock<regex::Regex> = OnceLock::new();
+    STATUS.get_or_init(|| {
+        regex::Regex::new(r"\b(?:http (?:error|status)|status code)[\t :]*([45][0-9]{2})\b")
+            .expect("valid HTTP failure status")
+    })
 }
 
 #[cfg(test)]
@@ -566,6 +637,26 @@ mod tests {
     }
 
     #[test]
+    fn earlier_http_403_survives_a_later_no_formats_error() {
+        let raw = concat!(
+            "[youtube] Downloading webpage\n",
+            "WARNING: HTTP Error 403: Forbidden https://googlevideo.com/live?token=SYNTHETIC_TOKEN\n",
+            "ERROR: [youtube] No video formats found\n",
+            "SYNTHETIC_CREDENTIAL_SENTINEL"
+        );
+        let safe = safe_stderr(raw.as_bytes());
+
+        assert_eq!(
+            safe,
+            "ERROR: [youtube] 提取阶段：watch_page；错误类别：http_403".as_bytes()
+        );
+        assert!(is_http_403_diagnostic(&safe));
+        assert!(!String::from_utf8_lossy(&safe).contains("SYNTHETIC_TOKEN"));
+        assert!(!String::from_utf8_lossy(&safe).contains("SYNTHETIC_CREDENTIAL_SENTINEL"));
+        assert!(!is_http_403_diagnostic(b"network_error"));
+    }
+
+    #[test]
     fn stderr_reports_manifest_network_failures() {
         let raw = concat!(
             "[youtube] Downloading m3u8 information\n",
@@ -592,7 +683,9 @@ mod tests {
                 "ERROR: [youtube] 提取阶段：unknown；错误类别：http_5xx"
             );
         }
-        assert!(safe_stderr(b"[debug] ERROR in config\nWARNING: HTTP Error 403").is_empty());
+        let warning_403 = safe_stderr(b"[debug] ERROR in config\nWARNING: HTTP Error 403");
+        assert!(is_http_403_diagnostic(&warning_403));
+        assert!(!String::from_utf8_lossy(&warning_403).contains("WARNING"));
     }
 
     #[test]
@@ -947,6 +1040,7 @@ sys.exit(1)
                     let _ = cancelled.await;
                 },
                 true,
+                None,
             )
             .await
         });

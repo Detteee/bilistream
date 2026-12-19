@@ -1129,6 +1129,37 @@ input[type="checkbox"] {
   transform: translateX(18px);
 }
 
+.toggle-switch input:indeterminate + .toggle-slider {
+  background: color-mix(in srgb, var(--warn) 28%, var(--surface-4));
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--warn) 64%, transparent);
+}
+
+.toggle-switch input:indeterminate + .toggle-slider::before {
+  background: var(--warn);
+  transform: translateX(9px);
+}
+
+.toggle-label:has(input[data-cluster-monitor-state])::after {
+  font-size: var(--fs-xs);
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.toggle-label:has(input[data-cluster-monitor-state="pending"])::after {
+  content: "同步中";
+  color: var(--warn);
+}
+
+.toggle-label:has(input[data-cluster-monitor-state="unknown"])::after {
+  content: "待确认";
+  color: var(--warn);
+}
+
+.toggle-label:has(input[data-cluster-monitor-state="standby"])::after {
+  content: "备用";
+  color: var(--text-mute);
+}
+
 .toggle-switch input:focus-visible + .toggle-slider {
   outline: 3px solid var(--focus-ring);
   outline-offset: 3px;

@@ -133,6 +133,7 @@ fn config_response(cfg: &Config) -> serde_json::Value {
         },
         "youtube": {
             "enable_monitor": cfg.youtube.enable_monitor,
+            "ip_family": cfg.youtube.ip_family,
             "channel_name": cfg.youtube.channel_name,
             "channel_id": cfg.youtube.channel_id,
             "video_id": cfg.youtube.video_id,
@@ -246,6 +247,7 @@ pub struct UpdateConfigRequest {
     youtube_proxy_keep_password: Option<bool>,
     clear_youtube_proxy: Option<bool>,
     youtube_deno_path: Option<String>,
+    youtube_ip_family: Option<crate::config::YoutubeIpFamily>,
     anti_collision_list: Option<HashMap<String, i32>>,
     enable_danmaku_command: Option<bool>,
     youtube_enable_monitor: Option<bool>,
@@ -398,6 +400,7 @@ fn config_form_values(cfg: &Config) -> serde_json::Value {
         "twitch_proxy_region": cfg.twitch.proxy_region,
         "youtube_cookies_from_browser": cfg.youtube.cookies_from_browser.as_deref().unwrap_or_default().trim(),
         "youtube_cookies_file": cfg.youtube.cookies_file.as_deref().unwrap_or_default().trim(),
+        "youtube_ip_family": cfg.youtube.ip_family,
         "youtube_deno_path": cfg.youtube.deno_path.as_deref().unwrap_or_default().trim(),
         "niconico_user_session": "", // write-only: never echo a stored credential
         "clear_niconico_user_session": false,
@@ -996,6 +999,9 @@ pub async fn update_config(
         );
     }
 
+    if let Some(ip_family) = payload.youtube_ip_family {
+        cfg.youtube.ip_family = ip_family;
+    }
     if let Some(youtube_deno_path) = payload.youtube_deno_path {
         cfg.youtube.deno_path = if youtube_deno_path.is_empty() {
             None
@@ -1233,6 +1239,8 @@ mod tests {
         cfg.riot_api_key = Some("private-riot".into());
         cfg.youtube_api_key = Some("private-youtube-one\nprivate-youtube-two".into());
         let response = config_response(&cfg);
+        assert_eq!(response["youtube"]["ip_family"], "default");
+        assert_eq!(config_form_values(&cfg)["youtube_ip_family"], "default");
         assert_eq!(response["niconico"]["user_session_configured"], true);
         assert!(response["niconico"].get("user_session").is_none());
         assert!(!response.to_string().contains("private-session-test-value"));
@@ -1367,6 +1375,7 @@ mod tests {
     #[test]
     fn old_configs_default_to_rss_on_and_priority_card_hidden() {
         let mut raw = serde_json::to_value(crate::test_support::config("local", 0)).unwrap();
+        raw["youtube"].as_object_mut().unwrap().remove("ip_family");
         for field in [
             "youtube_rss_enabled",
             "show_priority_channel",
@@ -1385,6 +1394,29 @@ mod tests {
         assert!(!cfg.show_niconico);
         assert!(!cfg.priority_channel.enabled);
         assert!(!cfg.cluster.enabled);
+        assert_eq!(
+            cfg.youtube.ip_family,
+            crate::config::YoutubeIpFamily::Default
+        );
+    }
+
+    #[test]
+    fn youtube_ip_family_is_projected_and_checked_as_a_setting_edit() {
+        let mut cfg = crate::test_support::config("local", 0);
+        cfg.youtube.ip_family = crate::config::YoutubeIpFamily::Ipv6;
+        let current = config_form_values(&cfg);
+        assert_eq!(current["youtube_ip_family"], "ipv6");
+        assert_eq!(config_response(&cfg)["youtube"]["ip_family"], "ipv6");
+
+        let patch = json!({"youtube_ip_family": "ipv4"});
+        let expected = HashMap::from([("youtube_ip_family".into(), json!("ipv6"))]);
+        assert!(validate_edit_preconditions(&current, &patch, Some(&expected)).is_ok());
+
+        cfg.youtube.ip_family = crate::config::YoutubeIpFamily::Ipv4;
+        assert_eq!(
+            validate_edit_preconditions(&config_form_values(&cfg), &patch, Some(&expected)),
+            Err(EDIT_CONFLICT)
+        );
     }
 
     #[test]

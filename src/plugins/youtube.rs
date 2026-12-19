@@ -7,14 +7,14 @@ pub use super::holodex::{
 };
 use super::stream_item::StreamItem;
 use super::subprocess::executable_command;
-use crate::config::load_config;
+use crate::config::{load_config, YoutubeIpFamily};
 use crate::plugins::source_status::SourceStatus;
 use chrono::{DateTime, Local};
-pub(crate) use extract::{playback_command, playback_status};
+pub(crate) use extract::{playback_command, playback_command_for_family, playback_status};
 use regex::Regex;
 use std::collections::HashSet;
 use std::error::Error;
-use std::process::Command;
+use std::process::{Command, Output};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 pub use target::YoutubeTarget;
@@ -40,6 +40,96 @@ pub(crate) fn add_youtube_extractor_args(command: &mut Command) {
     command
         .arg("--extractor-args")
         .arg("youtube:formats=duplicate;player-client=default,web_embedded");
+}
+
+pub(crate) fn add_ip_family_arg(command: &mut Command, family: YoutubeIpFamily) {
+    match family {
+        YoutubeIpFamily::Default => {}
+        YoutubeIpFamily::Ipv4 => {
+            command.arg("--force-ipv4");
+        }
+        YoutubeIpFamily::Ipv6 => {
+            command.arg("--force-ipv6");
+        }
+    }
+}
+
+/// Run one YouTube yt-dlp operation with the selected family. In default mode,
+/// retry exactly once over IPv4 when the sanitized failure identifies HTTP 403.
+pub(crate) async fn run_with_ip_fallback(
+    family: YoutubeIpFamily,
+    browser: Option<String>,
+    timeout: Duration,
+    download: bool,
+    command: impl FnMut(YoutubeIpFamily) -> Command,
+) -> std::io::Result<Output> {
+    run_with_ip_fallback_inner(family, browser, timeout, download, command, None).await
+}
+
+pub(crate) async fn run_with_ip_fallback_and_progress(
+    family: YoutubeIpFamily,
+    browser: Option<String>,
+    timeout: Duration,
+    command: impl FnMut(YoutubeIpFamily) -> Command,
+    progress: tokio::sync::mpsc::Sender<super::subprocess::ProcessProgress>,
+) -> std::io::Result<Output> {
+    run_with_ip_fallback_inner(family, browser, timeout, true, command, Some(progress)).await
+}
+
+async fn run_with_ip_fallback_inner(
+    family: YoutubeIpFamily,
+    browser: Option<String>,
+    timeout: Duration,
+    download: bool,
+    mut command: impl FnMut(YoutubeIpFamily) -> Command,
+    progress: Option<tokio::sync::mpsc::Sender<super::subprocess::ProcessProgress>>,
+) -> std::io::Result<Output> {
+    let first = run_cookie_managed(
+        command(family),
+        browser.clone(),
+        timeout,
+        download,
+        progress.clone(),
+    )
+    .await?;
+    if !should_retry_youtube_ipv4(family, first.status.success(), &first.stderr) {
+        return Ok(first);
+    }
+    tracing::warn!("YouTube 默认地址族请求返回 HTTP 403，投稿器重试 IPv4");
+    let mut retry = run_cookie_managed(
+        command(YoutubeIpFamily::Ipv4),
+        browser,
+        timeout,
+        download,
+        progress,
+    )
+    .await?;
+    if !retry.status.success() {
+        let diagnostic = String::from_utf8_lossy(&retry.stderr);
+        retry.stderr = format!("默认网络返回 HTTP 403，IPv4 重试失败：{diagnostic}").into_bytes();
+    }
+    Ok(retry)
+}
+
+async fn run_cookie_managed(
+    command: Command,
+    browser: Option<String>,
+    timeout: Duration,
+    download: bool,
+    progress: Option<tokio::sync::mpsc::Sender<super::subprocess::ProcessProgress>>,
+) -> std::io::Result<Output> {
+    if download {
+        if let Some(progress) = progress {
+            crate::plugins::youtube_cookies::download_with_progress(
+                command, browser, timeout, progress,
+            )
+            .await
+        } else {
+            crate::plugins::youtube_cookies::download(command, browser, timeout).await
+        }
+    } else {
+        crate::plugins::youtube_cookies::run(command, browser, timeout).await
+    }
 }
 
 /// Pass the configured Deno binary to yt-dlp's JS challenge runtime.
@@ -612,11 +702,12 @@ async fn get_status_with_yt_dlp(
     target: &YoutubeTarget,
     cfg: &crate::config::Config,
 ) -> Result<SourceStatus, Box<dyn Error>> {
-    let command = playback_command(&get_yt_dlp_command(), target, &cfg.youtube);
-    let output = super::youtube_cookies::run(
-        command,
+    let output = run_with_ip_fallback(
+        cfg.youtube.ip_family,
         cfg.youtube.cookies_from_browser.clone(),
         YT_DLP_TIMEOUT,
+        false,
+        |family| playback_command_for_family(&get_yt_dlp_command(), target, &cfg.youtube, family),
     )
     .await?;
     playback_status(
@@ -628,6 +719,16 @@ async fn get_status_with_yt_dlp(
     .map_err(Into::into)
 }
 
+fn should_retry_youtube_ipv4(
+    family: crate::config::YoutubeIpFamily,
+    succeeded: bool,
+    stderr: &[u8],
+) -> bool {
+    family == crate::config::YoutubeIpFamily::Default
+        && !succeeded
+        && super::youtube_cookies::is_http_403_diagnostic(stderr)
+}
+
 #[cfg(test)]
 mod tests {
     use super::monitor::{
@@ -636,6 +737,31 @@ mod tests {
         skipped_video, IndexView, MonitorAction, ProbeTurns, SAFETY_PROBE_INTERVAL,
     };
     use super::*;
+
+    #[test]
+    fn ipv4_fallback_is_limited_to_default_mode_http_403_failures() {
+        let http_403 = "ERROR: [youtube] 提取阶段：player_api；错误类别：http_403".as_bytes();
+        for family in [
+            crate::config::YoutubeIpFamily::Default,
+            crate::config::YoutubeIpFamily::Ipv4,
+            crate::config::YoutubeIpFamily::Ipv6,
+        ] {
+            assert_eq!(
+                should_retry_youtube_ipv4(family, false, http_403),
+                family == crate::config::YoutubeIpFamily::Default
+            );
+        }
+        assert!(!should_retry_youtube_ipv4(
+            crate::config::YoutubeIpFamily::Default,
+            true,
+            http_403
+        ));
+        assert!(!should_retry_youtube_ipv4(
+            crate::config::YoutubeIpFamily::Default,
+            false,
+            "ERROR: [youtube] 提取阶段：player_api；错误类别:no_playable_formats".as_bytes()
+        ));
+    }
 
     #[cfg(target_os = "linux")]
     #[tokio::test]

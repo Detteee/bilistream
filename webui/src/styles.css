@@ -1108,6 +1108,90 @@
   align-items: start;
 }
 
+#view-settings .youtube-ip-family__label {
+  display: block;
+  margin-bottom: var(--sp-2);
+  color: var(--text-dim);
+  font-size: var(--fs-sm);
+  font-weight: 600;
+}
+
+.youtube-ip-family__choices {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: var(--sp-2);
+  max-width: 40rem;
+}
+
+.youtube-ip-family__choice {
+  position: relative;
+  display: block;
+  min-width: 0;
+  cursor: pointer;
+}
+
+.youtube-ip-family__choice input {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  opacity: 0;
+  cursor: pointer;
+}
+
+.youtube-ip-family__tile {
+  display: flex;
+  min-height: 3.25rem;
+  flex-direction: column;
+  justify-content: center;
+  gap: 2px;
+  padding: var(--sp-2) var(--sp-3);
+  border: 1px solid var(--line);
+  border-radius: var(--r-sm);
+  background: var(--surface-3);
+  transition: border-color 140ms ease, background 140ms ease, box-shadow 140ms ease;
+}
+
+.youtube-ip-family__tile strong {
+  color: var(--text);
+  font-size: var(--fs-sm);
+  font-weight: 700;
+  line-height: 1.2;
+}
+
+.youtube-ip-family__tile small {
+  color: var(--text-mute);
+  font-size: var(--fs-xs);
+  line-height: 1.3;
+}
+
+.youtube-ip-family__choice input:checked + .youtube-ip-family__tile {
+  border-color: color-mix(in srgb, var(--brand) 58%, var(--line));
+  background: color-mix(in srgb, var(--brand) 12%, var(--surface-3));
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--brand) 35%, transparent);
+}
+
+.youtube-ip-family__choice input:checked + .youtube-ip-family__tile strong {
+  color: var(--brand-hi);
+}
+
+.youtube-ip-family__choice input:focus-visible + .youtube-ip-family__tile {
+  outline: 2px solid var(--brand);
+  outline-offset: 2px;
+}
+
+html.light-theme .youtube-ip-family__tile {
+  border-color: #d9dee8;
+  background: #edf0f5;
+}
+
+html.light-theme .youtube-ip-family__choice input:checked + .youtube-ip-family__tile {
+  border-color: #4e5d8a;
+  background: #e9edf6;
+  box-shadow: inset 0 0 0 1px rgba(78, 93, 138, 0.2);
+}
+
 #view-settings .session-check-actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-3); }
 #view-settings .session-check-actions > button { min-height: 44px; }
 

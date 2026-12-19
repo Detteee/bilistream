@@ -22,7 +22,7 @@ const settings = await import('../src/js/settings.js');
 const baseline = {
   interval: 30, secret_revision: 1,
   cluster: { enabled: false, node_id: 'test', node_name: 'test', public_api_url: '', priority: 0, peers: [], public_status: { node_id: '', bind: '127.0.0.1', port: 23234, public_url: '' } },
-  youtube: {}, twitch: {}, niconico: {},
+  youtube: { ip_family: 'default' }, twitch: {}, niconico: {},
 };
 let config;
 let keywords;
@@ -62,6 +62,21 @@ async function reset() {
   requests = [];
   doc.getElementById('toast-region').replaceChildren();
 }
+
+test('YouTube IP family loads, saves and includes its original value in the edit precondition', async () => {
+  await reset();
+  assert.equal(doc.getElementById('config-yt-ip-family-default').checked, true);
+  config.youtube.ip_family = 'ipv6';
+  assert.equal(await settings.reloadSystemConfig(), true);
+  assert.equal(doc.getElementById('config-yt-ip-family-ipv6').checked, true);
+  doc.getElementById('config-yt-ip-family-ipv4').checked = true;
+  await settings.saveSystemConfig();
+
+  const write = requests.find(request => request.path === '/api/config' && request.method === 'POST');
+  const patch = JSON.parse(write.body);
+  assert.equal(patch.youtube_ip_family, 'ipv4');
+  assert.equal(patch.expected.youtube_ip_family, 'ipv6');
+});
 
 test('explicit reload cancellation issues no reads and retains main, keyword and independent drafts', async () => {
   await reset();
