@@ -18,6 +18,7 @@ test('public bundle cannot silently import admin-only or third-party modules', (
     'src/js/stream-model.js',
     'src/js/on-air.js',
     'src/js/stream-card.js',
+    'src/js/stream-layout.js',
   ]);
   for (const name of ['src/js/api.js', 'src/js/settings.js', 'src/js/overview.js', 'src/js/state.js', 'node_modules/example/index.js']) {
     assert.throws(() => validatePublicModules(['public-src/js/main.js', name]), /non-public module/);

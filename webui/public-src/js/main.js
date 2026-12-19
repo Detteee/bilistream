@@ -11,6 +11,7 @@ import { createJsonPoller } from './request.js';
 import { nextStatusFold } from './status-fold.js';
 import { bindDialog, bindListboxKeyboard } from '../../src/js/dialog.js';
 import { initTooltips } from '../../src/js/tooltip.js';
+import { initStreamLayoutControls } from '../../src/js/stream-layout.js';
 import {
   closeAreaModal,
   closeCommandModal,
@@ -38,6 +39,7 @@ let statusTimer = null;
 let streamsTimer = null;
 let areasTimer = null;
 const getJson = createJsonPoller();
+initStreamLayoutControls();
 let statusCardsSignature = null;
 let nodesSignature = null;
 /// Matches markup: the accordion starts closed. 服务器 stays above the

@@ -850,7 +850,7 @@ function applyStreamListSectionVisibility(holodexKey, youtubeKey) {
   setElementDisplay(document.getElementById('streams-init-hint'), false);
   setElementDisplay(document.getElementById('holodex-api-config'), !listAvailable);
   setElementDisplay(document.getElementById('streams-list-section'), listAvailable);
-  setElementDisplay(document.getElementById('streams-toolbar'), holodexKey, 'flex');
+  setElementDisplay(document.getElementById('streams-toolbar'), true, 'flex');
   // Auth status owns the login button. A later config reload must not show it
   // again while the favorites bar is already in use.
   updateHolodexAuthBar();

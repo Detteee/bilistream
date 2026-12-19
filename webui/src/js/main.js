@@ -46,6 +46,7 @@ import {
   loadChannelData,
   setOnAir,
 } from './overview.js';
+import { initStreamLayoutControls } from './stream-layout.js';
 import {
   refreshNetworkStatus,
   refreshStatus,
@@ -301,6 +302,7 @@ async function boot() {
   startLogRefresh();
   startNotifyLogRefresh();
   initStreamListFold();
+  initStreamLayoutControls();
   initViewRouter();
   initDashboardControls();
   initAntiCollisionControls();

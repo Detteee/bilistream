@@ -259,6 +259,17 @@
           <span class="public-streams-sep" aria-hidden="true">/</span>
           <span class="public-streams-upcoming">预告 <span id="public-upcoming-count">0</span></span>
         </h2>
+        <div class="stream-layout-switcher" role="group" aria-label="直播列表布局">
+          <button type="button" data-stream-layout-option="grid" aria-label="卡片视图" title="卡片视图" aria-pressed="true">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="8" height="8" rx="1.5"/><rect x="13" y="3" width="8" height="8" rx="1.5"/><rect x="3" y="13" width="8" height="8" rx="1.5"/><rect x="13" y="13" width="8" height="8" rx="1.5"/></svg>
+          </button>
+          <button type="button" data-stream-layout-option="rows" aria-label="缩略图列表" title="缩略图列表" aria-pressed="false">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="8" height="6" rx="1"/><path d="M14 5h7M14 9h7M3 14h18M3 19h18"/></svg>
+          </button>
+          <button type="button" data-stream-layout-option="compact" aria-label="紧凑列表" title="紧凑列表" aria-pressed="false">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16"/><circle cx="2.5" cy="6" r=".5"/><circle cx="2.5" cy="12" r=".5"/><circle cx="2.5" cy="18" r=".5"/></svg>
+          </button>
+        </div>
       </div>
       <div class="panel__body">
         <div id="streams-status" class="empty-state">正在读取直播列表…</div>
