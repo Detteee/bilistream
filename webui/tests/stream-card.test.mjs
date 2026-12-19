@@ -148,6 +148,10 @@ test('thumbnail rows use a cropped 16:9 frame and keep the public switcher right
   assert.match(image, /object-fit:\s*cover;/);
   assert.match(
     shared,
+    /\.streams-grid\[data-stream-layout="rows"\] .stream-thumb img\s*\{[^}]*transform: scale\(1\.14\);/,
+  );
+  assert.match(
+    shared,
     /@media \(max-width: 560px\) \{[\s\S]*?.streams-grid\[data-stream-layout="rows"\] .stream-card \{[^}]*flex-direction: column;/,
   );
   assert.match(
