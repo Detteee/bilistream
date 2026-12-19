@@ -133,6 +133,30 @@ test('upcoming Premiere cover pill is dark, not --live', async () => {
     'upcoming Premiere background must not use --live');
 });
 
+test('thumbnail rows use a cropped 16:9 frame and keep the public switcher right-aligned', async () => {
+  const { readFileSync } = await import('node:fs');
+  const shared = readFileSync(new URL('../src/shared.css', import.meta.url), 'utf8');
+  const publicCss = readFileSync(new URL('../public-src/public.css', import.meta.url), 'utf8');
+  const frame = cssBlock(shared, '.streams-grid[data-stream-layout="rows"] .stream-thumb');
+  assert.match(frame, /aspect-ratio:\s*16\s*\/\s*9;/);
+  assert.match(frame, /overflow:\s*hidden;/);
+  const image = cssBlock(
+    shared,
+    '.streams-grid[data-stream-layout="rows"] .stream-thumb img,\n.streams-grid[data-stream-layout="rows"] .stream-thumb-placeholder',
+  );
+  assert.match(image, /aspect-ratio:\s*16\s*\/\s*9;/);
+  assert.match(image, /object-fit:\s*cover;/);
+  assert.match(
+    shared,
+    /@media \(max-width: 560px\) \{[\s\S]*?.streams-grid\[data-stream-layout="rows"\] .stream-card \{[^}]*flex-direction: column;/,
+  );
+  assert.match(
+    shared,
+    /@media \(max-width: 560px\) \{[\s\S]*?.streams-grid\[data-stream-layout="rows"\] .stream-thumb \{[^}]*aspect-ratio: 16 \/ 9;/,
+  );
+  assert.match(publicCss, /#public-streams \.stream-layout-switcher\s*\{\s*margin-left:\s*auto;/);
+});
+
 test('formatScheduledStart uses 开播 or 首映 in every template', () => {
   const past = new Date(Date.now() - 60_000).toISOString();
   const minutes = new Date(Date.now() + 25 * 60_000).toISOString();

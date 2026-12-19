@@ -132,6 +132,10 @@ html {
   font-size: var(--fs-md);
 }
 
+#public-streams .stream-layout-switcher {
+  margin-left: auto;
+}
+
 .public-streams-sep,
 .public-streams-upcoming {
   color: var(--text-dim);
