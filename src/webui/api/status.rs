@@ -286,6 +286,12 @@ pub(crate) async fn refresh_youtube_status_cache_with_config(cfg: &Config) -> Re
         update_status_cache_with(|status| {
             status.youtube = Some(YtStatus {
                 is_live: source.is_live,
+                source_state: crate::webui::state::SourceState::from_check(
+                    cfg.youtube.enable_monitor,
+                    source.is_live,
+                    false,
+                    false,
+                ),
                 enable_monitor: cfg.youtube.enable_monitor,
                 warning_held: crate::plugins::danmaku::source_warning_held(cfg, "YT"),
                 title: source.title,
@@ -337,6 +343,12 @@ pub(crate) async fn refresh_twitch_status_cache_with_config(cfg: &Config) -> Res
         update_status_cache_with(|status| {
             status.twitch = Some(TwStatus {
                 is_live,
+                source_state: crate::webui::state::SourceState::from_check(
+                    cfg.twitch.enable_monitor,
+                    is_live,
+                    false,
+                    false,
+                ),
                 enable_monitor: cfg.twitch.enable_monitor,
                 warning_held: crate::plugins::danmaku::source_warning_held(cfg, "TW"),
                 title,
@@ -386,6 +398,12 @@ pub(crate) async fn refresh_niconico_status_cache_with_config(cfg: &Config) -> R
 
     let snapshot = NicoStatus {
         is_live,
+        source_state: crate::webui::state::SourceState::from_check(
+            cfg.niconico.enable_monitor,
+            is_live,
+            scheduled_start.is_some(),
+            false,
+        ),
         enable_monitor: cfg.niconico.enable_monitor,
         warning_held: crate::plugins::danmaku::source_warning_held(cfg, "NC"),
         title,
@@ -440,6 +458,12 @@ pub(crate) async fn refresh_priority_channel_status_cache_with_config(
         update_status_cache_with(|status| {
             status.priority_channel = Some(PriorityChannelStatus {
                 enabled: cfg.priority_channel.enabled,
+                source_state: crate::webui::state::SourceState::from_check(
+                    cfg.priority_channel.enabled,
+                    platform.is_some(),
+                    false,
+                    false,
+                ),
                 auto_restart: cfg.priority_channel.auto_restart,
                 warning_held: crate::plugins::danmaku::priority_warning_held(cfg),
                 channel_name: cfg.priority_channel.channel_name.clone(),

@@ -5,6 +5,33 @@ use crate::plugins::bilibili::{
     BiliAccountDiagnostics, BiliLiveStatus, BiliProfileIdentity, BiliRoomLock,
 };
 
+#[derive(Debug, Serialize, Deserialize, Clone, Copy, Default, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SourceState {
+    Live,
+    Offline,
+    Scheduled,
+    Disabled,
+    #[default]
+    Unknown,
+}
+
+impl SourceState {
+    pub(crate) fn from_check(enabled: bool, is_live: bool, scheduled: bool, failed: bool) -> Self {
+        if !enabled {
+            Self::Disabled
+        } else if failed {
+            Self::Unknown
+        } else if is_live {
+            Self::Live
+        } else if scheduled {
+            Self::Scheduled
+        } else {
+            Self::Offline
+        }
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize, Clone, Default, PartialEq)]
 pub struct StatusData {
     pub bilibili: BiliStatus,
@@ -31,21 +58,45 @@ impl StatusData {
             StatusSource::YouTube => {
                 if let Some(status) = self.youtube.as_mut() {
                     status.check_error = error;
+                    status.source_state = SourceState::from_check(
+                        status.enable_monitor,
+                        status.is_live,
+                        false,
+                        status.check_error.is_some(),
+                    );
                 }
             }
             StatusSource::Twitch => {
                 if let Some(status) = self.twitch.as_mut() {
                     status.check_error = error;
+                    status.source_state = SourceState::from_check(
+                        status.enable_monitor,
+                        status.is_live,
+                        false,
+                        status.check_error.is_some(),
+                    );
                 }
             }
             StatusSource::Niconico => {
                 if let Some(status) = self.niconico.as_mut() {
                     status.check_error = error;
+                    status.source_state = SourceState::from_check(
+                        status.enable_monitor,
+                        status.is_live,
+                        status.scheduled_start.is_some(),
+                        status.check_error.is_some(),
+                    );
                 }
             }
             StatusSource::Priority => {
                 if let Some(status) = self.priority_channel.as_mut() {
                     status.check_error = error;
+                    status.source_state = SourceState::from_check(
+                        status.enabled,
+                        status.is_live,
+                        false,
+                        status.check_error.is_some(),
+                    );
                 }
             }
         }
@@ -78,6 +129,8 @@ impl StatusData {
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
 pub struct PriorityChannelStatus {
     pub enabled: bool,
+    #[serde(default)]
+    pub source_state: SourceState,
     #[serde(default)]
     pub auto_restart: bool,
     #[serde(default, skip_serializing_if = "is_false")]
@@ -236,6 +289,8 @@ pub struct NetworkStatus {
 pub struct YtStatus {
     pub is_live: bool,
     #[serde(default)]
+    pub source_state: SourceState,
+    #[serde(default)]
     pub enable_monitor: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub warning_held: bool,
@@ -261,6 +316,8 @@ pub struct YtStatus {
 pub struct TwStatus {
     pub is_live: bool,
     #[serde(default)]
+    pub source_state: SourceState,
+    #[serde(default)]
     pub enable_monitor: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub warning_held: bool,
@@ -285,6 +342,8 @@ pub struct TwStatus {
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
 pub struct NicoStatus {
     pub is_live: bool,
+    #[serde(default)]
+    pub source_state: SourceState,
     #[serde(default)]
     pub enable_monitor: bool,
     #[serde(default, skip_serializing_if = "is_false")]
@@ -365,7 +424,21 @@ pub(crate) fn apply_status_cache_config(cached_status: &mut StatusData, cfg: &Co
             cached_status.youtube = None;
         }
         if let Some(ref mut yt_status) = cached_status.youtube {
+            let was_enabled = yt_status.enable_monitor;
             yt_status.enable_monitor = cfg.youtube.enable_monitor;
+            yt_status.source_state = if !cfg.youtube.enable_monitor {
+                yt_status.check_error = None;
+                SourceState::Disabled
+            } else if !was_enabled {
+                SourceState::Unknown
+            } else {
+                SourceState::from_check(
+                    true,
+                    yt_status.is_live,
+                    false,
+                    yt_status.check_error.is_some(),
+                )
+            };
             yt_status.channel_name = cfg.youtube.channel_name.clone();
             yt_status.channel_id = cfg.youtube.channel_id.clone();
             yt_status.area_id = cfg.youtube.area_v2;
@@ -378,6 +451,11 @@ pub(crate) fn apply_status_cache_config(cached_status: &mut StatusData, cfg: &Co
         } else {
             cached_status.youtube = Some(YtStatus {
                 is_live: false,
+                source_state: if cfg.youtube.enable_monitor {
+                    SourceState::Unknown
+                } else {
+                    SourceState::Disabled
+                },
                 enable_monitor: cfg.youtube.enable_monitor,
                 warning_held: crate::plugins::danmaku::source_warning_held(cfg, "YT"),
                 title: Some("-".to_string()),
@@ -409,7 +487,21 @@ pub(crate) fn apply_status_cache_config(cached_status: &mut StatusData, cfg: &Co
             cached_status.twitch = None;
         }
         if let Some(ref mut tw_status) = cached_status.twitch {
+            let was_enabled = tw_status.enable_monitor;
             tw_status.enable_monitor = cfg.twitch.enable_monitor;
+            tw_status.source_state = if !cfg.twitch.enable_monitor {
+                tw_status.check_error = None;
+                SourceState::Disabled
+            } else if !was_enabled {
+                SourceState::Unknown
+            } else {
+                SourceState::from_check(
+                    true,
+                    tw_status.is_live,
+                    false,
+                    tw_status.check_error.is_some(),
+                )
+            };
             tw_status.channel_name = cfg.twitch.channel_name.clone();
             tw_status.channel_id = cfg.twitch.channel_id.clone();
             tw_status.area_id = cfg.twitch.area_v2;
@@ -422,6 +514,11 @@ pub(crate) fn apply_status_cache_config(cached_status: &mut StatusData, cfg: &Co
         } else {
             cached_status.twitch = Some(TwStatus {
                 is_live: false,
+                source_state: if cfg.twitch.enable_monitor {
+                    SourceState::Unknown
+                } else {
+                    SourceState::Disabled
+                },
                 enable_monitor: cfg.twitch.enable_monitor,
                 warning_held: crate::plugins::danmaku::source_warning_held(cfg, "TW"),
                 title: Some("-".to_string()),
@@ -449,13 +546,25 @@ pub(crate) fn apply_status_cache_config(cached_status: &mut StatusData, cfg: &Co
         cached_status.priority_channel = None;
     }
     if let Some(ref mut priority_status) = cached_status.priority_channel {
+        let was_enabled = priority_status.enabled;
         priority_status.enabled = cfg.priority_channel.enabled;
         priority_status.auto_restart = cfg.priority_channel.auto_restart;
         priority_status.warning_held = crate::plugins::danmaku::priority_warning_held(cfg);
         if !priority_status.enabled {
+            priority_status.source_state = SourceState::Disabled;
+            priority_status.check_error = None;
             priority_status.is_live = false;
             priority_status.platform = None;
             priority_status.title = None;
+        } else if !was_enabled {
+            priority_status.source_state = SourceState::Unknown;
+        } else {
+            priority_status.source_state = SourceState::from_check(
+                true,
+                priority_status.is_live,
+                false,
+                priority_status.check_error.is_some(),
+            );
         }
         priority_status.channel_name = cfg.priority_channel.channel_name.clone();
         priority_status.default_area = cfg.priority_channel.default_area;
@@ -464,6 +573,11 @@ pub(crate) fn apply_status_cache_config(cached_status: &mut StatusData, cfg: &Co
     } else {
         cached_status.priority_channel = Some(PriorityChannelStatus {
             enabled: cfg.priority_channel.enabled,
+            source_state: if cfg.priority_channel.enabled {
+                SourceState::Unknown
+            } else {
+                SourceState::Disabled
+            },
             auto_restart: cfg.priority_channel.auto_restart,
             warning_held: crate::plugins::danmaku::priority_warning_held(cfg),
             channel_name: cfg.priority_channel.channel_name.clone(),
@@ -488,7 +602,21 @@ pub(crate) fn apply_status_cache_config(cached_status: &mut StatusData, cfg: &Co
             cached_status.niconico = None;
         }
         if let Some(ref mut nico_status) = cached_status.niconico {
+            let was_enabled = nico_status.enable_monitor;
             nico_status.enable_monitor = cfg.niconico.enable_monitor;
+            nico_status.source_state = if !cfg.niconico.enable_monitor {
+                nico_status.check_error = None;
+                SourceState::Disabled
+            } else if !was_enabled {
+                SourceState::Unknown
+            } else {
+                SourceState::from_check(
+                    true,
+                    nico_status.is_live,
+                    nico_status.scheduled_start.is_some(),
+                    nico_status.check_error.is_some(),
+                )
+            };
             nico_status.channel_name = nico_channel_name;
             nico_status.channel_id = nico_channel_id;
             nico_status.area_id = cfg.niconico.area_v2;
@@ -501,6 +629,11 @@ pub(crate) fn apply_status_cache_config(cached_status: &mut StatusData, cfg: &Co
         } else {
             cached_status.niconico = Some(NicoStatus {
                 is_live: false,
+                source_state: if cfg.niconico.enable_monitor {
+                    SourceState::Unknown
+                } else {
+                    SourceState::Disabled
+                },
                 enable_monitor: cfg.niconico.enable_monitor,
                 warning_held: crate::plugins::danmaku::source_warning_held(cfg, "NC"),
                 title: Some("-".to_string()),
@@ -561,10 +694,15 @@ mod tests {
         let mut status = StatusData::default();
         apply_status_cache_config(&mut status, &cfg);
         let yt = status.youtube.as_mut().unwrap();
+        yt.enable_monitor = true;
         yt.is_live = true;
         yt.title = Some("existing live title".into());
 
         status.set_check_error(StatusSource::YouTube, Some("request timed out".into()));
+        assert_eq!(
+            status.youtube.as_ref().unwrap().source_state,
+            SourceState::Unknown
+        );
         assert!(status.youtube.as_ref().unwrap().is_live);
         assert_eq!(
             status.youtube.as_ref().unwrap().title.as_deref(),
@@ -577,12 +715,53 @@ mod tests {
 
         status.set_check_error(StatusSource::YouTube, None);
         assert_eq!(status.youtube.as_ref().unwrap().check_error, None);
+        assert_eq!(
+            status.youtube.as_ref().unwrap().source_state,
+            SourceState::Live
+        );
+
+        status.set_check_error(StatusSource::YouTube, Some("request timed out".into()));
+        let shared = status.clone().for_cluster_snapshot();
+        assert_eq!(
+            shared.youtube.as_ref().unwrap().source_state,
+            SourceState::Unknown
+        );
+        assert_eq!(shared.youtube.as_ref().unwrap().check_error, None);
+    }
+
+    #[test]
+    fn source_state_has_a_stable_wire_enum_and_old_status_defaults_to_unknown() {
+        assert_eq!(
+            serde_json::to_string(&SourceState::Unknown).unwrap(),
+            "\"unknown\""
+        );
+        assert_eq!(
+            serde_json::to_string(&SourceState::Disabled).unwrap(),
+            "\"disabled\""
+        );
+        let legacy: YtStatus = serde_json::from_value(serde_json::json!({
+            "is_live": true,
+            "enable_monitor": true,
+            "title": null,
+            "topic": null,
+            "channel_name": "channel",
+            "channel_id": "channel-id",
+            "quality": "best",
+            "area_id": 1,
+            "area_name": "area",
+            "crop_enabled": false,
+            "ffmpeg_cache_enabled": false,
+            "ffmpeg_cache_latency_secs": 0
+        }))
+        .unwrap();
+        assert_eq!(legacy.source_state, SourceState::Unknown);
     }
 
     #[test]
     fn priority_warning_is_admin_only_and_absent_from_heartbeat_serialization() {
         let priority = PriorityChannelStatus {
             enabled: true,
+            source_state: SourceState::Unknown,
             auto_restart: false,
             warning_held: true,
             channel_name: "示例频道 A".into(),
@@ -596,6 +775,7 @@ mod tests {
         let admin = StatusData {
             twitch: Some(TwStatus {
                 is_live: true,
+                source_state: SourceState::Unknown,
                 enable_monitor: true,
                 warning_held: true,
                 title: None,

@@ -352,6 +352,12 @@ pub async fn switch_stream(
             crate::plugins::niconico_channel_identity(&cfg.niconico);
         current_cache.niconico = Some(NicoStatus {
             is_live,
+            source_state: crate::webui::state::SourceState::from_check(
+                cfg.niconico.enable_monitor,
+                is_live,
+                false,
+                false,
+            ),
             enable_monitor: cfg.niconico.enable_monitor,
             warning_held: crate::plugins::danmaku::source_warning_held(&cfg, "NC"),
             title: Some(stream_title),
@@ -453,6 +459,12 @@ pub async fn switch_stream(
 
         current_cache.twitch = Some(TwStatus {
             is_live,
+            source_state: crate::webui::state::SourceState::from_check(
+                cfg.twitch.enable_monitor,
+                is_live,
+                false,
+                false,
+            ),
             enable_monitor: cfg.twitch.enable_monitor,
             warning_held: crate::plugins::danmaku::source_warning_held(&cfg, "TW"),
             title: Some(stream_title.clone()),
@@ -539,6 +551,12 @@ pub async fn switch_stream(
 
     current_cache.youtube = Some(YtStatus {
         is_live, // From Holodex monitor data
+        source_state: crate::webui::state::SourceState::from_check(
+            cfg.youtube.enable_monitor,
+            is_live,
+            false,
+            false,
+        ),
         enable_monitor: cfg.youtube.enable_monitor,
         warning_held: crate::plugins::danmaku::source_warning_held(&cfg, "YT"),
         title: Some(stream_title.clone()),

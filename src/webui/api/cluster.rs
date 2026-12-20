@@ -2,6 +2,21 @@ use super::*;
 use crate::cluster::peer_call::AuthenticatedNode;
 use axum::Extension;
 
+#[derive(Serialize)]
+pub struct ClusterStatusResponse {
+    #[serde(flatten)]
+    status: ClusterStatus,
+    dashboard: crate::cluster::ClusterDashboardProjection,
+}
+
+fn cluster_status_response(
+    status: ClusterStatus,
+    local_monitoring: crate::cluster::LocalMonitoringState,
+) -> ClusterStatusResponse {
+    let dashboard = crate::cluster::dashboard_projection(&status, local_monitoring);
+    ClusterStatusResponse { status, dashboard }
+}
+
 pub(crate) static ACTIVE_MONITOR_SYNC_GENERATION: AtomicU64 = AtomicU64::new(0);
 
 const MONITOR_TOGGLE_SYNC_DEBOUNCE_MS: u64 = 150;
@@ -86,17 +101,24 @@ pub(crate) fn monitor_toggle_enable_rejected_response() -> ApiResponse<()> {
     }
 }
 
-pub async fn get_cluster_status() -> Json<ApiResponse<ClusterStatus>> {
-    match load_cluster_status().await {
-        Ok(status) => Json(ApiResponse {
-            success: true,
-            data: Some(without_heartbeat_only_fields(status)),
-            message: None,
-        }),
-        Err(e) => Json(ApiResponse {
+pub async fn get_cluster_status() -> Json<ApiResponse<ClusterStatusResponse>> {
+    match load_config().await {
+        Ok(cfg) => {
+            let (status, local_monitoring) =
+                crate::cluster::read_cluster_dashboard_for_config(&cfg);
+            Json(ApiResponse {
+                success: true,
+                data: Some(cluster_status_response(
+                    without_heartbeat_only_fields(status),
+                    local_monitoring,
+                )),
+                message: None,
+            })
+        }
+        Err(error) => Json(ApiResponse {
             success: false,
             data: None,
-            message: Some(e),
+            message: Some(error.to_string()),
         }),
     }
 }
@@ -970,10 +992,14 @@ mod yt_index_tests {
 #[cfg(test)]
 mod heartbeat_only_tests {
     use super::*;
+    use crate::cluster::handoff::{
+        ExecutionSnapshot, ExecutionStamp, ModePrecondition, ModeReceipt,
+    };
 
     #[test]
     fn response_status_strips_the_live_book_and_exempt_cooldown() {
         let mut node = crate::cluster::empty_node("n", "n", "http://n", 0, true, 1);
+        node.health = crate::cluster::ClusterHealth::healthy();
         node.bili_live = Some(Default::default());
         node.warning_exempt_cooldown = Some(Default::default());
         let status = ClusterStatus {
@@ -993,6 +1019,60 @@ mod heartbeat_only_tests {
             .all(|node| node.bili_live.is_none() && node.warning_exempt_cooldown.is_none()));
     }
 
+    #[test]
+    fn dashboard_status_adds_versioned_projection_without_removing_legacy_fields() {
+        let mut node = crate::cluster::empty_node("n", "n", "http://n", 0, true, 1);
+        node.health = crate::cluster::ClusterHealth::healthy();
+        node.execution = Some(ExecutionSnapshot {
+            stamp: ExecutionStamp {
+                node_id: "n".into(),
+                boot_id: "boot".into(),
+                epoch: 7,
+                publisher_generation: 2,
+                owner: Some("n".into()),
+            },
+            held: false,
+            receipt: Some(ModeReceipt {
+                precondition: ModePrecondition {
+                    execution: ExecutionStamp {
+                        node_id: "n".into(),
+                        boot_id: "boot".into(),
+                        epoch: 7,
+                        publisher_generation: 2,
+                        owner: Some("n".into()),
+                    },
+                    request_id: "request".into(),
+                },
+                active: true,
+                fingerprint: "fingerprint".into(),
+                completed_epoch: 7,
+                completed: true,
+            }),
+        });
+        let status = ClusterStatus {
+            enabled: true,
+            local_node_id: "n".into(),
+            active_owner: Some("n".into()),
+            lease_until: Some(30),
+            config_version: "cfg".into(),
+            auto_failover: true,
+            public_status: Default::default(),
+            nodes: vec![node],
+        };
+        let body = serde_json::to_value(cluster_status_response(
+            status,
+            crate::cluster::LocalMonitoringState::Allowed,
+        ))
+        .unwrap();
+        assert_eq!(body["enabled"], true);
+        assert_eq!(body["active_owner"], "n");
+        assert_eq!(body["dashboard"]["schema_version"], 1);
+        assert_eq!(body["dashboard"]["execution_epoch"], 7);
+        assert_eq!(body["dashboard"]["confirmed_owner"], "n");
+        assert_eq!(body["dashboard"]["local_monitoring"], "allowed");
+        assert_eq!(body["dashboard"]["nodes"][0]["readiness"], "ready");
+    }
+
     /// A source-level guard, because the helper is only as good as its call
     /// sites: every ClusterStatus response must go through the stripper.
     #[test]
@@ -1008,8 +1088,6 @@ mod heartbeat_only_tests {
                 "un-sanitised ClusterStatus response: {raw}"
             );
         }
-        assert!(
-            SOURCE.contains(&["data: Some(without_heartbeat_only_", "fields(status)),"].concat())
-        );
+        assert!(SOURCE.contains("cluster_status_response(without_heartbeat_only_fields("));
     }
 }

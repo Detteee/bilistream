@@ -24,6 +24,79 @@ pub struct ClusterStatus {
     pub nodes: Vec<ClusterNodeSnapshot>,
 }
 
+/// Stable, browser-facing projection of cluster authority. The internal
+/// snapshot remains available for peer compatibility, while this model keeps
+/// ownership, readiness and operator intent explicit for new clients.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ClusterHandoffPhase {
+    Disabled,
+    Stable,
+    Pending,
+    Recovering,
+    RecoveryRequired,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ClusterAvailability {
+    Ready,
+    Unknown,
+    Offline,
+    Draining,
+    NetworkUnstable,
+    Unhealthy,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ClusterReadiness {
+    Ready,
+    Unknown,
+    Pending,
+    Blocked,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum LocalMonitoringState {
+    Disabled,
+    Allowed,
+    Standby,
+    UploaderOnly,
+    Draining,
+    NetworkUnstable,
+    Pending,
+    Unknown,
+    NoQuorum,
+    OwnerDisagreement,
+    Uncommitted,
+    Blocked,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ClusterDashboardNode {
+    pub node_id: String,
+    pub availability: ClusterAvailability,
+    pub readiness: ClusterReadiness,
+    pub selected: bool,
+    pub confirmed: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ClusterDashboardProjection {
+    pub schema_version: u8,
+    /// Execution epoch carried by the selected owner's snapshot, if present.
+    pub execution_epoch: Option<u64>,
+    /// This process's local execution epoch, if present.
+    pub local_execution_epoch: Option<u64>,
+    pub selected_owner: Option<String>,
+    pub confirmed_owner: Option<String>,
+    pub handoff_phase: ClusterHandoffPhase,
+    pub local_monitoring: LocalMonitoringState,
+    pub nodes: Vec<ClusterDashboardNode>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ClusterNodeSnapshot {
     #[serde(default, skip_serializing_if = "Option::is_none")]

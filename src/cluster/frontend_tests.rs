@@ -1,4 +1,5 @@
 //! Regressions for the node-state contract consumed by both frontends.
+use super::handoff::{ExecutionSnapshot, ExecutionStamp, ModePrecondition, ModeReceipt};
 use super::*;
 use crate::config::ClusterPeer;
 use crate::test_support::config as test_config;
@@ -130,6 +131,282 @@ fn maintenance_fault_waiting_and_owner_have_distinct_roles() {
         assert_eq!(status.nodes[0].role, expected);
         assert_eq!(status.nodes[0].health.reason, reason);
     }
+}
+
+#[test]
+fn dashboard_projection_separates_selected_owner_from_confirmed_readiness() {
+    let now = now_secs();
+    let mut selected = empty_node("ca", "CA", "", 7, false, now);
+    selected.last_seen = Some(now);
+    selected.health = ClusterHealth::healthy();
+    selected.role = ClusterNodeRole::Active;
+    selected.execution = Some(ExecutionSnapshot {
+        stamp: ExecutionStamp {
+            node_id: "ca".into(),
+            boot_id: "boot".into(),
+            epoch: 11,
+            publisher_generation: 2,
+            owner: Some("ca".into()),
+        },
+        held: false,
+        receipt: None,
+    });
+    let mut local = empty_node("ny", "NY", "", 5, true, now);
+    local.last_seen = Some(now);
+    local.health = ClusterHealth::healthy();
+    let status = ClusterStatus {
+        enabled: true,
+        local_node_id: "ny".into(),
+        active_owner: Some("ca".into()),
+        lease_until: Some(now + 30),
+        config_version: "cfg-1".into(),
+        auto_failover: true,
+        public_status: Default::default(),
+        nodes: vec![local, selected],
+    };
+    let projection = dashboard_projection(&status, LocalMonitoringState::Pending);
+    assert_eq!(projection.schema_version, 1);
+    assert_eq!(projection.execution_epoch, Some(11));
+    assert_eq!(projection.local_execution_epoch, None);
+    assert_eq!(projection.selected_owner.as_deref(), Some("ca"));
+    assert_eq!(projection.confirmed_owner, None);
+    assert_eq!(projection.handoff_phase, ClusterHandoffPhase::Pending);
+    assert_eq!(projection.local_monitoring, LocalMonitoringState::Pending);
+    let ca = projection
+        .nodes
+        .iter()
+        .find(|node| node.node_id == "ca")
+        .unwrap();
+    assert!(ca.selected);
+    assert!(!ca.confirmed);
+    assert_eq!(ca.readiness, ClusterReadiness::Pending);
+}
+
+#[test]
+fn dashboard_projection_keeps_uploader_only_and_network_states_distinct() {
+    let now = now_secs();
+    let mut sg = empty_node("sg", "SG", "", 0, true, now);
+    sg.last_seen = Some(now);
+    sg.health = ClusterHealth::healthy();
+    sg.execution_role = crate::config::ClusterExecutionRole::UploaderOnly;
+    let mut jp = empty_node("jp", "JP", "", 10, false, now);
+    jp.last_seen = Some(now);
+    jp.network_unstable = true;
+    jp.health = ClusterHealth::unhealthy("network_unstable", false, true);
+    let status = ClusterStatus {
+        enabled: true,
+        local_node_id: "sg".into(),
+        active_owner: None,
+        lease_until: None,
+        config_version: String::new(),
+        auto_failover: true,
+        public_status: Default::default(),
+        nodes: vec![sg, jp],
+    };
+    let projection = dashboard_projection(&status, LocalMonitoringState::UploaderOnly);
+    assert_eq!(
+        projection.local_monitoring,
+        LocalMonitoringState::UploaderOnly
+    );
+    let sg = projection
+        .nodes
+        .iter()
+        .find(|node| node.node_id == "sg")
+        .unwrap();
+    assert_eq!(sg.readiness, ClusterReadiness::Blocked);
+    let jp = projection
+        .nodes
+        .iter()
+        .find(|node| node.node_id == "jp")
+        .unwrap();
+    assert_eq!(jp.availability, ClusterAvailability::NetworkUnstable);
+    assert_eq!(jp.readiness, ClusterReadiness::Blocked);
+}
+
+#[test]
+fn disabled_cluster_projection_is_explicit_and_has_no_selected_owner() {
+    let _guard = ClusterStateGuard::new();
+    let mut cfg = test_config("local", 0);
+    cfg.cluster.enabled = false;
+
+    let (status, local_monitoring) = read_cluster_dashboard_for_config(&cfg);
+    assert!(!status.enabled);
+    assert_eq!(local_monitoring, LocalMonitoringState::Disabled);
+
+    let projection = dashboard_projection(&status, local_monitoring);
+    assert_eq!(projection.handoff_phase, ClusterHandoffPhase::Disabled);
+    assert_eq!(projection.local_monitoring, LocalMonitoringState::Disabled);
+    assert_eq!(projection.selected_owner, None);
+    assert_eq!(projection.confirmed_owner, None);
+    assert!(projection.nodes.is_empty());
+}
+
+#[test]
+fn dashboard_projection_exposes_failed_restart_recovery_separately() {
+    let now = now_secs();
+    let mut local = empty_node("local", "Local", "", 0, true, now);
+    local.last_seen = Some(now);
+    local.health = ClusterHealth::healthy();
+    local.execution = Some(ExecutionSnapshot {
+        stamp: ExecutionStamp {
+            node_id: "local".into(),
+            boot_id: "boot".into(),
+            epoch: 4,
+            publisher_generation: 2,
+            owner: Some("local".into()),
+        },
+        held: false,
+        receipt: Some(ModeReceipt {
+            precondition: ModePrecondition {
+                execution: ExecutionStamp {
+                    node_id: "local".into(),
+                    boot_id: "boot".into(),
+                    epoch: 4,
+                    publisher_generation: 2,
+                    owner: Some("local".into()),
+                },
+                request_id: "request".into(),
+            },
+            active: true,
+            fingerprint: "request-fingerprint".into(),
+            completed_epoch: 4,
+            completed: true,
+        }),
+    });
+    local.restart = Some(crate::runtime::restart::RestartStatus {
+        boot_id: "boot".into(),
+        state: "failed".into(),
+        stream_preserved: false,
+        reason: Some("exec_failed".into()),
+    });
+    let status = ClusterStatus {
+        enabled: true,
+        local_node_id: "local".into(),
+        active_owner: Some("local".into()),
+        lease_until: Some(now + 30),
+        config_version: String::new(),
+        auto_failover: true,
+        public_status: Default::default(),
+        nodes: vec![local],
+    };
+    let projection = dashboard_projection(&status, LocalMonitoringState::Allowed);
+    assert_eq!(
+        projection.handoff_phase,
+        ClusterHandoffPhase::RecoveryRequired
+    );
+    assert_eq!(projection.confirmed_owner.as_deref(), Some("local"));
+}
+
+#[test]
+fn stale_owner_receipt_does_not_advertise_current_readiness() {
+    let mut local = empty_node("local", "Local", "", 0, true, 100);
+    local.last_seen = Some(1);
+    local.health = ClusterHealth::unhealthy("heartbeat_timeout", true, false);
+    local.execution = Some(ExecutionSnapshot {
+        stamp: ExecutionStamp {
+            node_id: "local".into(),
+            boot_id: "old-boot".into(),
+            epoch: 12,
+            publisher_generation: 6,
+            owner: Some("local".into()),
+        },
+        held: false,
+        receipt: Some(ModeReceipt {
+            precondition: ModePrecondition {
+                execution: ExecutionStamp {
+                    node_id: "local".into(),
+                    boot_id: "old-boot".into(),
+                    epoch: 12,
+                    publisher_generation: 6,
+                    owner: Some("local".into()),
+                },
+                request_id: "old-request".into(),
+            },
+            active: true,
+            fingerprint: "old-fingerprint".into(),
+            completed_epoch: 12,
+            completed: true,
+        }),
+    });
+    let status = ClusterStatus {
+        enabled: true,
+        local_node_id: "local".into(),
+        active_owner: Some("local".into()),
+        lease_until: Some(130),
+        config_version: String::new(),
+        auto_failover: true,
+        public_status: Default::default(),
+        nodes: vec![local],
+    };
+    let projection = dashboard_projection(&status, LocalMonitoringState::NoQuorum);
+    assert_eq!(projection.confirmed_owner, None);
+    assert_eq!(
+        projection.nodes[0].availability,
+        ClusterAvailability::Offline
+    );
+    assert_eq!(projection.nodes[0].readiness, ClusterReadiness::Unknown);
+}
+
+#[test]
+fn typed_local_gate_distinguishes_persistence_quorum_and_owner_disagreement() {
+    let now = now_secs();
+    let mut cfg = test_config("local", 0);
+    cfg.cluster.enabled = true;
+    cfg.cluster.peers = vec![
+        ClusterPeer {
+            node_id: "peer-a".into(),
+            name: "A".into(),
+            api_url: String::new(),
+            priority: 1,
+        },
+        ClusterPeer {
+            node_id: "peer-b".into(),
+            name: "B".into(),
+            api_url: String::new(),
+            priority: 2,
+        },
+    ];
+    let mut state = ClusterState {
+        active_owner: Some("local".into()),
+        ..ClusterState::default()
+    };
+    let mut local = empty_node("local", "Local", "", 0, true, now);
+    local.last_seen = Some(now);
+    local.health = ClusterHealth::healthy();
+    state.nodes.insert("local".into(), local);
+
+    assert_eq!(
+        super::fencing::local_monitoring_state_from_state(&state, &cfg, now),
+        LocalMonitoringState::NoQuorum,
+    );
+
+    state.handoff_persistence_required = true;
+    assert_eq!(
+        super::fencing::local_monitoring_state_from_state(&state, &cfg, now),
+        LocalMonitoringState::Uncommitted,
+    );
+    state.handoff_persistence_required = false;
+    state.peer_heartbeat_acks.insert("peer-a".into(), now);
+    let members = [
+        "local".to_string(),
+        "peer-a".to_string(),
+        "peer-b".to_string(),
+    ]
+    .into_iter()
+    .collect();
+    state.peer_owner_views.insert(
+        "peer-a".into(),
+        super::state::PeerOwnerView {
+            owner: Some("peer-b".into()),
+            received_at: now,
+            members,
+            confirmed_by_heartbeat: true,
+        },
+    );
+    assert_eq!(
+        super::fencing::local_monitoring_state_from_state(&state, &cfg, now),
+        LocalMonitoringState::OwnerDisagreement,
+    );
 }
 
 #[tokio::test]

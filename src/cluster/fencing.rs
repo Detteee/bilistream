@@ -69,6 +69,52 @@ pub fn local_monitoring_allowed(cfg: &Config) -> bool {
     local_monitoring_block_reason(cfg).is_none()
 }
 
+/// Typed form of the same execution gate used by the runtime and publisher.
+/// The admin projection consumes this result instead of re-deriving authority
+/// from an owner label, heartbeat or lease.
+pub(crate) fn local_monitoring_state_from_state(
+    state: &ClusterState,
+    cfg: &Config,
+    now: u64,
+) -> LocalMonitoringState {
+    #[cfg(target_os = "linux")]
+    if state.restart_continuation.is_some() {
+        return LocalMonitoringState::Pending;
+    }
+    if super::membership::membership_block_reason().is_some() {
+        return LocalMonitoringState::Blocked;
+    }
+    if !cfg.cluster.can_restream(&cfg.cluster.node_id) {
+        return LocalMonitoringState::UploaderOnly;
+    }
+    if !cfg.cluster.enabled {
+        return LocalMonitoringState::Disabled;
+    }
+
+    if state.active_owner.as_deref() != Some(cfg.cluster.node_id.as_str()) {
+        return LocalMonitoringState::Standby;
+    }
+    if state.local_draining {
+        return LocalMonitoringState::Draining;
+    }
+    if state.local_fault_latched {
+        return LocalMonitoringState::NetworkUnstable;
+    }
+    if state.local_execution_held || !state.pending_handoffs.is_empty() {
+        return LocalMonitoringState::Pending;
+    }
+    if !super::handoff::execution_committed(state, cfg) {
+        return LocalMonitoringState::Uncommitted;
+    }
+    if !state_has_fresh_quorum(state, cfg, now) {
+        return LocalMonitoringState::NoQuorum;
+    }
+    if !state_has_owner_agreement(state, cfg, now) {
+        return LocalMonitoringState::OwnerDisagreement;
+    }
+    LocalMonitoringState::Allowed
+}
+
 pub(crate) fn notify_monitoring_changed() {
     crate::AppState::process_cluster_monitoring_notify().notify_waiters();
 }

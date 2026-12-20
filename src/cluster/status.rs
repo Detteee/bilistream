@@ -41,6 +41,130 @@ pub(crate) fn current_active_owner() -> Option<String> {
     cluster_state_read().active_owner.clone()
 }
 
+/// Build the versioned UI projection from one already assembled status. This
+/// function has no network or persistence side effects and never infers
+/// execution permission from `active_owner` alone.
+pub fn dashboard_projection(
+    status: &ClusterStatus,
+    local_monitoring: LocalMonitoringState,
+) -> ClusterDashboardProjection {
+    let execution_epoch = status
+        .active_owner
+        .as_ref()
+        .and_then(|owner| status.nodes.iter().find(|node| &node.node_id == owner))
+        .and_then(|node| node.execution.as_ref())
+        .map(|execution| execution.stamp.epoch);
+    let local_execution_epoch = status
+        .nodes
+        .iter()
+        .find(|node| node.is_local)
+        .and_then(|node| node.execution.as_ref())
+        .map(|execution| execution.stamp.epoch);
+    let confirmed_owner = status.active_owner.as_deref().and_then(|owner| {
+        status
+            .nodes
+            .iter()
+            .find(|node| node.node_id == owner)
+            .filter(|node| {
+                node.health.healthy
+                    && !node.health.stale
+                    && !node.draining
+                    && !node.network_unstable
+                    && super::handoff::confirmed_monitor_owner(node)
+            })
+            .map(|node| node.node_id.clone())
+    });
+    let local = status.nodes.iter().find(|node| node.is_local);
+    let handoff_phase = if !status.enabled {
+        ClusterHandoffPhase::Disabled
+    } else if local.is_some_and(|node| {
+        node.restart.as_ref().is_some_and(|restart| {
+            matches!(
+                restart.state.as_str(),
+                "preparing" | "accepted" | "adopting"
+            )
+        })
+    }) {
+        ClusterHandoffPhase::Recovering
+    } else if status
+        .active_owner
+        .as_ref()
+        .and_then(|owner| status.nodes.iter().find(|node| &node.node_id == owner))
+        .is_some_and(|node| {
+            node.restart
+                .as_ref()
+                .is_some_and(|restart| restart.state == "failed")
+        })
+    {
+        ClusterHandoffPhase::RecoveryRequired
+    } else if status.active_owner != confirmed_owner {
+        ClusterHandoffPhase::Pending
+    } else {
+        ClusterHandoffPhase::Stable
+    };
+
+    let nodes = status
+        .nodes
+        .iter()
+        .map(|node| {
+            let availability = if node.draining {
+                ClusterAvailability::Draining
+            } else if node.network_unstable {
+                ClusterAvailability::NetworkUnstable
+            } else if node.last_seen.is_none() {
+                ClusterAvailability::Unknown
+            } else if node.health.stale {
+                ClusterAvailability::Offline
+            } else if !node.health.healthy {
+                ClusterAvailability::Unhealthy
+            } else {
+                ClusterAvailability::Ready
+            };
+            let confirmed = status.active_owner.as_deref() == Some(node.node_id.as_str())
+                && super::handoff::confirmed_monitor_owner(node);
+            let readiness = if node.execution_role
+                == crate::config::ClusterExecutionRole::UploaderOnly
+            {
+                ClusterReadiness::Blocked
+            } else if matches!(
+                availability,
+                ClusterAvailability::Unknown | ClusterAvailability::Offline
+            ) {
+                ClusterReadiness::Unknown
+            } else if matches!(
+                availability,
+                ClusterAvailability::Draining
+                    | ClusterAvailability::NetworkUnstable
+                    | ClusterAvailability::Unhealthy
+            ) {
+                ClusterReadiness::Blocked
+            } else if status.active_owner.as_deref() == Some(node.node_id.as_str()) && !confirmed {
+                ClusterReadiness::Pending
+            } else {
+                ClusterReadiness::Ready
+            };
+            ClusterDashboardNode {
+                node_id: node.node_id.clone(),
+                availability,
+                readiness,
+                selected: status.active_owner.as_deref() == Some(node.node_id.as_str()),
+                confirmed,
+            }
+        })
+        .collect();
+
+    ClusterDashboardProjection {
+        schema_version: 1,
+        execution_epoch,
+        local_execution_epoch,
+        selected_owner: status.active_owner.clone(),
+        confirmed_owner,
+        handoff_phase,
+        local_monitoring,
+        nodes,
+    }
+}
+
 pub fn local_node_is_active_owner(cfg: &Config) -> bool {
     if !cfg.cluster.enabled {
         return true;
@@ -64,6 +188,22 @@ pub async fn get_cluster_status_for_config(cfg: &Config) -> ClusterStatus {
     let local = collect_local_snapshot(cfg, config_version.clone()).await;
     update_node(local, &cfg.cluster.node_id);
     compute_cluster_status_view(cfg, config_version)
+}
+
+pub(crate) fn read_cluster_dashboard_for_config(
+    cfg: &Config,
+) -> (ClusterStatus, LocalMonitoringState) {
+    let now = now_secs();
+    if !cfg.cluster.enabled {
+        return (
+            disabled_cluster_status(cfg, monitored_config_version(cfg)),
+            super::fencing::local_monitoring_state_from_state(&cluster_state_read(), cfg, now),
+        );
+    }
+    let mut state = cluster_state_read().clone();
+    let status = build_status_from_state(&mut state, cfg, monitored_config_version(cfg), now);
+    let local_monitoring = super::fencing::local_monitoring_state_from_state(&state, cfg, now);
+    (status, local_monitoring)
 }
 
 pub fn force_failover(cfg: &Config, target_node_id: Option<String>) -> ClusterStatus {

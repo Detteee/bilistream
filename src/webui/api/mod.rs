@@ -274,6 +274,7 @@ mod tests {
             },
             youtube: Some(YtStatus {
                 is_live: false,
+                source_state: crate::webui::state::SourceState::Offline,
                 enable_monitor: true,
                 warning_held: false,
                 title: None,
@@ -291,6 +292,7 @@ mod tests {
             }),
             twitch: Some(TwStatus {
                 is_live: false,
+                source_state: crate::webui::state::SourceState::Offline,
                 enable_monitor: true,
                 warning_held: false,
                 title: None,
@@ -308,6 +310,7 @@ mod tests {
             }),
             niconico: Some(NicoStatus {
                 is_live: false,
+                source_state: crate::webui::state::SourceState::Offline,
                 enable_monitor: true,
                 warning_held: false,
                 title: None,
@@ -327,6 +330,7 @@ mod tests {
             priority_channel: Some(PriorityChannelStatus {
                 default_area_name: Some("测试分区".into()),
                 enabled: true,
+                source_state: crate::webui::state::SourceState::Offline,
                 auto_restart: true,
                 warning_held: false,
                 channel_name: "priority".to_string(),

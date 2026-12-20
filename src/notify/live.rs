@@ -96,7 +96,11 @@ fn looks_like_youtube_channel_id(value: &str) -> bool {
 /// rows after `videos.list` are the YouTube go-live signal.
 pub fn observations(status: &StatusData) -> Vec<LiveObservation> {
     let mut out = Vec::new();
-    if let Some(tw) = status.twitch.as_ref().filter(|s| s.is_live) {
+    if let Some(tw) = status
+        .twitch
+        .as_ref()
+        .filter(|s| s.source_state == crate::webui::state::SourceState::Live)
+    {
         // Twitch hands out a grey placeholder card until the encoder has been
         // up for a while, and the notice goes out before that: a placeholder
         // cover is worse than no cover, so this platform never carries one.
@@ -108,7 +112,11 @@ pub fn observations(status: &StatusData) -> Vec<LiveObservation> {
             None,
         ));
     }
-    if let Some(nico) = status.niconico.as_ref().filter(|s| s.is_live) {
+    if let Some(nico) = status
+        .niconico
+        .as_ref()
+        .filter(|s| s.source_state == crate::webui::state::SourceState::Live)
+    {
         out.push((
             "niconico",
             nico.channel_id.clone(),
@@ -594,6 +602,7 @@ mod tests {
         let status = StatusData {
             twitch: Some(crate::webui::state::TwStatus {
                 is_live: true,
+                source_state: crate::webui::state::SourceState::Live,
                 enable_monitor: false,
                 warning_held: false,
                 title: Some("夜の配信".into()),
@@ -1606,6 +1615,7 @@ mod tests {
             bilibili: Default::default(),
             youtube: Some(crate::webui::state::YtStatus {
                 is_live: true,
+                source_state: crate::webui::state::SourceState::Live,
                 enable_monitor: true,
                 warning_held: false,
                 title: Some("歌枠".into()),
@@ -1623,6 +1633,7 @@ mod tests {
             }),
             twitch: Some(crate::webui::state::TwStatus {
                 is_live: true,
+                source_state: crate::webui::state::SourceState::Live,
                 enable_monitor: true,
                 warning_held: false,
                 title: Some("hi".into()),

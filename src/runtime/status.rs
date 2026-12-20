@@ -30,6 +30,12 @@ pub(super) fn publish_webui_status(
             let yt_answer = sources.youtube.as_ref().ok();
             Some(bilistream::YtStatus {
                 is_live: yt_answer.is_some_and(|source| source.is_live),
+                source_state: bilistream::webui::state::SourceState::from_check(
+                    cfg.youtube.enable_monitor,
+                    yt_answer.is_some_and(|source| source.is_live),
+                    false,
+                    sources.youtube.as_ref().is_err(),
+                ),
                 enable_monitor: cfg.youtube.enable_monitor,
                 warning_held: bilistream::plugins::danmaku::source_warning_held(cfg, "YT"),
                 title: yt_answer.and_then(|source| source.title.clone()),
@@ -57,6 +63,12 @@ pub(super) fn publish_webui_status(
             let tw_answer = sources.twitch.as_ref().ok();
             Some(bilistream::TwStatus {
                 is_live: tw_answer.is_some_and(|source| source.is_live),
+                source_state: bilistream::webui::state::SourceState::from_check(
+                    cfg.twitch.enable_monitor,
+                    tw_answer.is_some_and(|source| source.is_live),
+                    false,
+                    sources.twitch.as_ref().is_err(),
+                ),
                 enable_monitor: cfg.twitch.enable_monitor,
                 warning_held: bilistream::plugins::danmaku::source_warning_held(cfg, "TW"),
                 title: tw_answer.and_then(|source| source.title.clone()),
@@ -84,6 +96,13 @@ pub(super) fn publish_webui_status(
             let nico_answer = sources.niconico.as_ref().ok();
             Some(bilistream::NicoStatus {
                 is_live: nico_answer.is_some_and(|source| source.is_live),
+                source_state: bilistream::webui::state::SourceState::from_check(
+                    cfg.niconico.enable_monitor,
+                    nico_answer.is_some_and(|source| source.is_live),
+                    nico_answer
+                        .is_some_and(|source| !source.is_live && source.start_time.is_some()),
+                    sources.niconico.as_ref().is_err(),
+                ),
                 enable_monitor: cfg.niconico.enable_monitor,
                 warning_held: bilistream::plugins::danmaku::source_warning_held(cfg, "NC"),
                 title: nico_answer.and_then(|source| source.title.clone()),
@@ -141,19 +160,26 @@ pub(super) fn publish_webui_status(
             } else {
                 (false, None, None)
             };
+            let check_error = priority_check_error(
+                is_live,
+                sources.priority_youtube.as_ref().err().map(String::as_str),
+                sources.priority_twitch.as_ref().err().map(String::as_str),
+            );
             Some(bilistream::PriorityChannelStatus {
                 enabled: cfg.priority_channel.enabled,
+                source_state: bilistream::webui::state::SourceState::from_check(
+                    cfg.priority_channel.enabled,
+                    is_live,
+                    false,
+                    check_error.is_some(),
+                ),
                 auto_restart: cfg.priority_channel.auto_restart,
                 warning_held: bilistream::plugins::danmaku::priority_warning_held(cfg),
                 channel_name: cfg.priority_channel.channel_name.clone(),
                 is_live,
                 platform,
                 title,
-                check_error: priority_check_error(
-                    is_live,
-                    sources.priority_youtube.as_ref().err().map(String::as_str),
-                    sources.priority_twitch.as_ref().err().map(String::as_str),
-                ),
+                check_error,
                 default_area: cfg.priority_channel.default_area,
                 default_area_name: crate::plugins::get_area_name(cfg.priority_channel.default_area),
             })

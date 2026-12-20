@@ -15,7 +15,9 @@
 use serde::{Deserialize, Serialize};
 
 use crate::cluster::{ClusterNodeRole, ClusterNodeSnapshot, ClusterStatus, ClusterStreamIdentity};
-use crate::webui::state::{BiliStatus, NetworkStatus, NicoStatus, StatusData, TwStatus, YtStatus};
+use crate::webui::state::{
+    BiliStatus, NetworkStatus, NicoStatus, SourceState, StatusData, TwStatus, YtStatus,
+};
 
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
 pub struct PublicStatus {
@@ -54,6 +56,8 @@ pub struct PublicBiliStatus {
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
 pub struct PublicPlatformStatus {
     pub is_live: bool,
+    #[serde(default)]
+    pub source_state: SourceState,
     pub enable_monitor: bool,
     pub channel_name: String,
     pub title: Option<String>,
@@ -65,6 +69,8 @@ pub struct PublicPlatformStatus {
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
 pub struct PublicNiconicoStatus {
     pub is_live: bool,
+    #[serde(default)]
+    pub source_state: SourceState,
     pub enable_monitor: bool,
     pub channel_name: String,
     pub title: Option<String>,
@@ -153,6 +159,7 @@ impl From<&YtStatus> for PublicPlatformStatus {
     fn from(yt: &YtStatus) -> Self {
         Self {
             is_live: yt.is_live,
+            source_state: yt.source_state,
             enable_monitor: yt.enable_monitor,
             channel_name: yt.channel_name.clone(),
             title: yt.title.clone(),
@@ -167,6 +174,7 @@ impl From<&TwStatus> for PublicPlatformStatus {
     fn from(tw: &TwStatus) -> Self {
         Self {
             is_live: tw.is_live,
+            source_state: tw.source_state,
             enable_monitor: tw.enable_monitor,
             channel_name: tw.channel_name.clone(),
             title: tw.title.clone(),
@@ -181,6 +189,7 @@ impl From<&NicoStatus> for PublicNiconicoStatus {
     fn from(nc: &NicoStatus) -> Self {
         Self {
             is_live: nc.is_live,
+            source_state: nc.source_state,
             enable_monitor: nc.enable_monitor,
             channel_name: nc.channel_name.clone(),
             title: nc.title.clone(),
@@ -387,6 +396,7 @@ mod tests {
             },
             youtube: Some(YtStatus {
                 is_live: true,
+                source_state: crate::webui::state::SourceState::Live,
                 enable_monitor: true,
                 warning_held: false,
                 title: Some("YT title".to_string()),
@@ -466,6 +476,7 @@ mod tests {
             keys(&value["youtube"]),
             sorted(&[
                 "is_live",
+                "source_state",
                 "enable_monitor",
                 "channel_name",
                 "title",
@@ -606,6 +617,7 @@ mod tests {
         let mut status = sample_status();
         status.twitch = Some(TwStatus {
             is_live: true,
+            source_state: crate::webui::state::SourceState::Live,
             enable_monitor: true,
             warning_held: false,
             title: Some("TW title".to_string()),
@@ -626,6 +638,22 @@ mod tests {
         let twitch = payload.twitch.expect("twitch card");
         assert_eq!(twitch.topic.as_deref(), Some("VALORANT"));
         assert_eq!(twitch.channel_name, "kamito_jp");
+    }
+
+    #[test]
+    fn safe_source_unknown_survives_the_public_projection_without_error_text() {
+        let mut status = sample_status();
+        let youtube = status.youtube.as_mut().unwrap();
+        youtube.is_live = true;
+        youtube.source_state = SourceState::Unknown;
+        youtube.check_error = Some("private provider detail".into());
+
+        let payload = PublicStatus::build(Some(&status), &sample_cluster());
+        let json = serde_json::to_value(payload).unwrap();
+        assert_eq!(json["youtube"]["is_live"], true);
+        assert_eq!(json["youtube"]["source_state"], "unknown");
+        assert!(json["youtube"].get("check_error").is_none());
+        assert!(!json.to_string().contains("private provider detail"));
     }
 
     #[test]
