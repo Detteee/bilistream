@@ -271,15 +271,23 @@ async fn command_output_cancellable_inner(
         biased;
         _ = &mut cancelled => Err(interrupted()),
         result = tokio::time::timeout_at(deadline, async {
-        let stderr = async {
-            if let Some(progress) = progress {
+        let stdout_progress = progress.clone();
+        let stderr_progress = progress;
+        let stdout = async move {
+            if let Some(progress) = stdout_progress {
+                read_limited_with_progress(stdout, progress).await
+            } else {
+                read_limited(stdout).await
+            }
+        };
+        let stderr = async move {
+            if let Some(progress) = stderr_progress {
                 read_limited_with_progress(stderr, progress).await
             } else {
                 read_limited(stderr).await
             }
         };
-        let (status, stdout, stderr) =
-            tokio::try_join!(child.wait(), read_limited(stdout), stderr)?;
+        let (status, stdout, stderr) = tokio::try_join!(child.wait(), stdout, stderr)?;
         Ok::<_, io::Error>(Output {
             status,
             stdout,
@@ -383,6 +391,35 @@ mod process_tests {
             Some(ProcessProgress {
                 downloaded_bytes: 12,
                 total_bytes: Some(24),
+            })
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn progress_template_written_to_stdout_is_forwarded_too() {
+        let mut command = Command::new("sh");
+        command.args([
+            "-c",
+            "printf 'BILISTREAM_PROGRESS 24 48 60\\n'; printf ok >&2",
+        ]);
+        let (progress_tx, mut progress_rx) = mpsc::channel(1);
+        let output = command_output_with_timeout_and_progress(
+            command,
+            Duration::from_secs(5),
+            "stdout progress fixture",
+            progress_tx,
+        )
+        .await
+        .unwrap();
+
+        assert!(output.status.success());
+        assert_eq!(output.stderr, b"ok");
+        assert_eq!(
+            progress_rx.recv().await,
+            Some(ProcessProgress {
+                downloaded_bytes: 24,
+                total_bytes: Some(48),
             })
         );
     }

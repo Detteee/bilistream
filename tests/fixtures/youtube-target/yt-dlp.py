@@ -15,7 +15,16 @@ if mode == 'error' or (mode == 'selected_error' and url.path == '/watch'):
     sys.exit(1)
 if mode == 'wrong_video':
     video_id = 'SM4HBbF7kBY'
-live_status = 'was_live' if mode == 'archive' or (mode == 'selected_archive' and url.path == '/watch') else 'is_live'
+if mode == 'channel_fallback':
+    if url.path == '/watch' and video_id != 'NewVid00001':
+        live_status = 'was_live'
+    elif url.path != '/watch':
+        video_id = 'NewVid00001'
+        live_status = 'is_live'
+    else:
+        live_status = 'is_live'
+else:
+    live_status = 'was_live' if mode == 'archive' or (mode == 'selected_archive' and url.path == '/watch') else 'is_live'
 print(json.dumps({
     'id': video_id,
     'title': 'source ' + video_id,

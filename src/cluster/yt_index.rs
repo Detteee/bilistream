@@ -15,6 +15,7 @@ use super::state::{
 use super::types::{ClusterNodeSnapshot, PeerApiResponse, YtIndexPayload};
 use crate::config::Config;
 use crate::logging::{human_elapsed, safe_diagnostic, safe_text, FailureReport};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
@@ -40,6 +41,8 @@ impl YtIndexRole {
 }
 
 static ROLE: RwLock<YtIndexRole> = RwLock::new(YtIndexRole::Standalone);
+/// Invalidates provider work started under an earlier ownership decision.
+static ROLE_EPOCH: AtomicU64 = AtomicU64::new(0);
 /// What this node's heartbeat says about its role, set with `ROLE`.
 static NODE_STATE: RwLock<Option<super::types::YtIndexNodeState>> = RwLock::new(None);
 
@@ -94,6 +97,10 @@ pub(crate) fn yt_index_role() -> YtIndexRole {
     recover_read_lock(&ROLE, "YouTube index role").clone()
 }
 
+pub(crate) fn yt_index_epoch() -> u64 {
+    ROLE_EPOCH.load(Ordering::Acquire)
+}
+
 /// Runs `f` as if this node held `role`, leaving the process-wide role alone.
 #[cfg(test)]
 pub(crate) async fn with_yt_index_role<F: std::future::Future>(
@@ -130,7 +137,7 @@ enum Wanted {
 fn wanted_role(
     cfg: &Config,
     owner: Option<&ClusterNodeSnapshot>,
-    usable_keys: usize,
+    can_serve_index: bool,
     now: u64,
 ) -> Wanted {
     let public = &cfg.cluster.public_status;
@@ -138,7 +145,7 @@ fn wanted_role(
         return Wanted::Standalone;
     }
     if public.runs_on(&cfg.cluster.node_id) {
-        return if usable_keys > 0 {
+        return if can_serve_index {
             Wanted::Owner
         } else {
             Wanted::Standalone
@@ -320,9 +327,14 @@ impl Worker {
         let wanted = {
             let usable_keys =
                 crate::plugins::youtube_data::usable_key_count(&cfg.youtube_api_keys());
+            let published = crate::plugins::youtube_index::published();
+            let has_published_items = published
+                .as_ref()
+                .is_some_and(|index| !index.videos.is_empty() || !index.discovered.is_empty());
+            let can_serve_index = usable_keys > 0 || has_published_items;
             let state = cluster_state_read();
             let owner = state.nodes.get(cfg.cluster.public_status.node_id.trim());
-            wanted_role(cfg, owner, usable_keys, now_secs())
+            wanted_role(cfg, owner, can_serve_index, now_secs())
         };
         let (owner, version) = match wanted {
             Wanted::Standalone => {
@@ -458,10 +470,21 @@ fn publish_role(
     next: YtIndexRole,
     on_peer_change: impl FnOnce(Option<&YtIndexPayload>, &YtIndexPayload),
 ) {
-    let previous = std::mem::replace(
-        &mut *recover_write_lock(slot, "YouTube index role"),
-        next.clone(),
-    );
+    let mut role = recover_write_lock(slot, "YouTube index role");
+    let unchanged = match (&*role, &next) {
+        (YtIndexRole::Standalone, YtIndexRole::Standalone)
+        | (YtIndexRole::Owner, YtIndexRole::Owner) => true,
+        (YtIndexRole::Peer(before), YtIndexRole::Peer(after)) => Arc::ptr_eq(before, after),
+        _ => false,
+    };
+    if !unchanged {
+        ROLE_EPOCH.fetch_add(1, Ordering::AcqRel);
+        if !matches!(next, YtIndexRole::Owner) {
+            crate::plugins::youtube_index::clear();
+        }
+    }
+    let previous = std::mem::replace(&mut *role, next.clone());
+    drop(role);
     let YtIndexRole::Peer(index) = next else {
         return;
     };
@@ -491,7 +514,6 @@ pub(crate) async fn run_yt_index() {
         };
         let role = worker.cycle(&cfg).await;
         worker.note(&role);
-        let peer = matches!(role, YtIndexRole::Peer(_));
         *recover_write_lock(&NODE_STATE, "YouTube index node state") = describe_role(
             &cfg,
             &role,
@@ -510,9 +532,6 @@ pub(crate) async fn run_yt_index() {
         });
         // `main`'s store worker is the one refresher (and publishes on the
         // public-status node); a peer keeps no store of its own.
-        if peer {
-            crate::plugins::youtube_index::clear();
-        }
         tokio::time::sleep(cycle_period(&cfg)).await;
     }
 }
@@ -716,33 +735,41 @@ mod tests {
 
         let mut off = cfg.clone();
         off.cluster.enabled = false;
-        assert_eq!(wanted_role(&off, Some(&fresh), 1, now), Wanted::Standalone);
+        assert_eq!(
+            wanted_role(&off, Some(&fresh), true, now),
+            Wanted::Standalone
+        );
         let mut unset = cfg.clone();
         unset.cluster.public_status.node_id.clear();
         assert_eq!(
-            wanted_role(&unset, Some(&fresh), 1, now),
+            wanted_role(&unset, Some(&fresh), true, now),
             Wanted::Standalone
         );
 
         let local = peer_config("owner");
-        assert_eq!(wanted_role(&local, None, 1, now), Wanted::Owner);
-        assert_eq!(wanted_role(&local, None, 0, now), Wanted::Standalone);
+        // The owner remains authoritative with an exhausted quota while it
+        // still has a published snapshot to serve.
+        assert_eq!(wanted_role(&local, None, true, now), Wanted::Owner);
+        assert_eq!(wanted_role(&local, None, false, now), Wanted::Standalone);
 
         // A peer's own keys do not matter while the owner is fresh.
-        assert_eq!(wanted_role(&cfg, Some(&fresh), 0, now), peer);
-        assert_eq!(wanted_role(&cfg, Some(&fresh), 3, now), peer);
+        assert_eq!(wanted_role(&cfg, Some(&fresh), false, now), peer);
+        assert_eq!(wanted_role(&cfg, Some(&fresh), true, now), peer);
 
         let timeout = cfg.cluster.failover_timeout_secs;
         let last_fresh = owner(Some("v1"), now - timeout);
-        assert_eq!(wanted_role(&cfg, Some(&last_fresh), 0, now), peer);
+        assert_eq!(wanted_role(&cfg, Some(&last_fresh), false, now), peer);
         let stale = owner(Some("v1"), now - timeout - 1);
-        assert_eq!(wanted_role(&cfg, Some(&stale), 3, now), Wanted::Standalone);
-        let keyless_or_older = owner(None, now);
         assert_eq!(
-            wanted_role(&cfg, Some(&keyless_or_older), 3, now),
+            wanted_role(&cfg, Some(&stale), true, now),
             Wanted::Standalone
         );
-        assert_eq!(wanted_role(&cfg, None, 3, now), Wanted::Standalone);
+        let keyless_or_older = owner(None, now);
+        assert_eq!(
+            wanted_role(&cfg, Some(&keyless_or_older), true, now),
+            Wanted::Standalone
+        );
+        assert_eq!(wanted_role(&cfg, None, true, now), Wanted::Standalone);
     }
 
     #[test]

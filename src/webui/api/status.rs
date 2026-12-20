@@ -1,6 +1,6 @@
 use super::*;
 use crate::plugins::source_status::SourceStatus;
-use crate::webui::state::BiliAccountSourceState;
+use crate::webui::state::{BiliAccountSourceState, StatusSource};
 use std::sync::Mutex;
 use std::time::Instant;
 
@@ -14,6 +14,16 @@ const ACCOUNT_ERROR_TTL: Duration = Duration::from_secs(60);
 
 /// Last account refresh: `(dede_user_id, attempted_at, succeeded)`.
 static ACCOUNT_REFRESH: Mutex<Option<(String, Instant, bool)>> = Mutex::new(None);
+
+fn record_source_check_error(cfg: &Config, source: StatusSource, error: &str) {
+    let diagnostic = crate::logging::safe_diagnostic(error);
+    crate::webui::state::refresh_status_cache_config_from(cfg);
+    crate::config::with_current_config(cfg, || {
+        update_status_cache_with(|status| {
+            status.set_check_error(source, Some(diagnostic));
+        });
+    });
+}
 
 /// True when cached account facts should be replaced; records the attempt.
 /// A different `dede_user_id` is always due, so a credential edit lands at once.
@@ -262,9 +272,13 @@ pub(crate) async fn refresh_youtube_status_cache_with_config(cfg: &Config) -> Re
     }
 
     // Same selection the monitor loop runs on, minus the yt-dlp URL lookup.
-    let source = crate::plugins::youtube::get_youtube_target_metadata(cfg)
-        .await
-        .map_err(|e| e.to_string())?;
+    let source = match crate::plugins::youtube::get_youtube_target_metadata(cfg).await {
+        Ok(source) => source,
+        Err(error) => {
+            record_source_check_error(cfg, StatusSource::YouTube, &error.to_string());
+            return Err(error.to_string());
+        }
+    };
 
     let area_name = crate::plugins::area_name_or_unknown(cfg.youtube.area_v2);
 
@@ -276,6 +290,7 @@ pub(crate) async fn refresh_youtube_status_cache_with_config(cfg: &Config) -> Re
                 warning_held: crate::plugins::danmaku::source_warning_held(cfg, "YT"),
                 title: source.title,
                 topic: source.topic,
+                check_error: None,
                 // Only a live broadcast has a cover: the platform CDN path is
                 // built from the video id, never fetched here.
                 thumbnail: if source.is_live {
@@ -308,9 +323,14 @@ pub(crate) async fn refresh_twitch_status_cache_with_config(cfg: &Config) -> Res
         return Err("尚未配置 Twitch 频道".to_string());
     }
 
-    let (is_live, game, title, _) = crate::plugins::get_twitch_status(&cfg.twitch.channel_id)
-        .await
-        .map_err(|e| e.to_string())?;
+    let (is_live, game, title, _) =
+        match crate::plugins::get_twitch_status(&cfg.twitch.channel_id).await {
+            Ok(status) => status,
+            Err(error) => {
+                record_source_check_error(cfg, StatusSource::Twitch, &error.to_string());
+                return Err(error.to_string());
+            }
+        };
     let area_name = crate::plugins::area_name_or_unknown(cfg.twitch.area_v2);
 
     crate::config::with_current_config(cfg, || {
@@ -321,6 +341,7 @@ pub(crate) async fn refresh_twitch_status_cache_with_config(cfg: &Config) -> Res
                 warning_held: crate::plugins::danmaku::source_warning_held(cfg, "TW"),
                 title,
                 game,
+                check_error: None,
                 // Twitch's preview CDN needs only the channel login.
                 thumbnail: if is_live {
                     crate::plugins::stream_thumbnail_url("TW", &cfg.twitch.channel_id, None, None)
@@ -353,9 +374,13 @@ pub(crate) async fn refresh_niconico_status_cache_with_config(cfg: &Config) -> R
         start_time: scheduled_start,
         video_id: live_id,
         ..
-    } = crate::plugins::get_niconico_status(&cfg.niconico)
-        .await
-        .map_err(|e| e.to_string())?;
+    } = match crate::plugins::get_niconico_status(&cfg.niconico).await {
+        Ok(status) => status,
+        Err(error) => {
+            record_source_check_error(cfg, StatusSource::Niconico, &error.to_string());
+            return Err(error.to_string());
+        }
+    };
     let area_name = crate::plugins::area_name_or_unknown(cfg.niconico.area_v2);
     let (channel_id, channel_name) = crate::plugins::niconico_channel_identity(&cfg.niconico);
 
@@ -364,6 +389,7 @@ pub(crate) async fn refresh_niconico_status_cache_with_config(cfg: &Config) -> R
         enable_monitor: cfg.niconico.enable_monitor,
         warning_held: crate::plugins::danmaku::source_warning_held(cfg, "NC"),
         title,
+        check_error: None,
         channel_name,
         channel_id,
         live_id,
@@ -398,7 +424,13 @@ pub(crate) async fn refresh_priority_channel_status_cache_with_config(
     // Metadata only: the panel shows what the platforms report, while the
     // background monitor additionally confirms a playable stream URL before it
     // switches, so the panel can read live slightly before a switch happens.
-    let liveness = crate::plugins::resolve_priority_channel_liveness(cfg).await;
+    let liveness = match crate::plugins::resolve_priority_channel_liveness(cfg).await {
+        Ok(liveness) => liveness,
+        Err(error) => {
+            record_source_check_error(cfg, StatusSource::Priority, &error.to_string());
+            return Err(error.to_string());
+        }
+    };
     let platform = liveness
         .platform
         .map(|platform| platform.api_name().to_string());
@@ -414,6 +446,7 @@ pub(crate) async fn refresh_priority_channel_status_cache_with_config(
                 is_live: platform.is_some(),
                 platform,
                 title,
+                check_error: None,
                 default_area: cfg.priority_channel.default_area,
                 default_area_name: crate::plugins::get_area_name(cfg.priority_channel.default_area),
             });

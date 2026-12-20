@@ -178,19 +178,19 @@ mod tests {
         let mut candidates = stream_candidates(
             &cfg,
             PassSources {
-                youtube: Default::default(),
-                twitch: SourceStatus {
+                youtube: Ok(Default::default()),
+                twitch: Ok(SourceStatus {
                     is_live: true,
                     ..Default::default()
-                },
-                niconico: SourceStatus {
+                }),
+                niconico: Ok(SourceStatus {
                     is_live: true,
                     ..Default::default()
-                },
+                }),
                 nico_channel_id: "secondary".into(),
                 nico_channel_name: "Another".into(),
-                priority_youtube: Default::default(),
-                priority_twitch: Default::default(),
+                priority_youtube: Ok(Default::default()),
+                priority_twitch: Ok(Default::default()),
             },
         );
         exclude_collisions(&[hit], &mut candidates);

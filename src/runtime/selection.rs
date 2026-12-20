@@ -1,4 +1,12 @@
 use super::{canonical_channel_id, Config, StreamCandidate, StreamPlatform};
+use std::collections::HashMap;
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(super) struct ProbeKey {
+    pub(super) platform: StreamPlatform,
+    pub(super) channel_id: String,
+    pub(super) video_id: Option<String>,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct ChannelProbe {
@@ -8,9 +16,20 @@ pub(super) struct ChannelProbe {
     pub(super) video_id: Option<String>,
 }
 
+impl ChannelProbe {
+    pub(super) fn key(&self) -> ProbeKey {
+        ProbeKey {
+            platform: self.platform,
+            channel_id: self.channel_id.clone(),
+            video_id: self.video_id.clone(),
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct SourceProbePlan {
     pub(super) channels: Vec<ChannelProbe>,
+    by_key: HashMap<ProbeKey, usize>,
     pub(super) youtube: Option<usize>,
     pub(super) twitch: Option<usize>,
     pub(super) priority_youtube: Option<usize>,
@@ -31,20 +50,23 @@ impl SourceProbePlan {
             return None;
         }
         let video_id = video_id.map(str::trim).filter(|value| !value.is_empty());
-        if let Some(index) = self.channels.iter().position(|probe| {
-            probe.platform == platform
-                && probe.channel_id == id
-                && probe.video_id.as_deref() == video_id
-        }) {
-            return Some(index);
+        let key = ProbeKey {
+            platform,
+            channel_id: id.clone(),
+            video_id: video_id.map(str::to_string),
+        };
+        if let Some(index) = self.by_key.get(&key) {
+            return Some(*index);
         }
         self.channels.push(ChannelProbe {
             platform,
             channel_name: name.to_owned(),
             channel_id: id,
-            video_id: video_id.map(str::to_string),
+            video_id: key.video_id.clone(),
         });
-        Some(self.channels.len() - 1)
+        let index = self.channels.len() - 1;
+        self.by_key.insert(key, index);
+        Some(index)
     }
 
     pub(super) fn for_config(cfg: &Config) -> Self {
@@ -107,6 +129,16 @@ impl PlaybackKey {
             platform: candidate.platform,
             channel_id: candidate.channel_id.clone(),
             episode_id: candidate.stream_id.clone(),
+        }
+    }
+}
+
+impl StreamCandidate {
+    pub(super) fn probe_key(&self) -> ProbeKey {
+        ProbeKey {
+            platform: self.platform,
+            channel_id: self.channel_id.clone(),
+            video_id: self.requested_video_id.clone(),
         }
     }
 }

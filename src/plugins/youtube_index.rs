@@ -110,6 +110,17 @@ struct Store {
 }
 
 static STORE: Mutex<Option<Store>> = Mutex::new(None);
+/// Invalidates responses whose network request outlived a store reset.
+static STORE_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+fn request_epoch_is_current(
+    request_role: u64,
+    current_role: u64,
+    request_store: u64,
+    current_store: u64,
+) -> bool {
+    request_role == current_role && request_store == current_store
+}
 /// Outlives `clear`, so a version is never reused within one process.
 static SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -197,6 +208,13 @@ fn boot_tag() -> &'static str {
 impl Store {
     fn stretch(&self) -> u32 {
         self.stretch.max(1)
+    }
+
+    fn has_fresh_answer(&self, now: Instant, utc: DateTime<Utc>) -> bool {
+        let stretch = self.stretch();
+        self.entries
+            .values()
+            .any(|entry| entry.fresh(now, utc, stretch, &self.monitored))
     }
 
     /// Fresh answers for `ids`, which now count as wanted, and the IDs that
@@ -401,14 +419,46 @@ pub(crate) async fn store_videos(
     ids: Vec<String>,
     max_age: Option<Duration>,
 ) -> Result<HashMap<String, YtVideo>, Box<dyn Error>> {
+    let role_epoch = crate::cluster::yt_index_epoch();
+    let store_epoch = STORE_EPOCH.load(Ordering::Acquire);
+    let role = crate::cluster::yt_index_role();
+    if role_epoch != crate::cluster::yt_index_epoch() {
+        return Err("YouTube index ownership changed before lookup".into());
+    }
+    if role.is_peer() {
+        return Err("YouTube index ownership changed; retry from the current snapshot".into());
+    }
     let now = Instant::now();
     let (mut answered, missing) = with_store(|store| store.lookup(ids, now, Utc::now(), max_age));
     if missing.is_empty() {
-        return Ok(answered);
+        return request_epoch_is_current(
+            role_epoch,
+            crate::cluster::yt_index_epoch(),
+            store_epoch,
+            STORE_EPOCH.load(Ordering::Acquire),
+        )
+        .then_some(answered)
+        .ok_or_else(|| "YouTube index ownership changed during lookup".into());
     }
     let fetched = fetch_videos(keys, proxy, &missing).await?;
+    if !request_epoch_is_current(
+        role_epoch,
+        crate::cluster::yt_index_epoch(),
+        store_epoch,
+        STORE_EPOCH.load(Ordering::Acquire),
+    ) {
+        return Err("YouTube index ownership changed during lookup".into());
+    }
     super::youtube_hours::record(&fetched);
-    let woken = with_store(|store| {
+    let committed = with_store(|store| {
+        if !request_epoch_is_current(
+            role_epoch,
+            crate::cluster::yt_index_epoch(),
+            store_epoch,
+            STORE_EPOCH.load(Ordering::Acquire),
+        ) {
+            return None;
+        }
         store.units += missing.len().div_ceil(MAX_IDS_PER_CALL) as u32;
         let woken = store.record(&missing, fetched, now);
         for id in missing {
@@ -416,14 +466,25 @@ pub(crate) async fn store_videos(
                 answered.insert(id, video);
             }
         }
-        woken
+        Some(woken)
     });
+    let Some(woken) = committed else {
+        return Err("YouTube index ownership changed before lookup commit".into());
+    };
     wake_monitors(woken);
     Ok(answered)
 }
 
 /// One refresher pass: re-check what is due. `true` when it recorded answers.
-pub(crate) async fn refresh(keys: &[String], proxy: Option<&str>) -> bool {
+async fn refresh_at(
+    keys: &[String],
+    proxy: Option<&str>,
+    role_epoch: u64,
+    store_epoch: u64,
+) -> bool {
+    if crate::cluster::yt_index_role().is_peer() || role_epoch != crate::cluster::yt_index_epoch() {
+        return false;
+    }
     let now = Instant::now();
     let utc = Utc::now();
     // Paced by its own lane: the roster's playlist polling never slows it.
@@ -459,20 +520,56 @@ pub(crate) async fn refresh(keys: &[String], proxy: Option<&str>) -> bool {
             .map_err(|e| e.to_string())
         {
             Ok(videos) => {
+                if !request_epoch_is_current(
+                    role_epoch,
+                    crate::cluster::yt_index_epoch(),
+                    store_epoch,
+                    STORE_EPOCH.load(Ordering::Acquire),
+                ) {
+                    return false;
+                }
                 super::youtube_hours::record(&videos);
                 let woken = with_store(|store| {
+                    if !request_epoch_is_current(
+                        role_epoch,
+                        crate::cluster::yt_index_epoch(),
+                        store_epoch,
+                        STORE_EPOCH.load(Ordering::Acquire),
+                    ) {
+                        return None;
+                    }
                     store.note_refresh_success(now);
                     store.retry_at = None;
                     store.units += due.len().div_ceil(MAX_IDS_PER_CALL) as u32;
-                    store.record(&due, videos, now)
+                    Some(store.record(&due, videos, now))
                 });
+                let Some(woken) = woken else {
+                    return false;
+                };
                 wake_monitors(woken);
                 recorded = true;
             }
-            Err(e) => with_store(|store| {
-                store.note_refresh_failure(&e, due.len(), now);
-                store.retry_at = Some(now + RETRY_AFTER);
-            }),
+            Err(e) => {
+                if !request_epoch_is_current(
+                    role_epoch,
+                    crate::cluster::yt_index_epoch(),
+                    store_epoch,
+                    STORE_EPOCH.load(Ordering::Acquire),
+                ) {
+                    return false;
+                }
+                with_store(|store| {
+                    if request_epoch_is_current(
+                        role_epoch,
+                        crate::cluster::yt_index_epoch(),
+                        store_epoch,
+                        STORE_EPOCH.load(Ordering::Acquire),
+                    ) {
+                        store.note_refresh_failure(&e, due.len(), now);
+                        store.retry_at = Some(now + RETRY_AFTER);
+                    }
+                });
+            }
         }
     }
 
@@ -483,6 +580,7 @@ pub(crate) async fn refresh(keys: &[String], proxy: Option<&str>) -> bool {
 
 /// Drops everything once this node answers from another node's index.
 pub(crate) fn clear() {
+    STORE_EPOCH.fetch_add(1, Ordering::AcqRel);
     *STORE.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
@@ -546,26 +644,33 @@ pub(crate) fn published() -> Option<Arc<YtIndexPayload>> {
 }
 
 pub(crate) fn publish_discovery() {
+    let epoch = crate::cluster::yt_index_epoch();
     if !matches!(
         crate::cluster::yt_index_role(),
         crate::cluster::YtIndexRole::Owner
-    ) {
+    ) || epoch != crate::cluster::yt_index_epoch()
+    {
         return;
     }
     let mut discovered = super::youtube_discovery::merge_discovered(Vec::new());
     let photos = super::youtube_avatars::cached_photos();
     super::youtube_avatars::fill_missing_photos(&mut discovered, &photos);
     discovered.sort_by(|left, right| left.id.cmp(&right.id));
-    with_store(|store| store.publish(discovered, Instant::now(), Utc::now()));
+    with_store(|store| {
+        if epoch == crate::cluster::yt_index_epoch() {
+            store.publish(discovered, Instant::now(), Utc::now());
+        }
+    });
 }
 
 /// Whether the store can answer now: a usable key, and no failed refresh
 /// still backing off.
 pub(crate) fn answering(cfg: &Config) -> bool {
-    if super::youtube_data::usable_key_count(&cfg.youtube_api_keys()) == 0 {
-        return false;
-    }
-    with_store(|store| store_answering(store, Instant::now()))
+    let now = Instant::now();
+    let has_usable_key = super::youtube_data::usable_key_count(&cfg.youtube_api_keys()) > 0;
+    with_store(|store| {
+        (has_usable_key && store_answering(store, now)) || store.has_fresh_answer(now, Utc::now())
+    })
 }
 
 fn store_answering(store: &Store, now: Instant) -> bool {
@@ -576,33 +681,50 @@ fn store_answering(store: &Store, now: Instant) -> bool {
 /// is tracked and no call is made.
 pub(crate) async fn refresh_tick(cfg: &Config) {
     // A peer answers from the public-status node's index and calls nothing.
-    if matches!(
-        crate::cluster::yt_index_role(),
-        crate::cluster::YtIndexRole::Peer(_)
-    ) {
+    let role_epoch = crate::cluster::yt_index_epoch();
+    let role = crate::cluster::yt_index_role();
+    let store_epoch = STORE_EPOCH.load(Ordering::Acquire);
+    if role_epoch != crate::cluster::yt_index_epoch() || role.is_peer() {
         return;
     }
     let keys = cfg.youtube_api_keys();
     if keys.is_empty() {
-        *STORE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        clear();
         return;
     }
     // The public-status node is usually idle with its monitors off; the late
     // steps belong to whatever the active node monitors.
-    let owner = matches!(
-        crate::cluster::yt_index_role(),
-        crate::cluster::YtIndexRole::Owner
-    );
+    let owner = matches!(role, crate::cluster::YtIndexRole::Owner);
     let monitored = if owner {
         crate::cluster::cluster_monitored_channels(cfg)
     } else {
         super::youtube::monitored_channels(cfg)
     };
-    with_store(|store| {
+    if !request_epoch_is_current(
+        role_epoch,
+        crate::cluster::yt_index_epoch(),
+        store_epoch,
+        STORE_EPOCH.load(Ordering::Acquire),
+    ) {
+        return;
+    }
+    let configured = with_store(|store| {
+        if !request_epoch_is_current(
+            role_epoch,
+            crate::cluster::yt_index_epoch(),
+            store_epoch,
+            STORE_EPOCH.load(Ordering::Acquire),
+        ) {
+            return false;
+        }
         store.monitored = monitored;
         store.set_report_source(&cfg.cluster.node_id, owner);
+        true
     });
-    if refresh(&keys, cfg.youtube.proxy.as_deref()).await {
+    if !configured {
+        return;
+    }
+    if refresh_at(&keys, cfg.youtube.proxy.as_deref(), role_epoch, store_epoch).await {
         crate::webui::stream_list::wake();
     }
 }
@@ -638,6 +760,13 @@ pub fn start_store_refresh_worker() -> Option<StoreRefreshWorker> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_inflight_answer_cannot_commit_after_owner_or_store_epoch_changes() {
+        assert!(request_epoch_is_current(4, 4, 9, 9));
+        assert!(!request_epoch_is_current(4, 5, 9, 9), "ownership changed");
+        assert!(!request_epoch_is_current(4, 4, 9, 10), "store reset");
+    }
 
     #[test]
     fn refresh_reporting_is_bounded_and_cannot_change_retry_state() {

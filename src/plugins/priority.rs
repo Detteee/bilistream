@@ -195,9 +195,13 @@ fn take_matching_prefetch(
 /// [`resolve_playable_priority_channel`], which the auto-switch decision uses
 /// instead.
 ///
-/// A platform that errors is reported as offline, matching what both callers
-/// did before.
-pub async fn resolve_priority_channel_liveness(cfg: &Config) -> PriorityChannelLiveness {
+/// A positive live answer wins immediately. If every usable answer is offline
+/// but one or more providers failed, return the errors instead of claiming
+/// that the priority channel is offline.
+pub async fn resolve_priority_channel_liveness(
+    cfg: &Config,
+) -> Result<PriorityChannelLiveness, String> {
+    let mut failures = Vec::new();
     if !cfg.priority_channel.youtube_channel_id.is_empty() {
         match async {
             Youtube::new(YoutubeTarget::priority(cfg)?, Arc::new(cfg.clone()))
@@ -207,34 +211,48 @@ pub async fn resolve_priority_channel_liveness(cfg: &Config) -> PriorityChannelL
         .await
         {
             Ok(status) if status.is_live => {
-                return PriorityChannelLiveness {
+                return Ok(PriorityChannelLiveness {
                     platform: Some(PriorityChannelPlatform::Youtube),
                     title: status.title,
                     topic: status.topic.filter(|topic| !topic.is_empty()),
                     ..Default::default()
-                };
+                });
             }
             Ok(_) => {}
-            Err(e) => tracing::warn!("[YT] 优先频道监控：状态检查失败：{}", e),
+            Err(e) => {
+                tracing::warn!("[YT] 优先频道监控：状态检查失败：{}", e);
+                failures.push(format!("YouTube：{e}"));
+            }
         }
     }
 
     if !cfg.priority_channel.twitch_channel_id.is_empty() {
         match get_twitch_status(&cfg.priority_channel.twitch_channel_id).await {
             Ok((true, topic, title, _)) => {
-                return PriorityChannelLiveness {
+                return Ok(PriorityChannelLiveness {
                     platform: Some(PriorityChannelPlatform::Twitch),
                     title,
                     topic: topic.filter(|topic| !topic.is_empty()),
                     ..Default::default()
-                };
+                });
             }
             Ok(_) => {}
-            Err(e) => tracing::warn!("[TW] 优先频道监控：状态检查失败：{}", e),
+            Err(e) => {
+                tracing::warn!("[TW] 优先频道监控：状态检查失败：{}", e);
+                failures.push(format!("Twitch：{e}"));
+            }
         }
     }
 
-    PriorityChannelLiveness::default()
+    no_live_priority_result(failures)
+}
+
+fn no_live_priority_result(failures: Vec<String>) -> Result<PriorityChannelLiveness, String> {
+    if failures.is_empty() {
+        Ok(PriorityChannelLiveness::default())
+    } else {
+        Err(failures.join("；"))
+    }
 }
 
 /// A platform is worth switching to only when it reports live *and* hands over a
@@ -425,6 +443,16 @@ pub(crate) async fn observe_priority_sources(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn provider_failure_does_not_become_a_confirmed_offline_result() {
+        let offline = no_live_priority_result(Vec::new()).unwrap();
+        assert_eq!(offline, PriorityChannelLiveness::default());
+        assert_eq!(
+            no_live_priority_result(vec!["YouTube：request timed out".into()]).unwrap_err(),
+            "YouTube：request timed out"
+        );
+    }
 
     #[test]
     fn a_video_pin_never_consumes_a_different_prefetched_episode() {

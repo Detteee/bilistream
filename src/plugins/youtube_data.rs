@@ -736,6 +736,9 @@ pub(crate) async fn google_get<T: serde::de::DeserializeOwned>(
     units: u32,
     lane: Lane,
 ) -> Result<Option<T>, Box<dyn Error>> {
+    if keys.is_empty() {
+        return Err("YouTube Data API key is not configured on this node".into());
+    }
     let client = pooled_client(proxy)?;
     let day = pacific_day(chrono::Utc::now());
     let mut tried: Vec<String> = Vec::new();
@@ -782,7 +785,7 @@ pub(crate) async fn google_get<T: serde::de::DeserializeOwned>(
         }
     }
     Err(if tried.is_empty() {
-        "YouTube Data API daily budget used up".into()
+        "YouTube Data API daily budget used up for all configured keys".into()
     } else {
         "YouTube Data API: no usable key left".into()
     })
@@ -1047,6 +1050,17 @@ pub async fn apply_youtube_overlay_within(
 mod tests {
     use super::*;
     use crate::plugins::stream_item::StreamChannel;
+
+    #[tokio::test]
+    async fn missing_local_key_is_not_reported_as_exhausted_quota() {
+        let error = google_get::<serde_json::Value>(&[], None, VIDEOS_URL, &[], 1, Lane::Protected)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "YouTube Data API key is not configured on this node"
+        );
+    }
 
     fn item(id: &str, status: &str, stream_type: &str) -> StreamItem {
         StreamItem {

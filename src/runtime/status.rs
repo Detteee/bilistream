@@ -1,5 +1,19 @@
 use super::*;
 
+fn priority_check_error(
+    is_live: bool,
+    youtube_error: Option<&str>,
+    twitch_error: Option<&str>,
+) -> Option<String> {
+    if is_live {
+        None
+    } else {
+        youtube_error
+            .or(twitch_error)
+            .map(bilistream::logging::safe_diagnostic)
+    }
+}
+
 /// Publish this pass's probe answers to the admin status cache.
 ///
 /// The field mapping and the "configured?" gates are the original literal,
@@ -13,12 +27,18 @@ pub(super) fn publish_webui_status(
         bilibili: bili_status,
         youtube: if cfg.youtube.enable_monitor && !cfg.youtube.channel_id.is_empty() {
             let yt_area_name = area_name_or_unknown(cfg.youtube.area_v2);
+            let yt_answer = sources.youtube.as_ref().ok();
             Some(bilistream::YtStatus {
-                is_live: sources.youtube.is_live,
+                is_live: yt_answer.is_some_and(|source| source.is_live),
                 enable_monitor: cfg.youtube.enable_monitor,
                 warning_held: bilistream::plugins::danmaku::source_warning_held(cfg, "YT"),
-                title: sources.youtube.title.clone(),
-                topic: sources.youtube.topic.clone(),
+                title: yt_answer.and_then(|source| source.title.clone()),
+                topic: yt_answer.and_then(|source| source.topic.clone()),
+                check_error: sources
+                    .youtube
+                    .as_ref()
+                    .err()
+                    .map(|error| bilistream::logging::safe_diagnostic(error)),
                 thumbnail: None,
                 channel_name: cfg.youtube.channel_name.clone(),
                 channel_id: cfg.youtube.channel_id.clone(),
@@ -34,12 +54,18 @@ pub(super) fn publish_webui_status(
         },
         twitch: if cfg.twitch.enable_monitor && !cfg.twitch.channel_id.is_empty() {
             let tw_area_name = area_name_or_unknown(cfg.twitch.area_v2);
+            let tw_answer = sources.twitch.as_ref().ok();
             Some(bilistream::TwStatus {
-                is_live: sources.twitch.is_live,
+                is_live: tw_answer.is_some_and(|source| source.is_live),
                 enable_monitor: cfg.twitch.enable_monitor,
                 warning_held: bilistream::plugins::danmaku::source_warning_held(cfg, "TW"),
-                title: sources.twitch.title.clone(),
-                game: sources.twitch.topic.clone(),
+                title: tw_answer.and_then(|source| source.title.clone()),
+                game: tw_answer.and_then(|source| source.topic.clone()),
+                check_error: sources
+                    .twitch
+                    .as_ref()
+                    .err()
+                    .map(|error| bilistream::logging::safe_diagnostic(error)),
                 thumbnail: None,
                 channel_name: cfg.twitch.channel_name.clone(),
                 channel_id: cfg.twitch.channel_id.clone(),
@@ -55,19 +81,23 @@ pub(super) fn publish_webui_status(
         },
         niconico: if cfg.niconico.enable_monitor && niconico_configured(&cfg.niconico) {
             let nico_area_name = area_name_or_unknown(cfg.niconico.area_v2);
+            let nico_answer = sources.niconico.as_ref().ok();
             Some(bilistream::NicoStatus {
-                is_live: sources.niconico.is_live,
+                is_live: nico_answer.is_some_and(|source| source.is_live),
                 enable_monitor: cfg.niconico.enable_monitor,
                 warning_held: bilistream::plugins::danmaku::source_warning_held(cfg, "NC"),
-                title: sources.niconico.title.clone(),
+                title: nico_answer.and_then(|source| source.title.clone()),
+                check_error: sources
+                    .niconico
+                    .as_ref()
+                    .err()
+                    .map(|error| bilistream::logging::safe_diagnostic(error)),
                 channel_name: sources.nico_channel_name.clone(),
                 channel_id: sources.nico_channel_id.clone(),
-                live_id: sources.niconico.video_id.clone(),
+                live_id: nico_answer.and_then(|source| source.video_id.clone()),
                 thumbnail: None,
-                scheduled_start: sources
-                    .niconico
-                    .start_time
-                    .as_ref()
+                scheduled_start: nico_answer
+                    .and_then(|source| source.start_time.as_ref())
                     .map(|start| start.to_rfc3339()),
                 quality: cfg.niconico.quality.clone(),
                 area_id: cfg.niconico.area_v2,
@@ -80,17 +110,33 @@ pub(super) fn publish_webui_status(
             None
         },
         priority_channel: if cfg.priority_channel.enabled {
-            let (is_live, platform, title) = if sources.priority_youtube.is_live {
+            let (is_live, platform, title) = if sources
+                .priority_youtube
+                .as_ref()
+                .is_ok_and(|source| source.is_live)
+            {
                 (
                     true,
                     Some("youtube".to_string()),
-                    sources.priority_youtube.title.clone(),
+                    sources
+                        .priority_youtube
+                        .as_ref()
+                        .ok()
+                        .and_then(|source| source.title.clone()),
                 )
-            } else if sources.priority_twitch.is_live {
+            } else if sources
+                .priority_twitch
+                .as_ref()
+                .is_ok_and(|source| source.is_live)
+            {
                 (
                     true,
                     Some("twitch".to_string()),
-                    sources.priority_twitch.title.clone(),
+                    sources
+                        .priority_twitch
+                        .as_ref()
+                        .ok()
+                        .and_then(|source| source.title.clone()),
                 )
             } else {
                 (false, None, None)
@@ -103,6 +149,11 @@ pub(super) fn publish_webui_status(
                 is_live,
                 platform,
                 title,
+                check_error: priority_check_error(
+                    is_live,
+                    sources.priority_youtube.as_ref().err().map(String::as_str),
+                    sources.priority_twitch.as_ref().err().map(String::as_str),
+                ),
                 default_area: cfg.priority_channel.default_area,
                 default_area_name: crate::plugins::get_area_name(cfg.priority_channel.default_area),
             })
@@ -110,4 +161,21 @@ pub(super) fn publish_webui_status(
             None
         },
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::priority_check_error;
+
+    #[test]
+    fn a_positive_priority_answer_wins_over_an_other_provider_failure() {
+        assert_eq!(
+            priority_check_error(true, None, Some("request timed out")),
+            None
+        );
+        assert_eq!(
+            priority_check_error(false, Some("index unavailable"), None).as_deref(),
+            Some("index unavailable")
+        );
+    }
 }

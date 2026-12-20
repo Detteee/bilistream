@@ -377,9 +377,26 @@ impl Service {
     }
 
     async fn check_job(&self, queue: &Queue, mut job: Job, config: &Config) -> Result<()> {
-        let result = match job.platform {
-            Platform::YouTube => media::youtube_ready(&mut job, config).await,
-            Platform::Twitch => discovery::twitch_ready(&job).await,
+        let confirmed_by_index = job.platform == Platform::YouTube
+            && discovery::confirm_youtube_job_from_peer_index(&mut job);
+        let result = if confirmed_by_index {
+            Ok(())
+        } else {
+            match job.platform {
+                Platform::YouTube => match media::youtube_ready(&mut job, config).await {
+                    Err(reason)
+                        if media::should_try_download_after_metadata_failure(
+                            job.attempts,
+                            reason,
+                        ) =>
+                    {
+                        tracing::warn!("SG YouTube 回放元数据检查连续失败，改由实际下载复核");
+                        Ok(())
+                    }
+                    result => result,
+                },
+                Platform::Twitch => discovery::twitch_ready(&job).await,
+            }
         };
         if let Err(reason) = result {
             job.wait(now(), reason);

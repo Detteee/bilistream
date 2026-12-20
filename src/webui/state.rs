@@ -15,20 +15,61 @@ pub struct StatusData {
     pub priority_channel: Option<PriorityChannelStatus>,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum StatusSource {
+    YouTube,
+    Twitch,
+    Niconico,
+    Priority,
+}
+
 impl StatusData {
-    /// Temporary source holds belong to this process's admin page only.
+    /// Keep the last known status fields while making a failed refresh visible
+    /// as unknown. A later successful refresh clears the diagnostic.
+    pub(crate) fn set_check_error(&mut self, source: StatusSource, error: Option<String>) {
+        match source {
+            StatusSource::YouTube => {
+                if let Some(status) = self.youtube.as_mut() {
+                    status.check_error = error;
+                }
+            }
+            StatusSource::Twitch => {
+                if let Some(status) = self.twitch.as_mut() {
+                    status.check_error = error;
+                }
+            }
+            StatusSource::Niconico => {
+                if let Some(status) = self.niconico.as_mut() {
+                    status.check_error = error;
+                }
+            }
+            StatusSource::Priority => {
+                if let Some(status) = self.priority_channel.as_mut() {
+                    status.check_error = error;
+                }
+            }
+        }
+    }
+}
+
+impl StatusData {
+    /// Temporary source holds and provider diagnostics belong to this process's admin page only.
     pub(crate) fn for_cluster_snapshot(mut self) -> Self {
         if let Some(youtube) = self.youtube.as_mut() {
             youtube.warning_held = false;
+            youtube.check_error = None;
         }
         if let Some(twitch) = self.twitch.as_mut() {
             twitch.warning_held = false;
+            twitch.check_error = None;
         }
         if let Some(niconico) = self.niconico.as_mut() {
             niconico.warning_held = false;
+            niconico.check_error = None;
         }
         if let Some(priority) = self.priority_channel.as_mut() {
             priority.warning_held = false;
+            priority.check_error = None;
         }
         self
     }
@@ -45,6 +86,8 @@ pub struct PriorityChannelStatus {
     pub is_live: bool,
     pub platform: Option<String>,
     pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check_error: Option<String>,
     pub default_area: u64,
     #[serde(default)]
     pub default_area_name: Option<String>,
@@ -198,6 +241,9 @@ pub struct YtStatus {
     pub warning_held: bool,
     pub title: Option<String>,
     pub topic: Option<String>,
+    /// Latest source-check failure; false liveness alone does not prove offline.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check_error: Option<String>,
     /// Public CDN cover of the live stream, empty when not live or unknown.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thumbnail: Option<String>,
@@ -220,6 +266,9 @@ pub struct TwStatus {
     pub warning_held: bool,
     pub title: Option<String>,
     pub game: Option<String>,
+    /// Latest source-check failure; false liveness alone does not prove offline.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check_error: Option<String>,
     /// Public CDN cover of the live stream, empty when not live or unknown.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thumbnail: Option<String>,
@@ -241,6 +290,8 @@ pub struct NicoStatus {
     #[serde(default, skip_serializing_if = "is_false")]
     pub warning_held: bool,
     pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check_error: Option<String>,
     pub channel_name: String,
     pub channel_id: String,
     #[serde(default)]
@@ -335,6 +386,7 @@ pub(crate) fn apply_status_cache_config(cached_status: &mut StatusData, cfg: &Co
                 area_id: cfg.youtube.area_v2,
                 area_name: yt_area_name,
                 topic: Some("-".to_string()),
+                check_error: None,
                 thumbnail: None,
                 quality: cfg.youtube.quality.clone(),
                 crop_enabled: cfg.youtube.crop.is_some(),
@@ -378,6 +430,7 @@ pub(crate) fn apply_status_cache_config(cached_status: &mut StatusData, cfg: &Co
                 area_id: cfg.twitch.area_v2,
                 area_name: tw_area_name,
                 game: Some("-".to_string()),
+                check_error: None,
                 thumbnail: None,
                 quality: cfg.twitch.quality.clone(),
                 crop_enabled: cfg.twitch.crop.is_some(),
@@ -417,6 +470,7 @@ pub(crate) fn apply_status_cache_config(cached_status: &mut StatusData, cfg: &Co
             is_live: false,
             platform: None,
             title: None,
+            check_error: None,
             default_area: cfg.priority_channel.default_area,
             default_area_name: crate::plugins::get_area_name(cfg.priority_channel.default_area),
         });
@@ -450,6 +504,7 @@ pub(crate) fn apply_status_cache_config(cached_status: &mut StatusData, cfg: &Co
                 enable_monitor: cfg.niconico.enable_monitor,
                 warning_held: crate::plugins::danmaku::source_warning_held(cfg, "NC"),
                 title: Some("-".to_string()),
+                check_error: None,
                 channel_name: nico_channel_name,
                 channel_id: nico_channel_id,
                 live_id: None,
@@ -501,6 +556,30 @@ mod tests {
     }
 
     #[test]
+    fn failed_refresh_marks_status_unknown_without_erasing_last_answer() {
+        let cfg = status_cache_test_config();
+        let mut status = StatusData::default();
+        apply_status_cache_config(&mut status, &cfg);
+        let yt = status.youtube.as_mut().unwrap();
+        yt.is_live = true;
+        yt.title = Some("existing live title".into());
+
+        status.set_check_error(StatusSource::YouTube, Some("request timed out".into()));
+        assert!(status.youtube.as_ref().unwrap().is_live);
+        assert_eq!(
+            status.youtube.as_ref().unwrap().title.as_deref(),
+            Some("existing live title")
+        );
+        assert_eq!(
+            status.youtube.as_ref().unwrap().check_error.as_deref(),
+            Some("request timed out")
+        );
+
+        status.set_check_error(StatusSource::YouTube, None);
+        assert_eq!(status.youtube.as_ref().unwrap().check_error, None);
+    }
+
+    #[test]
     fn priority_warning_is_admin_only_and_absent_from_heartbeat_serialization() {
         let priority = PriorityChannelStatus {
             enabled: true,
@@ -510,6 +589,7 @@ mod tests {
             is_live: true,
             platform: Some("youtube".into()),
             title: Some("示例直播".into()),
+            check_error: Some("priority provider error".into()),
             default_area: 235,
             default_area_name: Some("其他单机".into()),
         };
@@ -520,6 +600,7 @@ mod tests {
                 warning_held: true,
                 title: None,
                 game: None,
+                check_error: Some("twitch provider error".into()),
                 thumbnail: None,
                 channel_name: "示例频道 A".into(),
                 channel_id: "held_login".into(),
@@ -548,6 +629,10 @@ mod tests {
             .as_object_mut()
             .unwrap()
             .remove("warning_held");
+        expected_priority
+            .as_object_mut()
+            .unwrap()
+            .remove("check_error");
         assert_eq!(
             wire["node"]["status"]["priority_channel"],
             expected_priority
@@ -555,6 +640,9 @@ mod tests {
         assert!(!serde_json::to_string(&request)
             .unwrap()
             .contains("warning_held"));
+        assert!(!serde_json::to_string(&request)
+            .unwrap()
+            .contains("check_error"));
         assert_eq!(
             serde_json::to_value(&admin).unwrap(),
             admin_json,

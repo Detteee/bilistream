@@ -472,15 +472,19 @@ mod tests {
     }
 
     #[test]
-    fn crop_ytdlp_omits_deno_and_proxy_when_unset() {
+    fn crop_ytdlp_uses_discovered_deno_and_never_an_unconfigured_proxy() {
         let mut cfg = crate::test_support::config("crop", 0);
         cfg.youtube.quality = "720p".into();
         let target = crate::plugins::youtube::YoutubeTarget::new("UCtest", None).unwrap();
         let command = crate::plugins::youtube::playback_command("yt-dlp", &target, &cfg.youtube);
-        let args = args(&command);
-        assert!(!args
-            .iter()
-            .any(|arg| arg == "--js-runtimes" || arg == "--proxy"));
+        let mut args = args(&command);
+        assert!(!args.iter().any(|arg| arg == "--proxy"));
+        if let Some(index) = args.iter().position(|arg| arg == "--js-runtimes") {
+            let runtime = args.get(index + 1).expect("Deno runtime value");
+            let path = runtime.strip_prefix("deno:").expect("Deno runtime prefix");
+            assert!(std::path::Path::new(path).is_file(), "{path}");
+            args.drain(index..=index + 1);
+        }
         assert_eq!(
             args,
             [

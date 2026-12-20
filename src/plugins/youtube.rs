@@ -14,6 +14,8 @@ pub(crate) use extract::{playback_command, playback_command_for_family, playback
 use regex::Regex;
 use std::collections::HashSet;
 use std::error::Error;
+use std::ffi::OsStr;
+use std::path::PathBuf;
 use std::process::{Command, Output};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
@@ -42,6 +44,14 @@ pub(crate) fn add_youtube_extractor_args(command: &mut Command) {
         .arg("youtube:formats=duplicate;player-client=default,web_embedded");
 }
 
+/// The SG upload path follows `fetch_live.sh`, which selects the same two
+/// YouTube clients but does not request duplicate formats.
+pub(crate) fn add_youtube_uploader_extractor_args(command: &mut Command) {
+    command
+        .arg("--extractor-args")
+        .arg("youtube:player_client=default,web_embedded");
+}
+
 pub(crate) fn add_ip_family_arg(command: &mut Command, family: YoutubeIpFamily) {
     match family {
         YoutubeIpFamily::Default => {}
@@ -63,7 +73,18 @@ pub(crate) async fn run_with_ip_fallback(
     download: bool,
     command: impl FnMut(YoutubeIpFamily) -> Command,
 ) -> std::io::Result<Output> {
-    run_with_ip_fallback_inner(family, browser, timeout, download, command, None).await
+    run_with_ip_fallback_inner(family, browser, timeout, download, true, command, None).await
+}
+
+/// Metadata-only uploader checks consume the current jar snapshot without
+/// allowing yt-dlp to rewrite the operator-managed cookies.
+pub(crate) async fn run_with_ip_fallback_read_only(
+    family: YoutubeIpFamily,
+    browser: Option<String>,
+    timeout: Duration,
+    command: impl FnMut(YoutubeIpFamily) -> Command,
+) -> std::io::Result<Output> {
+    run_with_ip_fallback_inner(family, browser, timeout, false, false, command, None).await
 }
 
 pub(crate) async fn run_with_ip_fallback_and_progress(
@@ -73,7 +94,16 @@ pub(crate) async fn run_with_ip_fallback_and_progress(
     command: impl FnMut(YoutubeIpFamily) -> Command,
     progress: tokio::sync::mpsc::Sender<super::subprocess::ProcessProgress>,
 ) -> std::io::Result<Output> {
-    run_with_ip_fallback_inner(family, browser, timeout, true, command, Some(progress)).await
+    run_with_ip_fallback_inner(
+        family,
+        browser,
+        timeout,
+        true,
+        false,
+        command,
+        Some(progress),
+    )
+    .await
 }
 
 async fn run_with_ip_fallback_inner(
@@ -81,6 +111,7 @@ async fn run_with_ip_fallback_inner(
     browser: Option<String>,
     timeout: Duration,
     download: bool,
+    write_back: bool,
     mut command: impl FnMut(YoutubeIpFamily) -> Command,
     progress: Option<tokio::sync::mpsc::Sender<super::subprocess::ProcessProgress>>,
 ) -> std::io::Result<Output> {
@@ -89,6 +120,7 @@ async fn run_with_ip_fallback_inner(
         browser.clone(),
         timeout,
         download,
+        write_back,
         progress.clone(),
     )
     .await?;
@@ -101,6 +133,7 @@ async fn run_with_ip_fallback_inner(
         browser,
         timeout,
         download,
+        write_back,
         progress,
     )
     .await?;
@@ -116,6 +149,7 @@ async fn run_cookie_managed(
     browser: Option<String>,
     timeout: Duration,
     download: bool,
+    write_back: bool,
     progress: Option<tokio::sync::mpsc::Sender<super::subprocess::ProcessProgress>>,
 ) -> std::io::Result<Output> {
     if download {
@@ -127,19 +161,65 @@ async fn run_cookie_managed(
         } else {
             crate::plugins::youtube_cookies::download(command, browser, timeout).await
         }
-    } else {
+    } else if write_back {
         crate::plugins::youtube_cookies::run(command, browser, timeout).await
+    } else {
+        crate::plugins::youtube_cookies::run_read_only(command, browser, timeout).await
     }
 }
 
-/// Pass the configured Deno binary to yt-dlp's JS challenge runtime.
-/// An unset or empty path leaves yt-dlp on its default runtime lookup.
-pub(crate) fn apply_deno_js_runtime(command: &mut Command, deno_path: &Option<String>) {
-    if let Some(deno) = deno_path {
-        if !deno.is_empty() {
-            command.arg("--js-runtimes");
-            command.arg(format!("deno:{}", deno));
+fn deno_runtime_path(
+    configured: Option<&str>,
+    home: Option<&OsStr>,
+    search_path: Option<&OsStr>,
+) -> Option<String> {
+    if let Some(path) = configured.filter(|path| !path.trim().is_empty()) {
+        let path = path.trim();
+        if let Some(home) = home {
+            if path == "~" {
+                return Some(home.to_string_lossy().into_owned());
+            }
+            if let Some(relative) = path.strip_prefix("~/").or_else(|| path.strip_prefix("~\\")) {
+                return Some(
+                    PathBuf::from(home)
+                        .join(relative)
+                        .to_string_lossy()
+                        .into_owned(),
+                );
+            }
         }
+        return Some(path.to_owned());
+    }
+
+    let executable = if cfg!(windows) { "deno.exe" } else { "deno" };
+    if let Some(search_path) = search_path {
+        for directory in std::env::split_paths(search_path) {
+            let candidate = directory.join(executable);
+            if candidate.is_file() {
+                return Some(candidate.to_string_lossy().into_owned());
+            }
+        }
+    }
+    let candidate = PathBuf::from(home?)
+        .join(".deno")
+        .join("bin")
+        .join(executable);
+    candidate
+        .is_file()
+        .then(|| candidate.to_string_lossy().into_owned())
+}
+
+/// Pass Deno to yt-dlp's JS challenge runtime. An explicit path wins; when
+/// unset, search PATH and then the standard per-user Deno installation.
+pub(crate) fn apply_deno_js_runtime(command: &mut Command, deno_path: &Option<String>) {
+    let deno = deno_runtime_path(
+        deno_path.as_deref(),
+        std::env::var_os("HOME").as_deref(),
+        std::env::var_os("PATH").as_deref(),
+    );
+    if let Some(deno) = deno {
+        command.arg("--js-runtimes");
+        command.arg(format!("deno:{}", deno));
     }
 }
 
@@ -211,11 +291,91 @@ impl Youtube {
         }
     }
 
-    /// Observe the monitor's metadata, deferring only a live index answer's
-    /// playable confirmation. Rescue/safety probes keep their URL result so a
-    /// later selection never repeats an extractor that already ran.
-    pub(crate) async fn observe_status(&self) -> Result<(SourceStatus, bool), Box<dyn Error>> {
-        observe_youtube_status(&self.config, &self.target, Probe::Throttled, true).await
+    /// Probe an exact target first, then recover through the channel when the
+    /// pinned episode is no longer live or cannot be resolved. A stream card
+    /// can already have the new ID while the persisted target still points at
+    /// the previous episode; keeping the client pinned in that case makes the
+    /// next m3u8 refetch reject the current broadcast as a different video.
+    ///
+    /// The fallback deliberately uses an unthrottled probe. The exact probe
+    /// may have consumed this channel's safety-probe turn, and reusing that
+    /// turn would return the stale offline answer instead of checking the
+    /// channel's current live episode.
+    pub(crate) async fn observe_status_with_fallback(
+        &mut self,
+    ) -> Result<(SourceStatus, bool), Box<dyn Error>> {
+        let exact_target = self.target.clone();
+        if exact_target.video_id().is_none() {
+            return observe_youtube_status(&self.config, &exact_target, Probe::Throttled, true)
+                .await;
+        }
+        let exact = observe_youtube_status(&self.config, &exact_target, Probe::Throttled, true)
+            .await
+            .map_err(|error| error.to_string());
+        self.finish_status_fallback(exact_target, exact, Probe::Now, true)
+            .await
+    }
+
+    async fn status_with_fallback(&mut self, probe: Probe) -> Result<SourceStatus, Box<dyn Error>> {
+        let exact_target = self.target.clone();
+        if exact_target.video_id().is_none() {
+            return observe_youtube_status(&self.config, &exact_target, probe, false)
+                .await
+                .map(|(status, _)| status);
+        }
+        let exact = observe_youtube_status(&self.config, &exact_target, probe, false)
+            .await
+            .map_err(|error| error.to_string());
+        self.finish_status_fallback(exact_target, exact, Probe::Always, false)
+            .await
+            .map(|(status, _)| status)
+    }
+
+    async fn finish_status_fallback(
+        &mut self,
+        exact_target: YoutubeTarget,
+        exact: Result<(SourceStatus, bool), String>,
+        fallback_probe: Probe,
+        defer_confirmation: bool,
+    ) -> Result<(SourceStatus, bool), Box<dyn Error>> {
+        let (exact_answer, exact_error) = match exact {
+            Ok(answer) => (Some(answer), None),
+            Err(error) => (None, Some(error)),
+        };
+        let retry = exact_error.is_some()
+            || exact_answer
+                .as_ref()
+                .is_some_and(|(status, _)| !status.is_live);
+        if !retry {
+            return Ok(exact_answer.expect("successful exact result"));
+        }
+
+        let channel_target = YoutubeTarget::new(exact_target.channel_id(), None)?;
+        let fallback = observe_youtube_status(
+            &self.config,
+            &channel_target,
+            fallback_probe,
+            defer_confirmation,
+        )
+        .await;
+        match fallback {
+            Ok((status, deferred)) => {
+                if status.is_live
+                    || status
+                        .video_id
+                        .as_deref()
+                        .is_some_and(|id| !id.trim().is_empty())
+                {
+                    tracing::info!(
+                        "YouTube 发现固定场次已过期，改用频道当前场次：{}",
+                        status.video_id.as_deref().unwrap_or("未知")
+                    );
+                }
+                self.target = channel_target;
+                Ok((status, deferred))
+            }
+            Err(error) => Err(error),
+        }
     }
 
     pub(crate) async fn resolve_status(
@@ -271,9 +431,9 @@ impl Youtube {
             .map(|(status, _)| status)
     }
 
-    pub(crate) async fn metadata(&self) -> Result<YoutubeChannelStatus, Box<dyn Error>> {
+    pub(crate) async fn metadata(&mut self) -> Result<YoutubeChannelStatus, Box<dyn Error>> {
         if monitor_mode(&self.config) == MonitorMode::Rescue {
-            let status = self.status(Probe::Now).await?;
+            let status = self.status_with_fallback(Probe::Now).await?;
             return Ok(youtube_channel_status_from_probe(
                 status.is_live,
                 status.topic,
@@ -282,10 +442,36 @@ impl Youtube {
                 status.video_id,
             ));
         }
-        index_status(&self.config, &self.target, None)
-            .await
-            .map(|(_, status)| status)
-            .map_err(Into::into)
+        let exact_target = self.target.clone();
+        let exact = index_status(&self.config, &exact_target, None).await;
+        let Some(_) = exact_target.video_id() else {
+            return exact.map(|(_, status)| status).map_err(Into::into);
+        };
+        let should_retry = match &exact {
+            Err(_) => true,
+            Ok((view, _)) => *view != IndexView::Live,
+        };
+        if !should_retry {
+            return exact.map(|(_, status)| status).map_err(Into::into);
+        }
+        let channel_target = YoutubeTarget::new(exact_target.channel_id(), None)?;
+        match index_status(&self.config, &channel_target, None).await {
+            Ok((view, status))
+                if view == IndexView::Live
+                    || status
+                        .video_id
+                        .as_deref()
+                        .is_some_and(|id| !id.trim().is_empty()) =>
+            {
+                tracing::info!(
+                    "YouTube 元数据发现固定场次已过期，改用频道当前场次：{}",
+                    status.video_id.as_deref().unwrap_or("未知")
+                );
+                self.target = channel_target;
+                Ok(status)
+            }
+            _ => exact.map(|(_, status)| status).map_err(Into::into),
+        }
     }
 
     pub(crate) async fn playback_target(&self) -> Result<YoutubeTarget, String> {
@@ -300,7 +486,7 @@ impl Youtube {
     }
 
     pub(crate) async fn warning_status(
-        &self,
+        &mut self,
         held_episode: Option<&str>,
     ) -> Result<SourceStatus, Box<dyn Error>> {
         if monitor_mode(&self.config) == MonitorMode::Index {
@@ -316,7 +502,7 @@ impl Youtube {
                 });
             }
         }
-        self.status(Probe::Refetch).await
+        self.status_with_fallback(Probe::Refetch).await
     }
 }
 
@@ -461,9 +647,8 @@ pub async fn get_youtube_channel_status(
 pub(crate) async fn get_youtube_target_metadata(
     cfg: &crate::config::Config,
 ) -> Result<YoutubeChannelStatus, Box<dyn Error>> {
-    Youtube::new(YoutubeTarget::configured(cfg)?, Arc::new(cfg.clone()))
-        .metadata()
-        .await
+    let mut client = Youtube::new(YoutubeTarget::configured(cfg)?, Arc::new(cfg.clone()));
+    client.metadata().await
 }
 
 /// The watch poller reuses `videos.list` answers the channel list fetched less
@@ -671,7 +856,8 @@ pub async fn get_youtube_status(channel_id: &str) -> Result<SourceStatus, Box<dy
         } else {
             YoutubeTarget::new(channel_id, None)?
         };
-    Youtube::new(target, cfg).status(Probe::Now).await
+    let mut client = Youtube::new(target, cfg);
+    client.status_with_fallback(Probe::Now).await
 }
 
 /// yt-dlp's own words for a channel that is offline or whose stream has
@@ -732,11 +918,26 @@ fn should_retry_youtube_ipv4(
 #[cfg(test)]
 mod tests {
     use super::monitor::{
-        decide_monitor_action, drop_skipped_live_if_stale, index_rows_from, index_status_from_rows,
-        last_safety_probe, monitor_mode_for, overlay_max_age, record_safety_probe, skip_reuse,
-        skipped_video, IndexView, MonitorAction, ProbeTurns, SAFETY_PROBE_INTERVAL,
+        decide_monitor_action, drop_skipped_live_if_stale, index_rows_from, index_status,
+        index_status_from_rows, last_safety_probe, monitor_mode_for, overlay_max_age,
+        record_safety_probe, skip_reuse, skipped_video, IndexView, MonitorAction, ProbeTurns,
+        SAFETY_PROBE_INTERVAL,
     };
     use super::*;
+
+    #[tokio::test]
+    async fn exact_index_without_a_local_key_defers_to_ytdlp_instead_of_quota_error() {
+        let mut cfg = crate::test_support::config("no-youtube-key", 0);
+        cfg.holodex_api_key = Some("holodex-key-present".into());
+        cfg.youtube_api_key = None;
+        let target = YoutubeTarget::new("UCexample", Some("SM4HBbF7kBY")).unwrap();
+        crate::cluster::with_yt_index_role(crate::cluster::YtIndexRole::Standalone, async {
+            let (view, status) = index_status(&cfg, &target, None).await.unwrap();
+            assert_eq!(view, IndexView::Unavailable);
+            assert_eq!(status.video_id, None);
+        })
+        .await;
+    }
 
     #[test]
     fn ipv4_fallback_is_limited_to_default_mode_http_403_failures() {
@@ -867,6 +1068,24 @@ mod tests {
                 )
             );
         }
+        std::env::set_var("BILISTREAM_TEST_YOUTUBE_MODE", "channel_fallback");
+        let mut recovered = Youtube::new(
+            YoutubeTarget::configured(&cfg).unwrap(),
+            Arc::new(cfg.clone()),
+        );
+        let (current, deferred) = recovered.observe_status_with_fallback().await.unwrap();
+        assert!(current.is_live);
+        assert_eq!(current.video_id.as_deref(), Some("NewVid00001"));
+        assert!(!deferred);
+        let refreshed = recovered
+            .get_status_refetch(current.video_id.as_deref())
+            .await
+            .unwrap();
+        assert_eq!(refreshed.video_id.as_deref(), Some("NewVid00001"));
+        let danmaku_status = get_youtube_status("UCexample").await.unwrap();
+        assert_eq!(danmaku_status.video_id.as_deref(), Some("NewVid00001"));
+
+        std::env::set_var("BILISTREAM_TEST_YOUTUBE_MODE", "correct");
         for mode in ["wrong_video", "wrong_channel", "error"] {
             std::env::set_var("BILISTREAM_TEST_YOUTUBE_MODE", mode);
             assert!(
@@ -1063,7 +1282,24 @@ mod tests {
     }
 
     #[test]
-    fn deno_runtime_is_passed_only_when_a_path_is_configured() {
+    fn uploader_extractor_args_match_the_known_working_sg_clients() {
+        let mut command = Command::new("yt-dlp");
+        add_youtube_uploader_extractor_args(&mut command);
+        let args: Vec<_> = command
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            args,
+            [
+                "--extractor-args",
+                "youtube:player_client=default,web_embedded"
+            ]
+        );
+    }
+
+    #[test]
+    fn configured_deno_path_is_passed_to_yt_dlp() {
         let mut command = Command::new("yt-dlp");
         apply_deno_js_runtime(&mut command, &Some("/opt/deno".into()));
         let args: Vec<_> = command
@@ -1071,14 +1307,53 @@ mod tests {
             .map(|arg| arg.to_string_lossy().into_owned())
             .collect();
         assert_eq!(args, ["--js-runtimes", "deno:/opt/deno"]);
+    }
 
-        let mut command = Command::new("yt-dlp");
-        apply_deno_js_runtime(&mut command, &None);
-        assert!(command.get_args().next().is_none());
+    #[test]
+    fn configured_tilde_deno_path_is_expanded_for_the_service_user() {
+        assert_eq!(
+            deno_runtime_path(Some("~/.deno/bin/deno"), Some(OsStr::new("/root")), None).as_deref(),
+            Some("/root/.deno/bin/deno")
+        );
+    }
 
-        let mut command = Command::new("yt-dlp");
-        apply_deno_js_runtime(&mut command, &Some(String::new()));
-        assert!(command.get_args().next().is_none());
+    #[test]
+    fn automatic_deno_discovery_uses_path_then_standard_user_install() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "bilistream-deno-discovery-{}-{nonce}",
+            std::process::id()
+        ));
+        let path_bin = root.join("path-bin");
+        let home = root.join("user");
+        std::fs::create_dir_all(&path_bin).unwrap();
+        std::fs::create_dir_all(home.join(".deno/bin")).unwrap();
+        let path_deno = path_bin.join(if cfg!(windows) { "deno.exe" } else { "deno" });
+        let home_deno =
+            home.join(".deno/bin")
+                .join(if cfg!(windows) { "deno.exe" } else { "deno" });
+        std::fs::write(&path_deno, b"runtime").unwrap();
+        std::fs::write(&home_deno, b"runtime").unwrap();
+
+        let found = deno_runtime_path(None, Some(home.as_os_str()), Some(path_bin.as_os_str()));
+        let expected = path_deno.to_string_lossy().into_owned();
+        assert_eq!(found.as_deref(), Some(expected.as_str()));
+        let found = deno_runtime_path(None, Some(home.as_os_str()), None);
+        let expected = home_deno.to_string_lossy().into_owned();
+        assert_eq!(found.as_deref(), Some(expected.as_str()));
+        assert_eq!(
+            deno_runtime_path(
+                Some("configured-deno"),
+                Some(home.as_os_str()),
+                Some(path_bin.as_os_str())
+            )
+            .as_deref(),
+            Some("configured-deno")
+        );
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -1487,8 +1762,8 @@ mod tests {
 
         assert_send(get_youtube_status("channel-id"));
         let cfg = crate::test_support::config("send", 0);
-        let client = Youtube::new(YoutubeTarget::configured(&cfg).unwrap(), Arc::new(cfg));
-        assert_send(client.observe_status());
+        let mut client = Youtube::new(YoutubeTarget::configured(&cfg).unwrap(), Arc::new(cfg));
+        assert_send(client.observe_status_with_fallback());
         assert_send(client.warning_status(None));
         assert_send(get_youtube_channel_status("channel-id"));
     }

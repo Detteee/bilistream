@@ -154,18 +154,7 @@ fn indexed_youtube_jobs(
         .values()
         .filter_map(Option::as_ref)
         .filter_map(|video| {
-            if video.snippet.channel_id.trim() != channel
-                || youtube_data::classify(video) != youtube_data::YtLiveState::Ended
-            {
-                return None;
-            }
-            let details = video.live_streaming_details.as_ref()?;
-            let start = DateTime::parse_from_rfc3339(details.actual_start_time.as_deref()?.trim())
-                .ok()?
-                .with_timezone(&Local);
-            let end = DateTime::parse_from_rfc3339(details.actual_end_time.as_deref()?.trim())
-                .ok()?
-                .with_timezone(&Local);
+            let (start, end) = indexed_ended_times(video, channel, now)?;
             if end < since || end > now || start > end || !seen.insert(video.id.as_str()) {
                 return None;
             }
@@ -179,6 +168,65 @@ fn indexed_youtube_jobs(
             Some(job)
         })
         .collect()
+}
+
+/// Promote an exact YouTube job when the current NY peer index has already
+/// confirmed its broadcast ended. This skips a redundant yt-dlp metadata
+/// preflight; the actual download remains the media-access check.
+pub(super) fn confirm_youtube_job_from_peer_index(job: &mut Job) -> bool {
+    if job.platform != Platform::YouTube {
+        return false;
+    }
+    let YtIndexRole::Peer(index) = crate::cluster::yt_index_role() else {
+        return false;
+    };
+    confirm_youtube_job_from_index(job, &index, Local::now())
+}
+
+fn confirm_youtube_job_from_index(
+    job: &mut Job,
+    index: &YtIndexPayload,
+    now: DateTime<Local>,
+) -> bool {
+    let Some(video) = index.videos.get(&job.video).and_then(Option::as_ref) else {
+        return false;
+    };
+    if video.id != job.video {
+        return false;
+    }
+    let Some((start, _end)) = indexed_ended_times(video, &job.channel, now) else {
+        return false;
+    };
+    let title = video.snippet.title.trim();
+    if title.is_empty() {
+        return false;
+    }
+    if job.from_event {
+        job.title = Job::dated_title(title, start.date_naive());
+        job.desc = Job::description(start.date_naive());
+        job.from_event = false;
+    }
+    true
+}
+
+fn indexed_ended_times(
+    video: &youtube_data::YtVideo,
+    channel: &str,
+    now: DateTime<Local>,
+) -> Option<(DateTime<Local>, DateTime<Local>)> {
+    if video.snippet.channel_id.trim() != channel
+        || youtube_data::classify(video) != youtube_data::YtLiveState::Ended
+    {
+        return None;
+    }
+    let details = video.live_streaming_details.as_ref()?;
+    let start = DateTime::parse_from_rfc3339(details.actual_start_time.as_deref()?.trim())
+        .ok()?
+        .with_timezone(&Local);
+    let end = DateTime::parse_from_rfc3339(details.actual_end_time.as_deref()?.trim())
+        .ok()?
+        .with_timezone(&Local);
+    (start <= end && end <= now).then_some((start, end))
 }
 
 fn merge_youtube_jobs(mut primary: Vec<Job>, fallback: Vec<Job>) -> Vec<Job> {
@@ -417,8 +465,7 @@ mod tests {
             version: "test".into(),
             videos: videos
                 .into_iter()
-                .enumerate()
-                .map(|(index, video)| (format!("{index}"), Some(video)))
+                .map(|video| (video.id.clone(), Some(video)))
                 .collect::<BTreeMap<_, _>>(),
             discovered: Vec::new(),
         }
@@ -486,6 +533,123 @@ mod tests {
         assert_eq!(jobs[0].video, "abcdefghijk");
         assert!(jobs[0].from_event);
         assert!(jobs[0].title.ends_with("ended broadcast"));
+    }
+
+    #[test]
+    fn exact_ended_peer_index_confirms_download_and_refreshes_event_metadata() {
+        let now = DateTime::parse_from_rfc3339("2026-12-19T12:00:00+08:00")
+            .unwrap()
+            .with_timezone(&Local);
+        let index = payload([video(
+            "abcdefghijk",
+            "UCtarget",
+            "indexed title",
+            Some("2026-12-18T03:00:00Z"),
+            Some("2026-12-18T06:00:00Z"),
+        )]);
+        let mut job = Job::new(
+            Platform::YouTube,
+            "UCtarget",
+            "abcdefghijk",
+            "old title",
+            now,
+        )
+        .unwrap();
+        job.from_event = true;
+
+        assert!(confirm_youtube_job_from_index(&mut job, &index, now));
+        assert!(!job.from_event);
+        assert!(job.title.ends_with("indexed title"));
+        assert!(job.desc.contains("2026年12月18日"));
+    }
+
+    #[tokio::test]
+    async fn queue_shortcut_reads_only_the_current_peer_index() {
+        let now = DateTime::parse_from_rfc3339("2026-12-19T12:00:00+08:00")
+            .unwrap()
+            .with_timezone(&Local);
+        let index = std::sync::Arc::new(payload([video(
+            "abcdefghijk",
+            "UCtarget",
+            "indexed title",
+            Some("2026-12-18T03:00:00Z"),
+            Some("2026-12-18T06:00:00Z"),
+        )]));
+        let mut job = Job::new(Platform::YouTube, "UCtarget", "abcdefghijk", "title", now).unwrap();
+
+        let confirmed = crate::cluster::with_yt_index_role(YtIndexRole::Peer(index), async {
+            confirm_youtube_job_from_peer_index(&mut job)
+        })
+        .await;
+        assert!(confirmed);
+
+        let standalone = crate::cluster::with_yt_index_role(YtIndexRole::Standalone, async {
+            confirm_youtube_job_from_peer_index(&mut job)
+        })
+        .await;
+        assert!(!standalone);
+    }
+
+    #[test]
+    fn index_confirmation_requires_exact_id_channel_and_complete_past_end_times() {
+        let now = DateTime::parse_from_rfc3339("2026-12-19T12:00:00+08:00")
+            .unwrap()
+            .with_timezone(&Local);
+        let make_job =
+            || Job::new(Platform::YouTube, "UCtarget", "abcdefghijk", "title", now).unwrap();
+        let cases = [
+            payload([video(
+                "abcdefghijk",
+                "UCother",
+                "wrong channel",
+                Some("2026-12-18T03:00:00Z"),
+                Some("2026-12-18T06:00:00Z"),
+            )]),
+            payload([video(
+                "abcdefghijk",
+                "UCtarget",
+                "still live",
+                Some("2026-12-18T03:00:00Z"),
+                None,
+            )]),
+            payload([video(
+                "abcdefghijk",
+                "UCtarget",
+                "missing start",
+                None,
+                Some("2026-12-18T06:00:00Z"),
+            )]),
+            payload([video(
+                "abcdefghijk",
+                "UCtarget",
+                "future end",
+                Some("2026-12-19T13:00:00Z"),
+                Some("2026-12-19T14:00:00Z"),
+            )]),
+            payload([video(
+                "lmnopqrstuv",
+                "UCtarget",
+                "wrong video",
+                Some("2026-12-18T03:00:00Z"),
+                Some("2026-12-18T06:00:00Z"),
+            )]),
+        ];
+        for index in cases {
+            let mut job = make_job();
+            assert!(!confirm_youtube_job_from_index(&mut job, &index, now));
+        }
+        let mut twitch = Job::new(Platform::Twitch, "UCtarget", "123", "title", now).unwrap();
+        assert!(!confirm_youtube_job_from_index(
+            &mut twitch,
+            &payload([video(
+                "abcdefghijk",
+                "UCtarget",
+                "ended",
+                Some("2026-12-18T03:00:00Z"),
+                Some("2026-12-18T06:00:00Z"),
+            )]),
+            now
+        ));
     }
 
     #[test]

@@ -18,7 +18,7 @@ use status::*;
 mod launch;
 pub mod restart;
 mod selection;
-use selection::{resolve_in_order, select_stream, ChannelProbe, SourceProbePlan};
+use selection::{resolve_in_order, select_stream, ChannelProbe, ProbeKey, SourceProbePlan};
 
 use launch::init_logger;
 pub use launch::{cli_main, request_shutdown, BackendRuntime};
@@ -206,7 +206,7 @@ enum CollisionResult {
     Proceed,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 enum StreamPlatform {
     Youtube,
     Twitch,
@@ -517,6 +517,63 @@ async fn source_config_changed(cfg: &Config) {
     }
 }
 
+/// Resolve candidates in policy order: priority first, collision checks only
+/// when no priority source is playable, then ordinary platform fallbacks.
+/// A missing result means the caller should discard this pass and reload config.
+async fn resolve_candidate_phase(
+    cfg: &Config,
+    warnings: &bilistream::plugins::danmaku::warning::WarningTracker,
+    keywords: &[String],
+    probes: &[ProbedSource],
+    collisions: &mut Vec<Collision>,
+    mut candidates: RawCandidates,
+) -> Result<Option<RawCandidates>, Box<dyn std::error::Error>> {
+    refetch_skipped_youtube(&candidates.youtube);
+    refetch_skipped_youtube(&candidates.priority_youtube);
+    let mut resolved = Vec::new();
+    if resolve_in_order(
+        &mut [
+            &mut candidates.priority_youtube,
+            &mut candidates.priority_twitch,
+        ],
+        &mut resolved,
+        |candidate| resolve_candidate(cfg, warnings, keywords, probes, candidate),
+    )
+    .await
+    .is_none()
+    {
+        return Ok(None);
+    }
+
+    let priority_selected =
+        candidates.priority_youtube.is_playable() || candidates.priority_twitch.is_playable();
+    if cfg.enable_anti_collision && !priority_selected {
+        match handle_collisions(cfg, collisions, &mut candidates).await? {
+            CollisionResult::Continue => return Ok(None),
+            CollisionResult::Proceed => {}
+        }
+    } else {
+        collisions.clear();
+    }
+
+    if !priority_selected
+        && resolve_in_order(
+            &mut [
+                &mut candidates.niconico,
+                &mut candidates.youtube,
+                &mut candidates.twitch,
+            ],
+            &mut resolved,
+            |candidate| resolve_candidate(cfg, warnings, keywords, probes, candidate),
+        )
+        .await
+        .is_none()
+    {
+        return Ok(None);
+    }
+    Ok((!config_changed_since_pass(cfg)).then_some(candidates))
+}
+
 async fn run_bilistream(ffmpeg_log_level: &str) -> Result<(), Box<dyn std::error::Error>> {
     // Initialize the logger with timestamp format : 2024-11-21 12:00:00
     // Only init if not already initialized (webui mode initializes it earlier)
@@ -619,7 +676,11 @@ async fn run_bilistream(ffmpeg_log_level: &str) -> Result<(), Box<dyn std::error
         bili_status.apply_live_status(&bili_live);
 
         publish_webui_status(&cfg, bili_status, &sources);
-        let scheduled_start = sources.youtube.start_time;
+        let scheduled_start = sources
+            .youtube
+            .as_ref()
+            .ok()
+            .and_then(|status| status.start_time);
 
         let streaming_banned_keywords =
             bilistream::plugins::banned_keywords::streaming_banned_keywords();
@@ -631,69 +692,19 @@ async fn run_bilistream(ffmpeg_log_level: &str) -> Result<(), Box<dyn std::error
             clear_config_updated();
             continue 'outer;
         }
-        refetch_skipped_youtube(&candidates.youtube);
-        refetch_skipped_youtube(&candidates.priority_youtube);
-        let mut resolved = Vec::new();
-        if resolve_in_order(
-            &mut [
-                &mut candidates.priority_youtube,
-                &mut candidates.priority_twitch,
-            ],
-            &mut resolved,
-            |candidate| {
-                resolve_candidate(
-                    &cfg,
-                    &warnings,
-                    &streaming_banned_keywords,
-                    &probes,
-                    candidate,
-                )
-            },
+        let Some(candidates) = resolve_candidate_phase(
+            &cfg,
+            &warnings,
+            &streaming_banned_keywords,
+            &probes,
+            &mut state.collisions,
+            candidates,
         )
-        .await
-        .is_none()
-        {
+        .await?
+        else {
             clear_config_updated();
             continue 'outer;
-        }
-        let priority_selected =
-            candidates.priority_youtube.is_playable() || candidates.priority_twitch.is_playable();
-        if cfg.enable_anti_collision && !priority_selected {
-            match handle_collisions(&cfg, &mut state.collisions, &mut candidates).await? {
-                CollisionResult::Continue => continue 'outer,
-                CollisionResult::Proceed => (),
-            }
-        } else {
-            state.collisions.clear();
-        }
-        if !priority_selected
-            && resolve_in_order(
-                &mut [
-                    &mut candidates.niconico,
-                    &mut candidates.youtube,
-                    &mut candidates.twitch,
-                ],
-                &mut resolved,
-                |candidate| {
-                    resolve_candidate(
-                        &cfg,
-                        &warnings,
-                        &streaming_banned_keywords,
-                        &probes,
-                        candidate,
-                    )
-                },
-            )
-            .await
-            .is_none()
-        {
-            clear_config_updated();
-            continue 'outer;
-        }
-        if config_changed_since_pass(&cfg) {
-            clear_config_updated();
-            continue 'outer;
-        }
+        };
         let yt_stream = overlay_priority(candidates.youtube, candidates.priority_youtube);
         let tw_stream = overlay_priority(candidates.twitch, candidates.priority_twitch);
         let nico_stream = candidates.niconico;
@@ -741,6 +752,19 @@ async fn run_bilistream(ffmpeg_log_level: &str) -> Result<(), Box<dyn std::error
                 wait_config_update_or_timeout(Duration::from_secs(cfg.interval)).await;
                 continue 'outer;
             };
+            if selected_stream.platform == StreamPlatform::Youtube {
+                update_stale_youtube_video_pin(
+                    &cfg,
+                    &selected_stream.channel_id,
+                    selected_stream.requested_video_id.as_deref(),
+                    selected_stream.stream_id.as_deref(),
+                )
+                .await;
+                if config_changed_since_pass(&cfg) {
+                    clear_config_updated();
+                    continue 'outer;
+                }
+            }
 
             if selected_stream.platform == StreamPlatform::Youtube {
                 bilistream::plugins::youtube::clear_skipped_live(&selected_stream.channel_id);

@@ -231,6 +231,34 @@ pub async fn run(command: Command, browser: Option<String>, limit: Duration) -> 
     run_with_store(storage::global()?, command, browser, limit).await
 }
 
+/// Run metadata-only yt-dlp work against a private cookie snapshot without
+/// writing extractor-side cookie changes back to the managed jar. A status
+/// preflight must not silently replace an operator-imported cookie export.
+pub(crate) async fn run_read_only(
+    command: Command,
+    browser: Option<String>,
+    limit: Duration,
+) -> io::Result<Output> {
+    let store = storage::global()?;
+    let (mut sender, receiver) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        let result = run_owned(
+            store,
+            command,
+            browser,
+            tokio::time::Instant::now() + limit,
+            sender.closed(),
+            false,
+            None,
+        )
+        .await;
+        let _ = sender.send(result);
+    });
+    receiver
+        .await
+        .map_err(|_| io::Error::other("Cookie 元数据检查已停止"))?
+}
+
 /// A replay can take hours. Give it an isolated, read-only snapshot so live
 /// probes never wait on a download or receive an old jar on completion.
 pub(crate) async fn download(
@@ -964,6 +992,26 @@ sys.exit(1)
         .await
         .unwrap();
         assert!(!status_from(&store).unwrap().configured);
+        clean(&store);
+    }
+
+    #[tokio::test]
+    async fn read_only_metadata_check_discards_extractor_cookie_updates() {
+        let dir = Directory::new();
+        let store = dir.store();
+        let output = run_owned(
+            Arc::clone(&store),
+            dir.command("update"),
+            None,
+            tokio::time::Instant::now() + Duration::from_secs(5),
+            std::future::pending(),
+            false,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(output.status.success());
+        assert_eq!(store.read(NAME).unwrap().unwrap().value, INITIAL);
         clean(&store);
     }
 

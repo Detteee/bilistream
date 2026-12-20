@@ -516,6 +516,11 @@ fn priority_area_and_shared_client_follow_channel_ids_without_mutating_config() 
         std::sync::Arc::new(cfg.clone()),
     );
     let probes = vec![ProbedSource {
+        key: ProbeKey {
+            platform: StreamPlatform::Youtube,
+            channel_id: cfg.youtube.channel_id.clone(),
+            video_id: None,
+        },
         channel: ChannelProbe {
             platform: StreamPlatform::Youtube,
             channel_name: cfg.youtube.channel_name.clone(),
@@ -552,6 +557,11 @@ fn confirmed_episode_keeps_the_client_bound_to_its_original_target() {
     selected.channel_id = cfg.twitch.channel_id.clone();
     selected.stream_id = Some("confirmed-episode".into());
     let probes = vec![ProbedSource {
+        key: ProbeKey {
+            platform: StreamPlatform::Twitch,
+            channel_id: cfg.twitch.channel_id.clone(),
+            video_id: None,
+        },
         channel: ChannelProbe {
             platform: StreamPlatform::Twitch,
             channel_name: cfg.twitch.channel_name.clone(),
@@ -572,6 +582,54 @@ fn confirmed_episode_keeps_the_client_bound_to_its_original_target() {
     assert!(matches!(
         selected_source_client(&selected, &probes, &None),
         Some(SourceClient::Twitch(_))
+    ));
+}
+
+#[test]
+fn channel_fallback_keeps_the_probe_key_separate_from_the_observed_video() {
+    let mut cfg = test_config();
+    cfg.youtube.channel_id = "UCexample".into();
+    let selected = StreamCandidate::from_status(
+        StreamPlatform::Youtube,
+        "yt",
+        "UCexample",
+        235,
+        SourceStatus {
+            is_live: true,
+            video_id: Some("NewVid00001".into()),
+            ..SourceStatus::OFFLINE
+        },
+    )
+    .with_video_target(Some("OldVid00001"));
+    let probe = ProbedSource {
+        key: ProbeKey {
+            platform: StreamPlatform::Youtube,
+            channel_id: "UCexample".into(),
+            video_id: Some("OldVid00001".into()),
+        },
+        channel: ChannelProbe {
+            platform: StreamPlatform::Youtube,
+            channel_name: "yt".into(),
+            channel_id: "UCexample".into(),
+            video_id: Some("OldVid00001".into()),
+        },
+        client: Some(ProbedClient::Youtube(YoutubeClient::new(
+            bilistream::plugins::youtube::YoutubeTarget::new("UCexample", None).unwrap(),
+            std::sync::Arc::new(cfg),
+        ))),
+        status: Ok(SourceStatus {
+            is_live: true,
+            video_id: Some("NewVid00001".into()),
+            ..SourceStatus::OFFLINE
+        }),
+        needs_resolution: true,
+    };
+    assert_eq!(selected.stream_id.as_deref(), Some("NewVid00001"));
+    assert_eq!(selected.probe_key(), probe.key);
+    let probes = vec![probe];
+    assert!(matches!(
+        selected_source_client(&selected, &probes, &None),
+        Some(SourceClient::Youtube(_))
     ));
 }
 
@@ -714,6 +772,7 @@ fn cut_then_danmaku_twitch_switch_holds_youtube_until_real_push_output() {
             assert_eq!(plan.channels.len(), 2);
             assert_eq!(plan.youtube, plan.priority_youtube);
             let probes: Vec<_> = plan.channels.iter().map(|channel| ProbedSource {
+                key: channel.key(),
                 channel: channel.clone(), client: None, needs_resolution: false,
                 status: Ok(if channel.platform == StreamPlatform::Youtube { a_status.clone() } else { b_status.clone() }),
             }).collect();
@@ -861,6 +920,7 @@ async fn cut_then_same_channel_danmaku_keeps_the_twitch_live_id_skipped() {
             .channels
             .iter()
             .map(|channel| ProbedSource {
+                key: channel.key(),
                 channel: channel.clone(),
                 client: None,
                 needs_resolution: false,

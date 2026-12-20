@@ -117,6 +117,9 @@ pub(super) enum ProbedClient {
 }
 
 pub(super) struct ProbedSource {
+    /// Requested identity; the client may resolve a stale exact target to a
+    /// different current live video during this probe.
+    pub(super) key: ProbeKey,
     pub(super) channel: ChannelProbe,
     pub(super) client: Option<ProbedClient>,
     pub(super) status: Result<SourceStatus, String>,
@@ -140,7 +143,8 @@ pub(super) async fn probe_sources(
 }
 
 pub(super) async fn probe_source(cfg: &Arc<Config>, channel: &ChannelProbe) -> ProbedSource {
-    let client = match channel.platform {
+    let key = channel.key();
+    let mut client = match channel.platform {
         StreamPlatform::Youtube => {
             let target = match bilistream::plugins::youtube::YoutubeTarget::new(
                 &channel.channel_id,
@@ -149,6 +153,7 @@ pub(super) async fn probe_source(cfg: &Arc<Config>, channel: &ChannelProbe) -> P
                 Ok(target) => target,
                 Err(error) => {
                     return ProbedSource {
+                        key,
                         channel: channel.clone(),
                         client: None,
                         status: Err(error),
@@ -178,7 +183,7 @@ pub(super) async fn probe_source(cfg: &Arc<Config>, channel: &ChannelProbe) -> P
     );
     let held = bilistream::plugins::danmaku::source_is_held(cfg, &warning, &source);
     let observed = if held && channel.platform == StreamPlatform::Youtube {
-        let ProbedClient::Youtube(client) = &client else {
+        let ProbedClient::Youtube(client) = &mut client else {
             unreachable!()
         };
         client
@@ -197,10 +202,10 @@ pub(super) async fn probe_source(cfg: &Arc<Config>, channel: &ChannelProbe) -> P
         ) {
             Ok((status, false))
         } else {
-            observe_client(&client).await
+            observe_client(&mut client).await
         }
     } else {
-        observe_client(&client).await
+        observe_client(&mut client).await
     };
     let needs_resolution = observed.as_ref().is_ok_and(|(_, deferred)| *deferred);
     let status = observed.map(|(status, _)| status);
@@ -213,6 +218,7 @@ pub(super) async fn probe_source(cfg: &Arc<Config>, channel: &ChannelProbe) -> P
         );
     }
     ProbedSource {
+        key,
         channel: channel.clone(),
         client: Some(client),
         status,
@@ -220,9 +226,60 @@ pub(super) async fn probe_source(cfg: &Arc<Config>, channel: &ChannelProbe) -> P
     }
 }
 
-pub(super) async fn observe_client(client: &ProbedClient) -> Result<(SourceStatus, bool), String> {
+/// Persist a newly confirmed broadcast when this pass was pinned to a previous
+/// video on the configured YouTube channel. This ends the stale-pin retry loop
+/// after a stream-card / channel fallback has found and confirmed the current
+/// broadcast. A compare-and-save protects concurrent operator changes.
+pub(super) async fn update_stale_youtube_video_pin(
+    cfg: &Config,
+    channel_id: &str,
+    previous_video_id: Option<&str>,
+    current_video_id: Option<&str>,
+) {
+    let (Some(previous_video_id), Some(current_video_id)) = (previous_video_id, current_video_id)
+    else {
+        return;
+    };
+    if previous_video_id == current_video_id
+        || cfg.youtube.channel_id != channel_id
+        || cfg.youtube.video_id.as_deref() != Some(previous_video_id)
+        || bilistream::plugins::youtube::YoutubeTarget::new(channel_id, Some(current_video_id))
+            .is_err()
+    {
+        return;
+    }
+
+    let mut updated = cfg.clone();
+    updated.youtube.video_id = Some(current_video_id.to_owned());
+    crate::crop::on_target_change(
+        &mut updated.youtube.crop,
+        &cfg.youtube.channel_id,
+        Some(previous_video_id),
+        &updated.youtube.channel_id,
+        Some(current_video_id),
+    );
+    if let Err(error) = bilistream::config::save_config_if_current(&mut updated).await {
+        tracing::debug!(
+            "YouTube 频道已找到新场次，但固定视频 ID 未更新：{}",
+            safe_diagnostic(&error.to_string())
+        );
+        return;
+    }
+    bilistream::plugins::set_config_updated();
+    let sync = cluster::sync_monitored_config_after_change().await;
+    tracing::info!(
+        "[YT] {} 固定视频 ID 已更新为 {}{}",
+        safe_text(&updated.youtube.channel_name, 64),
+        current_video_id,
+        sync
+    );
+}
+
+pub(super) async fn observe_client(
+    client: &mut ProbedClient,
+) -> Result<(SourceStatus, bool), String> {
     match client {
-        ProbedClient::Youtube(client) => client.observe_status().await,
+        ProbedClient::Youtube(client) => client.observe_status_with_fallback().await,
         ProbedClient::Twitch(client) => client.observe_status().await.map(|status| {
             let deferred = status.is_live;
             (status, deferred)
@@ -231,12 +288,18 @@ pub(super) async fn observe_client(client: &ProbedClient) -> Result<(SourceStatu
     .map_err(|error| error.to_string())
 }
 
-pub(super) fn probed_status(probes: &[ProbedSource], index: Option<usize>) -> SourceStatus {
+pub(super) fn probed_status(
+    probes: &[ProbedSource],
+    index: Option<usize>,
+) -> Result<SourceStatus, String> {
     index
         .and_then(|index| probes.get(index))
-        .and_then(|probe| probe.status.as_ref().ok())
-        .cloned()
-        .unwrap_or(SourceStatus::OFFLINE)
+        .map(|probe| probe.status.clone())
+        .unwrap_or_else(|| Ok(SourceStatus::OFFLINE))
+}
+
+fn candidate_status(answer: Result<SourceStatus, String>) -> SourceStatus {
+    answer.unwrap_or(SourceStatus::OFFLINE)
 }
 
 pub(super) fn source_observation(
@@ -331,11 +394,8 @@ pub(super) fn selected_source_client<'a>(
     if selected.platform == StreamPlatform::Niconico {
         return nico.as_ref().map(SourceClient::Niconico);
     }
-    let probe = probes.iter().find(|probe| {
-        probe.channel.platform == selected.platform
-            && probe.channel.channel_id == selected.channel_id
-            && probe.channel.video_id == selected.requested_video_id
-    })?;
+    let requested = selected.probe_key();
+    let probe = probes.iter().find(|probe| probe.key == requested)?;
     match probe.client.as_ref()? {
         ProbedClient::Youtube(client) => Some(SourceClient::Youtube(client)),
         ProbedClient::Twitch(client) => Some(SourceClient::Twitch(client)),
@@ -550,13 +610,13 @@ pub(super) async fn skip_stream_if_banned_keyword(
 /// six-field answers. Exploding them into twenty locals forced the cache
 /// literal to reconstruct the structs it had just taken apart.
 pub(super) struct PassSources {
-    pub(super) youtube: SourceStatus,
-    pub(super) twitch: SourceStatus,
-    pub(super) niconico: SourceStatus,
+    pub(super) youtube: Result<SourceStatus, String>,
+    pub(super) twitch: Result<SourceStatus, String>,
+    pub(super) niconico: Result<SourceStatus, String>,
     pub(super) nico_channel_id: String,
     pub(super) nico_channel_name: String,
-    pub(super) priority_youtube: SourceStatus,
-    pub(super) priority_twitch: SourceStatus,
+    pub(super) priority_youtube: Result<SourceStatus, String>,
+    pub(super) priority_twitch: Result<SourceStatus, String>,
 }
 
 /// The five slots the warning/keyword filter walks, before the priority overlay.
@@ -583,7 +643,7 @@ pub(super) fn stream_candidates(
             &cfg.youtube.channel_name,
             &cfg.youtube.channel_id,
             cfg.youtube.area_v2,
-            sources.youtube,
+            candidate_status(sources.youtube),
         )
         .with_video_target(cfg.youtube.video_id.as_deref()),
         twitch: StreamCandidate::from_status(
@@ -591,24 +651,33 @@ pub(super) fn stream_candidates(
             &cfg.twitch.channel_name,
             &cfg.twitch.channel_id,
             cfg.twitch.area_v2,
-            sources.twitch,
+            candidate_status(sources.twitch),
         ),
         niconico: StreamCandidate {
             platform: StreamPlatform::Niconico,
-            is_live: sources.niconico.is_live,
+            is_live: sources.niconico.as_ref().is_ok_and(|status| status.is_live),
             topic: None,
-            title: sources.niconico.title,
+            title: sources
+                .niconico
+                .as_ref()
+                .ok()
+                .and_then(|status| status.title.clone()),
             m3u8_url: None,
-            piped_ingest: if sources.niconico.is_live {
+            piped_ingest: if sources.niconico.as_ref().is_ok_and(|status| status.is_live) {
                 sources
                     .niconico
-                    .video_id
-                    .as_deref()
+                    .as_ref()
+                    .ok()
+                    .and_then(|status| status.video_id.as_deref())
                     .and_then(|live_id| streamlink_ingest(&cfg.niconico, live_id).ok())
             } else {
                 None
             },
-            stream_id: sources.niconico.video_id,
+            stream_id: sources
+                .niconico
+                .as_ref()
+                .ok()
+                .and_then(|status| status.video_id.clone()),
             requested_video_id: None,
             channel_name: sources.nico_channel_name,
             channel_id: if sources.nico_channel_id.is_empty() {
@@ -624,7 +693,7 @@ pub(super) fn stream_candidates(
             &cfg.priority_channel.channel_name,
             &cfg.priority_channel.youtube_channel_id,
             priority_area(StreamPlatform::Youtube, cfg),
-            sources.priority_youtube,
+            candidate_status(sources.priority_youtube),
         )
         .with_video_target(bilistream::plugins::youtube::YoutubeTarget::priority_video_id(cfg)),
         priority_twitch: StreamCandidate::from_status(
@@ -632,7 +701,7 @@ pub(super) fn stream_candidates(
             &cfg.priority_channel.channel_name,
             &cfg.priority_channel.twitch_channel_id,
             priority_area(StreamPlatform::Twitch, cfg),
-            sources.priority_twitch,
+            candidate_status(sources.priority_twitch),
         ),
     }
 }
@@ -729,11 +798,14 @@ pub(super) async fn probe_pass_sources(cfg: &bilistream::config::Config) -> Opti
     let probes = probe_sources(cfg, &probe_plan).await?;
     let mut youtube = probed_status(&probes, probe_plan.youtube);
     if youtube
-        .start_time
         .as_ref()
+        .ok()
+        .and_then(|status| status.start_time.as_ref())
         .is_some_and(|start| start > &(Local::now() + Duration::from_secs(2 * 24 * 60 * 60)))
     {
-        youtube.start_time = None;
+        if let Ok(status) = &mut youtube {
+            status.start_time = None;
+        }
     }
     let priority_youtube = probed_status(&probes, probe_plan.priority_youtube);
     let twitch = probed_status(&probes, probe_plan.twitch);
@@ -750,9 +822,8 @@ pub(super) async fn probe_pass_sources(cfg: &bilistream::config::Config) -> Opti
     };
     let niconico = nico_status
         .as_ref()
-        .and_then(|status| status.as_ref().ok())
-        .cloned()
-        .unwrap_or(SourceStatus::OFFLINE);
+        .map(|status| status.as_ref().map_err(|error| error.to_string()).cloned())
+        .unwrap_or_else(|| Ok(SourceStatus::OFFLINE));
     if config_changed_since_pass(cfg) {
         return None;
     }
@@ -811,12 +882,11 @@ pub(super) async fn resolve_candidate(
     probes: &[ProbedSource],
     mut candidate: StreamCandidate,
 ) -> Option<StreamCandidate> {
-    let Some(probe) = probes.iter().find(|probe| {
-        probe.channel.platform == candidate.platform
-            && probe.channel.channel_id == candidate.channel_id
-            && probe.channel.video_id == candidate.requested_video_id
-            && probe.needs_resolution
-    }) else {
+    let requested = candidate.probe_key();
+    let Some(probe) = probes
+        .iter()
+        .find(|probe| probe.key == requested && probe.needs_resolution)
+    else {
         return Some(candidate);
     };
     let status = probe.status.as_ref().ok()?.clone();
@@ -851,4 +921,76 @@ pub(super) async fn resolve_candidate(
         ),
     }
     Some(candidate)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_confirmed_new_live_replaces_only_the_matching_stale_video_pin() {
+        const CHILD: &str = "BILISTREAM_TEST_AUTO_REFRESH_YOUTUBE_PIN";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "runtime::sources::tests::a_confirmed_new_live_replaces_only_the_matching_stale_video_pin",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        let mut cfg = crate::test_support::config("auto-refresh-pin", 0);
+        cfg.cluster.enabled = false;
+        cfg.youtube.channel_id = "UCexample".into();
+        cfg.youtube.channel_name = "橘ひなの".into();
+        cfg.youtube.video_id = Some("SM4HBbF7kBY".into());
+        cfg.youtube.crop = Some(crate::config::CropConfig {
+            width: 1280,
+            height: 720,
+            x: 0,
+            y: 0,
+            channel_id: Some("UCexample".into()),
+            episode_id: Some("SM4HBbF7kBY".into()),
+        });
+        crate::storage::write_document("config.json", &cfg).unwrap();
+        let cfg = crate::config::load_config().await.unwrap();
+
+        update_stale_youtube_video_pin(
+            &cfg,
+            "UCexample",
+            cfg.youtube.video_id.as_deref(),
+            Some("NewVid00001"),
+        )
+        .await;
+        let updated = crate::config::load_config().await.unwrap();
+        assert_eq!(updated.youtube.video_id.as_deref(), Some("NewVid00001"));
+        assert!(updated.youtube.crop.is_none());
+
+        let mut operator_edit = updated.clone();
+        operator_edit.youtube.video_id = Some("OperatorPin01".into());
+        crate::config::save_config_if_current(&mut operator_edit)
+            .await
+            .unwrap();
+
+        update_stale_youtube_video_pin(
+            &updated,
+            "UCexample",
+            Some("NewVid00001"),
+            Some("OtherVid001"),
+        )
+        .await;
+        let unchanged = crate::config::load_config().await.unwrap();
+        assert_eq!(unchanged.youtube.video_id.as_deref(), Some("OperatorPin01"));
+    }
 }

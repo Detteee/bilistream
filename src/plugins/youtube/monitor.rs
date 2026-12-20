@@ -9,6 +9,7 @@ use crate::plugins::stream_item::StreamItem;
 use chrono::{DateTime, Local};
 use std::collections::{HashMap, HashSet};
 use std::error::Error;
+#[cfg(not(test))]
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -99,7 +100,12 @@ pub(crate) fn monitored_channels(cfg: &crate::config::Config) -> HashSet<String>
 static MONITOR_WAKES: Mutex<Option<HashSet<String>>> = Mutex::new(None);
 /// A `videos.list` answer just turned some video live (any channel).
 static INDEX_LIVE: Notify = Notify::const_new();
+#[cfg(not(test))]
 static INDEX_LIVE_PENDING: AtomicBool = AtomicBool::new(false);
+#[cfg(test)]
+thread_local! {
+    static TEST_INDEX_LIVE_PENDING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 
 /// Ends the channel's monitor wait early: YouTube answered live.
 pub(crate) fn wake_monitor(channel_id: &str) {
@@ -111,13 +117,23 @@ pub(crate) fn wake_monitor(channel_id: &str) {
 
 /// The YouTube index recorded a go-live. Coalescing; does not wait.
 pub(crate) fn note_index_live() {
+    #[cfg(test)]
+    TEST_INDEX_LIVE_PENDING.set(true);
+    #[cfg(not(test))]
     INDEX_LIVE_PENDING.store(true, Ordering::SeqCst);
     INDEX_LIVE.notify_one();
 }
 
 /// Whether a go-live is waiting; taking it clears it.
 pub(crate) fn take_index_live() -> bool {
-    INDEX_LIVE_PENDING.swap(false, Ordering::SeqCst)
+    #[cfg(test)]
+    {
+        TEST_INDEX_LIVE_PENDING.replace(false)
+    }
+    #[cfg(not(test))]
+    {
+        INDEX_LIVE_PENDING.swap(false, Ordering::SeqCst)
+    }
 }
 
 /// Sleeps until [`note_index_live`]. A permit stored while nobody waited is
@@ -391,8 +407,17 @@ pub(super) async fn index_status(
     max_age: Option<Duration>,
 ) -> Result<(IndexView, YoutubeChannelStatus), String> {
     if let Some(video_id) = target.video_id() {
+        let keys = cfg.youtube_api_keys();
+        if keys.is_empty() && !crate::cluster::yt_index_role().is_peer() {
+            // An exact target normally goes through videos.list rather than
+            // Holodex. When this node has no local key and has lost its peer
+            // index, treat that source as unavailable and let yt-dlp confirm
+            // the pinned video. Do not report an empty key list as exhausted
+            // quota or let it block the channel fallback.
+            return Ok((IndexView::Unavailable, YoutubeChannelStatus::default()));
+        }
         let videos = crate::plugins::youtube_data::videos_within(
-            &cfg.youtube_api_keys(),
+            &keys,
             cfg.youtube.proxy.as_deref(),
             vec![video_id.into()],
             max_age,

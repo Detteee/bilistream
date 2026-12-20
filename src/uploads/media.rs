@@ -19,7 +19,9 @@ const YT_BOT_CHECK: &str = "YouTube 要求登录或验证访问，将自动重�
 const YT_NETWORK: &str = "YouTube 网络请求失败，将自动重试";
 const YT_NO_FORMATS: &str = "YouTube 暂无可下载格式，将自动重试";
 const YT_RETRY: &str = "YouTube 回放检查失败，将自动重试";
+const UNKNOWN_METADATA_DOWNLOAD_AFTER: u8 = 3;
 const TW_WAIT: &str = "Twitch 仅提供低质量录像，等待重下";
+const MEDIA_EXTENSIONS: &[&str] = &["mp4", "webm", "mkv", "flv", "mov", "ts"];
 
 fn tool(name: &str) -> Command {
     let mut cmd = Command::new(subprocess::executable_command(&format!("{name}.exe"), name));
@@ -39,19 +41,20 @@ fn extractor(job: &Job, config: &Config, family: crate::config::YoutubeIpFamily)
         "5",
         "--progress-template",
         "download:BILISTREAM_PROGRESS %(progress.downloaded_bytes)s %(progress.total_bytes)s %(progress.total_bytes_estimate)s",
-        "--no-live-from-start",
     ]);
     match job.platform {
         Platform::YouTube => {
-            youtube::add_youtube_extractor_args(&mut cmd);
+            youtube::add_youtube_uploader_extractor_args(&mut cmd);
             youtube::add_ip_family_arg(&mut cmd, family);
             youtube::apply_deno_js_runtime(&mut cmd, &config.youtube.deno_path);
+            cmd.args(["-f", "bv*+ba/b"]);
             if let Some(proxy) = &config.youtube.proxy {
                 cmd.arg("--proxy").arg(proxy);
             }
             cmd.arg(format!("https://www.youtube.com/watch?v={}", job.video));
         }
         Platform::Twitch => {
+            cmd.arg("--no-live-from-start");
             if let Some(proxy) = &config.twitch.proxy {
                 cmd.arg("--proxy").arg(proxy);
             }
@@ -62,11 +65,10 @@ fn extractor(job: &Job, config: &Config, family: crate::config::YoutubeIpFamily)
 }
 
 pub(super) async fn youtube_ready(job: &mut Job, config: &Config) -> Result<(), &'static str> {
-    let output = youtube::run_with_ip_fallback(
+    let output = youtube::run_with_ip_fallback_read_only(
         config.youtube.ip_family,
         config.youtube.cookies_from_browser.clone(),
         Duration::from_secs(45),
-        false,
         |family| {
             let mut cmd = extractor(job, config, family);
             cmd.args([
@@ -134,6 +136,12 @@ pub(super) fn retry_later(reason: &str) -> bool {
     )
 }
 
+/// Unclassified metadata failures can hide a playable replay. After several
+/// identical preflight failures, let the actual download test the source.
+pub(super) fn should_try_download_after_metadata_failure(attempts: u8, reason: &str) -> bool {
+    attempts >= UNKNOWN_METADATA_DOWNLOAD_AFTER && reason == YT_RETRY
+}
+
 fn youtube_failure_reason(stderr: &[u8]) -> &'static str {
     let diagnostic = String::from_utf8_lossy(stderr);
     if diagnostic.contains("This live event has ended")
@@ -157,6 +165,14 @@ fn youtube_failure_reason(stderr: &[u8]) -> &'static str {
         return YT_NO_FORMATS;
     }
     YT_RETRY
+}
+
+fn media_extension(stdout: &[u8]) -> Option<&str> {
+    std::str::from_utf8(stdout)
+        .ok()?
+        .lines()
+        .map(str::trim)
+        .rfind(|extension| MEDIA_EXTENSIONS.contains(extension))
 }
 
 pub(super) async fn prepare(
@@ -215,17 +231,12 @@ pub(super) async fn prepare(
         }
         return Err("yt-dlp 下载失败，请检查来源和下载权限");
     }
-    let ext = std::str::from_utf8(&output.stdout)
-        .unwrap_or_default()
-        .trim();
+    let ext = media_extension(&output.stdout).ok_or("录像格式不支持")?;
     if job.platform == Platform::Twitch && ext == "ts" {
         fs::rename(dir.join("source.ts"), dir.join("low-quality.ts"))
             .await
             .map_err(|_| "无法隔离低质量录像")?;
         return Err(TW_WAIT);
-    }
-    if !matches!(ext, "mp4" | "webm" | "mkv" | "flv" | "mov") {
-        return Err("录像格式不支持");
     }
     if job.platform == Platform::YouTube {
         let size = fs::metadata(dir.join("source.jpg"))
@@ -303,13 +314,7 @@ fn download_command(
         "--no-simulate",
     ]);
     if job.platform == Platform::YouTube {
-        cmd.args([
-            "-f",
-            "bestvideo*+bestaudio/best",
-            "--write-thumbnail",
-            "--convert-thumbnails",
-            "jpg",
-        ]);
+        cmd.args(["--write-thumbnail", "--convert-thumbnails", "jpg"]);
     }
     cmd
 }
@@ -409,6 +414,15 @@ pub(super) async fn split(dir: &Path, input: &str, limit: u64) -> Result<Vec<Par
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn final_media_extension_ignores_thumbnail_extensions_and_extra_lines() {
+        assert_eq!(media_extension(b"jpg\nwebm\n"), Some("webm"));
+        assert_eq!(media_extension(b"mp4\r\n"), Some("mp4"));
+        assert_eq!(media_extension(b"jpg\n"), None);
+        assert_eq!(media_extension(b"unknown\nmp4\n"), Some("mp4"));
+        assert_eq!(media_extension(b"ts\n"), Some("ts"));
+    }
     use crate::config::YoutubeIpFamily;
 
     fn youtube_job() -> Job {
@@ -472,6 +486,31 @@ mod tests {
             Some("5")
         );
         assert!(args.iter().any(|arg| arg.contains("BILISTREAM_PROGRESS")));
+        assert!(args
+            .windows(2)
+            .any(|pair| { pair[0] == "-f" && pair[1] == "bv*+ba/b" }));
+        assert!(args.windows(2).any(|pair| {
+            pair[0] == "--extractor-args" && pair[1] == "youtube:player_client=default,web_embedded"
+        }));
+        assert!(!args.iter().any(|arg| arg == "--no-live-from-start"));
+    }
+
+    #[test]
+    fn twitch_download_keeps_no_live_from_start() {
+        let config = crate::test_support::config("sg", 0);
+        let job = Job::new(
+            Platform::Twitch,
+            "channel",
+            "123",
+            "recording",
+            chrono::Local::now(),
+        )
+        .unwrap();
+        let args: Vec<_> = extractor(&job, &config, crate::config::YoutubeIpFamily::Default)
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert!(args.iter().any(|arg| arg == "--no-live-from-start"));
     }
 
     #[test]
@@ -491,6 +530,21 @@ mod tests {
             youtube_failure_reason(b"ERROR: private URL?token=secret"),
             YT_RETRY
         );
+    }
+
+    #[test]
+    fn repeated_unclassified_metadata_failure_yields_to_real_download() {
+        assert!(!should_try_download_after_metadata_failure(2, YT_RETRY));
+        assert!(should_try_download_after_metadata_failure(3, YT_RETRY));
+        assert!(!should_try_download_after_metadata_failure(
+            99,
+            YT_BOT_CHECK
+        ));
+        assert!(!should_try_download_after_metadata_failure(
+            99,
+            YT_NO_FORMATS
+        ));
+        assert!(!should_try_download_after_metadata_failure(99, YT_NETWORK));
     }
 
     #[test]
