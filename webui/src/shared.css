@@ -1659,6 +1659,11 @@ button:has(> .ui-feedback-check) {
   box-shadow: 0 0 0 3px color-mix(in srgb, var(--warn) 22%, transparent);
 }
 
+.status-problem {
+  background: var(--warn);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--warn) 22%, transparent);
+}
+
 .status-offline {
   background: var(--text-mute);
   box-shadow: none;

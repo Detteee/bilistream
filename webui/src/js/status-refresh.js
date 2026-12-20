@@ -79,7 +79,11 @@ export function initWarningControls() {
 function setPriorityStatusFields(priority, liveStatus, title, defaultArea) {
   const status = document.getElementById('priority-status');
   if (status) {
-    status.className = `status-indicator ${priority?.is_live && priority.enabled ? 'status-live' : 'status-offline'}`;
+    const checkError = priority?.check_error;
+    status.className = ['status-indicator', checkError ? 'status-problem' : priority?.is_live && priority.enabled ? 'status-live' : 'status-offline'].join(' ');
+    status.title = checkError ? '状态检查失败：' + checkError : '';
+    if (checkError) status.setAttribute('aria-label', '状态检查失败：' + checkError);
+    else status.removeAttribute('aria-label');
   }
   setPlatformLiveInfoVisibility('priority', !!priority?.is_live && priority.enabled);
   setElementText('priority-channel-name', priority?.channel_name || '未配置');
@@ -141,7 +145,7 @@ function renderPriorityChannelStatus(priority) {
   if (priority.enabled) {
     setPriorityStatusFields(
       priority,
-      priority.is_live ? '直播中' : '未直播',
+      priority.check_error ? '状态未知' : priority.is_live ? '直播中' : '未直播',
       priority.title || '-',
       defaultArea
     );

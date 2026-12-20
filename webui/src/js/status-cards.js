@@ -43,10 +43,13 @@ export function getBiliNetworkQuality() {
   return lastBiliNetworkQuality;
 }
 
-function setStatusIndicator(id, stateClass) {
+function setStatusIndicator(id, stateClass, checkError = null) {
   const indicator = document.getElementById(id);
   if (indicator) {
-    indicator.className = `status-indicator ${stateClass}`;
+    indicator.className = ['status-indicator', stateClass].join(' ');
+    indicator.title = checkError ? '状态检查失败：' + checkError : '';
+    if (checkError) indicator.setAttribute('aria-label', '状态检查失败：' + checkError);
+    else if (typeof indicator.removeAttribute === 'function') indicator.removeAttribute('aria-label');
   }
 }
 
@@ -632,7 +635,7 @@ export function renderYouTubeCard(yt, options = {}) {
     return;
   }
 
-  setStatusIndicator('yt-status', yt.is_live ? 'status-live' : 'status-offline');
+  setStatusIndicator('yt-status', yt.check_error ? 'status-problem' : yt.is_live ? 'status-live' : 'status-offline', yt.check_error);
   setPlatformLiveInfoVisibility('youtube', yt.is_live);
   setElementText('yt-channel-name', yt.channel_name || '-');
   setElementText('yt-title', yt.title || '-');
@@ -659,7 +662,7 @@ export function renderTwitchCard(tw, options = {}) {
     return;
   }
 
-  setStatusIndicator('tw-status', tw.is_live ? 'status-live' : 'status-offline');
+  setStatusIndicator('tw-status', tw.check_error ? 'status-problem' : tw.is_live ? 'status-live' : 'status-offline', tw.check_error);
   setPlatformLiveInfoVisibility('twitch', tw.is_live);
   setElementText('tw-channel-name', tw.channel_name || '-');
   setElementText('tw-title', tw.title || '-');
@@ -710,7 +713,8 @@ export function renderNiconicoCard(nc, options = {}) {
   const ncScheduled = !nc.is_live && !!(nc.scheduled_start || (nc.title && nc.live_id));
   setStatusIndicator(
     'nc-status',
-    nc.is_live ? 'status-live' : ncScheduled ? 'status-scheduled' : 'status-offline'
+    nc.check_error ? 'status-problem' : nc.is_live ? 'status-live' : ncScheduled ? 'status-scheduled' : 'status-offline',
+    nc.check_error
   );
   setPlatformLiveInfoVisibility('niconico', nc.is_live || ncScheduled);
   if (scheduledRow) {

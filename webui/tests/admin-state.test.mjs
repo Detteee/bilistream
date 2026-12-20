@@ -118,6 +118,22 @@ test('settings edits submit only changed fields and their loaded values', () => 
   assert.deepEqual(createConfigPatch({ keywords: [] }, baseline), { keywords: [], expected: { keywords: ['a'] } });
 });
 
+test('source request failures are shown as unknown instead of offline', () => {
+  const indicator = node('yt-status');
+  cards.renderYouTubeCard({
+    is_live: false,
+    check_error: 'YouTube Data API key is not configured on this node',
+    channel_name: '示例频道',
+    channel_id: 'UCexample',
+  });
+  assert.equal(indicator.className, 'status-indicator status-problem');
+  assert.match(indicator.title, /状态检查失败/);
+
+  cards.renderYouTubeCard({ is_live: false, channel_name: '示例频道', channel_id: 'UCexample' });
+  assert.equal(indicator.className, 'status-indicator status-offline');
+  assert.equal(indicator.title, '');
+});
+
 test('biliRoomStats hides missing get_info fields instead of fabricating dashes', () => {
   assert.deepEqual(biliRoomStats({ is_live: true }), { online: null, liveStartTs: null });
   assert.deepEqual(biliRoomStats({ online: 12, live_start_ts: 1_700_000_000 }), {
