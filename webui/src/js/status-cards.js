@@ -9,6 +9,7 @@
 
 import { setElementDisplay, setElementText } from './dom.js';
 import { diagnosticRows, diagnosticSummary } from './account-diagnostics.js';
+import { sourceStateClass, sourceStateForPayload, sourceStateLabel } from './cluster-health.js';
 import {
   activeRoomLock,
   asBitrateHistory,
@@ -43,13 +44,32 @@ export function getBiliNetworkQuality() {
   return lastBiliNetworkQuality;
 }
 
-function setStatusIndicator(id, stateClass, checkError = null) {
+function setStatusIndicator(id, stateClass, checkError = null, stateLabel = '') {
   const indicator = document.getElementById(id);
   if (indicator) {
     indicator.className = ['status-indicator', stateClass].join(' ');
     indicator.title = checkError ? '状态检查失败：' + checkError : '';
-    if (checkError) indicator.setAttribute('aria-label', '状态检查失败：' + checkError);
+    const label = stateLabel || '';
+    if (checkError) indicator.setAttribute('aria-label', `状态：${label || '未知'}。检查失败：${checkError}`);
+    else if (label) indicator.setAttribute('aria-label', `状态：${label}`);
     else if (typeof indicator.removeAttribute === 'function') indicator.removeAttribute('aria-label');
+
+    // Keep a short textual state next to the dot. The dot remains a visual
+    // supplement, so screen readers and monochrome displays receive the same
+    // information. Existing markup needs no generated asset change.
+    const labelId = `${id}-state-label`;
+    let text = document.getElementById(labelId);
+    if (!text && indicator.parentElement && typeof document.createElement === 'function') {
+      text = document.createElement('span');
+      text.id = labelId;
+      text.className = 'status-state-text';
+      indicator.parentElement.appendChild(text);
+    }
+    if (text) {
+      text.className = `status-state-text ${stateClass}`;
+      text.textContent = label;
+      text.hidden = !label;
+    }
   }
 }
 
@@ -622,7 +642,7 @@ function paintAvatar(imageId, fallbackId, source, letter, alt) {
 
 export function renderYouTubeCard(yt, options = {}) {
   if (!yt) {
-    setStatusIndicator('yt-status', 'status-offline');
+    setStatusIndicator('yt-status', 'status-unknown', null, '未知');
     setPlatformLiveInfoVisibility('youtube', false);
     setElementText('yt-channel-name', '-');
     setElementText('yt-title', '-');
@@ -635,8 +655,9 @@ export function renderYouTubeCard(yt, options = {}) {
     return;
   }
 
-  setStatusIndicator('yt-status', yt.check_error ? 'status-problem' : yt.is_live ? 'status-live' : 'status-offline', yt.check_error);
-  setPlatformLiveInfoVisibility('youtube', yt.is_live);
+  const ytState = sourceStateForPayload(yt, { disabled: yt.enable_monitor === false });
+  setStatusIndicator('yt-status', sourceStateClass(ytState), yt.check_error, sourceStateLabel(ytState));
+  setPlatformLiveInfoVisibility('youtube', ytState === 'live');
   setElementText('yt-channel-name', yt.channel_name || '-');
   setElementText('yt-title', yt.title || '-');
   setElementText('yt-topic', yt.topic || '-');
@@ -649,7 +670,7 @@ export function renderYouTubeCard(yt, options = {}) {
 
 export function renderTwitchCard(tw, options = {}) {
   if (!tw) {
-    setStatusIndicator('tw-status', 'status-offline');
+    setStatusIndicator('tw-status', 'status-unknown', null, '未知');
     setPlatformLiveInfoVisibility('twitch', false);
     setElementText('tw-channel-name', '-');
     setElementText('tw-title', '-');
@@ -662,8 +683,9 @@ export function renderTwitchCard(tw, options = {}) {
     return;
   }
 
-  setStatusIndicator('tw-status', tw.check_error ? 'status-problem' : tw.is_live ? 'status-live' : 'status-offline', tw.check_error);
-  setPlatformLiveInfoVisibility('twitch', tw.is_live);
+  const twState = sourceStateForPayload(tw, { disabled: tw.enable_monitor === false });
+  setStatusIndicator('tw-status', sourceStateClass(twState), tw.check_error, sourceStateLabel(twState));
+  setPlatformLiveInfoVisibility('twitch', twState === 'live');
   setElementText('tw-channel-name', tw.channel_name || '-');
   setElementText('tw-title', tw.title || '-');
   setElementText('tw-game', tw.game || tw.topic || '-');
@@ -693,7 +715,7 @@ export function renderNiconicoCard(nc, options = {}) {
   const scheduledRow = document.getElementById('nc-scheduled-row');
 
   if (!nc) {
-    setStatusIndicator('nc-status', 'status-offline');
+    setStatusIndicator('nc-status', 'status-unknown', null, '未知');
     setPlatformLiveInfoVisibility('niconico', false);
     if (scheduledRow) {
       scheduledRow.style.display = 'none';
@@ -711,12 +733,11 @@ export function renderNiconicoCard(nc, options = {}) {
 
   // An upcoming 放送予定 is worth showing even though it is not on air yet.
   const ncScheduled = !nc.is_live && !!(nc.scheduled_start || (nc.title && nc.live_id));
-  setStatusIndicator(
-    'nc-status',
-    nc.check_error ? 'status-problem' : nc.is_live ? 'status-live' : ncScheduled ? 'status-scheduled' : 'status-offline',
-    nc.check_error
-  );
-  setPlatformLiveInfoVisibility('niconico', nc.is_live || ncScheduled);
+  const ncState = sourceStateForPayload(nc, { disabled: nc.enable_monitor === false });
+  const scheduled = ncState === 'scheduled' || (ncState === 'offline' && ncScheduled);
+  const ncClass = scheduled ? 'status-scheduled' : sourceStateClass(ncState);
+  setStatusIndicator('nc-status', ncClass, nc.check_error, scheduled ? '已排期' : sourceStateLabel(ncState));
+  setPlatformLiveInfoVisibility('niconico', ncState === 'live' || scheduled);
   if (scheduledRow) {
     scheduledRow.style.display = nc.scheduled_start && !nc.is_live ? '' : 'none';
   }
@@ -745,7 +766,7 @@ export function setStatusCardsMessage(message) {
     applyToggle(element.id, undefined, true);
   });
   for (const id of ['bili-status', 'yt-status', 'tw-status', 'nc-status']) {
-    setStatusIndicator(id, 'status-offline');
+    setStatusIndicator(id, 'status-unknown', null, '未知');
   }
   updateAppLiveBadge(false);
   setElementText('app-live-badge-text', '连接中断');

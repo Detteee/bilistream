@@ -1649,6 +1649,32 @@ button:has(> .ui-feedback-check) {
   transition: background var(--dur) var(--ease), box-shadow var(--dur) var(--ease);
 }
 
+.status-state-text {
+  font-size: var(--fs-xs);
+  line-height: 1.2;
+  font-weight: 600;
+  color: var(--text-mute);
+  white-space: nowrap;
+}
+
+.cluster-status-text {
+  max-width: 15rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.status-state-text.status-live { color: var(--ok); }
+.status-state-text.status-unknown { color: var(--warn); }
+.status-state-text.status-disabled { color: var(--text-mute); }
+.status-unknown {
+  background: var(--warn);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--warn) 22%, transparent);
+}
+.status-disabled {
+  background: var(--text-mute);
+  box-shadow: none;
+}
+
 .status-live {
   background: var(--ok);
   box-shadow: 0 0 0 3px color-mix(in srgb, var(--ok) 22%, transparent);
@@ -2197,6 +2223,13 @@ html.light-theme .bili-network-graph.single-sided .bili-network-bar.push {
   flex: 1 1 auto;
   min-width: 0;
   overflow: hidden;
+}
+
+.cluster-readiness-note {
+  flex: 0 0 auto;
+  color: var(--warn);
+  font-size: var(--fs-xs);
+  line-height: 1.2;
 }
 
 .cluster-node-tile .cluster-node-actions {

@@ -33,6 +33,46 @@ export function formatClusterHealthReason(reason) {
   }[reason] || reason || '-';
 }
 
+const SOURCE_STATES = new Set(['live', 'offline', 'scheduled', 'unknown', 'disabled']);
+const SOURCE_STATE_LABELS = {
+  live: '直播中',
+  offline: '离线',
+  scheduled: '已排期',
+  unknown: '未知',
+  disabled: '未启用',
+};
+
+// Source state is an explicit backend enum. The compatibility fallback only
+// uses facts present in the old payload and never treats a missing field as
+// disabled or healthy.
+export function sourceState(value, fallback = 'unknown') {
+  if (SOURCE_STATES.has(value)) return value;
+  return SOURCE_STATES.has(fallback) ? fallback : 'unknown';
+}
+
+export function sourceStateForPayload(payload, { disabled = false } = {}) {
+  if (payload?.check_error) return 'unknown';
+  if (SOURCE_STATES.has(payload?.source_state)) return payload.source_state;
+  if (disabled) return 'disabled';
+  if (payload?.is_live === true) return 'live';
+  if (payload?.is_live === false) return 'offline';
+  return 'unknown';
+}
+
+export function sourceStateLabel(value) {
+  return SOURCE_STATE_LABELS[sourceState(value)] || '未知';
+}
+
+export function sourceStateClass(value) {
+  return {
+    live: 'status-live',
+    offline: 'status-offline',
+    scheduled: 'status-scheduled',
+    unknown: 'status-unknown',
+    disabled: 'status-disabled',
+  }[sourceState(value)] || 'status-unknown';
+}
+
 // Reachability through the node's advertised control URL, including its tunnel.
 export function selfCheckDisplay(check, stale = false) {
   if (stale) {

@@ -7,6 +7,7 @@ import { activeRoomLock, biliRoomStats, formatLiveClock, formatLiveDuration, for
 const nodes = new Map();
 function createMockElement() {
   const classes = new Set();
+  const attributes = new Map();
   const children = [];
   const style = {
     setProperty(name, value) {
@@ -19,9 +20,12 @@ function createMockElement() {
     children,
     textContent: '',
     checked: false,
+    parentElement: null,
     offsetWidth: 1,
-    hasAttribute() { return false; },
-    setAttribute() {},
+    hasAttribute(name) { return attributes.has(name); },
+    setAttribute(name, value) { attributes.set(name, String(value)); },
+    getAttribute(name) { return attributes.get(name) ?? null; },
+    removeAttribute(name) { attributes.delete(name); },
     closest() { return null; },
     classList: {
       add: name => classes.add(name),
@@ -35,6 +39,8 @@ function createMockElement() {
     },
     appendChild(child) {
       children.push(child);
+      child.parentElement = this;
+      if (child.id) nodes.set(child.id, child);
       return child;
     },
   };
@@ -106,7 +112,8 @@ const cards = await import('../src/js/status-cards.js');
 const { setAnimatedDigits } = await import('../src/js/dom.js');
 const api = await import('../src/js/api.js');
 const { saveBooleanToggle } = await import('../src/js/toggle-save.js');
-const { applyMonitorToggleConfigState } = await import('../src/js/state.js');
+const { applyMonitorToggleConfigState, state } = await import('../src/js/state.js');
+const { updatePriorityToggleAvailability } = await import('../src/js/status-refresh.js');
 const { streamListKeepAliveDue } = await import('../src/js/overview.js');
 
 test('settings edits submit only changed fields and their loaded values', () => {
@@ -120,18 +127,85 @@ test('settings edits submit only changed fields and their loaded values', () => 
 
 test('source request failures are shown as unknown instead of offline', () => {
   const indicator = node('yt-status');
+  indicator.parentElement = createMockElement();
   cards.renderYouTubeCard({
     is_live: false,
     check_error: 'YouTube Data API key is not configured on this node',
     channel_name: '示例频道',
     channel_id: 'UCexample',
   });
-  assert.equal(indicator.className, 'status-indicator status-problem');
+  assert.equal(indicator.className, 'status-indicator status-unknown');
   assert.match(indicator.title, /状态检查失败/);
+  assert.match(indicator.getAttribute('aria-label'), /未知/);
+  assert.equal(document.getElementById('yt-status-state-label').textContent, '未知');
 
   cards.renderYouTubeCard({ is_live: false, channel_name: '示例频道', channel_id: 'UCexample' });
   assert.equal(indicator.className, 'status-indicator status-offline');
   assert.equal(indicator.title, '');
+});
+
+test('source state keeps live facts unknown when the latest check failed', () => {
+  const indicator = node('yt-status');
+  indicator.parentElement = createMockElement();
+  cards.renderYouTubeCard({
+    is_live: true,
+    check_error: 'provider timeout',
+    channel_name: '示例频道',
+    channel_id: 'UCexample',
+  });
+  assert.equal(indicator.className, 'status-indicator status-unknown');
+  assert.equal(document.getElementById('yt-status-state-label').textContent, '未知');
+});
+
+test('disabled source state is rendered with a short label distinct from offline', () => {
+  const indicator = node('yt-status');
+  indicator.parentElement = createMockElement();
+  cards.renderYouTubeCard({ source_state: 'disabled', is_live: false, enable_monitor: false });
+  assert.equal(indicator.className, 'status-indicator status-disabled');
+  assert.equal(document.getElementById('yt-status-state-label').textContent, '未启用');
+});
+
+test('priority status rendering respects the cluster monitor gate in both renderer orders', () => {
+  const toggle = node('priority-toggle');
+  toggle.checked = true;
+  const previous = {
+    canEnable: state.localNodeCanEnableMonitorToggles,
+    access: state.clusterMonitorAccess,
+  };
+  try {
+    state.localNodeCanEnableMonitorToggles = false;
+    state.clusterMonitorAccess = 'pending';
+    updatePriorityToggleAvailability();
+    assert.equal(toggle.disabled, true);
+    state.localNodeCanEnableMonitorToggles = true;
+    state.clusterMonitorAccess = 'allowed';
+    updatePriorityToggleAvailability();
+    assert.equal(toggle.disabled, false);
+    state.clusterMonitorAccess = 'standby';
+    updatePriorityToggleAvailability();
+    assert.equal(toggle.disabled, true);
+  } finally {
+    state.localNodeCanEnableMonitorToggles = previous.canEnable;
+    state.clusterMonitorAccess = previous.access;
+  }
+});
+
+test('scheduled Niconico state keeps the schedule visible and labelled', () => {
+  const indicator = node('nc-status');
+  indicator.parentElement = createMockElement();
+  const scheduled = node('nc-scheduled-row');
+  cards.renderNiconicoCard({
+    is_live: false,
+    source_state: 'scheduled',
+    enable_monitor: true,
+    channel_name: 'channel',
+    channel_id: 'channel-id',
+    title: 'test stream',
+    scheduled_start: '2026-12-21T20:00:00+08:00',
+  });
+  assert.equal(indicator.className, 'status-indicator status-scheduled');
+  assert.equal(document.getElementById('nc-status-state-label').textContent, '已排期');
+  assert.equal(scheduled.style.display, '');
 });
 
 test('biliRoomStats hides missing get_info fields instead of fabricating dashes', () => {

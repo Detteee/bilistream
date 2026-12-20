@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { clusterNodeUsable, formatClusterNodeStatus, formatClusterHealthReason, selfCheckDisplay, ytIndexChip, ytIndexFollowChip, ytIndexPeerLine } from '../src/js/cluster-health.js';
+import { clusterNodeUsable, formatClusterNodeStatus, formatClusterHealthReason, selfCheckDisplay, sourceStateForPayload, ytIndexChip, ytIndexFollowChip, ytIndexPeerLine } from '../src/js/cluster-health.js';
 
 test('maintenance intent takes precedence while automatic faults remain faults on both surfaces', () => {
   for (const node of [
@@ -42,6 +42,14 @@ test('stale node heartbeats cannot keep displaying a successful tunnel check', (
   assert.equal(selfCheckDisplay(check).state, 'healthy');
   assert.equal(selfCheckDisplay(check, true).state, 'pending');
   assert.equal(selfCheckDisplay(check, true).label, '已过期');
+});
+
+test('source check errors are unknown even when a previous live fact remains', () => {
+  assert.equal(sourceStateForPayload({ is_live: true, check_error: 'timeout' }), 'unknown');
+  assert.equal(sourceStateForPayload({ is_live: false, check_error: 'quota exhausted' }), 'unknown');
+  assert.equal(sourceStateForPayload({ is_live: false }), 'offline');
+  assert.equal(sourceStateForPayload({ is_live: true }), 'live');
+  assert.equal(sourceStateForPayload({ enabled: false }, { disabled: true }), 'disabled');
 });
 
 test('the YouTube index chip names the index node and warns when it cannot serve', () => {

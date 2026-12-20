@@ -53,6 +53,7 @@ import {
   updatePriorityToggleAvailability,
 } from './status-refresh.js';
 import { initAreaModalControls, switchToStream } from './switch-flow.js';
+import { invalidateDashboardReads } from './dashboard-state.js';
 
 const VIEW_IDS = ['overview', 'uploads', 'manage', 'settings', 'logs', 'analytics', 'notify'];
 const viewsLoaded = new Set();
@@ -242,13 +243,16 @@ function reloadConfigAndStreamList() {
 function bindEventStream() {
   configureEventStream({
     onStatus: () => {
+      invalidateDashboardReads();
       refreshStatus();
       notify.noteStatus();
     },
     onConfig: () => {
+      invalidateDashboardReads();
       invalidateManagedData();
       reloadConfigAndStreamList();
       refreshStatus();
+      refreshClusterStatus();
     },
     onStreamList: maybeLoadStreamList,
     onHistory: () => {
@@ -258,10 +262,12 @@ function bindEventStream() {
       if (isViewActive('analytics')) analytics.noteHistory?.();
     },
     onCluster: () => {
+      invalidateDashboardReads();
       refreshClusterStatus();
       if (isViewActive('settings')) refreshMembership();
     },
     onRefresh: () => {
+      invalidateDashboardReads();
       invalidateManagedData();
       reloadConfigAndStreamList();
       refreshStatus();
@@ -325,6 +331,7 @@ async function boot() {
 
   document.addEventListener('visibilitychange', () => {
     if (isDashboardVisible()) {
+      invalidateDashboardReads();
       startStreamListDurationTicker();
       if (isViewActive('logs')) {
         refreshLogs();
@@ -333,6 +340,8 @@ async function boot() {
       if (isViewActive('analytics')) analytics.refreshIfVisible();
       if (isViewActive('notify')) notify.mount();
       refreshStatus();
+      refreshClusterStatus();
+      refreshMembership();
       maybeLoadStreamList();
     } else {
       stopStreamListDurationTicker();

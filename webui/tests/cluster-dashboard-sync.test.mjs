@@ -14,6 +14,7 @@ const {
 } = await import('../src/js/cluster.js');
 
 function localOwnerSnapshot({ held = false, ffmpegRunning = false, receipt } = {}) {
+  const confirmed = ffmpegRunning || (receipt?.active === true && receipt.completed === true && receipt.completed_epoch === 7);
   return {
     enabled: true,
     local_node_id: 'ca',
@@ -29,6 +30,18 @@ function localOwnerSnapshot({ held = false, ffmpegRunning = false, receipt } = {
         receipt,
       },
     }],
+    dashboard: {
+      schema_version: 1,
+      execution_epoch: 7,
+      selected_owner: 'ca',
+      confirmed_owner: confirmed && !held ? 'ca' : null,
+      handoff_phase: confirmed && !held ? 'stable' : 'pending',
+      local_monitoring: confirmed && !held ? 'allowed' : 'pending',
+      nodes: [{
+        node_id: 'ca', availability: 'ready', readiness: confirmed && !held ? 'ready' : 'pending',
+        selected: true, confirmed: confirmed && !held,
+      }],
+    },
   };
 }
 
@@ -51,7 +64,7 @@ test('a selected local owner is not confirmed until execution is released and ac
     local_node_id: 'ca',
     active_owner: 'ca',
     nodes: [{ node_id: 'ca', is_local: true, role: 'active' }],
-  }), true, 'older peers may only report the active role');
+  }), false, 'an active role without execution evidence cannot confirm promotion');
 });
 
 test('pending, standby and active roles have distinct monitor switch states', () => {
@@ -85,6 +98,49 @@ test('pending, standby and active roles have distinct monitor switch states', ()
     assert.equal(input.disabled, false);
     assert.equal(input.indeterminate, false);
     assert.equal(input.dataset.clusterMonitorState, undefined);
+  }
+});
+
+test('versioned disabled projection keeps the local monitor switches editable', () => {
+  const disabled = {
+    enabled: false,
+    local_node_id: 'local',
+    dashboard: {
+      schema_version: 1,
+      selected_owner: null,
+      confirmed_owner: null,
+      handoff_phase: 'disabled',
+      local_monitoring: 'disabled',
+      nodes: [],
+    },
+  };
+
+  assert.equal(updateLocalMonitorControlState(disabled), true);
+  for (const id of ['youtube-monitor-toggle', 'twitch-monitor-toggle', 'niconico-monitor-toggle', 'bili-danmaku-command-toggle', 'priority-toggle']) {
+    const input = document.getElementById(id);
+    assert.equal(input.disabled, false);
+    assert.equal(input.indeterminate, false);
+    assert.equal(input.dataset.clusterMonitorState, undefined);
+    assert.match(input.getAttribute('aria-label'), /启用/);
+  }
+});
+
+test('every blocked monitor gate has a visible short state for assistive text', () => {
+  const states = [
+    ['no_quorum', '无多数确认'],
+    ['owner_disagreement', '节点分歧'],
+    ['uncommitted', '待持久化'],
+    ['blocked', '执行受阻'],
+    ['uploader_only', '仅投稿'],
+    ['draining', '维护中'],
+    ['network_unstable', '网络不稳'],
+  ];
+  for (const [stateName, label] of states) {
+    applyLocalMonitorToggleAvailability({ enabled: true }, false, false, stateName);
+    const input = document.getElementById('youtube-monitor-toggle');
+    assert.equal(input.disabled, true, stateName);
+    assert.equal(input.dataset.clusterMonitorState, stateName);
+    assert.match(input.getAttribute('aria-label'), new RegExp(label));
   }
 });
 

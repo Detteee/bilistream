@@ -10,6 +10,7 @@ import { refreshMembership } from './cluster-membership.js';
 import { createConfigPatch } from './config-draft.js';
 import { updateCompleted, updateRestartFailed } from './restart-state.js';
 import { saveBooleanToggle } from './toggle-save.js';
+import { dashboardReadGeneration, dashboardReadIsCurrent, invalidateDashboardReads } from './dashboard-state.js';
 import { discoveryTiles, formatGoliveSummary, formatKeyPoolSummary, goliveHourRows, keyMeterRows } from './format.js';
 import {
   channelReasonRows, groupedEntries, knownEntries, normalizeEntries, normalizeReasons,
@@ -20,6 +21,8 @@ let configBaseline = null;
 let keywordsBaseline = null;
 let settingsLoadGeneration = 0;
 let settingsSaving = false;
+let serverConfigReloadPromise = null;
+let serverConfigReloadQueued = false;
 let secretRevision = null;
 let savedSecretConfig = null;
 let nicoSessionChecking = false;
@@ -199,9 +202,11 @@ function initThemeControls() {
 // Re-apply server config to the config-driven controls without touching
 // refresh timers (used when the server signals a config change).
 // Resolves to the reloaded config, or null when it could not be loaded.
-async function reloadServerConfig() {
+async function readServerConfig() {
+  const readGeneration = dashboardReadGeneration();
   try {
     const config = await getJson('/api/config');
+    if (!dashboardReadIsCurrent(readGeneration)) return null;
     mergeConfigData(config);
     updateMonitorToggleStates(config);
     updateDanmakuCommandToggle(config.bilibili?.enable_danmaku_command !== false);
@@ -210,6 +215,28 @@ async function reloadServerConfig() {
   } catch (error) {
     console.debug('Failed to reload config:', error);
     return null;
+  }
+}
+
+async function reloadServerConfig() {
+  if (serverConfigReloadPromise) {
+    serverConfigReloadQueued = true;
+    return serverConfigReloadPromise;
+  }
+
+  const reload = (async () => {
+    let config = null;
+    do {
+      serverConfigReloadQueued = false;
+      config = await readServerConfig();
+    } while (serverConfigReloadQueued);
+    return config;
+  })();
+  serverConfigReloadPromise = reload;
+  try {
+    return await reload;
+  } finally {
+    if (serverConfigReloadPromise === reload) serverConfigReloadPromise = null;
   }
 }
 function toggleConfigRiotApiKey() {
@@ -334,6 +361,7 @@ function renderWarningHoldExempt(config) {
 async function loadSystemConfig() {
   if (settingsSaving) return false;
   const generation = ++settingsLoadGeneration;
+  const dashboardGeneration = dashboardReadGeneration();
   const snapshot = settingsReadSnapshot();
   if (initialSettingsSnapshot === null) initialSettingsSnapshot = snapshot;
   if (keywordDraftBaseline === null) keywordDraftBaseline = readBannedKeywords();
@@ -342,7 +370,7 @@ async function loadSystemConfig() {
     const [configResult, keywordsResult] = await Promise.allSettled([
       getJson('/api/config'), getJson('/api/banned-keywords'),
     ]);
-    if (generation !== settingsLoadGeneration) return false;
+    if (generation !== settingsLoadGeneration || !dashboardReadIsCurrent(dashboardGeneration)) return false;
     if (configResult.status === 'rejected') throw configResult.reason;
     const config = configResult.value;
     if (config?.success === false) throw new Error(config.message || '配置不可用');
@@ -908,6 +936,7 @@ async function saveSystemConfig() {
       }
       if (patch.cluster) patch.expected.cluster = getClusterConfigBaseline();
       patch.expected_secret_revision = secretRevision;
+      invalidateDashboardReads();
       const result = await postJsonApi('/api/config', patch);
       if (!result.success) throw new Error(result.message || '未知错误');
       if (patch.cluster) acceptClusterConfigBaseline(config.cluster);
@@ -935,6 +964,7 @@ async function saveSystemConfig() {
         renderSecretControls(saved);
       }
       loadNicoSessionStatus();
+      if (patch.cluster) state.hooks.refreshClusterStatus?.();
       if (['youtube_api_key', 'youtube_rss_enabled', 'youtube_websub_callback_url', 'youtube_websub_port'].some(key => key in patch)) {
         loadYoutubeKeyStatus();
       }

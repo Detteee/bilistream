@@ -8,6 +8,7 @@ import { createClusterNetwork, updateClusterNetwork } from './cluster-network.js
 import { selfCheckDisplay, clusterNodeUsable, formatClusterNodeStatus, formatClusterHealthReason, ytIndexChip, ytIndexFollowChip, ytIndexPeerLine } from './cluster-health.js';
 import { activeRestream, clusterIsRestreaming } from './on-air.js';
 import { restartOutcome } from './restart-state.js';
+import { clusterReadinessLabel, clusterStateDisplay, dashboardReadGeneration, dashboardReadIsCurrent, invalidateDashboardReads, projectClusterDashboard } from './dashboard-state.js';
 
 const clusterRefreshInterval = 3000;
 
@@ -18,7 +19,8 @@ let clusterRefreshQueued = false;
 let clusterRequestGeneration = 0;
 let clusterMutationInFlight = false;
 let clusterConnected = false;
-let confirmedAutoFailover = true;
+let confirmedAutoFailover = null;
+let autoFailoverState = 'unknown';
 let dashboardSyncGeneration = 0;
 let dashboardSyncQueue = Promise.resolve();
 let localMonitorConfigSyncPending = false;
@@ -40,6 +42,7 @@ let lastClusterLocalStateSignature = null;
 let lastClusterStatus = null;
 const pendingProgramRestarts = new Map();
 let loadedClusterConfig = {};
+let lastClusterProjection = projectClusterDashboard(null);
 
 function acceptClusterConfigBaseline(cluster) {
   loadedClusterConfig = structuredClone(cluster);
@@ -237,7 +240,7 @@ function loadClusterSettings(cluster = {}) {
   acceptClusterConfigBaseline(cluster);
   setCheckboxChecked('config-cluster-sync-channels', !!cluster.sync_monitored_channels);
   setCheckboxChecked('config-cluster-auto-failover', cluster.auto_failover !== false);
-  updateClusterAutoFailoverToggle(cluster.auto_failover !== false);
+  updateClusterAutoFailoverToggle(typeof cluster.auto_failover === 'boolean' ? cluster.auto_failover : null);
   setLocalNodeInputs(cluster);
   setInputValue('config-cluster-heartbeat', cluster.heartbeat_interval_secs || 5);
   setInputValue('config-cluster-failover-timeout', cluster.failover_timeout_secs || 15);
@@ -330,10 +333,11 @@ async function refreshClusterStatus() {
   clusterRefreshInFlight = true;
   clusterRefreshQueued = false;
   const generation = clusterRequestGeneration;
+  const dashboardGeneration = dashboardReadGeneration();
   lastClusterFetchMs = Date.now();
   try {
     const result = await getJson('/api/cluster/status');
-    if (generation !== clusterRequestGeneration) return;
+    if (generation !== clusterRequestGeneration || !dashboardReadIsCurrent(dashboardGeneration)) return;
     if (!result.success) {
       renderClusterStatus(null, result.message || '集群状态不可用');
       return;
@@ -342,7 +346,7 @@ async function refreshClusterStatus() {
     renderClusterStatusAndSyncDashboard(result.data, null);
   } catch (error) {
     console.debug('Failed to refresh cluster status:', error);
-    if (generation === clusterRequestGeneration) renderClusterStatus(null, '集群状态不可用');
+    if (generation === clusterRequestGeneration && dashboardReadIsCurrent(dashboardGeneration)) renderClusterStatus(null, '集群状态不可用');
   } finally {
     clusterRefreshInFlight = false;
     if (clusterRefreshQueued && !clusterMutationInFlight) void refreshClusterStatus();
@@ -351,7 +355,8 @@ async function refreshClusterStatus() {
 
 function renderClusterStatusAndSyncDashboard(cluster, errorMessage, options = {}) {
   if (cluster?.local_node_id) {
-    state.hooks.setUploadAvailability?.(cluster.local_node_id.trim().toLowerCase() === 'sg');
+    const localNode = (cluster.nodes || []).find(node => node.node_id === cluster.local_node_id);
+    state.hooks.setUploadAvailability?.(localNode?.execution_role === 'uploader_only');
   }
   renderClusterStatus(cluster, errorMessage);
   observeProgramRestarts(cluster);
@@ -373,25 +378,11 @@ function renderClusterStatusAndSyncDashboard(cluster, errorMessage, options = {}
 }
 
 function isConfirmedLocalMonitorOwner(cluster) {
-  if (!cluster?.local_node_id || cluster.active_owner !== cluster.local_node_id) return false;
-
-  const localNode = getLocalClusterNode(cluster);
-  if (!localNode || localNode.node_id !== cluster.local_node_id) return false;
-  const execution = localNode.execution;
-
-  // Older peers did not publish execution snapshots. Their active role is the
-  // strongest available signal; current peers must prove the completed mode.
-  if (!execution) return localNode.role === 'active';
-
-  const stamp = execution.stamp;
-  if (execution.held !== false
-    || stamp?.node_id !== localNode.node_id
-    || stamp?.owner !== localNode.node_id) return false;
-
-  const completedActiveReceipt = execution.receipt?.active === true
-    && execution.receipt.completed === true
-    && execution.receipt.completed_epoch === stamp.epoch;
-  return localNode.ffmpeg_running === true || completedActiveReceipt;
+  if (!cluster?.local_node_id) return false;
+  const projection = projectClusterDashboard(cluster);
+  return projection.schemaVersion === 1
+    && projection.confirmedOwner === cluster.local_node_id
+    && projection.localMonitoring === 'allowed';
 }
 
 function synchronizeDashboardForClusterState(cluster) {
@@ -482,6 +473,7 @@ const localMonitorToggleControls = [
 
 function updateLocalMonitorControlState(cluster) {
   const clusterEnabled = cluster?.enabled === true;
+  const projection = projectClusterDashboard(cluster);
   const localOwnerSelected = clusterEnabled
     && cluster.active_owner === cluster.local_node_id;
   const confirmedOwner = isConfirmedLocalMonitorOwner(cluster);
@@ -500,36 +492,76 @@ function updateLocalMonitorControlState(cluster) {
 
   const pending = clusterEnabled && localOwnerSelected && localMonitorConfigSyncPending;
   const canEnable = !!cluster && (!cluster.enabled || (confirmedOwner && !pending));
+  state.clusterMonitorAccess = pending ? 'pending' : !cluster ? 'unknown'
+    : !cluster.enabled || projection.localMonitoring === 'disabled' ? 'active'
+      : projection.schemaVersion !== 1 ? 'unknown' : projection.localMonitoring;
   const roleChanged = state.localNodeCanEnableMonitorToggles !== canEnable;
   state.localNodeCanEnableMonitorToggles = canEnable;
   if (roleChanged) syncMonitorTogglesWithClusterRole();
   state.hooks.updatePriorityToggleAvailability?.();
-  applyLocalMonitorToggleAvailability(cluster, canEnable, pending);
+  applyLocalMonitorToggleAvailability(cluster, canEnable, pending, state.clusterMonitorAccess);
   return canEnable;
 }
 
-function applyLocalMonitorToggleAvailability(cluster, canEnable, pending) {
-  const enabledClusterStandby = cluster?.enabled === true && !canEnable && !pending;
+function applyLocalMonitorToggleAvailability(cluster, canEnable, pending, access = null) {
   const unknown = !cluster;
-  const status = pending ? 'pending' : unknown ? 'unknown' : enabledClusterStandby ? 'standby' : 'active';
-  const message = pending
-    ? '正在接管，等待监控设置同步'
-    : unknown
-      ? '集群状态暂不可确认，监控开关已暂停'
-      : enabledClusterStandby
-        ? '本节点处于备用状态，监控开关不可编辑'
-        : '';
+  const status = pending ? 'pending' : unknown ? 'unknown'
+    : access || (cluster?.enabled ? 'standby' : canEnable ? 'active' : 'unknown');
+  const uncertain = ['pending', 'unknown', 'no_quorum', 'owner_disagreement', 'uncommitted', 'blocked'].includes(status);
+  const messages = {
+    pending: '正在接管，等待监控设置同步',
+    unknown: '集群状态暂不可确认，监控开关已暂停',
+    no_quorum: '缺少集群多数确认，监控开关已暂停',
+    owner_disagreement: '节点所有权尚未一致，监控开关已暂停',
+    uncommitted: '集群执行状态尚未持久化，监控开关已暂停',
+    blocked: '集群执行当前受阻，监控开关已暂停',
+    standby: '本节点处于备用状态，监控开关不可编辑',
+    uploader_only: '本节点仅负责录像投稿，监控开关不可编辑',
+    draining: '本节点处于排空状态，监控开关不可编辑',
+    network_unstable: '本节点网络状态不稳定，监控开关不可编辑',
+  };
+  const message = messages[status] || '';
+  const stateLabels = {
+    pending: '待确认',
+    unknown: '状态未知',
+    no_quorum: '无多数确认',
+    owner_disagreement: '节点分歧',
+    uncommitted: '待持久化',
+    blocked: '执行受阻',
+    standby: '备用',
+    uploader_only: '仅投稿',
+    draining: '维护中',
+    network_unstable: '网络不稳',
+  };
 
   for (const [id, activeTitle] of localMonitorToggleControls) {
     const toggle = document.getElementById(id);
     if (!toggle) continue;
     const label = toggle.closest('.toggle-label');
-    const disabled = status !== 'active';
-    const mixed = status === 'pending' || status === 'unknown';
+    const disabled = status !== 'allowed' && status !== 'active';
+    const mixed = uncertain;
     toggle.disabled = disabled;
     toggle.indeterminate = mixed;
+    if (mixed) toggle.setAttribute('aria-checked', 'mixed');
+    else toggle.removeAttribute('aria-checked');
     toggle.title = message || activeTitle;
-    if (mixed || status === 'standby') {
+    const stateLabel = stateLabels[status] || '';
+    let visibleState = label?.querySelector('.cluster-monitor-state-text');
+    if (stateLabel && label) {
+      if (!visibleState) {
+        visibleState = document.createElement('span');
+        visibleState.className = 'cluster-monitor-state-text';
+        visibleState.id = id + '-cluster-state';
+        label.appendChild(visibleState);
+      }
+      visibleState.textContent = stateLabel;
+      toggle.setAttribute('aria-describedby', visibleState.id);
+    } else {
+      visibleState?.remove();
+      toggle.removeAttribute('aria-describedby');
+    }
+    toggle.setAttribute('aria-label', stateLabel ? activeTitle + '，' + stateLabel : activeTitle);
+    if (mixed || (status !== 'allowed' && status !== 'active')) {
       toggle.dataset.clusterMonitorState = status;
       if (mixed) toggle.setAttribute('aria-checked', 'mixed');
       else toggle.removeAttribute('aria-checked');
@@ -541,13 +573,14 @@ function applyLocalMonitorToggleAvailability(cluster, canEnable, pending) {
   }
 }
 
-function clusterNodeStructure(node, configVersion, nodes) {
+function clusterNodeStructure(node, configVersion, nodes, projection = lastClusterProjection) {
   const follow = node?.yt_index?.state === 'follows' ? ytIndexFollowChip(node, nodes)?.text : '';
+  const projected = projection.nodes.get(node?.node_id);
   return JSON.stringify([
     node.node_id, node.name, node.api_url, node.is_local, node.role, node.execution_role, node.health,
     node.draining, node.network_unstable, node.ffmpeg_running, node.active_stream,
     node.config_version, configVersion, !!node.self_check, publicStatusNodeId,
-    node.yt_index, node.websub, follow, !!node.restart,
+    node.yt_index, node.websub, follow, !!node.restart, projected, projection.handoffPhase,
   ]);
 }
 
@@ -566,6 +599,13 @@ function updateClusterNodeMetrics(element, node) {
     label.dataset.tooltip = display.title;
   }
   updateClusterNetwork(element.querySelector('.cluster-node-network'), node);
+  const tileHint = element.querySelector('.cluster-node-tile-head .cluster-badge .sr-only');
+  if (tileHint) {
+    const facts = (tileHint.dataset.telemetryFacts || '').split('|').filter(Boolean);
+    const telemetry = clusterTileTelemetry(node, facts);
+    tileHint.textContent = '（' + telemetry + '）';
+    tileHint.parentElement.dataset.tooltip = telemetry;
+  }
 }
 
 function syncStreamListOnAir(cluster) {
@@ -592,6 +632,7 @@ function renderClusterStatus(cluster, errorMessage) {
   // Recorded before the no-op early return below, so the gate still
   // tracks ownership changes on renders that draw nothing new.
   clusterConnected = !!cluster;
+  lastClusterProjection = projectClusterDashboard(cluster);
   if (cluster) lastClusterStatus = cluster;
   updateLocalMonitorControlState(cluster);
   syncStreamListOnAir(cluster);
@@ -601,16 +642,18 @@ function renderClusterStatus(cluster, errorMessage) {
   }
 
   if (!cluster || !cluster.enabled) {
-    indicator.className = 'status-indicator status-offline';
+    renderClusterStateIndicator(indicator, clusterStateDisplay(cluster, lastClusterProjection), errorMessage);
     nodeList.replaceChildren(createClusterEmptyState(errorMessage || '在 系统设置 → 集群节点 中新建或加入集群后显示所有节点'));
-    updateClusterAutoFailoverToggle(window.configData?.cluster?.auto_failover !== false);
+    updateClusterAutoFailoverToggle(
+      typeof cluster?.auto_failover === 'boolean' ? cluster.auto_failover : null,
+    );
     renderedClusterNodes.clear();
     syncClusterActionAvailability();
     return;
   }
 
-  indicator.className = `status-indicator ${cluster.active_owner ? 'status-live' : 'status-offline'}`;
-  updateClusterAutoFailoverToggle(cluster.auto_failover !== false);
+  renderClusterStateIndicator(indicator, clusterStateDisplay(cluster, lastClusterProjection));
+  updateClusterAutoFailoverToggle(typeof cluster.auto_failover === 'boolean' ? cluster.auto_failover : null);
   publicStatusNodeId = (cluster.public_status?.node_id || '').trim();
 
   const nodes = Array.isArray(cluster.nodes) ? cluster.nodes : [];
@@ -625,12 +668,12 @@ function renderClusterStatus(cluster, errorMessage) {
   const detailed = [];
   const compact = [];
   nodes.forEach(node => {
-    const signature = clusterNodeStructure(node, cluster.config_version, nodes);
+    const signature = clusterNodeStructure(node, cluster.config_version, nodes, lastClusterProjection);
     const previous = renderedClusterNodes.get(node.node_id);
     const hasDetail = clusterNodeHasDetail(node);
     const element = previous?.signature === signature ? previous.element
-      : hasDetail ? createClusterNodeCard(node, cluster.config_version, nodes)
-        : createClusterNodeTile(node, cluster.config_version);
+      : hasDetail ? createClusterNodeCard(node, cluster.config_version, nodes, lastClusterProjection)
+        : createClusterNodeTile(node, cluster.config_version, lastClusterProjection);
     element.dataset.nodeId = node.node_id;
     updateClusterNodeMetrics(element, node);
     nextNodes.set(node.node_id, { signature, element });
@@ -739,9 +782,11 @@ function createClusterSelfCheck(node) {
   return label;
 }
 
-function createClusterNodeActions(node) {
+function createClusterNodeActions(node, projection = lastClusterProjection) {
   const uploaderOnly = node.execution_role === 'uploader_only';
-  const canActivate = !uploaderOnly && clusterNodeUsable(node);
+  const projected = projection.nodes.get(node.node_id);
+  const readinessBlocked = projected && (projected.availability !== 'ready' || projected.readiness !== 'ready');
+  const canActivate = !uploaderOnly && clusterNodeUsable(node) && !readinessBlocked;
   const isRecoverableFault = !!node.draining || !!node.network_unstable
     || (node.health?.healthy === false && node.health?.reason !== 'waiting_for_heartbeat');
   const showEnableButton = isRecoverableFault;
@@ -763,6 +808,10 @@ function createClusterNodeActions(node) {
   });
   activateButton.disabled = !canActivate;
   activateButton.dataset.unavailable = String(!canActivate);
+  if (projected) {
+    activateButton.dataset.readiness = projected.readiness;
+    activateButton.dataset.availability = projected.availability;
+  }
   activateButton.dataset.clusterAction = 'activate';
   activateButton.appendChild(createClusterIcon('switch'));
 
@@ -776,7 +825,7 @@ function createClusterNodeActions(node) {
   return actions;
 }
 
-function createClusterNodeTile(node, clusterConfigVersion) {
+function createClusterNodeTile(node, clusterConfigVersion, projection = lastClusterProjection) {
   const tile = document.createElement('div');
   tile.className = 'cluster-node-tile';
 
@@ -810,11 +859,19 @@ function createClusterNodeTile(node, clusterConfigVersion) {
     badge.dataset.tooltip = telemetry;
     const hint = document.createElement('span');
     hint.className = 'sr-only';
+    hint.dataset.telemetryFacts = facts.join('|');
     hint.textContent = `（${telemetry}）`;
     badge.appendChild(hint);
   }
+  const readinessNote = clusterReadinessLabel(projection, node.node_id);
+  if (readinessNote) {
+    const note = document.createElement('span');
+    note.className = 'cluster-readiness-note';
+    note.textContent = readinessNote;
+    head.appendChild(note);
+  }
 
-  tile.append(head, createClusterNodeActions(node));
+  tile.append(head, createClusterNodeActions(node, projection));
   return tile;
 }
 
@@ -827,7 +884,7 @@ function clusterTileTelemetry(node, facts) {
   return parts.concat(facts || []).filter(Boolean).join(' · ');
 }
 
-function createClusterNodeCard(node, clusterConfigVersion, nodes) {
+function createClusterNodeCard(node, clusterConfigVersion, nodes, projection = lastClusterProjection) {
   const stream = node.active_stream;
 
   const card = document.createElement('div');
@@ -847,6 +904,13 @@ function createClusterNodeCard(node, clusterConfigVersion, nodes) {
   if (indexChip) identity.appendChild(indexChip);
   const selfCheck = createClusterSelfCheck(node);
   if (selfCheck) identity.appendChild(selfCheck);
+  const readinessNote = clusterReadinessLabel(projection, node.node_id);
+  if (readinessNote) {
+    const note = document.createElement('small');
+    note.className = 'cluster-readiness-note';
+    note.textContent = readinessNote;
+    identity.appendChild(note);
+  }
   title.appendChild(identity);
   // Title-row caption: putting this in meta sat it in the network column.
   const peerLine = ytIndexPeerLine(node);
@@ -870,7 +934,7 @@ function createClusterNodeCard(node, clusterConfigVersion, nodes) {
     meta.appendChild(networkPanel);
   }
 
-  card.append(title, meta, createClusterNodeActions(node));
+  card.append(title, meta, createClusterNodeActions(node, projection));
   return card;
 }
 
@@ -1105,6 +1169,12 @@ function syncClusterActionAvailability() {
       && pendingProgramRestarts.has(button.closest('[data-node-id]')?.dataset.nodeId);
     button.disabled = clusterMutationInFlight || !clusterConnected || button.dataset.unavailable === 'true' || restarting;
   }
+  const toggle = document.getElementById('clusterAutoFailoverToggle');
+  if (toggle && autoFailoverState !== 'enabled' && autoFailoverState !== 'disabled') {
+    toggle.disabled = true;
+    toggle.indeterminate = true;
+    toggle.setAttribute('aria-checked', 'mixed');
+  }
 }
 
 function restoreClusterActionFocus() {
@@ -1131,11 +1201,13 @@ async function runClusterMutation(action, context, onSuccess) {
   }
   clusterMutationInFlight = true;
   clusterRequestGeneration += 1;
+  const mutationGeneration = invalidateDashboardReads();
+  updateClusterAutoFailoverToggle(confirmedAutoFailover, { pending: true });
   syncClusterActionAvailability();
   try {
     const result = await action();
-    if (result.success) onSuccess?.(result);
-    if (result.data) renderClusterStatusAndSyncDashboard(result.data, null, { forceDashboardSync: true });
+    const current = dashboardReadIsCurrent(mutationGeneration);
+    if (result.success && current) onSuccess?.(result);
     showNotification(result.message || `${context}${result.success ? '成功' : '失败'}`, result.success ? 'success' : 'error');
     return !!result.success;
   } catch (error) {
@@ -1143,7 +1215,10 @@ async function runClusterMutation(action, context, onSuccess) {
     return false;
   } finally {
     clusterMutationInFlight = false;
-    updateClusterAutoFailoverToggle(confirmedAutoFailover);
+    // A mutation response can be lost after the server commits. Keep the
+    // toggle pending until the authoritative status GET confirms the value.
+    confirmedAutoFailover = null;
+    updateClusterAutoFailoverToggle(null, { pending: true });
     syncClusterActionAvailability();
     restoreClusterActionFocus();
     void refreshClusterStatus();
@@ -1184,6 +1259,23 @@ function observeProgramRestarts(cluster) {
   syncClusterActionAvailability();
 }
 
+function renderClusterStateIndicator(indicator, display, errorMessage = '') {
+  indicator.className = `status-indicator status-${display.state}`;
+  indicator.title = errorMessage || display.label;
+  indicator.setAttribute('aria-label', errorMessage ? `${display.label}。${errorMessage}` : display.label);
+  let label = document.getElementById('cluster-status-text');
+  if (!label && indicator.parentElement) {
+    label = document.createElement('span');
+    label.id = 'cluster-status-text';
+    label.className = 'status-state-text cluster-status-text';
+    indicator.parentElement.appendChild(label);
+  }
+  if (label) {
+    label.className = `status-state-text cluster-status-text status-${display.state}`;
+    label.textContent = display.label;
+  }
+}
+
 async function restartClusterNode(nodeId) {
   const node = lastClusterStatus?.nodes?.find(item => item.node_id === nodeId);
   const boot = node?.restart?.boot_id;
@@ -1201,10 +1293,34 @@ async function restartClusterNode(nodeId) {
   if (succeeded) setTimeout(refreshClusterStatus, 3000);
 }
 
-function updateClusterAutoFailoverToggle(enabled) {
-  confirmedAutoFailover = !!enabled;
+function updateClusterAutoFailoverToggle(enabled, { pending = false } = {}) {
+  confirmedAutoFailover = typeof enabled === 'boolean' ? enabled : null;
+  autoFailoverState = pending ? 'pending' : confirmedAutoFailover === null ? 'unknown' : confirmedAutoFailover ? 'enabled' : 'disabled';
   const toggle = document.getElementById('clusterAutoFailoverToggle');
-  if (toggle && !clusterMutationInFlight) toggle.checked = confirmedAutoFailover;
+  if (!toggle) return;
+  const uncertain = pending || confirmedAutoFailover === null;
+  toggle.disabled = uncertain || clusterMutationInFlight || !clusterConnected;
+  toggle.indeterminate = uncertain;
+  toggle.dataset.clusterState = autoFailoverState;
+  if (uncertain) toggle.setAttribute('aria-checked', 'mixed');
+  else {
+    toggle.checked = confirmedAutoFailover;
+    toggle.removeAttribute('aria-checked');
+  }
+  const label = toggle.closest('.cluster-auto-failover-toggle');
+  if (label) {
+    const text = pending ? '（待确认）' : confirmedAutoFailover === null ? '（未知）' : confirmedAutoFailover ? '（已启用）' : '（已禁用）';
+    let stateText = label.querySelector?.('.cluster-toggle-state');
+    if (!stateText && typeof document.createElement === 'function') {
+      stateText = document.createElement('span');
+      stateText.className = 'cluster-toggle-state';
+      label.appendChild(stateText);
+    }
+    if (stateText) stateText.textContent = text;
+    label.title = pending ? '正在保存自动转移设置，等待权威状态'
+      : confirmedAutoFailover === null ? '自动转移状态暂时无法确认'
+        : '启用后故障时将按优先级自动切换；关闭后只能手动切换';
+  }
 }
 
 async function setClusterAutoFailover(enabled) {
@@ -1451,6 +1567,8 @@ export {
   synchronizeDashboardForClusterState,
   updateLocalMonitorControlState,
   applyLocalMonitorToggleAvailability,
+  projectClusterDashboard,
+  dashboardReadGeneration,
   initClusterControls,
   startClusterRefresh,
 };

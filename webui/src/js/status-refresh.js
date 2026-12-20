@@ -19,6 +19,8 @@ import {
   state,
 } from './state.js';
 import { renderPlatformLinks } from './platform-links.js';
+import { dashboardReadGeneration, dashboardReadIsCurrent } from './dashboard-state.js';
+import { sourceStateClass, sourceStateForPayload, sourceStateLabel } from './cluster-health.js';
 import {
   isBiliNetworkLive,
   renderBiliNetworkPanel,
@@ -78,16 +80,32 @@ export function initWarningControls() {
 
 function setPriorityStatusFields(priority, liveStatus, title, defaultArea) {
   const status = document.getElementById('priority-status');
+  const priorityState = priority
+    ? sourceStateForPayload(priority, { disabled: priority.enabled === false })
+    : 'unknown';
+  const visibleState = priority ? sourceStateLabel(priorityState) : liveStatus;
   if (status) {
     const checkError = priority?.check_error;
-    status.className = ['status-indicator', checkError ? 'status-problem' : priority?.is_live && priority.enabled ? 'status-live' : 'status-offline'].join(' ');
+    status.className = ['status-indicator', sourceStateClass(priorityState)].join(' ');
     status.title = checkError ? '状态检查失败：' + checkError : '';
-    if (checkError) status.setAttribute('aria-label', '状态检查失败：' + checkError);
-    else status.removeAttribute('aria-label');
+    status.setAttribute('aria-label', checkError
+      ? `状态：${visibleState}。检查失败：${checkError}`
+      : `状态：${visibleState}`);
+    const labelId = 'priority-status-state-label';
+    let stateLabel = document.getElementById(labelId);
+    if (!stateLabel && status.parentElement) {
+      stateLabel = document.createElement('span');
+      stateLabel.id = labelId;
+      status.parentElement.appendChild(stateLabel);
+    }
+    if (stateLabel) {
+      stateLabel.className = `status-state-text ${sourceStateClass(priorityState)}`;
+      stateLabel.textContent = visibleState;
+    }
   }
-  setPlatformLiveInfoVisibility('priority', !!priority?.is_live && priority.enabled);
+  setPlatformLiveInfoVisibility('priority', priorityState === 'live');
   setElementText('priority-channel-name', priority?.channel_name || '未配置');
-  setElementText('priority-live-status', liveStatus);
+  setElementText('priority-live-status', priority ? visibleState : liveStatus);
   setElementText('priority-title', title);
   setElementText('priority-default-area', defaultArea);
   updatePriorityToggleAvailability();
@@ -97,12 +115,13 @@ function updatePriorityToggleAvailability() {
   const toggle = document.getElementById('priority-toggle');
   if (!toggle) return;
 
-  const blocked = !state.localNodeCanEnableMonitorToggles && !toggle.checked;
+  const canEdit = state.clusterMonitorAccess === 'active' || state.clusterMonitorAccess === 'allowed';
+  const blocked = !state.localNodeCanEnableMonitorToggles || !canEdit;
   toggle.disabled = blocked;
 
   const label = toggle.closest('.toggle-label');
   if (label) {
-    label.title = blocked ? '只有活跃节点可启用优先频道' : '启用优先频道监控';
+    label.title = blocked ? '当前节点不可编辑优先频道监控' : '启用优先频道监控';
   }
 }
 
@@ -122,7 +141,7 @@ function renderPriorityChannelStatus(priority) {
     if (priorityAutoRestartToggle) {
       applyMonitorToggleConfigState(priorityAutoRestartToggle, 'priority-auto-restart-toggle', false);
     }
-    setPriorityStatusFields(null, '未启用', '-', '-');
+    setPriorityStatusFields(null, '未知', '-', '-');
     return;
   }
 
@@ -142,17 +161,8 @@ function renderPriorityChannelStatus(priority) {
   const defaultArea = priority.default_area
     ? (String(areaName) === String(priority.default_area) ? `分区 ${priority.default_area}` : `${areaName} (${priority.default_area})`)
     : '-';
-  if (priority.enabled) {
-    setPriorityStatusFields(
-      priority,
-      priority.check_error ? '状态未知' : priority.is_live ? '直播中' : '未直播',
-      priority.title || '-',
-      defaultArea
-    );
-    return;
-  }
-
-  setPriorityStatusFields(priority, '未启用', '-', defaultArea);
+  const priorityState = sourceStateForPayload(priority, { disabled: priority.enabled === false });
+  setPriorityStatusFields(priority, sourceStateLabel(priorityState), priorityState === 'live' ? priority.title || '-' : '-', defaultArea);
 }
 function syncInfoRowLabelCenter(rowElement, valueElement) {
   if (!rowElement || !valueElement) {
@@ -195,9 +205,11 @@ async function refreshNetworkStatus() {
 
   networkRefreshInFlight = true;
   const generation = networkStatusGeneration;
+  const dashboardGeneration = dashboardReadGeneration();
   try {
     const result = await getJson('/api/network-status');
     if (result.success && result.data && generation === networkStatusGeneration
+      && dashboardReadIsCurrent(dashboardGeneration)
       && isDashboardVisible() && isViewActive('overview')) {
       renderBiliNetworkPanel(result.data);
     }
@@ -218,9 +230,11 @@ async function refreshStatus() {
   networkStatusGeneration += 1;
   statusRefreshQueued = false;
   lastStatusRefreshMs = Date.now();
+  const readGeneration = dashboardReadGeneration();
 
   try {
     const data = await getJson('/api/status');
+    if (!dashboardReadIsCurrent(readGeneration)) return;
 
     if (!data.success) {
       // API returned an error

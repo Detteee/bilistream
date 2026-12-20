@@ -6,7 +6,10 @@ export const state = {
   managedDataGeneration: 0,
   activeView: 'overview',
   monitorToggleSaveState: new Map(),
-  localNodeCanEnableMonitorToggles: true,
+  // Until the first authoritative cluster snapshot arrives, monitor writes
+  // stay fenced. A standalone response explicitly opens them.
+  localNodeCanEnableMonitorToggles: false,
+  clusterMonitorAccess: 'unknown',
   hooks: {},
 };
 

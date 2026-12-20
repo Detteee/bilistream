@@ -5,6 +5,7 @@
 import { getJson, postJsonApi } from './api.js';
 import { showNotification } from './dom.js';
 import { state } from './state.js';
+import { dashboardReadGeneration, dashboardReadIsCurrent, invalidateDashboardReads } from './dashboard-state.js';
 import {
   committedPublicNodeId,
   getLastClusterStatus,
@@ -39,6 +40,7 @@ let view = null;
 let viewKey = null;
 let membersKey = null;
 let refreshing = null;
+let refreshQueued = false;
 let submitting = false;
 let pendingSetup = null;
 let tracked = [];
@@ -62,10 +64,15 @@ function run(id) {
 }
 
 async function refreshMembership() {
-  if (refreshing) return refreshing;
+  if (refreshing) {
+    refreshQueued = true;
+    return refreshing;
+  }
+  const dashboardGeneration = dashboardReadGeneration();
   refreshing = (async () => {
     try {
       const result = await getJson('/api/cluster/membership');
+      if (!dashboardReadIsCurrent(dashboardGeneration)) return;
       if (!result?.data) return;
       view = result.data;
       setClusterMembershipContext(view);
@@ -85,9 +92,22 @@ async function refreshMembership() {
       if (summary && !view) summary.textContent = '无法读取多节点状态';
     } finally {
       refreshing = null;
+      if (refreshQueued) {
+        refreshQueued = false;
+        void refreshMembership();
+      }
     }
   })();
   return refreshing;
+}
+
+async function refreshAuthoritativeDashboard() {
+  invalidateDashboardReads();
+  await Promise.allSettled([
+    refreshMembership(),
+    state.hooks.refreshClusterStatus?.(),
+    state.hooks.refreshStatus?.(),
+  ]);
 }
 
 async function rebaseFromServer() {
@@ -157,8 +177,7 @@ function settle(id, status) {
   notices.length = 1;
   showNotification(`${summary.title}：${summary.phase}${summary.message ? `（${summary.message}）` : ''}`, summary.success ? 'success' : 'error');
   render();
-  void refreshMembership();
-  state.hooks.refreshClusterStatus?.();
+  void refreshAuthoritativeDashboard();
 }
 
 function track(entry) {
@@ -174,6 +193,7 @@ async function submitOperation(kind, body, { label = '', selfRemoval = false, cl
     return false;
   }
   const id = newOperationId();
+  invalidateDashboardReads();
   track({ operation_id: id, kind, label, self_removal: selfRemoval, created_at: Date.now() });
   submitting = true;
   render();
@@ -268,6 +288,7 @@ async function runSetup(create) {
   // An uncertain reply is resumed with the same ID; the server treats it as one request.
   const signature = JSON.stringify([create, payload]);
   if (pendingSetup?.signature !== signature) pendingSetup = { signature, id: newOperationId() };
+  invalidateDashboardReads();
   submitting = true;
   render();
   try {
@@ -279,7 +300,7 @@ async function runSetup(create) {
     showNotification(error.message || '操作失败', 'error');
   } finally {
     submitting = false;
-    await refreshMembership();
+    await refreshAuthoritativeDashboard();
     render();
   }
 }
@@ -305,6 +326,7 @@ async function leaveCluster() {
   const blocked = leaveBlocked(view, tracked);
   if (submitting || blocked === null || blocked) return;
   if (!confirm('向其他节点确认本节点是否已被移除？只有每台都确认本节点已不在集群中，本节点才会关闭全部监控并退出。仍被承认时请改用「移除」。网络不通不会当作已退出。')) return;
+  invalidateDashboardReads();
   submitting = true;
   const output = element('cluster-leave-error');
   if (output) output.textContent = '';
@@ -313,13 +335,13 @@ async function leaveCluster() {
     const result = await postJsonApi('/api/cluster/membership/leave', {}, { replayAfterLogin: false });
     if (result?.success === false) throw new Error(result.message || '退出失败');
     showNotification(result?.message || '本节点已离开集群', 'success');
-    await refreshMembership();
   } catch (error) {
     const message = error.message || '退出失败';
     if (output) output.textContent = message;
     showNotification(message, 'error');
   } finally {
     submitting = false;
+    await refreshAuthoritativeDashboard();
     render();
   }
 }
