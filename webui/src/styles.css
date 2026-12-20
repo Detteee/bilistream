@@ -541,12 +541,12 @@
   #cluster-card .cluster-header, #cluster-card .card-header-actions { gap: var(--sp-1); }
   #cluster-card .cluster-header { padding-inline: var(--sp-3); }
   #cluster-card .icon-btn.compact-btn {
-    width: 40px;
-    min-width: 40px;
-    height: 40px;
-    min-height: 40px;
+    width: 44px;
+    min-width: 44px;
+    height: 44px;
+    min-height: 44px;
   }
-  #cluster-card .cluster-auto-failover-toggle { min-height: 40px; padding-inline: var(--sp-2); }
+  #cluster-card .cluster-auto-failover-toggle { min-height: 44px; padding-inline: var(--sp-3); }
   #cluster-card .cluster-node-tile { flex-wrap: wrap; }
   #cluster-card .cluster-node-tile-head { flex-basis: max-content; }
   #cluster-card .cluster-node-actions { margin-inline-start: auto; }
@@ -698,6 +698,254 @@
 .holodex-channel-add-btn:hover:not(:disabled) {
   background: var(--surface-4);
   color: var(--brand);
+}
+
+/* Dashboard visual system ------------------------------------------------
+   Platform cards share one quiet header rhythm. The accent is a guide for
+   scanning, while status text and controls remain readable without color. */
+.dashboard > .card:not(.cluster-card) {
+  background:
+    linear-gradient(180deg, color-mix(in srgb, var(--platform) 4%, var(--surface-2)), var(--surface-2) 28%),
+    var(--surface-2);
+}
+
+.dashboard > .card::before {
+  height: 2px;
+  opacity: 0.72;
+  transform: translateY(0);
+}
+
+.dashboard > .card:hover::before,
+.dashboard > .card:has(:focus-visible)::before {
+  opacity: 1;
+}
+
+.dashboard-card-title .status-state-text {
+  background: transparent !important;
+  box-shadow: none !important;
+}
+
+.dashboard > .card:not(.cluster-card) .dashboard-card-title .status-state-text {
+  display: none !important;
+}
+
+/* The adjacent dot is the compact visual status. Its accessible name carries
+   the exact source state for assistive technology. */
+.dashboard-card-title .status-indicator.status-live {
+  border: 1px solid color-mix(in srgb, var(--ok) 76%, white);
+}
+
+.dashboard-card-title .status-indicator.status-offline {
+  border: 0;
+  background: var(--text-mute);
+}
+
+.dashboard-card-title .status-indicator.status-disabled {
+  border: 1px dashed var(--text-mute);
+  background: transparent;
+}
+
+.dashboard-card-title .status-indicator.status-scheduled {
+  border-radius: 2px;
+  transform: rotate(45deg) scale(0.78);
+}
+
+.dashboard-card-title .status-indicator.status-unknown {
+  border-radius: 2px;
+  transform: rotate(45deg);
+}
+
+/* Cluster header --------------------------------------------------------- */
+.cluster-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-4);
+  padding-block: 12px;
+  background: linear-gradient(90deg, color-mix(in srgb, var(--teal) 8%, transparent), transparent 56%);
+}
+
+.cluster-summary {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+}
+
+.cluster-summary .dashboard-card-title {
+  flex-wrap: wrap;
+  row-gap: 4px;
+}
+
+.cluster-controls {
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+
+.cluster-controls .cluster-auto-failover-toggle {
+  color: var(--text-dim);
+}
+
+/* Capability tags carry secondary facts with a lower visual weight than the
+   role badge. They stay available to screen readers and tooltips. */
+.cluster-capability {
+  background: transparent;
+  border-color: color-mix(in srgb, var(--line-strong) 78%, transparent);
+  color: var(--text-mute);
+  font-weight: 600;
+}
+
+.cluster-capability.cluster-badge-public-status {
+  border-color: color-mix(in srgb, var(--brand-2) 55%, transparent);
+  color: var(--brand-2);
+}
+
+.cluster-capability.cluster-badge-yt-index {
+  border-color: color-mix(in srgb, var(--brand) 50%, transparent);
+  color: var(--brand);
+}
+
+.cluster-capability.cluster-badge-yt-index.is-warn {
+  border-color: color-mix(in srgb, var(--warn) 55%, transparent);
+  color: var(--warn);
+}
+
+/* Node actions have one primary operation and a quieter maintenance group. */
+.cluster-node-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+}
+
+.cluster-node-primary-actions,
+.cluster-node-maintenance-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-1);
+}
+
+.cluster-node-primary-actions .cluster-switch-btn {
+  min-width: 36px;
+  border-color: color-mix(in srgb, var(--brand) 50%, var(--line));
+  background: color-mix(in srgb, var(--brand) 12%, var(--surface-3));
+}
+
+.cluster-node-maintenance-actions {
+  padding-inline-start: var(--sp-1);
+  border-inline-start: 1px solid var(--line);
+}
+
+.cluster-node-maintenance-actions .icon-btn {
+  opacity: 0.82;
+}
+
+/* Featured node identity is intentionally quieter than the header. */
+.cluster-node-identity {
+  row-gap: 5px;
+}
+
+.cluster-node-identity .cluster-capability {
+  font-size: 10px;
+}
+
+.cluster-node-health-line {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--sp-2);
+  color: var(--text-mute);
+  font-size: var(--fs-xs);
+}
+
+/* Explicit two-row mobile tile layout. This avoids flex-wrap causing actions
+   to drift when a node gains a capability or readiness label. */
+@media (max-width: 720px) {
+  .cluster-header {
+    align-items: stretch;
+    flex-direction: column;
+    gap: var(--sp-2);
+  }
+
+  .cluster-summary,
+  .cluster-controls {
+    width: 100%;
+  }
+
+  .cluster-controls {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(44px, 1fr));
+    gap: var(--sp-2);
+  }
+
+  .cluster-controls .cluster-auto-failover-toggle {
+    grid-column: 1 / -1;
+    justify-content: flex-start;
+    width: 100%;
+    min-height: 44px;
+    padding-inline: var(--sp-3);
+  }
+
+  .cluster-controls .icon-btn.compact-btn {
+    width: 44px;
+    min-width: 44px;
+    height: 44px;
+    min-height: 44px;
+  }
+
+  .cluster-node-tile {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-areas:
+      "head actions"
+      "meta actions";
+    align-items: center;
+    gap: 4px var(--sp-2);
+  }
+
+  .cluster-node-tile-head {
+    grid-area: head;
+    min-width: 0;
+  }
+
+  .cluster-node-tile .cluster-readiness-note {
+    grid-area: meta;
+    justify-self: start;
+  }
+
+  .cluster-node-tile .cluster-node-actions {
+    grid-area: actions;
+    align-self: center;
+  }
+}
+
+@media (max-width: 560px) {
+  .dashboard-card-header {
+    min-height: 56px;
+    padding-inline: var(--sp-3);
+  }
+
+  .cluster-auto-failover-toggle {
+    min-height: 36px;
+  }
+
+  .cluster-controls {
+    grid-template-columns: repeat(3, minmax(44px, 1fr));
+  }
+
+  .cluster-node-actions {
+    gap: 2px;
+  }
+
+  .cluster-node-maintenance-actions {
+    border-inline-start: 0;
+    padding-inline-start: 0;
+  }
+
+  .cluster-node-actions .icon-btn {
+    width: 44px;
+    min-width: 44px;
+    height: 44px;
+    min-height: 44px;
+  }
 }
 
 .holodex-channel-add-btn:disabled {

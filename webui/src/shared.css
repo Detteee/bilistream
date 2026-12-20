@@ -1140,9 +1140,8 @@ input[type="checkbox"] {
 }
 
 .toggle-label:has(input[data-cluster-monitor-state])::after {
-  font-size: var(--fs-xs);
-  font-weight: 600;
-  white-space: nowrap;
+  display: none;
+  content: none;
 }
 
 .toggle-label:has(input[data-cluster-monitor-state="pending"])::after {
@@ -1156,8 +1155,7 @@ input[type="checkbox"] {
 }
 
 .toggle-label:has(input[data-cluster-monitor-state="standby"])::after {
-  content: "备用";
-  color: var(--text-mute);
+  display: none;
 }
 
 .toggle-switch input:focus-visible + .toggle-slider {
@@ -1583,7 +1581,9 @@ button:has(> .ui-feedback-check) {
   display: flex;
   align-items: center;
   gap: var(--sp-3);
-  padding: var(--sp-4) var(--sp-4) var(--sp-3);
+  min-height: 58px;
+  padding: 13px var(--sp-4) 11px;
+  border-bottom: 1px solid color-mix(in srgb, var(--line) 68%, transparent);
 }
 
 .dashboard-card-title {
@@ -1635,6 +1635,67 @@ button:has(> .ui-feedback-check) {
   align-items: center;
   gap: var(--sp-2);
   margin-left: auto;
+}
+
+/* Header controls are a single visual group. The state text is real DOM
+   content created by the renderer, so the switch and its reason stay aligned
+   without duplicating the old CSS pseudo-label. */
+.cluster-auto-failover-toggle {
+  min-height: 32px;
+  padding: 4px 8px;
+  border: 1px solid color-mix(in srgb, var(--line-strong) 72%, transparent);
+  border-radius: var(--r-pill);
+  background: color-mix(in srgb, var(--surface-3) 88%, transparent);
+  gap: 6px;
+}
+
+.cluster-auto-failover-toggle:hover,
+.cluster-auto-failover-toggle:focus-within {
+  border-color: color-mix(in srgb, var(--brand) 55%, var(--line-strong));
+  background: color-mix(in srgb, var(--brand) 9%, var(--surface-3));
+}
+
+.card-header-actions > .toggle-label:not(.info-row-toggle-label) {
+  min-height: 22px;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  gap: 6px;
+}
+
+.cluster-monitor-state-text,
+.cluster-toggle-state {
+  display: inline-flex;
+  align-items: center;
+  min-height: 18px;
+  padding: 1px 6px;
+  border: 1px solid color-mix(in srgb, var(--line-strong) 80%, transparent);
+  border-radius: var(--r-pill);
+  color: var(--text-mute);
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 1.2;
+  white-space: nowrap;
+}
+
+.toggle-label:has(input[data-cluster-monitor-state="pending"]) .cluster-monitor-state-text,
+.toggle-label:has(input[data-cluster-monitor-state="unknown"]) .cluster-monitor-state-text,
+.toggle-label:has(input[data-cluster-monitor-state="no_quorum"]) .cluster-monitor-state-text,
+.toggle-label:has(input[data-cluster-monitor-state="owner_disagreement"]) .cluster-monitor-state-text,
+.toggle-label:has(input[data-cluster-monitor-state="uncommitted"]) .cluster-monitor-state-text,
+.toggle-label:has(input[data-cluster-monitor-state="blocked"]) .cluster-monitor-state-text {
+  border-color: color-mix(in srgb, var(--warn) 48%, transparent);
+  background: color-mix(in srgb, var(--warn) 12%, transparent);
+  color: var(--warn);
+}
+
+.toggle-label:has(input[data-cluster-monitor-state="standby"]) .cluster-monitor-state-text,
+.toggle-label:has(input[data-cluster-monitor-state="uploader_only"]) .cluster-monitor-state-text,
+.toggle-label:has(input[data-cluster-monitor-state="draining"]) .cluster-monitor-state-text,
+.toggle-label:has(input[data-cluster-monitor-state="network_unstable"]) .cluster-monitor-state-text {
+  border-color: color-mix(in srgb, var(--text-mute) 42%, transparent);
+  background: color-mix(in srgb, var(--text-mute) 9%, transparent);
 }
 
 /* Status dot ------------------------------------------------------------- */

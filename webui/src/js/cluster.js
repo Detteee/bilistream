@@ -793,6 +793,14 @@ function createClusterNodeActions(node, projection = lastClusterProjection) {
 
   const actions = document.createElement('div');
   actions.className = 'cluster-node-actions';
+  const primaryActions = document.createElement('div');
+  primaryActions.className = 'cluster-node-primary-actions';
+  primaryActions.setAttribute('role', 'group');
+  primaryActions.setAttribute('aria-label', '节点主操作');
+  const maintenanceActions = document.createElement('div');
+  maintenanceActions.className = 'cluster-node-maintenance-actions';
+  maintenanceActions.setAttribute('role', 'group');
+  maintenanceActions.setAttribute('aria-label', '节点维护操作');
 
   const toggleButton = createClusterIconButton(
     showEnableButton ? '恢复节点（退出维护并重新检测）' : '进入维护（暂停接管）',
@@ -821,7 +829,9 @@ function createClusterNodeActions(node, projection = lastClusterProjection) {
   restartButton.appendChild(createClusterIcon('restart'));
   restartButton.dataset.clusterAction = 'restart';
 
-  actions.append(toggleButton, activateButton, restartButton);
+  primaryActions.appendChild(activateButton);
+  maintenanceActions.append(toggleButton, restartButton);
+  actions.append(primaryActions, maintenanceActions);
   return actions;
 }
 
@@ -945,7 +955,7 @@ function createPublicStatusChip(node) {
     return null;
   }
   const chip = document.createElement('span');
-  chip.className = 'cluster-badge cluster-badge-public-status';
+  chip.className = 'cluster-badge cluster-capability cluster-badge-public-status';
   chip.textContent = '状态页';
   chip.dataset.tooltip = '此节点提供公开状态页';
   return chip;
@@ -966,7 +976,7 @@ function createYtFollowChip(node, nodes) {
 
 function ytIndexBadge(model) {
   const chip = document.createElement('span');
-  chip.className = `cluster-badge cluster-badge-yt-index${model.warn ? ' is-warn' : ''}`;
+  chip.className = `cluster-badge cluster-capability cluster-badge-yt-index${model.warn ? ' is-warn' : ''}`;
   chip.textContent = model.text;
   chip.dataset.tooltip = model.title;
   if (model.websub) {

@@ -625,12 +625,14 @@
           <!-- Multi-server cluster ------------------------------------- -->
           <article class="card cluster-card hidden" data-platform="cluster" id="cluster-card">
             <div class="dashboard-card-header cluster-header">
-              <h2 class="dashboard-card-title">
-                <svg aria-hidden="true"><use href="#i-servers" /></svg>
-                多节点
-                <span class="status-indicator status-offline" id="cluster-status-indicator"></span>
-              </h2>
-              <div class="card-header-actions">
+              <div class="cluster-summary">
+                <h2 class="dashboard-card-title">
+                  <svg aria-hidden="true"><use href="#i-servers" /></svg>
+                  多节点
+                  <span class="status-indicator status-offline" id="cluster-status-indicator"></span>
+                </h2>
+              </div>
+              <div class="card-header-actions cluster-controls">
                 <label class="cluster-auto-failover-toggle" title="启用后故障时将按优先级自动切换；关闭后只能手动切换">
                   <input type="checkbox" id="clusterAutoFailoverToggle">
                   <span>自动转移</span>
