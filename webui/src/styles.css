@@ -762,6 +762,7 @@
   justify-content: space-between;
   gap: var(--sp-4);
   padding-block: 12px;
+  border-bottom: 0;
   background: linear-gradient(90deg, color-mix(in srgb, var(--teal) 8%, transparent), transparent 56%);
 }
 

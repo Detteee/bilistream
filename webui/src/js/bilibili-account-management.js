@@ -259,8 +259,13 @@ function renderAccountCards() {
     copy.append(title, uid);
     identity.append(mark, copy);
 
-    const health = element('span', 'bili-account-health', healthLabel(account.health));
-    health.dataset.health = ['valid', 'invalid', 'unknown'].includes(account.health) ? account.health : 'unknown';
+    const health = element('span', 'bili-account-health');
+    const healthState = ['valid', 'invalid', 'unknown'].includes(account.health) ? account.health : 'unknown';
+    const healthText = healthLabel(healthState);
+    health.dataset.health = healthState;
+    health.setAttribute('role', 'img');
+    health.setAttribute('aria-label', `账号状态：${healthText}`);
+    health.title = healthText;
     header.append(identity, health);
 
     const assignedRoles = roleLabelsForAccount(account.id);
