@@ -1154,20 +1154,27 @@ input[type="checkbox"] {
   color: var(--warn);
 }
 
+.toggle-label:has(input[data-cluster-monitor-state="unknown"]) .cluster-monitor-state-text {
+  display: none;
+}
+
 .toggle-label:has(input[data-cluster-monitor-state="standby"])::after {
   display: none;
 }
 
-.toggle-label:has(input[data-cluster-monitor-state="standby"]) {
+.toggle-label:has(input[data-cluster-monitor-state="standby"]),
+.toggle-label:has(input[data-cluster-monitor-state="uploader_only"]) {
   gap: 0;
 }
 
-.toggle-label:has(input[data-cluster-monitor-state="standby"]) .toggle-switch {
+.toggle-label:has(input[data-cluster-monitor-state="standby"]) .toggle-switch,
+.toggle-label:has(input[data-cluster-monitor-state="uploader_only"]) .toggle-switch {
   width: 0;
   flex-basis: 0;
 }
 
-.toggle-label:has(input[data-cluster-monitor-state="standby"]) .toggle-slider {
+.toggle-label:has(input[data-cluster-monitor-state="standby"]) .toggle-slider,
+.toggle-label:has(input[data-cluster-monitor-state="uploader_only"]) .toggle-slider {
   display: none;
 }
 
@@ -2740,6 +2747,24 @@ a.cluster-node-name-link {
   font-size: var(--fs-xs);
   font-weight: 600;
   white-space: nowrap;
+}
+
+.cluster-badge.is-standby {
+  width: 10px;
+  min-width: 10px;
+  height: 10px;
+  padding: 0;
+  border: 1px dashed var(--text-mute);
+  border-radius: 50%;
+  background: transparent;
+  color: var(--text-mute);
+}
+
+.cluster-standby-mark {
+  width: 4px;
+  height: 1px;
+  border-radius: var(--r-pill);
+  background: currentColor;
 }
 
 .cluster-badge .cluster-inline-icon {

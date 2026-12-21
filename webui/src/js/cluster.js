@@ -738,10 +738,22 @@ function clusterNodeHasDetail(node) {
 function createClusterNodeBadge(node, clusterConfigVersion) {
   const role = node.role || 'unknown';
   const configState = formatNodeConfigSync(node, clusterConfigVersion);
+  const status = formatClusterNodeStatus(node);
+  const isStandby = role === 'standby' && status === '备用';
   const badge = document.createElement('span');
-  badge.className = `cluster-badge ${clusterNodeBadgeClass(node, role, configState)}`.trim();
-  badge.appendChild(createClusterIcon(clusterStatusIcon(node, role, configState)));
-  badge.appendChild(document.createTextNode(formatClusterNodeStatus(node)));
+  badge.className = `cluster-badge ${clusterNodeBadgeClass(node, role, configState)}${isStandby ? ' is-standby' : ''}`.trim();
+  if (isStandby) {
+    badge.setAttribute('role', 'img');
+    badge.setAttribute('aria-label', '备用');
+    badge.dataset.tooltip = '备用';
+    const mark = document.createElement('span');
+    mark.className = 'cluster-standby-mark';
+    mark.setAttribute('aria-hidden', 'true');
+    badge.appendChild(mark);
+  } else {
+    badge.appendChild(createClusterIcon(clusterStatusIcon(node, role, configState)));
+    badge.appendChild(document.createTextNode(status));
+  }
   if (!clusterNodeUsable(node)) {
     const reason = formatClusterHealthReason(node.health?.reason || '-');
     badge.dataset.tooltip = node.draining && node.health?.reason !== 'draining'
