@@ -2239,7 +2239,7 @@ html.light-theme .bili-network-graph.single-sided .bili-network-bar.push {
   grid-template-columns: 1fr;
   align-content: start;
   gap: var(--sp-3);
-  padding: 0 var(--sp-4) var(--sp-4);
+  padding: var(--sp-2) var(--sp-4) var(--sp-4);
 }
 
 .cluster-node-others {
