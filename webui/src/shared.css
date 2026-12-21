@@ -2224,6 +2224,7 @@ html.light-theme .bili-network-graph.single-sided .bili-network-bar.push {
 .cluster-card {
   grid-column: 1 / -1;
   --platform: var(--teal);
+  scroll-margin-top: calc(var(--appbar-h) + var(--tabbar-h) + var(--sp-4));
 }
 
 .cluster-header {
