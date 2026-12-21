@@ -766,6 +766,18 @@
   background: linear-gradient(90deg, color-mix(in srgb, var(--teal) 8%, transparent), transparent 56%);
 }
 
+.cluster-card::before {
+  background: linear-gradient(90deg,
+    transparent 0%,
+    color-mix(in srgb, var(--teal) 18%, transparent) 14%,
+    color-mix(in srgb, var(--teal) 64%, transparent) 50%,
+    color-mix(in srgb, var(--teal) 18%, transparent) 86%,
+    transparent 100%);
+  box-shadow: 0 0 7px color-mix(in srgb, var(--teal) 24%, transparent);
+  opacity: 0.72;
+  transform: translateY(0);
+}
+
 .cluster-summary {
   display: flex;
   align-items: center;
