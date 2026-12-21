@@ -1158,6 +1158,19 @@ input[type="checkbox"] {
   display: none;
 }
 
+.toggle-label:has(input[data-cluster-monitor-state="standby"]) {
+  gap: 0;
+}
+
+.toggle-label:has(input[data-cluster-monitor-state="standby"]) .toggle-switch {
+  width: 0;
+  flex-basis: 0;
+}
+
+.toggle-label:has(input[data-cluster-monitor-state="standby"]) .toggle-slider {
+  display: none;
+}
+
 .toggle-switch input:focus-visible + .toggle-slider {
   outline: 3px solid var(--focus-ring);
   outline-offset: 3px;
