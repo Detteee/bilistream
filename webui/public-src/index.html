@@ -55,6 +55,14 @@
     <symbol id="i-play" viewBox="0 0 24 24">
       <path d="M7 4.5a1 1 0 0 1 1.53-.85l11 7.5a1 1 0 0 1 0 1.7l-11 7.5A1 1 0 0 1 7 19.5v-15Z" />
     </symbol>
+    <symbol id="i-stop" viewBox="0 0 24 24">
+      <rect x="6" y="5" width="4" height="14" rx="1.2" />
+      <rect x="14" y="5" width="4" height="14" rx="1.2" />
+    </symbol>
+    <symbol id="i-upload" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
+      stroke-linecap="round" stroke-linejoin="round">
+      <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M7 8l5-5 5 5M12 3v12" />
+    </symbol>
     <symbol id="i-copy" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
       stroke-linecap="round" stroke-linejoin="round">
       <rect x="9" y="9" width="13" height="13" rx="2" />
@@ -142,13 +150,6 @@
               <span class="info-value info-value-right" id="bili-live-time">-</span>
             </div>
           </div>
-          <div class="info-row">
-            <span class="info-label">弹幕点播</span>
-            <div class="info-row-view info-row-view-end">
-              <span class="public-readonly-state" id="bili-danmaku-command-toggle" data-readonly-state
-                data-state="unknown" data-on-text="开启" data-off-text="关闭">状态未知</span>
-            </div>
-          </div>
         </div>
       </article>
 
@@ -159,10 +160,6 @@
             YouTube
             <span class="status-indicator" id="yt-status"></span>
           </h2>
-          <div class="card-header-actions">
-            <span class="public-readonly-state" id="youtube-monitor-toggle" data-readonly-state
-              data-state="unknown" data-on-text="监控开启" data-off-text="监控关闭">状态未知</span>
-          </div>
         </div>
         <div class="card-body">
           <div class="info-row">
@@ -191,10 +188,6 @@
             Twitch
             <span class="status-indicator" id="tw-status"></span>
           </h2>
-          <div class="card-header-actions">
-            <span class="public-readonly-state" id="twitch-monitor-toggle" data-readonly-state
-              data-state="unknown" data-on-text="监控开启" data-off-text="监控关闭">状态未知</span>
-          </div>
         </div>
         <div class="card-body">
           <div class="info-row">
@@ -223,10 +216,6 @@
             Niconico
             <span class="status-indicator" id="nc-status"></span>
           </h2>
-          <div class="card-header-actions">
-            <span class="public-readonly-state" id="niconico-monitor-toggle" data-readonly-state
-              data-state="unknown" data-on-text="监控开启" data-off-text="监控关闭">状态未知</span>
-          </div>
         </div>
         <div class="card-body">
           <div class="info-row">

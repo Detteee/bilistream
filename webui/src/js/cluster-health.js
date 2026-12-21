@@ -42,6 +42,16 @@ const SOURCE_STATE_LABELS = {
   disabled: '未启用',
 };
 
+const CLUSTER_ROLE_ICONS = {
+  active: 'play',
+  standby: 'stop',
+  recording: 'upload',
+};
+
+export function clusterRoleIcon(status) {
+  return CLUSTER_ROLE_ICONS[status] || null;
+}
+
 // Source state is an explicit backend enum. The compatibility fallback only
 // uses facts present in the old payload and never treats a missing field as
 // disabled or healthy.

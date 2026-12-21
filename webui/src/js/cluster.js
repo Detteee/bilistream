@@ -5,8 +5,8 @@ import { createSelectOption, state, syncMonitorTogglesWithClusterRole } from './
 import { getJson, postJsonApi } from './api.js';
 import { eventStreamHealthy } from './events.js';
 import { createClusterNetwork, updateClusterNetwork } from './cluster-network.js';
-import { selfCheckDisplay, clusterNodeUsable, formatClusterNodeStatus, formatClusterHealthReason, ytIndexChip, ytIndexFollowChip, ytIndexPeerLine } from './cluster-health.js';
-import { activeRestream, clusterIsRestreaming } from './on-air.js';
+import { selfCheckDisplay, clusterNodeUsable, formatClusterNodeStatus, formatClusterHealthReason, clusterRoleIcon, ytIndexChip, ytIndexFollowChip, ytIndexPeerLine } from './cluster-health.js';
+import { activeRestream, clusterIsRestreaming, isRestreaming } from './on-air.js';
 import { restartOutcome } from './restart-state.js';
 import { clusterReadinessLabel, clusterStateDisplay, dashboardReadGeneration, dashboardReadIsCurrent, invalidateDashboardReads, projectClusterDashboard } from './dashboard-state.js';
 
@@ -738,21 +738,26 @@ function clusterNodeHasDetail(node) {
 function createClusterNodeBadge(node, clusterConfigVersion) {
   const role = node.role || 'unknown';
   const configState = formatNodeConfigSync(node, clusterConfigVersion);
-  const status = formatClusterNodeStatus(node);
-  const isStandby = role === 'standby' && status === '备用';
+  const baseStatus = formatClusterNodeStatus(node);
+  const status = baseStatus === '活跃' && isRestreaming(node) ? '转播中' : baseStatus;
+  const roleIcon = clusterRoleIcon(
+    status === '活跃' || status === '转播中' ? 'active'
+      : status === '备用' ? 'standby' : status === '录播' ? 'recording' : '',
+  );
   const badge = document.createElement('span');
-  badge.className = `cluster-badge ${clusterNodeBadgeClass(node, role, configState)}${isStandby ? ' is-standby' : ''}`.trim();
-  if (isStandby) {
+  badge.className = `cluster-badge cluster-node-role-badge ${clusterNodeBadgeClass(node, role, configState)}`.trim();
+  if (roleIcon) {
+    const accessibleStatus = configState === '未同步' ? `${status}，配置未同步` : status;
     badge.setAttribute('role', 'img');
-    badge.setAttribute('aria-label', '备用');
-    badge.dataset.tooltip = '备用';
-    const mark = document.createElement('span');
-    mark.className = 'cluster-standby-mark';
-    mark.setAttribute('aria-hidden', 'true');
+    badge.setAttribute('aria-label', accessibleStatus);
+    badge.dataset.tooltip = accessibleStatus;
+    const mark = createClusterSvg('0 0 24 24', 'cluster-inline-icon');
+    const use = document.createElementNS(SVG_NS, 'use');
+    use.setAttribute('href', `#i-${roleIcon}`);
+    mark.appendChild(use);
     badge.appendChild(mark);
   } else {
-    badge.appendChild(createClusterIcon(clusterStatusIcon(node, role, configState)));
-    badge.appendChild(document.createTextNode(status));
+    badge.textContent = status;
   }
   if (!clusterNodeUsable(node)) {
     const reason = formatClusterHealthReason(node.health?.reason || '-');
@@ -796,15 +801,31 @@ function createClusterSelfCheck(node) {
 
 function createClusterNodeActions(node, projection = lastClusterProjection) {
   const uploaderOnly = node.execution_role === 'uploader_only';
+  const actions = document.createElement('div');
+  actions.className = 'cluster-node-actions';
+  const restartButton = createClusterIconButton(node.restart ? '重启节点程序（保留推流）' : '重启节点程序', 'cluster-restart-btn', () => {
+    restartClusterNode(node.node_id || '');
+  });
+  restartButton.appendChild(createClusterIcon('restart'));
+  restartButton.dataset.clusterAction = 'restart';
+
+  if (uploaderOnly) {
+    const actionsForUploader = document.createElement('div');
+    actionsForUploader.className = 'cluster-node-primary-actions';
+    actionsForUploader.setAttribute('role', 'group');
+    actionsForUploader.setAttribute('aria-label', '节点操作');
+    actionsForUploader.appendChild(restartButton);
+    actions.appendChild(actionsForUploader);
+    return actions;
+  }
+
   const projected = projection.nodes.get(node.node_id);
   const readinessBlocked = projected && (projected.availability !== 'ready' || projected.readiness !== 'ready');
-  const canActivate = !uploaderOnly && clusterNodeUsable(node) && !readinessBlocked;
+  const canActivate = clusterNodeUsable(node) && !readinessBlocked;
   const isRecoverableFault = !!node.draining || !!node.network_unstable
     || (node.health?.healthy === false && node.health?.reason !== 'waiting_for_heartbeat');
   const showEnableButton = isRecoverableFault;
 
-  const actions = document.createElement('div');
-  actions.className = 'cluster-node-actions';
   const primaryActions = document.createElement('div');
   primaryActions.className = 'cluster-node-primary-actions';
   primaryActions.setAttribute('role', 'group');
@@ -834,12 +855,6 @@ function createClusterNodeActions(node, projection = lastClusterProjection) {
   }
   activateButton.dataset.clusterAction = 'activate';
   activateButton.appendChild(createClusterIcon('switch'));
-
-  const restartButton = createClusterIconButton(node.restart ? '重启节点程序（保留推流）' : '重启节点程序', 'cluster-restart-btn', () => {
-    restartClusterNode(node.node_id || '');
-  });
-  restartButton.appendChild(createClusterIcon('restart'));
-  restartButton.dataset.clusterAction = 'restart';
 
   primaryActions.appendChild(activateButton);
   maintenanceActions.append(toggleButton, restartButton);
@@ -1158,20 +1173,6 @@ function clusterNodeBadgeClass(node, role, configState = '-') {
   return role === 'active' ? 'active' : '';
 }
 
-function clusterStatusIcon(node, role, configState = '-') {
-  if (node.draining || role === 'draining') return 'disabled';
-  if (node.health?.reason === 'waiting_for_heartbeat') {
-    return 'sync-error';
-  }
-  if (!clusterNodeUsable(node) || role === 'unhealthy') {
-    return 'fault';
-  }
-  if (configState === '未同步') {
-    return 'sync-error';
-  }
-  return 'enabled';
-}
-
 function formatClusterSeen(lastSeen) {
   if (!lastSeen) {
     return '无心跳';
@@ -1331,14 +1332,10 @@ function updateClusterAutoFailoverToggle(enabled, { pending = false } = {}) {
   }
   const label = toggle.closest('.cluster-auto-failover-toggle');
   if (label) {
-    const text = pending ? '（待确认）' : confirmedAutoFailover === null ? '（未知）' : confirmedAutoFailover ? '（已启用）' : '（已禁用）';
-    let stateText = label.querySelector?.('.cluster-toggle-state');
-    if (!stateText && typeof document.createElement === 'function') {
-      stateText = document.createElement('span');
-      stateText.className = 'cluster-toggle-state';
-      label.appendChild(stateText);
-    }
-    if (stateText) stateText.textContent = text;
+    label.querySelector('.cluster-toggle-state')?.remove();
+    toggle.setAttribute('aria-label', uncertain
+      ? `自动转移，${pending ? '待确认' : '状态未知'}`
+      : '自动转移');
     label.title = pending ? '正在保存自动转移设置，等待权威状态'
       : confirmedAutoFailover === null ? '自动转移状态暂时无法确认'
         : '启用后故障时将按优先级自动切换；关闭后只能手动切换';

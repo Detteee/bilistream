@@ -1684,8 +1684,7 @@ button:has(> .ui-feedback-check) {
   gap: 6px;
 }
 
-.cluster-monitor-state-text,
-.cluster-toggle-state {
+.cluster-monitor-state-text {
   display: inline-flex;
   align-items: center;
   min-height: 18px;
@@ -2749,24 +2748,6 @@ a.cluster-node-name-link {
   white-space: nowrap;
 }
 
-.cluster-badge.is-standby {
-  width: 10px;
-  min-width: 10px;
-  height: 10px;
-  padding: 0;
-  border: 0;
-  border-radius: 0;
-  background: transparent;
-  color: var(--text-mute);
-}
-
-.cluster-standby-mark {
-  width: 6px;
-  height: 2px;
-  border-radius: var(--r-pill);
-  background: currentColor;
-}
-
 .cluster-badge .cluster-inline-icon {
   width: 12px;
   height: 12px;
@@ -2796,6 +2777,26 @@ a.cluster-node-name-link {
   border-color: var(--line-strong);
   background: var(--surface-3);
   color: var(--text-dim);
+}
+
+.cluster-badge.cluster-node-role-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  color: var(--text-dim);
+}
+
+.cluster-badge.cluster-node-role-badge.active {
+  color: var(--ok);
+}
+
+.cluster-badge.cluster-node-role-badge .cluster-inline-icon {
+  width: 14px;
+  height: 14px;
 }
 
 /* The public status page is pinned to a node rather than following the active

@@ -151,6 +151,10 @@ html {
   flex: 0 0 auto;
 }
 
+.public-shell .dashboard-card-title .status-state-text {
+  display: none;
+}
+
 #public-streams {
   scroll-margin-top: calc(var(--appbar-h) + var(--sp-4));
 }
@@ -172,26 +176,6 @@ html {
 .public-streams-link:hover {
   background: var(--surface-3);
   color: var(--text);
-}
-
-.public-readonly-state {
-  display: inline-flex;
-  align-items: center;
-  min-height: 24px;
-  padding: 2px var(--sp-2);
-  border: 1px solid var(--line);
-  border-radius: var(--r-pill);
-  background: var(--surface-2);
-  color: var(--text-dim);
-  font-size: var(--fs-sm);
-  line-height: 1.4;
-  white-space: nowrap;
-}
-
-.public-readonly-state[data-state="on"] {
-  border-color: color-mix(in srgb, var(--ok) 32%, transparent);
-  background: color-mix(in srgb, var(--ok) 10%, var(--surface-2));
-  color: var(--ok);
 }
 
 /* Shown when the serving node cannot see the streaming node, so the cards

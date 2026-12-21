@@ -540,13 +540,7 @@
 @media (max-width: 560px) {
   #cluster-card .cluster-header, #cluster-card .card-header-actions { gap: var(--sp-1); }
   #cluster-card .cluster-header { padding-inline: var(--sp-3); }
-  #cluster-card .icon-btn.compact-btn {
-    width: 44px;
-    min-width: 44px;
-    height: 44px;
-    min-height: 44px;
-  }
-  #cluster-card .cluster-auto-failover-toggle { min-height: 44px; padding-inline: var(--sp-3); }
+  #cluster-card .cluster-auto-failover-toggle { padding-inline: var(--sp-2); }
   #cluster-card .cluster-node-tile { flex-wrap: wrap; }
   #cluster-card .cluster-node-tile-head { flex-basis: max-content; }
   #cluster-card .cluster-node-actions { margin-inline-start: auto; }
@@ -700,32 +694,17 @@
   color: var(--brand);
 }
 
-/* Dashboard visual system ------------------------------------------------
-   Platform cards share one quiet header rhythm. The accent is a guide for
-   scanning, while status text and controls remain readable without color. */
-.dashboard > .card:not(.cluster-card) {
-  background:
-    linear-gradient(180deg, color-mix(in srgb, var(--platform) 4%, var(--surface-2)), var(--surface-2) 28%),
-    var(--surface-2);
-}
-
-.dashboard > .card::before {
-  height: 2px;
-  opacity: 0.72;
-  transform: translateY(0);
-}
-
-.dashboard > .card:hover::before,
-.dashboard > .card:has(:focus-visible)::before {
-  opacity: 1;
-}
-
+/* Dashboard status remains concise; the indicator keeps its accessible name. */
 .dashboard-card-title .status-state-text {
   background: transparent !important;
   box-shadow: none !important;
 }
 
 .dashboard > .card:not(.cluster-card) .dashboard-card-title .status-state-text {
+  display: none !important;
+}
+
+.cluster-header .cluster-status-text {
   display: none !important;
 }
 
@@ -753,37 +732,6 @@
 .dashboard-card-title .status-indicator.status-unknown {
   border-radius: 2px;
   transform: rotate(45deg);
-}
-
-/* Cluster header --------------------------------------------------------- */
-.cluster-header {
-  position: relative;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: var(--sp-4);
-  padding-block: 12px;
-  border-bottom: 0;
-  background: var(--surface-2);
-}
-
-.cluster-header::after {
-  content: "";
-  position: absolute;
-  inset-inline: var(--sp-4);
-  bottom: 0;
-  height: 1px;
-  background: linear-gradient(90deg,
-    var(--surface-2) 0%,
-    color-mix(in srgb, var(--teal) 8%, var(--surface-2)) 18%,
-    color-mix(in srgb, var(--teal) 18%, var(--surface-2)) 50%,
-    color-mix(in srgb, var(--teal) 8%, var(--surface-2)) 82%,
-    var(--surface-2) 100%);
-  pointer-events: none;
-}
-
-.dashboard > .cluster-card::before {
-  display: none;
 }
 
 .cluster-summary {
@@ -845,7 +793,6 @@
 }
 
 .cluster-node-primary-actions .cluster-switch-btn {
-  min-width: 36px;
   border-color: color-mix(in srgb, var(--brand) 50%, var(--line));
   background: color-mix(in srgb, var(--brand) 12%, var(--surface-3));
 }
@@ -892,24 +839,17 @@
   }
 
   .cluster-controls {
-    display: grid;
-    grid-template-columns: repeat(3, minmax(44px, 1fr));
+    display: flex;
+    align-items: center;
+    justify-content: flex-start;
+    flex-wrap: wrap;
     gap: var(--sp-2);
   }
 
   .cluster-controls .cluster-auto-failover-toggle {
-    grid-column: 1 / -1;
     justify-content: flex-start;
-    width: 100%;
-    min-height: 44px;
-    padding-inline: var(--sp-3);
-  }
-
-  .cluster-controls .icon-btn.compact-btn {
-    width: 44px;
-    min-width: 44px;
-    height: 44px;
-    min-height: 44px;
+    width: auto;
+    padding-inline: var(--sp-2);
   }
 
   .cluster-node-tile {
@@ -949,7 +889,7 @@
   }
 
   .cluster-controls {
-    grid-template-columns: repeat(3, minmax(44px, 1fr));
+    gap: var(--sp-1);
   }
 
   .cluster-node-actions {
@@ -961,12 +901,6 @@
     padding-inline-start: 0;
   }
 
-  .cluster-node-actions .icon-btn {
-    width: 44px;
-    min-width: 44px;
-    height: 44px;
-    min-height: 44px;
-  }
 }
 
 .holodex-channel-add-btn:disabled {
