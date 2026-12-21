@@ -2754,15 +2754,15 @@ a.cluster-node-name-link {
   min-width: 10px;
   height: 10px;
   padding: 0;
-  border: 1px dashed var(--text-mute);
-  border-radius: 50%;
+  border: 0;
+  border-radius: 0;
   background: transparent;
   color: var(--text-mute);
 }
 
 .cluster-standby-mark {
-  width: 4px;
-  height: 1px;
+  width: 6px;
+  height: 2px;
   border-radius: var(--r-pill);
   background: currentColor;
 }
