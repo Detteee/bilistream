@@ -870,10 +870,7 @@ function createClusterNodeTile(node, clusterConfigVersion, projection = lastClus
   head.className = 'cluster-node-tile-head';
   const badge = createClusterNodeBadge(node, clusterConfigVersion);
 
-  // A tile is one fixed row, so the two markers that used to take a chip each
-  // ride on the role badge instead: a purple ring for the public status page
-  // and a green dot for the cluster YouTube index. Both are named in the
-  // tooltip, so nothing is lost by dropping the labels.
+  // A tile is one fixed row, so small service markers stay with the role badge.
   const facts = [];
   if (publicStatusNodeId && (node?.node_id || '').trim() === publicStatusNodeId) {
     badge.classList.add('is-public-status');

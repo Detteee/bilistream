@@ -285,6 +285,51 @@ html {
   stroke: currentColor;
 }
 
+/* Public stream thumbnails: keep 16:9 covers uncropped at rest, add a subtle
+   edge vignette under overlay pills, and zoom gently on hover when motion is
+   allowed. */
+#public-streams .stream-thumb::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  pointer-events: none;
+  background: linear-gradient(
+    to bottom,
+    rgba(0, 0, 0, 0.28) 0%,
+    rgba(0, 0, 0, 0) 28%,
+    rgba(0, 0, 0, 0) 68%,
+    rgba(0, 0, 0, 0.36) 100%
+  );
+}
+
+#public-streams .stream-thumb-top,
+#public-streams .stream-thumb-bottom,
+#public-streams .stream-thumb-premiere,
+#public-streams .stream-thumb-on-air {
+  z-index: 2;
+}
+
+#public-streams .stream-thumb img {
+  transform: scale(1);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  #public-streams .stream-thumb img {
+    transition: transform var(--dur-mid, 200ms) var(--ease, cubic-bezier(0.22, 1, 0.36, 1));
+  }
+
+  #public-streams .stream-thumb-link:focus-visible img {
+    transform: scale(1.03);
+  }
+}
+
+@media (hover: hover) and (pointer: fine) and (prefers-reduced-motion: no-preference) {
+  #public-streams .stream-card:hover .stream-thumb img {
+    transform: scale(1.03);
+  }
+}
+
 /* Featured node card on this page has no heartbeat column and no action
    buttons, so the stream inset sits beside the 60s plot instead of leaving
    an empty third track. */

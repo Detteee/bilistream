@@ -6,7 +6,7 @@
 
 import { reconcileChildren } from '../../src/js/dom.js';
 import { createClusterNetwork, updateClusterNetwork } from '../../src/js/cluster-network.js';
-import { formatClusterNodeStatus, clusterRoleIcon } from '../../src/js/cluster-health.js';
+import { formatClusterNodeStatus, clusterRoleIcon, ytIndexChip } from '../../src/js/cluster-health.js';
 import {
   activeRestream,
   clusterIsRestreaming,
@@ -48,13 +48,18 @@ function createBadge(node) {
   const badge = document.createElement('span');
   badge.className = `cluster-badge cluster-node-role-badge ${roleClass(node)}`.trim();
   const label = roleLabel(node);
+  const index = ytIndexChip(node);
+  if (index) {
+    badge.classList.add('has-yt-index');
+    if (index.warn) badge.classList.add('is-yt-index-warn');
+  }
   const role = label === '活跃' || label === '转播中' ? 'active'
     : label === '备用' ? 'standby' : label === '录播' ? 'recording' : '';
   const icon = clusterRoleIcon(role);
   if (icon) {
     badge.setAttribute('role', 'img');
     badge.setAttribute('aria-label', label);
-    badge.title = label;
+    badge.title = index ? `${label} · ${index.title}` : label;
     const svg = document.createElementNS(SVG_NS, 'svg');
     svg.classList.add('cluster-inline-icon');
     svg.setAttribute('viewBox', '0 0 24 24');

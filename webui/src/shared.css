@@ -2844,14 +2844,21 @@ a.cluster-node-name-link {
 
 .cluster-node-tile .cluster-badge.has-yt-index::after {
   content: "";
-  width: 6px;
-  height: 6px;
-  border-radius: var(--r-pill);
-  background: var(--ok);
+  width: 10px;
+  height: 10px;
+  flex: 0 0 10px;
+  color: var(--ok);
+  background:
+    linear-gradient(currentColor, currentColor) 4px 1px / 6px 1.4px no-repeat,
+    linear-gradient(currentColor, currentColor) 4px 4.3px / 6px 1.4px no-repeat,
+    linear-gradient(currentColor, currentColor) 4px 7.6px / 6px 1.4px no-repeat,
+    linear-gradient(currentColor, currentColor) 0 1px / 2px 2px no-repeat,
+    linear-gradient(currentColor, currentColor) 0 4.3px / 2px 2px no-repeat,
+    linear-gradient(currentColor, currentColor) 0 7.6px / 2px 2px no-repeat;
 }
 
 .cluster-node-tile .cluster-badge.is-yt-index-warn::after {
-  background: var(--warn);
+  color: var(--warn);
 }
 
 .cluster-badge-yt-index {
