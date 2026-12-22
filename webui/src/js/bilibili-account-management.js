@@ -266,27 +266,8 @@ function renderAccountCards() {
     health.setAttribute('role', 'img');
     health.setAttribute('aria-label', `账号状态：${healthText}`);
     health.title = healthText;
-    header.append(identity, health);
 
     const assignedRoles = roleLabelsForAccount(account.id);
-    const assigned = element('div', 'bili-account-roles-line');
-    assigned.setAttribute('aria-label', assignedRoles.length ? `当前用途：${assignedRoles.join('、')}` : '尚未分配用途');
-    if (assignedRoles.length) {
-      assigned.append(...assignedRoles.map(role => element('span', 'bili-account-role-chip', role)));
-    } else {
-      assigned.append(element('span', 'bili-account-unassigned', '未分配'));
-    }
-
-    const capabilityLabels = roleDefinitions
-      .filter(role => account.capabilities?.[role.id] === true)
-      .map(role => role.label);
-    const capabilities = element('div', 'bili-account-capabilities');
-    capabilities.append(element('span', 'bili-account-capability-label', '支持'));
-    if (capabilityLabels.length) {
-      capabilities.append(...capabilityLabels.map(label => element('span', 'bili-account-capability', label)));
-    } else {
-      capabilities.append(element('span', 'bili-account-note', '暂无'));
-    }
 
     const actions = element('div', 'bili-account-card-actions');
     const remove = element('button', 'btn-ghost bili-account-remove', '移除');
@@ -297,8 +278,17 @@ function renderAccountCards() {
     remove.disabled = inUse || Boolean(accountState.busy) || accountState.loading;
     if (inUse) remove.title = '请先解除此账号的所有用途，再移除账号';
     actions.append(remove);
+    header.append(identity, health, actions);
 
-    card.append(header, assigned, capabilities, actions);
+    const assigned = element('div', 'bili-account-roles-line');
+    assigned.setAttribute('aria-label', assignedRoles.length ? `当前用途：${assignedRoles.join('、')}` : '尚未分配用途');
+    if (assignedRoles.length) {
+      assigned.append(...assignedRoles.map(role => element('span', 'bili-account-role-chip', role)));
+    } else {
+      assigned.append(element('span', 'bili-account-unassigned', '未分配'));
+    }
+
+    card.append(header, assigned);
     return card;
   });
   list.replaceChildren(...cards);

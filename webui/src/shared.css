@@ -2319,6 +2319,31 @@ html.light-theme .bili-network-graph.single-sided .bili-network-bar.push {
   margin-left: auto;
 }
 
+@media (max-width: 899px) {
+  .cluster-node-card-featured {
+    grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-areas:
+      "title actions"
+      "meta meta";
+    column-gap: var(--sp-3);
+  }
+
+  .cluster-node-card-featured > .cluster-node-title {
+    grid-area: title;
+    min-width: 0;
+  }
+
+  .cluster-node-card-featured > .cluster-node-actions {
+    grid-area: actions;
+    align-self: center;
+    margin-top: 0;
+  }
+
+  .cluster-node-card-featured > .cluster-node-meta {
+    grid-area: meta;
+  }
+}
+
 /* Given the full width, the featured card lays its parts out across the row
    rather than stacking them into a tall column that nothing sits beside. */
 @media (min-width: 900px) {

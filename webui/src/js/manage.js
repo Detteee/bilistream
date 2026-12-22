@@ -353,7 +353,7 @@ async function addChannel() {
   }
 
   if (Object.keys(payload.platforms).length === 0) {
-    showNotification('请至少填写一个平台的频道ID（YouTube、Twitch 或 Niconico）', 'error');
+    showNotification('请至少填写一个平台的频道ID。', 'error');
     return;
   }
 
@@ -396,7 +396,7 @@ async function updateChannel() {
   }
 
   if (Object.keys(payload.platforms).length === 0) {
-    showNotification('请至少填写一个平台的频道ID（YouTube、Twitch 或 Niconico）', 'error');
+    showNotification('请至少填写一个平台的频道ID。', 'error');
     return;
   }
 
