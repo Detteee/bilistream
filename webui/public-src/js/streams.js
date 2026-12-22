@@ -118,6 +118,16 @@ function switchDisabledReason(stream) {
   return reasonText(stream);
 }
 
+/// Global gate reasons belong on the disabled 切换 button tooltip, not repeated
+/// as identical .stream-note text under every card.
+const GLOBAL_NOTE_REASONS = new Set(['danmaku_disabled', 'restreaming']);
+
+export function streamCardNote(stream) {
+  if (!stream || stream.switchable) return '';
+  if (GLOBAL_NOTE_REASONS.has(stream.reason)) return '';
+  return reasonText(stream);
+}
+
 function reasonText(stream) {
   const label = REASON_LABELS[stream.reason] || '不可点播';
   const keywords = Array.isArray(stream.reason_keywords) ? stream.reason_keywords : [];
@@ -222,7 +232,8 @@ function createSwitchButton(stream) {
   button.append(icon, label);
 
   if (!streamIsSwitchable(stream)) {
-    button.disabled = true;
+    // Keep the button focusable/hoverable without native `disabled` so the
+    // shared tooltip (`pointerover`/`focusin`) shows the disabled reason.
     button.setAttribute('aria-disabled', 'true');
     button.title = switchDisabledReason(stream);
     return button;
@@ -246,7 +257,7 @@ function createStreamCard(stream) {
     onAir: onAirNow,
     href,
     thumbnail: model.thumbnail,
-    note: streamIsSwitchable(stream) ? '' : switchDisabledReason(stream),
+    note: streamCardNote(stream),
     areaHint: model.suggestedAreaName ? `建议分区: ${model.suggestedAreaName}` : '',
   });
   updateViewerCount(card, stream.live_viewers);
